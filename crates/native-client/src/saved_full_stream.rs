@@ -187,6 +187,7 @@ pub(crate) struct SavedFullStream {
     stopped: Arc<AtomicBool>,
     pending: VecDeque<Pending>,
     deferred: VecDeque<Pending>,
+    deferred_retire_cursor: usize,
     next_id: u64,
 }
 
@@ -279,6 +280,7 @@ impl SavedFullStream {
             stopped,
             pending: VecDeque::new(),
             deferred: VecDeque::new(),
+            deferred_retire_cursor: 0,
             next_id: 0,
         })
     }
@@ -491,7 +493,7 @@ impl SavedFullStream {
     /// Transfer a missing/incomplete request to the generation path while
     /// preserving its original holder and executor identity.
     pub fn take_unavailable(&mut self) -> Option<(FullGenerationRequest, SavedFullUnavailable)> {
-        let pending = if let Some(pending) = self.deferred.pop_front() {
+        let pending = if let Some(pending) = self.remove_deferred(0) {
             pending
         } else {
             let index = self.pending.iter().position(|entry| {
@@ -528,24 +530,39 @@ impl SavedFullStream {
     }
 
     /// Retire a bounded number of deferred requests whose holders no longer
-    /// need them. A failed holder-identity check retains that request.
+    /// need them without changing the order used for generation. A failed
+    /// holder-identity check retains that request at the same position.
     pub fn retire_deferred(&mut self, holders: &mut LoadingHolders, budget: usize) -> Result<()> {
         ensure!(
             holders.belongs_to_owner(&self.owner),
             "saved FULL reader belongs to another holder coordinator"
         );
         for _ in 0..self.deferred.len().min(budget) {
-            let pending = self.deferred.pop_front().expect("deferred request exists");
-            match holders.generation_request_needed(&pending.request) {
-                Ok(true) => self.deferred.push_back(pending),
-                Ok(false) => holders.discard_unneeded_generation_request(pending.request)?,
-                Err(error) => {
-                    self.deferred.push_front(pending);
-                    return Err(error);
-                }
+            let index = self.deferred_retire_cursor;
+            let pending = self.deferred.get(index).expect("deferred request exists");
+            if holders.generation_request_needed(&pending.request)? {
+                self.deferred_retire_cursor = (index + 1) % self.deferred.len();
+            } else {
+                let pending = self
+                    .remove_deferred(index)
+                    .expect("deferred request exists");
+                holders.discard_unneeded_generation_request(pending.request)?;
             }
         }
         Ok(())
+    }
+
+    /// Keep the next bounded retirement check aligned when another path
+    /// removes an earlier request from the generation queue.
+    fn remove_deferred(&mut self, index: usize) -> Option<Pending> {
+        let pending = self.deferred.remove(index)?;
+        if index < self.deferred_retire_cursor {
+            self.deferred_retire_cursor -= 1;
+        }
+        if self.deferred_retire_cursor >= self.deferred.len() {
+            self.deferred_retire_cursor = 0;
+        }
+        Some(pending)
     }
 
     /// Assign an absent holder request to generation once the regular chunk
@@ -618,8 +635,7 @@ impl SavedFullStream {
                 );
             }
             let pending = self
-                .deferred
-                .remove(index)
+                .remove_deferred(index)
                 .expect("deferred request exists");
             self.pending.push_back(pending);
         }
@@ -756,11 +772,7 @@ impl SavedFullStream {
         }
         self.stopped.store(true, Ordering::Release);
         self.requests.take();
-        while let Some(pending) = self
-            .deferred
-            .pop_front()
-            .or_else(|| self.pending.pop_front())
-        {
+        while let Some(pending) = self.remove_deferred(0).or_else(|| self.pending.pop_front()) {
             holders.defer_generation_request(pending.request)?;
         }
         Ok(())

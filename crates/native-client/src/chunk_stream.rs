@@ -4419,6 +4419,128 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn bounded_deferred_retirement_preserves_holder_request_order() -> Result<()> {
+        use crate::saved_full_stream::{SavedFullStream, SavedFullUnavailable};
+        use native_persistence::{chunk_tickets::TicketKind, world::DimensionId};
+        use native_session::{
+            distance_updates::DistanceUpdates, loading_holders::LoadingHolders,
+            simulation_player::PlayerSimulation, simulation_tickets::SimulationTickets,
+        };
+
+        let (directory, reader) = locked_world_fixture();
+        let guard = reader.session_guard().context("world lock missing")?;
+        let dimension = DimensionId::parse("overworld")?;
+        let home = ChunkPos { x: 0, z: 0 };
+        let mut session = LoadedSession::new(
+            chunk_world(home),
+            IVec3::ZERO,
+            BuildBounds {
+                min_y: 0,
+                max_y: 32,
+            },
+            PlayerState {
+                position: Vec3::new(8.5, 1.0, 8.5),
+                yaw: 0.0,
+                pitch: 0.0,
+                vertical_velocity: 0.0,
+                on_ground: false,
+                pose: native_session::PlayerPose::Standing,
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+        session.bind_saved_world_session(guard.clone())?;
+        let mut streamer = ChunkStreamer::start(reader, BTreeMap::new(), 1, BTreeSet::new(), None)?;
+        let mut player = PlayerSimulation::new(SimulationTickets::with_loading_tracker(), 2);
+        let centers: Vec<_> = (0..8)
+            .map(|index| ChunkPos {
+                x: 64 + index * 32,
+                z: 0,
+            })
+            .collect();
+        for &center in &centers {
+            assert!(player.add_ticket(center, TicketKind::Forced, 32));
+        }
+        let mut updates = DistanceUpdates::default();
+        let mut holders = LoadingHolders::new()?;
+        while updates.run(&mut player, &mut holders)? {}
+        let mut bridge = SavedFullStream::start(
+            directory.path().to_path_buf(),
+            dimension,
+            guard,
+            &session,
+            &holders,
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let original = loop {
+            bridge.service(&mut holders, &mut streamer, &mut session)?;
+            bridge.defer_unavailable(4_096);
+            session.update(Duration::from_millis(50));
+            let positions: Vec<_> = bridge.deferred_positions().collect();
+            if positions.len() >= 40 {
+                break positions;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "deferred requests did not arrive"
+            );
+            thread::sleep(Duration::from_millis(2));
+        };
+
+        // Different frame budgets must not change the next generation order.
+        let mut foreign = LoadingHolders::new()?;
+        assert!(bridge.retire_deferred(&mut foreign, 1).is_err());
+        assert_eq!(bridge.deferred_positions().collect::<Vec<_>>(), original);
+        for budget in [0, 1, 3, 7, 32, 1, 64] {
+            bridge.retire_deferred(&mut holders, budget)?;
+            assert_eq!(bridge.deferred_positions().collect::<Vec<_>>(), original);
+        }
+
+        // Removing entries outside the retirement scan must leave its cursor
+        // valid, and the other requests must retain their relative order.
+        for &expected in original.iter().take(4) {
+            let (request, kind) = bridge.take_unavailable().context("request missing")?;
+            assert_eq!(request.position(), expected);
+            assert_eq!(kind, SavedFullUnavailable::Missing);
+            holders.defer_generation_request(request)?;
+        }
+        let remaining = original[4..].to_vec();
+        for _ in 0..remaining.len() + 1 {
+            bridge.retire_deferred(&mut holders, 1)?;
+            assert_eq!(bridge.deferred_positions().collect::<Vec<_>>(), remaining);
+        }
+
+        // Demotion still retires every obsolete request with a one-item budget.
+        let demoted = centers
+            .iter()
+            .copied()
+            .find(|center| {
+                remaining.iter().any(|position| {
+                    (position.x - center.x).abs() <= 1 && (position.z - center.z).abs() <= 1
+                })
+            })
+            .context("no deferred request near a forced center")?;
+        assert!(player.remove_ticket(demoted, TicketKind::Forced, 32));
+        while updates.run(&mut player, &mut holders)? {}
+        for _ in 0..remaining.len() * 2 {
+            bridge.retire_deferred(&mut holders, 1)?;
+        }
+        let after: Vec<_> = bridge.deferred_positions().collect();
+        let mut expected_order = remaining.iter().filter(|pos| after.contains(pos));
+        assert!(after.iter().all(|pos| expected_order.next() == Some(pos)));
+        assert!(expected_order.next().is_none());
+        assert!(
+            after.len() < remaining.len(),
+            "demoted requests were not retired"
+        );
+        assert!(after.iter().all(|position| {
+            (position.x - demoted.x).abs() > 1 || (position.z - demoted.z).abs() > 1
+        }));
+        bridge.return_pending(&mut holders)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn missing_holder_generation_keeps_its_future_pending_across_retries_and_demotion() -> Result<()>
     {
         use crate::saved_full_stream::SavedFullStream;

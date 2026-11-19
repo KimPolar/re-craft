@@ -8929,7 +8929,13 @@ impl PreparedExistingGenerator {
                     );
                     Ok(())
                 },
-            )?;
+            )
+            .with_context(|| {
+                format!(
+                    "cannot restore saved biomes at chunk ({}, {})",
+                    position.x, position.z
+                )
+            })?;
             let position = native_world::loaded::ChunkPos {
                 x: position.x,
                 z: position.z,

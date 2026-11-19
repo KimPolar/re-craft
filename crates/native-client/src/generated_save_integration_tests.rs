@@ -444,8 +444,8 @@ fn saved_play_preserves_fixture_on_success_or_rejection() -> Result<()> {
     Ok(())
 }
 
-/// Add a synthetic protochunk only to a private world copy, in an otherwise
-/// empty region, so no user's saved chunk can be replaced by the test.
+/// Add a synthetic biome-stage protochunk only to a private world copy, in an
+/// otherwise empty region, so no user's saved chunk can be replaced by the test.
 fn write_private_protochunk(world: &std::path::Path, position: ChunkPos) -> Result<PathBuf> {
     use std::io::Write;
 
@@ -467,7 +467,23 @@ fn write_private_protochunk(world: &std::path::Path, position: ChunkPos) -> Resu
                 "sections".into(),
                 Tag::List {
                     element_type: TagType::Compound,
-                    values: Vec::new(),
+                    values: (-4..20)
+                        .map(|y| {
+                            Tag::Compound(vec![
+                                ("Y".into(), Tag::Byte(y)),
+                                (
+                                    "biomes".into(),
+                                    Tag::Compound(vec![(
+                                        "palette".into(),
+                                        Tag::List {
+                                            element_type: TagType::String,
+                                            values: vec![Tag::String("minecraft:plains".into())],
+                                        },
+                                    )]),
+                                ),
+                            ])
+                        })
+                        .collect(),
                 },
             ),
         ]),
@@ -497,6 +513,44 @@ fn write_private_protochunk(world: &std::path::Path, position: ChunkPos) -> Resu
         .open(&path)?;
     file.write_all(&region)?;
     Ok(path)
+}
+
+#[test]
+fn private_biome_protochunk_has_complete_saved_biomes() -> Result<()> {
+    use native_persistence::{anvil::RegionReader, world::LoadedChunk};
+    use std::sync::Arc;
+
+    let directory = tempfile::tempdir()?;
+    let position = ChunkPos { x: 0, z: 0 };
+    let path = write_private_protochunk(directory.path(), position)?;
+    let document = RegionReader::open(&path)?
+        .read_chunk(position.x, position.z)?
+        .context("test protochunk missing")?;
+    let mut saved = LoadedChunk {
+        position: native_persistence::world::ChunkPos { x: 0, z: 0 },
+        data_version: 5023,
+        status: Some("minecraft:biomes".into()),
+        sections: native_persistence::palette::decode_sections(&document.value)?,
+        document: Arc::new(document),
+    };
+    let restore = |saved: &LoadedChunk| {
+        native_session::worldgen::QuartBiomeChunk::from_saved_chunk(saved, -1, -64, 384, |biome| {
+            ensure!(
+                biome.namespace == "minecraft" && biome.path == "plains",
+                "unexpected test biome"
+            );
+            Ok(())
+        })
+    };
+    assert!(!saved.is_full());
+    assert_eq!(restore(&saved)?.values().len(), 1536);
+    saved.sections.retain(|section| section.y != -4);
+    let error = match restore(&saved) {
+        Ok(_) => anyhow::bail!("a missing biome section was accepted"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("missing biome section -4"));
+    Ok(())
 }
 
 #[test]
@@ -1535,6 +1589,20 @@ fn verify_live_saved_holder_runtime(generate_after_ticks: bool) -> Result<()> {
         .read_chunk(proto.x, proto.z)?
         .context("saved protochunk missing")?;
     assert!(!saved_proto.is_full());
+    let saved_biomes = native_session::worldgen::QuartBiomeChunk::from_saved_chunk(
+        &saved_proto,
+        -1,
+        -64,
+        384,
+        |biome| {
+            ensure!(
+                biome.namespace == "minecraft" && biome.path == "plains",
+                "unexpected test biome"
+            );
+            Ok(())
+        },
+    )?;
+    assert_eq!(saved_biomes.values().len(), 1536);
     let proto_options = crate::ViewOptions {
         dimension: None,
         chunk: Some((proto.x, proto.z)),
@@ -1679,6 +1747,7 @@ fn verify_live_saved_holder_runtime(generate_after_ticks: bool) -> Result<()> {
         std::thread::sleep(Duration::from_millis(5));
     };
     let generated_position = assignment.position();
+    eprintln!("assigned missing generation target {generated_position:?}");
     assert_ne!(generated_position, proto);
     let (bridge, holders) = runtime.generation_parts();
     assert_ne!(

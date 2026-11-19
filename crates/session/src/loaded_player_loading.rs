@@ -1,0 +1,243 @@
+//! Connect the session's actual player tickets to the holder executor.
+//!
+//! The caller remains responsible for stepping dispatcher, holder and game
+//! events in their observed order. These methods do not invent FULL results or
+//! imply that a queued ticking callback has finished.
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result, ensure};
+
+use super::LoadedSession;
+use crate::{
+    distance_updates::DistanceUpdates,
+    loading_holders::LoadingHolders,
+    simulation_player::PlayerSimulation,
+    ticking_preparation::{EntityListenerId, TickingFutureState},
+};
+
+impl LoadedSession {
+    fn loading_player_mut(&mut self) -> Result<&mut PlayerSimulation> {
+        let player = &mut self
+            .player_simulation
+            .as_mut()
+            .context("player simulation is not installed")?
+            .player;
+        ensure!(
+            player.loading_identity().is_some(),
+            "player loading tracking is not enabled"
+        );
+        Ok(player)
+    }
+
+    /// Run one distance-update pass against this player's actual holders.
+    /// A `true` result asks the caller to run another pass at the appropriate
+    /// executor position; queued dispatcher and holder events stay separate.
+    pub fn update_player_loading_holders(
+        &mut self,
+        updates: &mut DistanceUpdates,
+        holders: &mut LoadingHolders,
+    ) -> Result<bool> {
+        let simulation_changed = self
+            .player_simulation
+            .as_ref()
+            .context("player simulation is not installed")?
+            .player
+            .tracker()
+            .has_pending_updates();
+        let changed = updates.run(self.loading_player_mut()?, holders)?;
+        if simulation_changed || self.player_loading_dependencies_dirty {
+            let state = self.player_simulation.as_ref().expect("player was checked");
+            let dependencies =
+                Self::simulation_full_dependencies(&state.player, state.view_distance);
+            if self.simulation_dependencies.as_ref() != &dependencies {
+                self.simulation_dependencies = Arc::new(dependencies);
+            }
+            self.player_loading_dependencies_dirty = false;
+            if simulation_changed {
+                self.refresh_entity_ticking_chunks();
+                self.random_tick_revision = None;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Run one player-loading dispatcher task without consuming main events.
+    pub fn step_player_loading_dispatcher(&mut self) -> Result<bool> {
+        Ok(self.loading_player_mut()?.step_player_loading_dispatcher())
+    }
+
+    /// Run one player-loading main task. A later distance-update pass applies
+    /// any loading-ticket change to the actual holder map.
+    pub fn step_player_loading_main(&mut self) -> Result<bool> {
+        let mut tickets_changed = false;
+        let stepped = self
+            .loading_player_mut()?
+            .step_player_loading_main(|change| tickets_changed |= change.changed);
+        self.player_loading_dependencies_dirty |= tickets_changed;
+        Ok(stepped)
+    }
+
+    /// Deliver a previously dequeued entity-future event to this same player.
+    pub fn deliver_player_loading_entity_event(
+        &mut self,
+        holders: &mut LoadingHolders,
+        listener: EntityListenerId,
+        state: TickingFutureState,
+    ) -> Result<()> {
+        holders.deliver_entity_event(self.loading_player_mut()?, listener, state)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::{collections::BTreeMap, io::Write};
+
+    use anyhow::{Context, Result, ensure};
+    use flate2::{Compression, write::GzEncoder};
+    use native_persistence::{
+        chunk_tickets::TicketKind,
+        nbt::{self, NamedTag, Tag},
+        world::{DimensionId, WorldReader},
+    };
+
+    use super::*;
+    use crate::ticking_preparation::{TickingExecutorEvent, entity_ticking_dependencies};
+
+    fn player_loading_session() -> Result<(tempfile::TempDir, WorldReader, LoadedSession)> {
+        let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/session-save-test-temp");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::Builder::new()
+            .prefix("session-player-loading-")
+            .tempdir_in(parent)?;
+        let level = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![(
+                "Data".into(),
+                Tag::Compound(vec![("DataVersion".into(), Tag::Int(5023))]),
+            )]),
+        };
+        let mut compressed = GzEncoder::new(Vec::new(), Compression::default());
+        compressed.write_all(&nbt::write(&level)?)?;
+        std::fs::write(dir.path().join("level.dat"), compressed.finish()?)?;
+        let reader = WorldReader::open_for_session(dir.path(), DimensionId::parse("overworld")?)?;
+        let guard = reader.session_guard().context("session guard missing")?;
+        let captured = reader.capture_chunk_tickets()?;
+        let mut session = super::super::tests::session();
+        session.bind_saved_world_session(guard)?;
+        session.install_player_simulation_with_loading(&captured, 2, 2, true)?;
+        Ok((dir, reader, session))
+    }
+
+    fn pump_player(session: &mut LoadedSession) -> Result<()> {
+        for _ in 0..100 {
+            while session.step_player_loading_dispatcher()? {}
+            if !session.step_player_loading_main()? {
+                break;
+            }
+        }
+        while session.step_player_loading_dispatcher()? {}
+        Ok(())
+    }
+
+    fn loading_ticket_count(session: &LoadedSession) -> usize {
+        session
+            .player_simulation
+            .as_ref()
+            .unwrap()
+            .player
+            .tickets()
+            .tickets()
+            .filter(|ticket| ticket.kind == TicketKind::PlayerLoading)
+            .count()
+    }
+
+    #[test]
+    fn live_player_loading_waits_for_holder_futures_and_follows_movement() -> Result<()> {
+        let (_dir, _reader, mut session) = player_loading_session()?;
+        let center = session.player_chunk().context("player chunk missing")?;
+        pump_player(&mut session)?;
+        assert_eq!(loading_ticket_count(&session), 4);
+
+        let mut updates = DistanceUpdates::default();
+        let mut holders = LoadingHolders::new()?;
+        assert!(session.update_player_loading_holders(&mut updates, &mut holders)?);
+        assert!(!session.update_player_loading_holders(&mut updates, &mut holders)?);
+        assert_eq!(holders.block_state(center)?, TickingFutureState::Waiting);
+        assert_eq!(holders.entity_state(center)?, TickingFutureState::Waiting);
+        let mut different_holders = LoadingHolders::new()?;
+        assert!(
+            session
+                .update_player_loading_holders(&mut updates, &mut different_holders)
+                .is_err()
+        );
+
+        let mut requested = BTreeMap::new();
+        while let Some(request) = holders.next_generation_request() {
+            assert!(requested.insert(request.position(), request).is_none());
+        }
+        let neighbors = entity_ticking_dependencies(center);
+        for &position in neighbors.iter().take(24) {
+            holders.complete_full_generation(
+                requested
+                    .remove(&position)
+                    .context("FULL neighbor was not requested")?,
+            )?;
+        }
+        pump_player(&mut session)?;
+        assert_eq!(loading_ticket_count(&session), 4);
+        holders.complete_full_generation(
+            requested
+                .remove(&neighbors[24])
+                .context("last FULL neighbor missing")?,
+        )?;
+        assert_eq!(holders.entity_state(center)?, TickingFutureState::Available);
+        assert_eq!(holders.block_state(center)?, TickingFutureState::Waiting);
+        while let Some(event) = holders.next_executor_event() {
+            match event {
+                TickingExecutorEvent::BlockQueued(expected) => {
+                    let (actual, consumed) = holders
+                        .preparations_mut()
+                        .dispatch_next(|callback| {
+                            callback.dispatch(|_| Ok(()), |_| Ok(()), |_| Ok(()))
+                        })?
+                        .context("block callback missing")?;
+                    ensure!(actual == expected && consumed, "callback order changed");
+                }
+                TickingExecutorEvent::EntityListener { listener, state } => {
+                    session.deliver_player_loading_entity_event(&mut holders, listener, state)?;
+                }
+            }
+        }
+        pump_player(&mut session)?;
+        assert!(loading_ticket_count(&session) > 4);
+
+        session.motion.position.x += 64.0;
+        session.update_player_simulation();
+        let moved = session
+            .player_chunk()
+            .context("moved player chunk missing")?;
+        assert_ne!(center, moved);
+        while session.update_player_loading_holders(&mut updates, &mut holders)? {}
+        pump_player(&mut session)?;
+        while session.update_player_loading_holders(&mut updates, &mut holders)? {}
+        assert!(session.simulation_dependencies().contains(&moved));
+        assert_eq!(holders.block_state(moved)?, TickingFutureState::Waiting);
+        Ok(())
+    }
+
+    #[test]
+    fn session_without_loading_tracker_rejects_holder_operations() -> Result<()> {
+        let mut session = super::super::tests::session();
+        let mut updates = DistanceUpdates::default();
+        let mut holders = LoadingHolders::new()?;
+        assert!(session.step_player_loading_main().is_err());
+        assert!(
+            session
+                .update_player_loading_holders(&mut updates, &mut holders)
+                .is_err()
+        );
+        Ok(())
+    }
+}

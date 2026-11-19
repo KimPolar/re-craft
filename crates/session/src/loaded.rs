@@ -49,6 +49,9 @@ mod simulation_tests;
 mod saved_tick_activation;
 pub use saved_tick_activation::SavedTickQueueCapture;
 
+#[path = "loaded_player_loading.rs"]
+mod player_loading;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{
@@ -1916,6 +1919,7 @@ pub struct LoadedSession {
     active_random_tick_sections: Vec<(ChunkPos, i8, RandomTickCounts)>,
     random_tick_chunk_order: Option<Arc<[ChunkPos]>>,
     player_simulation: Option<PlayerSimulationState>,
+    player_loading_dependencies_dirty: bool,
     entity_ticking_chunks: Option<Arc<BTreeSet<ChunkPos>>>,
     simulation_dependencies: Arc<BTreeSet<ChunkPos>>,
     holder_dependencies: Arc<BTreeSet<ChunkPos>>,
@@ -3758,6 +3762,41 @@ impl LoadedSession {
         view_distance: u32,
         spectators_generate_chunks: bool,
     ) -> anyhow::Result<()> {
+        self.install_player_simulation_inner(
+            captured,
+            distance,
+            view_distance,
+            spectators_generate_chunks,
+            false,
+        )
+    }
+
+    /// Install the same player's simulation and loading tickets so the real
+    /// holder coordinator can drive its loading futures and dispatcher.
+    pub fn install_player_simulation_with_loading(
+        &mut self,
+        captured: &native_persistence::world::CapturedChunkTickets,
+        distance: u32,
+        view_distance: u32,
+        spectators_generate_chunks: bool,
+    ) -> anyhow::Result<()> {
+        self.install_player_simulation_inner(
+            captured,
+            distance,
+            view_distance,
+            spectators_generate_chunks,
+            true,
+        )
+    }
+
+    fn install_player_simulation_inner(
+        &mut self,
+        captured: &native_persistence::world::CapturedChunkTickets,
+        distance: u32,
+        view_distance: u32,
+        spectators_generate_chunks: bool,
+        track_loading: bool,
+    ) -> anyhow::Result<()> {
         use anyhow::Context;
         anyhow::ensure!(
             self.tick == 0
@@ -3770,9 +3809,13 @@ impl LoadedSession {
             .as_ref()
             .context("world session is not bound")?;
         let dimension = native_persistence::world::DimensionId::parse(&self.world.dimension)?;
-        let tickets = crate::simulation_tickets::SimulationTickets::from_capture(
-            captured, guard, &dimension,
-        )?;
+        let tickets = if track_loading {
+            crate::simulation_tickets::SimulationTickets::from_capture_with_loading(
+                captured, guard, &dimension,
+            )?
+        } else {
+            crate::simulation_tickets::SimulationTickets::from_capture(captured, guard, &dimension)?
+        };
         let section = self
             .player_section()
             .context("player section is outside the supported range")?;
@@ -10076,6 +10119,7 @@ impl LoadedSession {
             active_random_tick_sections: Vec::new(),
             random_tick_chunk_order: None,
             player_simulation: None,
+            player_loading_dependencies_dirty: false,
             entity_ticking_chunks: None,
             simulation_dependencies: Arc::new(BTreeSet::new()),
             holder_dependencies: Arc::new(BTreeSet::new()),
@@ -82505,7 +82549,10 @@ pub(crate) mod tests {
         ready.send(()).unwrap();
         let observed = worker.join().unwrap();
         assert_eq!(observed.difficulty, Some(Difficulty::Hard));
-        assert_eq!(observed.clocks.as_ref().unwrap().get(&resource), Some(&6000));
+        assert_eq!(
+            observed.clocks.as_ref().unwrap().get(&resource),
+            Some(&6000)
+        );
         assert_eq!(initial.difficulty, Some(Difficulty::Normal));
         assert_eq!(initial.clocks.as_ref().unwrap().get(&resource), Some(&11));
 

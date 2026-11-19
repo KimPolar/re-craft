@@ -1156,6 +1156,10 @@ impl FrozenPartialSave {
             .is_some_and(|session| stamp.belongs_to_session(session))
     }
 
+    pub(crate) fn mark_lighting_failed(&mut self) {
+        self.session.save_lighting_failed = true;
+    }
+
     /// Advance already queued lighting without running a simulation tick or
     /// accepting streamed results. A caller must resume and supply missing
     /// chunks if the light work cannot complete from the frozen inputs.
@@ -1976,6 +1980,7 @@ pub struct LoadedSession {
     advancing_tick: bool,
     revision: u64,
     pending_light: BTreeMap<BlockPosition, PendingLight>,
+    save_lighting_failed: bool,
     light_generation: u64,
     sky_lighting: crate::sky_lighting::SkyLighting,
     original_light_chunks: BTreeMap<ChunkPos, Arc<native_world::loaded::Chunk>>,
@@ -5700,6 +5705,10 @@ impl LoadedSession {
     /// must reach a tick before freezing.
     pub fn freeze_partial_save(mut self) -> Result<FrozenPartialSave, FreezePartialSaveError> {
         let validate = || -> anyhow::Result<()> {
+            anyhow::ensure!(
+                !self.save_lighting_failed,
+                "save lighting worker failed; reopen the world before saving"
+            );
             let session = self
                 .saved_world_session
                 .as_ref()
@@ -7827,6 +7836,10 @@ impl LoadedSession {
         &self,
         proof: Option<&DeferredSavedPostprocessingProof>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.save_lighting_failed,
+            "save lighting worker failed; reopen the world before saving"
+        );
         if let Some(error) = self.unresolved_chunk_preparation.values().next() {
             anyhow::bail!("saved chunk preparation could not be preserved: {error}");
         }
@@ -10752,6 +10765,7 @@ impl LoadedSession {
             advancing_tick: false,
             revision: 0,
             pending_light: BTreeMap::new(),
+            save_lighting_failed: false,
             light_generation: 0,
             sky_lighting: crate::sky_lighting::SkyLighting::default(),
             original_light_chunks: BTreeMap::new(),
@@ -36448,6 +36462,27 @@ pub(crate) mod tests {
         }
     }
 
+    fn wait_save_lighting(
+        mut worker: crate::save_capture::PartialSaveLightingWorker,
+    ) -> (
+        FrozenPartialSave,
+        anyhow::Result<Option<PartialSaveLighting>>,
+    ) {
+        use crate::save_capture::PartialSaveLightingPoll;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match worker.poll() {
+                PartialSaveLightingPoll::Pending(next) => worker = next,
+                PartialSaveLightingPoll::Ready { frozen, result } => return (frozen, result),
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "save lighting timed out"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn frozen_partial_save_restores_paused_controls_without_advancing_ticks() {
         let (_directory, _reader, mut session) = locked_session_for_save();
@@ -36544,7 +36579,10 @@ pub(crate) mod tests {
         let mut frozen = session.freeze_partial_save().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let progress = frozen.poll_lighting();
+            let worker = crate::save_capture::PartialSaveLightingWorker::start(frozen).unwrap();
+            let (next, result) = wait_save_lighting(worker);
+            frozen = next;
+            let progress = result.unwrap().expect("lighting was not cancelled");
             if progress.is_settled() {
                 break;
             }
@@ -36623,7 +36661,10 @@ pub(crate) mod tests {
         let mut frozen = session.freeze_partial_save().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let progress = frozen.poll_lighting();
+            let worker = crate::save_capture::PartialSaveLightingWorker::start(frozen).unwrap();
+            let (next, result) = wait_save_lighting(worker);
+            frozen = next;
+            let progress = result.unwrap().expect("lighting was not cancelled");
             assert!(
                 progress.sky_pending,
                 "missing neighbors cannot settle sky light"
@@ -36824,6 +36865,160 @@ pub(crate) mod tests {
         let session = frozen.resume();
         assert!(Arc::ptr_eq(&before, &session.snapshot()));
         assert_eq!(session.commands.len(), 2);
+    }
+
+    #[test]
+    fn background_save_opening_preserves_session_and_rejects_changed_world() {
+        use crate::save_capture::{PartialSaveCapturePoll, PartialSaveCaptureWorker};
+        use native_persistence::world::{DimensionId, WorldReader};
+        use std::sync::mpsc;
+
+        let (directory, reader, mut session) = locked_session_for_save();
+        let (_other_directory, other_reader, _other_session) = locked_session_for_save();
+        let guard = reader.session_guard().unwrap();
+        let dimension = DimensionId::parse("overworld").unwrap();
+        session.submit_command(PlayerCommand::StopUse);
+        let before = session.snapshot();
+        let frozen = session.freeze_partial_save().unwrap();
+
+        let (frozen, error) = PartialSaveCaptureWorker::start_opening(
+            frozen,
+            directory.path().to_path_buf(),
+            dimension.clone(),
+            other_reader.session_guard().unwrap(),
+        )
+        .err()
+        .unwrap()
+        .into_parts();
+        assert!(error.to_string().contains("another world session"));
+        let (frozen, error) = PartialSaveCaptureWorker::start_opening(
+            frozen,
+            directory.path().to_path_buf(),
+            DimensionId::parse("the_nether").unwrap(),
+            guard.clone(),
+        )
+        .err()
+        .unwrap()
+        .into_parts();
+        assert!(error.to_string().contains("another dimension"));
+
+        let worker = PartialSaveCaptureWorker::start_opening(
+            frozen,
+            directory.path().join("missing"),
+            dimension.clone(),
+            guard.clone(),
+        )
+        .unwrap();
+        let (frozen, result) = wait_save_capture(worker);
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("world directory")
+        );
+        assert!(Arc::ptr_eq(&before, &frozen.session().snapshot()));
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let open_path = directory.path().to_path_buf();
+        let open_dimension = dimension.clone();
+        let open_guard = guard.clone();
+        let worker =
+            PartialSaveCaptureWorker::start_with_test_open(frozen, &guard, &dimension, move || {
+                entered_tx.send(())?;
+                release_rx.recv()?;
+                WorldReader::open_with_session(&open_path, open_dimension, open_guard)
+            })
+            .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let PartialSaveCapturePoll::Pending(worker) = worker.poll() else {
+            panic!("save opening did not remain in the background")
+        };
+        drop(guard.acquire_write().unwrap());
+        release_tx.send(()).unwrap();
+        let (frozen, result) = wait_save_capture(worker);
+        assert!(result.err().unwrap().to_string().contains("world changed"));
+        assert!(Arc::ptr_eq(&before, &frozen.session().snapshot()));
+
+        let worker = PartialSaveCaptureWorker::start_opening(
+            frozen,
+            directory.path().to_path_buf(),
+            dimension,
+            guard,
+        )
+        .unwrap();
+        let (frozen, result) = wait_save_capture(worker);
+        assert!(result.unwrap().stamp().is_current());
+        let session = frozen.resume();
+        assert!(Arc::ptr_eq(&before, &session.snapshot()));
+        assert!(matches!(
+            session.commands.front(),
+            Some(PlayerCommand::StopUse)
+        ));
+    }
+
+    #[test]
+    fn background_save_lighting_returns_session_on_cancel_and_panic() {
+        use crate::save_capture::{PartialSaveLightingPoll, PartialSaveLightingWorker};
+        use std::sync::mpsc;
+
+        let (_directory, _reader, mut session) = locked_session_for_save();
+        session.submit_command(PlayerCommand::StopUse);
+        let before = session.snapshot();
+        let frozen = session.freeze_partial_save().unwrap();
+        let worker = PartialSaveLightingWorker::start(frozen).unwrap();
+        let (frozen, result) = wait_save_lighting(worker);
+        assert!(result.unwrap().unwrap().is_settled());
+        assert!(Arc::ptr_eq(&before, &frozen.session().snapshot()));
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let worker = PartialSaveLightingWorker::start_with_test_work(frozen, move |frozen| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            frozen.poll_lighting()
+        })
+        .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.cancel();
+        let PartialSaveLightingPoll::Pending(worker) = worker.poll() else {
+            panic!("lighting cancellation blocked on the running pass")
+        };
+        release_tx.send(()).unwrap();
+        let (frozen, result) = wait_save_lighting(worker);
+        assert!(result.unwrap().is_none());
+        assert!(Arc::ptr_eq(&before, &frozen.session().snapshot()));
+
+        let worker = PartialSaveLightingWorker::start_with_test_work(frozen, |_| {
+            panic!("injected save lighting panic")
+        })
+        .unwrap();
+        let (frozen, result) = wait_save_lighting(worker);
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("stopped unexpectedly")
+        );
+        assert!(
+            frozen
+                .session()
+                .validate_saved_chunk_preparation()
+                .unwrap_err()
+                .to_string()
+                .contains("lighting worker failed")
+        );
+        let session = frozen.resume();
+        assert!(Arc::ptr_eq(&before, &session.snapshot()));
+        assert!(matches!(
+            session.commands.front(),
+            Some(PlayerCommand::StopUse)
+        ));
+        let (session, error) = session.freeze_partial_save().err().unwrap().into_parts();
+        assert!(error.to_string().contains("lighting worker failed"));
+        assert!(Arc::ptr_eq(&before, &session.snapshot()));
     }
 
     #[test]

@@ -1936,6 +1936,8 @@ pub struct LoadedSession {
     random_tick_speed: u32,
     fire_spread_radius_around_player: i32,
     random_block_position: native_core::random::BlockRandomPosition,
+    #[cfg(debug_assertions)]
+    debug_random_tick_samples: Option<[u64; 10]>,
     random_tick_revision: Option<u64>,
     random_tick_sections: BTreeMap<(ChunkPos, i8), (std::sync::Weak<Section>, RandomTickCounts)>,
     active_random_tick_sections: Vec<(ChunkPos, i8, RandomTickCounts)>,
@@ -3774,6 +3776,31 @@ impl LoadedSession {
 
     pub fn set_random_tick_speed(&mut self, speed: u32) {
         self.random_tick_speed = speed;
+    }
+
+    /// Set deterministic random sources for development-only integration tests.
+    #[cfg(debug_assertions)]
+    pub fn debug_seed_random_ticks(&mut self, position: i32, level: i64) {
+        self.random_block_position = native_core::random::BlockRandomPosition::new(position);
+        self.level_random = native_core::random::LegacyRandom::new(level);
+        self.debug_random_tick_samples = Some([0; 10]);
+    }
+
+    /// Inspect sampled block kinds without advancing either random source.
+    #[cfg(debug_assertions)]
+    pub fn debug_random_tick_samples(
+        &self,
+    ) -> (native_core::random::BlockRandomPosition, Option<[u64; 10]>) {
+        (self.random_block_position, self.debug_random_tick_samples)
+    }
+
+    /// Inspect the section order used by the most recent random tick.
+    #[cfg(debug_assertions)]
+    pub fn debug_random_tick_sections(&self) -> Vec<(ChunkPos, i8)> {
+        self.active_random_tick_sections
+            .iter()
+            .map(|(position, section, _)| (*position, *section))
+            .collect()
     }
 
     pub fn set_fire_spread_radius_around_player(&mut self, radius: i32) -> anyhow::Result<()> {
@@ -10722,6 +10749,8 @@ impl LoadedSession {
             random_block_position: native_core::random::BlockRandomPosition::new(
                 crate::fresh_session_seed() as i32,
             ),
+            #[cfg(debug_assertions)]
+            debug_random_tick_samples: None,
             random_tick_revision: None,
             random_tick_sections: BTreeMap::new(),
             active_random_tick_sections: Vec::new(),
@@ -18712,11 +18741,12 @@ impl LoadedSession {
         }
         let mut present = BTreeSet::new();
         for (&chunk_pos, chunk) in &self.world.chunks {
+            // Java iterates entity-level simulation tickets here, but reads
+            // the holder's block-ticking future, not its entity future.
             if chunk.status.as_deref() != Some("minecraft:full")
                 || !self.saved_chunk_preparation_verified(chunk_pos)
                 || (self.holder_managed_saved_ticks
-                    && (!self.holder_entity_ticking.contains(&chunk_pos)
-                        || !self.holder_block_ticking.contains(&chunk_pos)))
+                    && !self.holder_block_ticking.contains(&chunk_pos))
                 || !self.ticking_neighbors_resident(chunk_pos)
             {
                 continue;
@@ -18873,6 +18903,13 @@ impl LoadedSession {
                 else {
                     continue;
                 };
+                #[cfg(debug_assertions)]
+                if let Some(samples) = &mut self.debug_random_tick_samples
+                    && let Some(state) = self.world.block(absolute.x, absolute.y, absolute.z)
+                {
+                    let kind = usize::from(random_tick_kind(state));
+                    samples[kind] = samples[kind].saturating_add(1);
+                }
                 if other_active
                     && let Some(state) = self
                         .world
@@ -35891,6 +35928,61 @@ pub(crate) mod tests {
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].0, fluid_order);
         assert_eq!(ready[0].1.key, fluid.key);
+    }
+
+    fn random_tick_holder_trace() -> Vec<String> {
+        let (_directory, _reader, mut session, home, _, missing) =
+            incomplete_saved_ticking_session();
+        stream_full_ticking_neighbor(&mut session, home, missing);
+        session.holder_managed_saved_ticks = true;
+        let mut trace = Vec::new();
+        for block in ["waiting", "unavailable", "ready"] {
+            for entity in ["waiting", "unavailable", "ready"] {
+                session.holder_block_ticking = Arc::new(if block == "ready" {
+                    BTreeSet::from([home])
+                } else {
+                    BTreeSet::new()
+                });
+                session.holder_entity_ticking = Arc::new(if entity == "ready" {
+                    BTreeSet::from([home])
+                } else {
+                    BTreeSet::new()
+                });
+                session.random_tick_revision = None;
+                session.refresh_random_tick_sections();
+                let selected = session
+                    .active_random_tick_sections
+                    .iter()
+                    .any(|entry| entry.0 == home);
+                trace.push(format!("{block} {entity} {selected}"));
+            }
+        }
+        trace
+    }
+
+    #[test]
+    fn random_ticks_require_block_holder_but_not_entity_holder() {
+        let expected = ["waiting", "unavailable", "ready"]
+            .into_iter()
+            .flat_map(|block| {
+                ["waiting", "unavailable", "ready"]
+                    .into_iter()
+                    .map(move |entity| format!("{block} {entity} {}", block == "ready"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(random_tick_holder_trace(), expected);
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn random_tick_holder_selection_matches_java_26_3() {
+        let java = crate::worldgen::postprocessing_java_results(
+            "RandomTickHolderOracle",
+            include_str!("../tests/java/RandomTickHolderOracle.java"),
+            &[],
+        );
+        assert_eq!(random_tick_holder_trace(), java);
     }
 
     #[test]

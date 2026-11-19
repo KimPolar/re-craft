@@ -96,7 +96,9 @@ impl LoadedSession {
             self.holder_entity_ticking = entities;
             self.refresh_entity_ticking_chunks();
         }
-        if block_changed || entity_changed {
+        // Random block ticks use block-holder readiness; entity-holder
+        // changes alone do not invalidate their section cache.
+        if block_changed {
             self.random_tick_revision = None;
         }
         Ok(())
@@ -324,9 +326,11 @@ mod tests {
                     .context("FULL neighbor missing")?,
             )?;
         }
+        session.random_tick_revision = Some(session.revision);
         session.synchronize_holder_ticking(&mut holders)?;
         assert!(session.holder_entity_ticking.contains(&center));
         assert!(!session.holder_block_ticking.contains(&center));
+        assert_eq!(session.random_tick_revision, Some(session.revision));
         assert!(
             session
                 .entity_ticking_chunks
@@ -352,6 +356,7 @@ mod tests {
         }
         session.synchronize_holder_ticking(&mut holders)?;
         assert!(session.holder_block_ticking.contains(&center));
+        assert_eq!(session.random_tick_revision, None);
 
         session.motion.position.x += 256.0;
         session.update_player_simulation();

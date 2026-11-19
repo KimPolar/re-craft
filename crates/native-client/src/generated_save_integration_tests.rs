@@ -121,6 +121,68 @@ fn existing_generated_portal_world_saves_after_forty_ticks() -> Result<()> {
     Ok(())
 }
 
+/// Run the same play/save path with the vanilla random-tick speed. The game
+/// rule is changed only in a private copy, before the world lock is acquired.
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "requires a private generated 26.3 test world and Java 25"]
+fn existing_generated_portal_world_saves_with_default_random_ticks() -> Result<()> {
+    use std::io::Write;
+
+    use flate2::{Compression, write::GzEncoder};
+    use native_persistence::nbt::{self, Tag};
+
+    let fixture = private_play_save_world()?;
+    let fixture_before = private_world_files(&fixture)?;
+    let (_copy, path) = private_play_save_copy()?;
+    let rules_path = path.join("data/minecraft/game_rules.dat");
+    let mut rules = nbt::read_gzip(std::fs::File::open(&rules_path)?)?;
+    let Tag::Compound(root) = &mut rules.value else {
+        anyhow::bail!("game rules root is not a compound")
+    };
+    let data = root
+        .iter_mut()
+        .find(|(name, _)| name.matches("data"))
+        .context("game rules data missing")?;
+    let Tag::Compound(entries) = &mut data.1 else {
+        anyhow::bail!("game rules data is not a compound")
+    };
+    ensure!(
+        entries
+            .iter()
+            .filter(|(name, _)| name.matches("minecraft:random_tick_speed"))
+            .count()
+            == 1,
+        "expected one random tick speed"
+    );
+    let speed = entries
+        .iter_mut()
+        .find(|(name, _)| name.matches("minecraft:random_tick_speed"))
+        .unwrap();
+    ensure!(matches!(speed.1, Tag::Int(0)), "unexpected fixture speed");
+    speed.1 = Tag::Int(3);
+    let mut compressed = GzEncoder::new(Vec::new(), Compression::default());
+    compressed.write_all(&nbt::write(&rules)?)?;
+    std::fs::write(&rules_path, compressed.finish()?)?;
+
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let reader = WorldReader::open_for_session(&path, DimensionId::parse("overworld")?)?;
+    ensure!(reader.saved_world_seed()? == Some(-1), "wrong test seed");
+    ensure!(
+        reader.fluid_game_rules()?.random_tick_speed == 3,
+        "wrong test speed"
+    );
+    let lock = reader
+        .session_guard()
+        .context("test world session lock is missing")?;
+    drop(reader);
+    let result = verify_portal_play_save_with_random_seed(&path, &game, lock, 40, Some((42, 1234)));
+    assert_eq!(private_world_files(&fixture)?, fixture_before);
+    result
+}
+
 /// The Java oracle only writes temporary NBT, never the user's world.
 fn verify_pending_tick_nbt_with_java(
     game: &std::path::Path,
@@ -3003,6 +3065,16 @@ fn verify_portal_play_save(
     lock: native_persistence::save::WorldSessionGuard,
     additional_ticks: u64,
 ) -> Result<()> {
+    verify_portal_play_save_with_random_seed(path, game, lock, additional_ticks, None)
+}
+
+fn verify_portal_play_save_with_random_seed(
+    path: &std::path::Path,
+    game: &std::path::Path,
+    lock: native_persistence::save::WorldSessionGuard,
+    additional_ticks: u64,
+    random_seed: Option<(i32, i64)>,
+) -> Result<()> {
     let options = crate::ViewOptions {
         dimension: None,
         chunk: None,
@@ -3024,7 +3096,21 @@ fn verify_portal_play_save(
         holder_runtime,
         ..
     } = *prepared;
+    #[cfg(debug_assertions)]
+    let random_before = random_seed.map(|(position, level)| {
+        session.debug_seed_random_ticks(position, level);
+        session.debug_random_tick_samples().0
+    });
+    #[cfg(not(debug_assertions))]
+    ensure!(
+        random_seed.is_none(),
+        "random tick probes require a development build"
+    );
     let mut holder_runtime = holder_runtime.context("saved holder runtime was not installed")?;
+    #[cfg(debug_assertions)]
+    let mut random_readiness_trace = std::env::var_os("RECRAFT_TRACE_RANDOM_TICK_READY")
+        .is_some()
+        .then_some(None);
     let mut reader =
         WorldReader::open_with_session(&path, DimensionId::parse("overworld")?, lock.clone())?;
     let portal = reader
@@ -3088,6 +3174,10 @@ fn verify_portal_play_save(
         jump: false,
     });
     advance_saved_play_tick(&mut holder_runtime, &mut session, &mut streamer)?;
+    #[cfg(debug_assertions)]
+    if let Some(last) = &mut random_readiness_trace {
+        trace_random_tick_holders(&mut holder_runtime, &session, last)?;
+    }
     for _ in 0..additional_ticks {
         // Keep disk streaming responsive without advancing simulation faster
         // than the game's 20 TPS while waiting for its next tick.
@@ -3101,6 +3191,39 @@ fn verify_portal_play_save(
             std::thread::sleep((next_tick - now).min(Duration::from_millis(5)));
         }
         advance_saved_play_tick(&mut holder_runtime, &mut session, &mut streamer)?;
+        #[cfg(debug_assertions)]
+        if let Some(last) = &mut random_readiness_trace {
+            trace_random_tick_holders(&mut holder_runtime, &session, last)?;
+        }
+    }
+    #[cfg(debug_assertions)]
+    if let Some(before) = random_before {
+        let (after, samples) = session.debug_random_tick_samples();
+        let samples = samples.context("random tick sampling was not enabled")?;
+        if before == after {
+            let snapshot = session.snapshot();
+            let world = snapshot.world.loaded().context("loaded world missing")?;
+            let (_, holders) = holder_runtime.generation_parts();
+            for (&position, chunk) in &world.chunks {
+                let neighbors = native_session::ticking_preparation::ticking_dependencies(position)
+                    .into_iter()
+                    .filter(|neighbor| session.has_resident_or_parked_chunk(*neighbor))
+                    .count();
+                eprintln!(
+                    "{position:?}: status={:?} block={:?} entity={:?} resident={neighbors}/9",
+                    chunk.status,
+                    holders.block_state(position)?,
+                    holders.entity_state(position)?,
+                );
+            }
+        }
+        ensure!(before != after, "random tick position did not advance");
+        let ticking_samples: u64 = samples[1..].iter().sum();
+        ensure!(
+            ticking_samples > 0,
+            "no randomly ticking block was sampled: {samples:?}"
+        );
+        eprintln!("sampled {ticking_samples} randomly ticking blocks: {samples:?}");
     }
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut next_tick = Instant::now() + Duration::from_millis(50);
@@ -3321,6 +3444,32 @@ fn verify_portal_play_save(
     assert_eq!(camera.yaw, expected.player.yaw.to_degrees() - 180.0);
     assert_eq!(camera.pitch, -expected.player.pitch.to_degrees());
     assert_eq!(reader.game_time()?, expected.game_time as i64);
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+fn trace_random_tick_holders(
+    runtime: &mut crate::saved_holder_runtime::SavedHolderRuntime,
+    session: &native_session::loaded::LoadedSession,
+    last: &mut Option<(BTreeSet<ChunkPos>, BTreeSet<ChunkPos>, Vec<(ChunkPos, i8)>)>,
+) -> Result<()> {
+    let (_, holders) = runtime.generation_parts();
+    let (blocks, entities) = holders.ticking_ready_positions()?;
+    let current = (
+        (*blocks).clone(),
+        (*entities).clone(),
+        session.debug_random_tick_sections(),
+    );
+    if last.as_ref() != Some(&current) {
+        eprintln!(
+            "tick {}: block holders {:?}; entity holders {:?}; random sections {:?}",
+            session.snapshot().tick,
+            current.0,
+            current.1,
+            current.2
+        );
+        *last = Some(current);
+    }
     Ok(())
 }
 

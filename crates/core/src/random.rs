@@ -6,7 +6,7 @@ const SILVER: u64 = 0x6a09_e667_f3bc_c909;
 
 /// Per-level coordinate generator used by `Level.getBlockRandomPos`.
 /// This is distinct from the level's regular `RandomSource`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BlockRandomPosition {
     value: i32,
 }

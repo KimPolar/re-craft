@@ -334,7 +334,7 @@ fn validate_ocean_start(pos: ChunkPos, start: &super::ocean_ruin::PreparedStart)
     );
     ensure!(!start.pieces.is_empty(), "ocean ruin start has no pieces");
     for piece in &start.pieces {
-        super::ocean_ruin::SavedOceanRuinPiece::capture(piece, start.temperature)?;
+        super::ocean_ruin::SavedOceanRuinPiece::capture(piece)?;
     }
     Ok(())
 }
@@ -1640,6 +1640,7 @@ mod tests {
         .map(|(offset, rotation, integrity, large)| {
             let p = [pos.x * 16 + offset[0], offset[1], pos.z * 16 + offset[2]];
             super::super::ocean_ruin::PreparedPiece {
+                temperature: Temperature::Warm,
                 selection: Piece {
                     template: "minecraft:underwater_ruin/warm_1".into(),
                     position: p,
@@ -1658,7 +1659,6 @@ mod tests {
                 chunk: [pos.x, pos.z],
                 generation_point: [pos.x * 16 + 8, 70, pos.z * 16 + 8],
                 terrain_adjustment: TerrainAdjustment::None,
-                temperature: Temperature::Warm,
                 pieces,
             },
         )

@@ -3186,7 +3186,6 @@ fn validate_decorated_ocean_start(
         original.chunk == updated.chunk
             && original.generation_point == updated.generation_point
             && original.terrain_adjustment == updated.terrain_adjustment
-            && original.temperature == updated.temperature
             && original.pieces.len() == updated.pieces.len(),
         "ocean ruin start identity changed"
     );
@@ -3195,9 +3194,9 @@ fn validate_decorated_ocean_start(
             Arc::ptr_eq(&before.template, &after.template),
             "ocean ruin template changed"
         );
-        let saved = super::ocean_ruin::SavedOceanRuinPiece::capture(after, updated.temperature)?;
+        let saved = super::ocean_ruin::SavedOceanRuinPiece::capture(after)?;
         let mut restored = before.clone();
-        saved.restore(&mut restored, original.temperature)?;
+        saved.restore(&mut restored)?;
     }
     Ok(())
 }
@@ -28543,8 +28542,8 @@ mod tests {
             chunk,
             generation_point: [8, 8, 8],
             terrain_adjustment: TerrainAdjustment::None,
-            temperature: Temperature::Warm,
             pieces: vec![super::super::ocean_ruin::PreparedPiece {
+                temperature: Temperature::Warm,
                 selection: Piece {
                     template: "minecraft:underwater_ruin/warm_1".into(),
                     position: [1, 14, 1],
@@ -29432,8 +29431,8 @@ mod tests {
             chunk: [0, 0],
             generation_point: [8, 8, 8],
             terrain_adjustment: TerrainAdjustment::None,
-            temperature: Temperature::Warm,
             pieces: vec![super::super::ocean_ruin::PreparedPiece {
+                temperature: Temperature::Warm,
                 selection: Piece {
                     template: "minecraft:underwater_ruin/warm_1".into(),
                     position: [1, 14, 1],

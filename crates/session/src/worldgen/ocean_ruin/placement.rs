@@ -105,7 +105,6 @@ impl PreparedPiece {
         world: &mut W,
         registry: &GeneratedBlockRegistry,
         world_seed: i64,
-        temperature: Temperature,
         clip: BoundingBox,
         random: &mut DecorationRandom,
     ) -> Result<bool> {
@@ -121,7 +120,7 @@ impl PreparedPiece {
             world,
             registry,
             world_seed,
-            temperature,
+            piece.temperature,
             clip,
             &mut next_random,
         )?;
@@ -487,14 +486,7 @@ mod tests {
                     let clip = BoundingBox::new([-128, -64, -128], [128, 320, 128]).unwrap();
                     let mut world = World::default();
                     let mut random = DecorationRandom::new(seed);
-                    assert!(piece.post_process(
-                        &mut world,
-                        &registry,
-                        seed,
-                        temperature,
-                        clip,
-                        &mut random
-                    )?);
+                    assert!(piece.post_process(&mut world, &registry, seed, clip, &mut random)?);
                     let writes = world
                         .events
                         .iter()
@@ -547,14 +539,7 @@ mod tests {
         let clip = BoundingBox::new([-128, -64, -128], [128, 320, 128]).unwrap();
         assert!(
             piece
-                .post_process(
-                    &mut world,
-                    &registry,
-                    0,
-                    Temperature::Warm,
-                    clip,
-                    &mut random
-                )
+                .post_process(&mut world, &registry, 0, clip, &mut random)
                 .is_err()
         );
         assert_eq!(piece.selection.position, original_position);

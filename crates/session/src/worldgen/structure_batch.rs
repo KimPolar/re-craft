@@ -445,7 +445,7 @@ impl PreparedStructureStages {
             );
             ensure!(!start.pieces.is_empty(), "ocean ruin start has no pieces");
             for piece in &start.pieces {
-                super::ocean_ruin::SavedOceanRuinPiece::capture(piece, start.temperature)?;
+                super::ocean_ruin::SavedOceanRuinPiece::capture(piece)?;
             }
         }
         if !starts.is_empty() {
@@ -2370,6 +2370,7 @@ mod tests {
             entities: vec![],
         });
         let piece = super::super::ocean_ruin::PreparedPiece {
+            temperature: Temperature::Warm,
             selection: Piece {
                 template: "minecraft:underwater_ruin/warm_1".into(),
                 position: [1, 70, 1],
@@ -2384,7 +2385,6 @@ mod tests {
             chunk: [0, 0],
             generation_point: [8, 70, 8],
             terrain_adjustment: TerrainAdjustment::None,
-            temperature: Temperature::Warm,
             pieces: vec![piece],
         };
         let mut ocean = BTreeMap::from([(pos, OceanRuinStarts::from([(id.clone(), start)]))]);

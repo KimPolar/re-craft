@@ -161,7 +161,6 @@ impl DecorationRegion<'_> {
                 water_fluids,
                 bubble_fluids,
                 registry,
-                staged.temperature,
                 sea_level,
                 clip,
                 &mut next_decoration,
@@ -191,7 +190,6 @@ impl DecorationRegion<'_> {
         water_fluids: &BTreeSet<String>,
         bubble_fluids: &BTreeSet<String>,
         registry: &native_resources::block_registry::GeneratedBlockRegistry,
-        temperature: native_resources::ocean_ruin::Temperature,
         sea_level: i32,
         clip: BoundingBox,
         random: &mut DecorationRandom,
@@ -208,7 +206,6 @@ impl DecorationRegion<'_> {
             water_fluids,
             bubble_fluids,
             registry,
-            temperature,
             sea_level,
             clip,
             random,
@@ -231,7 +228,6 @@ impl DecorationRegion<'_> {
         water_fluids: &BTreeSet<String>,
         bubble_fluids: &BTreeSet<String>,
         registry: &native_resources::block_registry::GeneratedBlockRegistry,
-        temperature: native_resources::ocean_ruin::Temperature,
         sea_level: i32,
         clip: BoundingBox,
         decoration_random: &mut DecorationRandom,
@@ -268,7 +264,6 @@ impl DecorationRegion<'_> {
             water_fluids,
             bubble_fluids,
             registry,
-            temperature,
             sea_level,
             clip,
             decoration_random,
@@ -291,7 +286,6 @@ impl DecorationRegion<'_> {
         water_fluids: &BTreeSet<String>,
         bubble_fluids: &BTreeSet<String>,
         registry: &native_resources::block_registry::GeneratedBlockRegistry,
-        temperature: native_resources::ocean_ruin::Temperature,
         sea_level: i32,
         clip: BoundingBox,
         random: &mut DecorationRandom,
@@ -320,7 +314,6 @@ impl DecorationRegion<'_> {
             },
             registry,
             world_seed,
-            temperature,
             clip,
             random,
         );
@@ -1626,6 +1619,7 @@ mod tests {
             .decoration_region(&region_tags, &motion, writable)
             .unwrap();
         let mut piece = super::super::super::ocean_ruin::PreparedPiece {
+            temperature: native_resources::ocean_ruin::Temperature::Warm,
             selection: Piece {
                 template: "minecraft:test".into(),
                 position: [8, 90, 8],
@@ -2117,6 +2111,7 @@ mod tests {
             },
         ];
         let piece = PreparedPiece {
+            temperature: native_resources::ocean_ruin::Temperature::Warm,
             selection: Piece {
                 template: "minecraft:test".into(),
                 position: [1, 15, 1],
@@ -2154,7 +2149,6 @@ mod tests {
             &water,
             &bubbles,
             &registry,
-            Temperature::Warm,
             63,
             clip,
             &mut random,
@@ -2236,7 +2230,6 @@ mod tests {
                     &water,
                     &bubbles,
                     &registry,
-                    Temperature::Warm,
                     63,
                     clip,
                     &mut random,
@@ -2266,7 +2259,6 @@ mod tests {
                 &water,
                 &bubbles,
                 &registry,
-                Temperature::Warm,
                 63,
                 clip,
                 &mut random,
@@ -2279,8 +2271,14 @@ mod tests {
         assert!(region.finish().is_err());
         assert_eq!(terrain.snapshot().block(3, 8, 1), before.block(3, 8, 1));
         assert_eq!(terrain.generated_entities, before_entities);
-        assert_eq!(terrain.snapshot().saved_block_ticks, before.saved_block_ticks);
-        assert_eq!(terrain.snapshot().saved_fluid_ticks, before.saved_fluid_ticks);
+        assert_eq!(
+            terrain.snapshot().saved_block_ticks,
+            before.saved_block_ticks
+        );
+        assert_eq!(
+            terrain.snapshot().saved_fluid_ticks,
+            before.saved_fluid_ticks
+        );
 
         let (mut wet_terrain, wet_tags, _, _) = super::super::tests::fixture();
         let world = Arc::make_mut(&mut wet_terrain.world);
@@ -2299,7 +2297,6 @@ mod tests {
             &water,
             &bubbles,
             &registry,
-            Temperature::Warm,
             63,
             clip,
             &mut random,
@@ -2325,6 +2322,119 @@ mod tests {
             );
         }
         wet_region.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed Minecraft Java Edition 26.3"]
+    fn mixed_temperature_start_places_each_piece_with_its_own_processor() -> Result<()> {
+        use super::super::super::ocean_ruin::{PreparedPiece, PreparedStart};
+        use native_core::beardifier::TerrainAdjustment;
+        use native_core::random::LegacyRandom;
+        use native_persistence::structure_template::TemplateBlock;
+
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let mut resources = native_resources::packs::ResourceStack::open(&game)?;
+        let registry = resources.vanilla_generated_block_registry()?;
+        let ids = resources.vanilla_block_ids()?;
+        let ice = OreBlockTags::load(
+            &mut IceTag(false),
+            &ids,
+            &BTreeSet::from([ResourceId::parse("minecraft:ice")?]),
+        )?;
+        let motion = HeightmapTags::load(&mut resources, &ids)?;
+        let template = Arc::new(StructureTemplate {
+            document: NamedTag {
+                name: "".into(),
+                value: Tag::Compound(vec![]),
+            },
+            data_version: Some(5023),
+            size: [2, 1, 1],
+            palettes: vec![
+                ["sand", "gravel"]
+                    .into_iter()
+                    .map(|id| {
+                        Tag::Compound(vec![(
+                            "id".into(),
+                            Tag::String(format!("minecraft:{id}").as_str().into()),
+                        )])
+                    })
+                    .collect(),
+            ],
+            blocks: vec![
+                TemplateBlock {
+                    position: [0, 0, 0],
+                    state: 0,
+                    nbt: None,
+                },
+                TemplateBlock {
+                    position: [1, 0, 0],
+                    state: 1,
+                    nbt: None,
+                },
+            ],
+            entities: vec![],
+        });
+        let piece = |x, temperature| PreparedPiece {
+            selection: Piece {
+                template: "minecraft:test".into(),
+                position: [x, 15, 1],
+                rotation: Rotation::None,
+                integrity: 1.0,
+                large: false,
+            },
+            temperature,
+            template: Arc::clone(&template),
+            bounds: BoundingBox::new([x, 15, 1], [x + 1, 15, 1]).unwrap(),
+        };
+        let mut start = PreparedStart {
+            chunk: [0, 0],
+            generation_point: [8, 8, 8],
+            terrain_adjustment: TerrainAdjustment::None,
+            pieces: vec![piece(1, Temperature::Warm), piece(5, Temperature::Cold)],
+        };
+        let (mut terrain, tags, _, _) = super::super::tests::fixture();
+        let writable = terrain.snapshot().chunks.keys().copied().collect();
+        let mut region = terrain.decoration_region(&tags, &motion, writable)?;
+        let water = BTreeSet::from(["minecraft:water".into(), "minecraft:flowing_water".into()]);
+        let mut decoration = DecorationRandom::new(42);
+        let mut random = RegionRandom::Legacy(LegacyRandom::new(12345));
+        let mut construct = || anyhow::bail!("unexpected drowned marker");
+        let mut context = DrownedContext::default();
+        assert_eq!(
+            region.place_ocean_ruin_start_with_initialized_drowned(
+                &mut start,
+                &ice,
+                &water,
+                &BTreeSet::new(),
+                &registry,
+                63,
+                BoundingBox::new([0, 0, 0], [15, 15, 15]).unwrap(),
+                &mut decoration,
+                &mut random,
+                &mut construct,
+                &mut context,
+            )?,
+            2
+        );
+        for (position, block) in [
+            ([1, 8, 1], "minecraft:suspicious_sand"),
+            ([2, 8, 1], "minecraft:gravel"),
+            ([5, 8, 1], "minecraft:sand"),
+            ([6, 8, 1], "minecraft:suspicious_gravel"),
+        ] {
+            assert_eq!(region.read(position)?.name, block);
+        }
+        region.finish()?;
+        let Tag::List { values, .. } =
+            terrain.generated_block_entity_data(ChunkPos { x: 0, z: 0 }, &registry)?
+        else {
+            anyhow::bail!("missing archaeology block entities")
+        };
+        assert!(values.iter().any(|tag| tag.get("x") == Some(&Tag::Int(1)) && matches!(tag.get("LootTable"), Some(Tag::String(id)) if id.matches("minecraft:archaeology/ocean_ruin_warm"))));
+        assert!(values.iter().any(|tag| tag.get("x") == Some(&Tag::Int(6)) && matches!(tag.get("LootTable"), Some(Tag::String(id)) if id.matches("minecraft:archaeology/ocean_ruin_cold"))));
         Ok(())
     }
 
@@ -2423,7 +2533,6 @@ mod tests {
                     &water,
                     &bubbles,
                     &registry,
-                    temperature,
                     63,
                     clip,
                     &mut random,
@@ -2480,6 +2589,7 @@ mod tests {
             ("metadata".into(), Tag::String("drowned".into())),
         ]);
         let make_piece = || PreparedPiece {
+            temperature: native_resources::ocean_ruin::Temperature::Warm,
             selection: Piece {
                 template: "minecraft:test".into(),
                 position: [1, 15, 1],
@@ -2572,7 +2682,6 @@ mod tests {
                     &water,
                     &bubbles,
                     &registry,
-                    Temperature::Warm,
                     63,
                     clip,
                     &mut decoration,
@@ -2599,7 +2708,8 @@ mod tests {
                     assert_eq!(actual.name, "minecraft:kelp");
                     assert_eq!(actual.properties.get("age"), Some(&age.to_string()));
                     assert_eq!(random.next_long(), expected.next_long());
-                    let Some(GeneratedEntityRecord::Saved(expected_entity)) = expected_entity else {
+                    let Some(GeneratedEntityRecord::Saved(expected_entity)) = expected_entity
+                    else {
                         bail!("missing drowned")
                     };
                     assert_eq!(
@@ -2642,6 +2752,7 @@ mod tests {
             ]))
         };
         let make_piece = || PreparedPiece {
+            temperature: native_resources::ocean_ruin::Temperature::Warm,
             selection: Piece {
                 template: "minecraft:test".into(),
                 position: [1, 15, 1],
@@ -2735,7 +2846,6 @@ mod tests {
             &water,
             &bubbles,
             &registry,
-            Temperature::Warm,
             63,
             clip,
             &mut decoration,
@@ -2796,7 +2906,6 @@ mod tests {
                     &water,
                     &bubbles,
                     &registry,
-                    Temperature::Warm,
                     63,
                     clip,
                     &mut decoration,
@@ -2868,7 +2977,6 @@ mod tests {
                 &water,
                 &bubbles,
                 &registry,
-                Temperature::Warm,
                 63,
                 clip,
                 &mut decoration,
@@ -2901,7 +3009,6 @@ mod tests {
                 chunk: [0, 0],
                 generation_point: [8, 8, 8],
                 terrain_adjustment: native_core::beardifier::TerrainAdjustment::None,
-                temperature: Temperature::Warm,
                 pieces,
             }
         };
@@ -3914,7 +4021,6 @@ mod tests {
             &water,
             &bubbles,
             &registry,
-            Temperature::Warm,
             63,
             clip,
             &mut decoration,

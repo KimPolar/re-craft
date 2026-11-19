@@ -26,18 +26,18 @@ pub use saved_piece::SavedOceanRuinPiece;
 pub struct PreparedPiece {
     pub selection: Piece,
     pub template: Arc<StructureTemplate>,
+    /// Java persists the biome type on each piece, including after reload.
+    pub temperature: Temperature,
     /// Java template bounds, updated when the piece is aligned to the floor.
     pub bounds: native_core::beardifier::BoundingBox,
 }
 
-/// A complete ocean-ruin start before any of its pieces are floor-aligned.
-/// Piece order is significant during decoration and is kept as generated.
+/// A complete ocean-ruin start. Piece order is significant during decoration.
 #[derive(Clone)]
 pub struct PreparedStart {
     pub chunk: [i32; 2],
     pub generation_point: [i32; 3],
     pub terrain_adjustment: native_core::beardifier::TerrainAdjustment,
-    pub temperature: Temperature,
     pub pieces: Vec<PreparedPiece>,
 }
 
@@ -46,8 +46,46 @@ impl PreparedStart {
     pub fn saved_piece_tags(&self) -> Result<Vec<Tag>> {
         self.pieces
             .iter()
-            .map(|piece| SavedOceanRuinPiece::capture(piece, self.temperature)?.to_tag())
+            .map(|piece| SavedOceanRuinPiece::capture(piece)?.to_tag())
             .collect()
+    }
+
+    /// Rebuild placement state from ordered saved pieces and active templates.
+    /// A saved start has no generation point; placement uses piece state only.
+    /// This does not authorize publishing or saving the resulting terrain.
+    pub fn from_saved_pieces(
+        provider: &mut impl ResourceProvider,
+        chunk: [i32; 2],
+        terrain_adjustment: native_core::beardifier::TerrainAdjustment,
+        saved: &[SavedOceanRuinPiece],
+    ) -> Result<Self> {
+        let generation_point = saved
+            .first()
+            .context("saved ocean ruin has no pieces")?
+            .bounds
+            .min;
+        let mut templates = BTreeMap::new();
+        let mut pieces = Vec::with_capacity(saved.len());
+        for source in saved {
+            let template = load_template(provider, &mut templates, &source.selection.template)?;
+            let piece = PreparedPiece {
+                selection: source.selection.clone(),
+                template,
+                temperature: source.temperature,
+                bounds: source.bounds,
+            };
+            ensure!(
+                SavedOceanRuinPiece::capture(&piece)? == *source,
+                "saved ocean ruin piece differs from its active template"
+            );
+            pieces.push(piece);
+        }
+        Ok(Self {
+            chunk,
+            generation_point,
+            terrain_adjustment,
+            pieces,
+        })
     }
 
     /// Attempt one start after the structure-set candidate and existing-start
@@ -62,7 +100,7 @@ impl PreparedStart {
         use native_resources::structure_start::{
             Heightmap, center_generation_point, decode_terrain_adjustment,
         };
-        let settings = Settings::decode(definition)?;
+        Settings::decode(definition)?;
         let terrain_adjustment = decode_terrain_adjustment(definition)?;
         let Some(generation_point) =
             center_generation_point(environment, chunk, Heightmap::OceanFloor)?
@@ -75,7 +113,6 @@ impl PreparedStart {
             chunk,
             generation_point,
             terrain_adjustment,
-            temperature: settings.temperature,
             pieces,
         }))
     }
@@ -594,21 +631,7 @@ pub fn prepare_pieces(
     let mut templates = BTreeMap::<String, Arc<StructureTemplate>>::new();
     let mut result = Vec::with_capacity(selected.len());
     for selection in selected {
-        let template = if let Some(template) = templates.get(&selection.template) {
-            Arc::clone(template)
-        } else {
-            let id = ResourceId::parse(&selection.template)?;
-            let template = StructureTemplate::load(provider, &id)?
-                .with_context(|| format!("missing ocean ruin template {}", selection.template))?;
-            ensure!(
-                template.data_version == Some(5023),
-                "ocean ruin template {} needs data-version conversion",
-                selection.template
-            );
-            let template = Arc::new(template);
-            templates.insert(selection.template.clone(), Arc::clone(&template));
-            template
-        };
+        let template = load_template(provider, &mut templates, &selection.template)?;
         let bounds = native_resources::structure_transform::bounding_box(
             template.size,
             selection.position,
@@ -619,10 +642,31 @@ pub fn prepare_pieces(
         result.push(PreparedPiece {
             selection,
             template,
+            temperature: settings.temperature,
             bounds,
         });
     }
     Ok(result)
+}
+
+fn load_template(
+    provider: &mut impl ResourceProvider,
+    templates: &mut BTreeMap<String, Arc<StructureTemplate>>,
+    name: &str,
+) -> Result<Arc<StructureTemplate>> {
+    if let Some(template) = templates.get(name) {
+        return Ok(Arc::clone(template));
+    }
+    let id = ResourceId::parse(name)?;
+    let template = StructureTemplate::load(provider, &id)?
+        .with_context(|| format!("missing ocean ruin template {name}"))?;
+    ensure!(
+        template.data_version == Some(5023),
+        "ocean ruin template {name} needs data-version conversion"
+    );
+    let template = Arc::new(template);
+    templates.insert(name.to_owned(), Arc::clone(&template));
+    Ok(template)
 }
 
 #[cfg(test)]
@@ -709,6 +753,77 @@ mod tests {
             )
             .contains("missing ocean ruin template")
         );
+    }
+
+    #[test]
+    fn resumes_ordered_pieces_with_individual_temperatures_and_active_templates() -> Result<()> {
+        use native_core::beardifier::TerrainAdjustment;
+
+        let definition = json!({"type":"minecraft:ocean_ruin","biome_temp":"cold","large_probability":0.0,"cluster_probability":0.0});
+        let mut data = Data {
+            bytes: Some(template(5023)),
+            reads: BTreeMap::new(),
+        };
+        let first = prepare_pieces(&mut data, &definition, 42, [0, 0])?.remove(0);
+        let mut second = first.clone();
+        second.temperature = Temperature::Warm;
+        second.selection.position[0] += 2;
+        second.bounds = native_resources::structure_transform::bounding_box(
+            second.template.size,
+            second.selection.position,
+            native_resources::structure_transform::Mirror::None,
+            second.selection.rotation,
+            [0; 3],
+        )?;
+        let saved = vec![
+            SavedOceanRuinPiece::capture(&first)?,
+            SavedOceanRuinPiece::capture(&second)?,
+        ];
+        data.reads.clear();
+        let resumed = PreparedStart::from_saved_pieces(
+            &mut data,
+            [0, 0],
+            TerrainAdjustment::BeardThin,
+            &saved,
+        )?;
+        assert_eq!(resumed.chunk, [0, 0]);
+        assert_eq!(resumed.terrain_adjustment, TerrainAdjustment::BeardThin);
+        assert_eq!(resumed.pieces[0].temperature, Temperature::Cold);
+        assert_eq!(resumed.pieces[1].temperature, Temperature::Warm);
+        assert_eq!(
+            resumed.saved_piece_tags()?,
+            saved
+                .iter()
+                .map(SavedOceanRuinPiece::to_tag)
+                .collect::<Result<Vec<_>>>()?
+        );
+        assert!(Arc::ptr_eq(
+            &resumed.pieces[0].template,
+            &resumed.pieces[1].template
+        ));
+        assert_eq!(data.reads.values().copied().sum::<usize>(), 1);
+
+        let mut bad = saved.clone();
+        bad[1].selection.position[0] += 1;
+        assert!(
+            PreparedStart::from_saved_pieces(&mut data, [0, 0], TerrainAdjustment::None, &bad)
+                .is_err()
+        );
+        assert!(
+            PreparedStart::from_saved_pieces(&mut data, [0, 0], TerrainAdjustment::None, &[])
+                .is_err()
+        );
+        data.bytes = Some(template(4000));
+        assert!(
+            PreparedStart::from_saved_pieces(&mut data, [0, 0], TerrainAdjustment::None, &saved)
+                .is_err()
+        );
+        data.bytes = None;
+        assert!(
+            PreparedStart::from_saved_pieces(&mut data, [0, 0], TerrainAdjustment::None, &saved)
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]
@@ -825,6 +940,7 @@ mod tests {
             },
         ];
         let mut piece = PreparedPiece {
+            temperature: native_resources::ocean_ruin::Temperature::Warm,
             selection: Piece {
                 template: "minecraft:test".into(),
                 position: [10, 40, -5],
@@ -922,6 +1038,7 @@ mod tests {
             })
             .collect();
         let piece = PreparedPiece {
+            temperature: native_resources::ocean_ruin::Temperature::Warm,
             selection: Piece {
                 template: "minecraft:test".into(),
                 position: [-20, 40, 9],
@@ -1135,6 +1252,7 @@ mod tests {
                 entities: vec![],
             });
             let mut piece = PreparedPiece {
+                temperature: native_resources::ocean_ruin::Temperature::Warm,
                 selection: Piece {
                     template: "minecraft:test".into(),
                     position: [0; 3],
@@ -1192,6 +1310,7 @@ mod tests {
                     .context("missing template")?,
             );
             let mut piece = PreparedPiece {
+                temperature: native_resources::ocean_ruin::Temperature::Warm,
                 selection: Piece {
                     template: format!("minecraft:{name}"),
                     position: [origin[0], 90, origin[2]],
@@ -1348,6 +1467,7 @@ mod tests {
                 [0; 3],
             )?;
             let piece = PreparedPiece {
+                temperature: native_resources::ocean_ruin::Temperature::Warm,
                 selection: Piece {
                     template: format!("minecraft:{name}"),
                     position,
@@ -1533,6 +1653,7 @@ mod tests {
                 [0; 3],
             )?;
             let mut piece = PreparedPiece {
+                temperature: native_resources::ocean_ruin::Temperature::Warm,
                 selection: Piece {
                     template: format!("minecraft:{name}"),
                     position: [0, 90, 0],

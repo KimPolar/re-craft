@@ -21,10 +21,10 @@ pub struct SavedOceanRuinPiece {
 }
 
 impl SavedOceanRuinPiece {
-    pub fn capture(piece: &PreparedPiece, temperature: Temperature) -> Result<Self> {
+    pub fn capture(piece: &PreparedPiece) -> Result<Self> {
         let saved = Self {
             selection: piece.selection.clone(),
-            temperature,
+            temperature: piece.temperature,
             bounds: piece.bounds,
             template_size: piece.template.size,
         };
@@ -184,10 +184,10 @@ impl SavedOceanRuinPiece {
     }
 
     /// Restore only onto the same generated piece. Failure leaves it untouched.
-    pub fn restore(&self, piece: &mut PreparedPiece, temperature: Temperature) -> Result<()> {
+    pub fn restore(&self, piece: &mut PreparedPiece) -> Result<()> {
         self.validate()?;
         ensure!(
-            self.temperature == temperature
+            self.temperature == piece.temperature
                 && self.template_size == piece.template.size
                 && self.selection.template == piece.selection.template
                 && self.selection.rotation == piece.selection.rotation
@@ -236,6 +236,7 @@ mod tests {
                     for moved in [false, true] {
                         let position = [-37, if moved { 53 } else { 90 }, 52];
                         let piece = PreparedPiece {
+                            temperature,
                             selection: Piece {
                                 template: "minecraft:underwater_ruin/warm_1".into(),
                                 position,
@@ -252,7 +253,7 @@ mod tests {
                                 [0; 3],
                             )?,
                         };
-                        let saved = SavedOceanRuinPiece::capture(&piece, temperature)?;
+                        let saved = SavedOceanRuinPiece::capture(&piece)?;
                         output.push((piece, saved));
                     }
                 }
@@ -275,12 +276,18 @@ mod tests {
                 piece.selection.rotation,
                 [0; 3],
             )?;
-            saved.restore(&mut piece, saved.temperature)?;
+            saved.restore(&mut piece)?;
             assert_eq!(piece.selection, original);
             assert_eq!(piece.bounds, saved.bounds);
+            piece.temperature = match saved.temperature {
+                Temperature::Warm => Temperature::Cold,
+                Temperature::Cold => Temperature::Warm,
+            };
+            assert!(saved.restore(&mut piece).is_err());
+            piece.temperature = saved.temperature;
             piece.selection.position[0] += 1;
             let before = piece.selection.clone();
-            assert!(saved.restore(&mut piece, saved.temperature).is_err());
+            assert!(saved.restore(&mut piece).is_err());
             assert_eq!(piece.selection, before);
             let Tag::Compound(mut fields) = tag else {
                 unreachable!()
@@ -428,6 +435,87 @@ mod tests {
                 terrain.projection,
                 native_core::beardifier::PieceProjection::NonPool
             );
+        }
+
+        // Rebuild the entire Java-produced, mixed-temperature start with the
+        // active template and verify each prepared piece retains its own NBT.
+        use flate2::{Compression, write::GzEncoder};
+        use native_resources::packs::ResourceProvider;
+        use std::io::Write;
+        struct TemplateProvider {
+            bytes: Vec<u8>,
+            reads: usize,
+        }
+        impl ResourceProvider for TemplateProvider {
+            fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+                ensure!(
+                    path == "data/minecraft/structure/underwater_ruin/warm_1.nbt",
+                    "unexpected template path"
+                );
+                self.reads += 1;
+                Ok(Some(self.bytes.clone()))
+            }
+        }
+        let list = |element_type, values| Tag::List {
+            element_type,
+            values,
+        };
+        let template_document = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![
+                ("DataVersion".into(), Tag::Int(5023)),
+                (
+                    "size".into(),
+                    list(TagType::Int, vec![Tag::Int(7), Tag::Int(4), Tag::Int(5)]),
+                ),
+                (
+                    "palette".into(),
+                    list(TagType::Compound, vec![Tag::Compound(vec![])]),
+                ),
+                ("blocks".into(), list(TagType::Compound, vec![])),
+                ("entities".into(), list(TagType::Compound, vec![])),
+            ]),
+        };
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+        gzip.write_all(&nbt::write(&template_document)?)?;
+        let mut provider = TemplateProvider {
+            bytes: gzip.finish()?,
+            reads: 0,
+        };
+        let saved = pieces
+            .iter()
+            .map(|piece| match piece {
+                crate::worldgen::saved_structure_starts::RestoredStructurePiece::OceanRuin(
+                    piece,
+                ) => Ok(piece.clone()),
+                _ => anyhow::bail!("unexpected structure piece"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let prepared = super::super::PreparedStart::from_saved_pieces(
+            &mut provider,
+            [-3, 3],
+            native_core::beardifier::TerrainAdjustment::BeardThin,
+            &saved,
+        )?;
+        assert_eq!(provider.reads, 1);
+        assert!(
+            prepared
+                .pieces
+                .iter()
+                .any(|piece| piece.temperature == Temperature::Warm)
+        );
+        assert!(
+            prepared
+                .pieces
+                .iter()
+                .any(|piece| piece.temperature == Temperature::Cold)
+        );
+        for (piece, expected) in prepared.pieces.iter().zip(&saved) {
+            assert!(Arc::ptr_eq(&piece.template, &prepared.pieces[0].template));
+            assert_eq!(&SavedOceanRuinPiece::capture(piece)?, expected);
         }
         Ok(())
     }

@@ -7464,8 +7464,8 @@ mod entity_source_tests {
             chunk: [0, 0],
             generation_point: [8, 1, 8],
             terrain_adjustment: TerrainAdjustment::None,
-            temperature: Temperature::Warm,
             pieces: vec![super::super::ocean_ruin::PreparedPiece {
+                temperature: Temperature::Warm,
                 selection: Piece {
                     template: "minecraft:underwater_ruin/warm_1".into(),
                     position: [12, 1, 2],

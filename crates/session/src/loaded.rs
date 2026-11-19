@@ -15296,6 +15296,19 @@ impl LoadedSession {
                 },
                 None => None,
             };
+            if stamp.is_some()
+                && source
+                    .as_ref()
+                    .and_then(|world| world.chunks.get(&pos))
+                    .is_some_and(|chunk| chunk.status.as_deref() != Some("minecraft:full"))
+            {
+                self.stale_streamed_chunks.insert(pos);
+                self.stream_errors.push(format!(
+                    "chunk {}, {}: saved terrain has not reached FULL status",
+                    pos.x, pos.z
+                ));
+                continue;
+            }
             let primary = self
                 .stream_window
                 .is_none_or(|window| within_window(pos, window));
@@ -35314,6 +35327,33 @@ pub(crate) mod tests {
         session.update(TICK);
         assert!(!session.has_resident_or_parked_chunk(neighbor));
         assert!(session.take_stale_streamed_chunks().contains(&neighbor));
+    }
+
+    #[test]
+    fn streaming_rejects_saved_protochunk_before_attachment() {
+        let (_directory, reader, mut session) = locked_session_for_save();
+        let stamp = reader.session_guard().unwrap().read_stamp().unwrap();
+        let home = session.player_chunk().unwrap();
+        let neighbor = ChunkPos {
+            x: home.x + 1,
+            z: home.z,
+        };
+        let mut source = session.world.as_ref().clone();
+        let mut chunk = source.chunks[&home].as_ref().clone();
+        chunk.position = neighbor;
+        chunk.status = Some("minecraft:biomes".into());
+        source.chunks.insert(neighbor, Arc::new(chunk));
+        session.queue_chunk_window(home, 1);
+        session.queue_streamed_chunk(neighbor, Some(source), None, None, None, Some(stamp));
+        session.update(TICK);
+        assert!(!session.has_resident_or_parked_chunk(neighbor));
+        assert!(session.take_stale_streamed_chunks().contains(&neighbor));
+        assert!(
+            session
+                .take_stream_errors()
+                .iter()
+                .any(|error| error.contains("FULL status"))
+        );
     }
 
     fn wait_save_capture(

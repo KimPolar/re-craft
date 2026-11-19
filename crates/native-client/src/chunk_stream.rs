@@ -49,8 +49,20 @@ struct Response {
 
 enum ReadFailure {
     Busy,
+    Incomplete,
     Failed(String),
 }
+
+#[derive(Debug)]
+struct IncompleteSavedTerrain;
+
+impl std::fmt::Display for IncompleteSavedTerrain {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("saved chunk has not reached FULL status")
+    }
+}
+
+impl std::error::Error for IncompleteSavedTerrain {}
 
 #[cfg(test)]
 impl From<&str> for ReadFailure {
@@ -92,6 +104,7 @@ pub struct ChunkStreamer {
     /// tick-boundary validation before deciding whether another read is needed.
     awaiting_competing_attachment: BTreeSet<ChunkPos>,
     missing: BTreeSet<ChunkPos>,
+    incomplete: BTreeSet<ChunkPos>,
     failed: BTreeMap<ChunkPos, (Instant, u32)>,
     entity_retry: BTreeMap<ChunkPos, (Instant, u32)>,
     shape_required: BTreeSet<ChunkPos>,
@@ -3134,6 +3147,11 @@ impl ChunkStreamer {
         self.radius
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_incomplete(&self, position: ChunkPos) -> bool {
+        self.incomplete.contains(&position)
+    }
+
     pub fn set_radius(&mut self, radius: u32) {
         let radius = radius.max(1);
         if self.radius != radius {
@@ -3176,6 +3194,9 @@ impl ChunkStreamer {
             let Some(bundle) = reader.read_chunk_bundle(pos.x, pos.z)? else {
                 return Ok(None);
             };
+            if !bundle.terrain.is_full() {
+                return Err(IncompleteSavedTerrain.into());
+            }
             let saved = SavedChunkPos { x: pos.x, z: pos.z };
             let chunk = Arc::new(bundle.terrain);
             let area = ChunkArea {
@@ -3258,6 +3279,8 @@ impl ChunkStreamer {
                         read(pos, request.entities_only).map_err(|error| {
                             if error.is::<native_persistence::save::WorldIoBusy>() {
                                 ReadFailure::Busy
+                            } else if error.is::<IncompleteSavedTerrain>() {
+                                ReadFailure::Incomplete
                             } else {
                                 ReadFailure::Failed(format!("{error:#}"))
                             }
@@ -3294,6 +3317,7 @@ impl ChunkStreamer {
             awaiting_attachment: BTreeSet::new(),
             awaiting_competing_attachment: BTreeSet::new(),
             missing,
+            incomplete: BTreeSet::new(),
             failed: BTreeMap::new(),
             entity_retry: BTreeMap::new(),
             shape_required: BTreeSet::new(),
@@ -3321,6 +3345,7 @@ impl ChunkStreamer {
         let epoch = active_stamp.as_ref().map(WorldReadStamp::epoch);
         if self.observed_epoch != epoch {
             self.missing.clear();
+            self.incomplete.clear();
             self.failed.clear();
             self.entity_retry.clear();
             self.settled_prefix = 0;
@@ -3331,6 +3356,7 @@ impl ChunkStreamer {
         let stale_received = !stale.is_empty();
         for pos in stale {
             self.missing.remove(&pos);
+            self.incomplete.remove(&pos);
             self.failed.remove(&pos);
             self.awaiting_attachment.remove(&pos);
             self.awaiting_competing_attachment.remove(&pos);
@@ -3391,6 +3417,13 @@ impl ChunkStreamer {
                     || self.simulation_required.contains(pos)
                     || self.holder_required.contains(pos)
             });
+            self.incomplete.retain(|pos| {
+                windows.contains(*pos)
+                    || self.shape_required.contains(pos)
+                    || self.light_required.contains(pos)
+                    || self.simulation_required.contains(pos)
+                    || self.holder_required.contains(pos)
+            });
             self.failed.retain(|pos, _| {
                 windows.contains(*pos)
                     || self.shape_required.contains(pos)
@@ -3423,6 +3456,13 @@ impl ChunkStreamer {
             // every absent chunk ever visited grows without bound and can
             // suppress a fresh disk read when a distant area is revisited.
             self.missing.retain(|pos| {
+                windows.contains(*pos)
+                    || self.shape_required.contains(pos)
+                    || self.light_required.contains(pos)
+                    || self.simulation_required.contains(pos)
+                    || self.holder_required.contains(pos)
+            });
+            self.incomplete.retain(|pos| {
                 windows.contains(*pos)
                     || self.shape_required.contains(pos)
                     || self.light_required.contains(pos)
@@ -3472,11 +3512,10 @@ impl ChunkStreamer {
                 .world
                 .loaded()
                 .context("streamed session has no loaded world")?;
-            for pos in self
-                .targets
-                .iter()
-                .filter(|pos| within(**pos, windows.primary) && self.missing.contains(pos))
-            {
+            for pos in self.targets.iter().filter(|pos| {
+                within(**pos, windows.primary)
+                    && (self.missing.contains(pos) || self.incomplete.contains(pos))
+            }) {
                 if !world.missing_chunks.contains(pos) {
                     session.queue_streamed_chunk(
                         *pos,
@@ -3518,6 +3557,7 @@ impl ChunkStreamer {
                             poi,
                             heightmaps,
                         })) => {
+                            self.incomplete.remove(&response.pos);
                             session.queue_streamed_chunk(
                                 response.pos,
                                 world,
@@ -3533,6 +3573,7 @@ impl ChunkStreamer {
                         }
                         Ok(None) => {
                             self.failed.remove(&response.pos);
+                            self.incomplete.remove(&response.pos);
                             if session.has_chunk_or_pending(response.pos) {
                                 self.missing.remove(&response.pos);
                                 if !session.has_resident_or_parked_chunk(response.pos) {
@@ -3555,6 +3596,28 @@ impl ChunkStreamer {
                         Err(ReadFailure::Busy) => {
                             // An in-flight read raced a source capture. The
                             // next service pass can retry without I/O backoff.
+                        }
+                        Err(ReadFailure::Incomplete) => {
+                            self.failed.remove(&response.pos);
+                            self.missing.remove(&response.pos);
+                            if session.has_chunk_or_pending(response.pos) {
+                                self.incomplete.remove(&response.pos);
+                                if !session.has_resident_or_parked_chunk(response.pos) {
+                                    self.awaiting_competing_attachment.insert(response.pos);
+                                }
+                                continue;
+                            }
+                            self.incomplete.insert(response.pos);
+                            if within(response.pos, (center, self.radius)) {
+                                session.queue_streamed_chunk(
+                                    response.pos,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    response.stamp,
+                                );
+                            }
                         }
                         Err(ReadFailure::Failed(error)) => {
                             if response.entities_only {
@@ -3640,6 +3703,8 @@ impl ChunkStreamer {
         // waiting. A stale terrain error must not block entity-only retries.
         self.failed
             .retain(|pos, _| !session.has_resident_or_parked_chunk(*pos));
+        self.incomplete
+            .retain(|pos| !session.has_resident_or_parked_chunk(*pos));
         let now = Instant::now();
         let entity_retry_due = self.entity_retry.iter().any(|(pos, (at, _))| {
             *at <= now
@@ -3647,12 +3712,14 @@ impl ChunkStreamer {
                 && !self.awaiting_attachment.contains(pos)
                 && !self.failed.contains_key(pos)
                 && !self.missing.contains(pos)
+                && !self.incomplete.contains(pos)
         });
         let terrain_retry_due = self.failed.iter().any(|(pos, (at, _))| {
             *at <= now
                 && !self.pending.contains(pos)
                 && !self.awaiting_attachment.contains(pos)
                 && !self.missing.contains(pos)
+                && !self.incomplete.contains(pos)
                 && !session.has_chunk_or_pending(*pos)
         });
         let retry_due = entity_retry_due || terrain_retry_due;
@@ -3660,6 +3727,7 @@ impl ChunkStreamer {
         // Recheck every service call, including after a full request queue.
         for &pos in self.shape_required.iter().chain(self.light_required.iter()) {
             if self.missing.contains(&pos)
+                || self.incomplete.contains(&pos)
                 || self.pending.contains(&pos)
                 || self.awaiting_attachment.contains(&pos)
                 || session.has_chunk_or_pending(pos)
@@ -3692,6 +3760,7 @@ impl ChunkStreamer {
             }
             while let Some(&pos) = self.targets.get(self.settled_prefix) {
                 if !self.missing.contains(&pos)
+                    && !self.incomplete.contains(&pos)
                     && !self.failed.contains_key(&pos)
                     && !session.has_resident_or_parked_chunk(pos)
                 {
@@ -3713,6 +3782,7 @@ impl ChunkStreamer {
                     .is_some_and(|(at, _)| *at <= now);
                 let terrain_retry = self.failed.get(&pos).is_some_and(|(at, _)| *at <= now);
                 if self.missing.contains(&pos)
+                    || self.incomplete.contains(&pos)
                     || (self.failed.contains_key(&pos) && !terrain_retry)
                     || self.pending.contains(&pos)
                     || self.awaiting_attachment.contains(&pos)
@@ -3748,6 +3818,7 @@ impl ChunkStreamer {
         }
         while let Some(&pos) = self.simulation_targets.get(self.simulation_settled_prefix) {
             if !self.missing.contains(&pos)
+                && !self.incomplete.contains(&pos)
                 && !self.failed.contains_key(&pos)
                 && !session.has_resident_or_parked_chunk(pos)
             {
@@ -3767,6 +3838,7 @@ impl ChunkStreamer {
                 .is_some_and(|(at, _)| *at <= now);
             let terrain_retry = self.failed.get(&pos).is_some_and(|(at, _)| *at <= now);
             if self.missing.contains(&pos)
+                || self.incomplete.contains(&pos)
                 || (self.failed.contains_key(&pos) && !terrain_retry)
                 || self.pending.contains(&pos)
                 || self.awaiting_attachment.contains(&pos)
@@ -7380,6 +7452,72 @@ mod tests {
                 .missing_chunks
                 .contains(&target)
         );
+    }
+
+    #[test]
+    fn incomplete_saved_chunk_is_not_missing_and_is_rechecked_after_leaving() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let home = ChunkPos { x: 0, z: 0 };
+        let target = ChunkPos { x: 2, z: 0 };
+        let player = PlayerState {
+            position: Vec3::new(8.5, 1.0, 8.5),
+            yaw: 0.0,
+            pitch: 0.0,
+            vertical_velocity: 0.0,
+            on_ground: false,
+            pose: native_session::PlayerPose::Standing,
+        };
+        let mut session = LoadedSession::new(
+            chunk_world(home),
+            IVec3::ZERO,
+            BuildBounds {
+                min_y: 0,
+                max_y: 32,
+            },
+            player,
+        )
+        .map_err(anyhow::Error::msg)?;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let worker_reads = Arc::clone(&reads);
+        let mut streamer = ChunkStreamer::with_source(2, BTreeSet::new(), move |position| {
+            if position != target {
+                return Ok(None);
+            }
+            if worker_reads.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                Err(IncompleteSavedTerrain.into())
+            } else {
+                Ok(Some(chunk_world(position)))
+            }
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !streamer.incomplete.contains(&target) {
+            streamer.service(&mut session)?;
+            session.update(Duration::from_millis(50));
+            anyhow::ensure!(Instant::now() < deadline, "protochunk read timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!streamer.missing.contains(&target));
+        assert!(!session.has_resident_or_parked_chunk(target));
+        for _ in 0..10 {
+            streamer.service(&mut session)?;
+            session.update(Duration::from_millis(50));
+        }
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), 1);
+
+        streamer.set_radius(1);
+        streamer.service(&mut session)?;
+        session.update(Duration::from_millis(50));
+        assert!(!streamer.incomplete.contains(&target));
+        streamer.set_radius(2);
+        while !session.has_resident_or_parked_chunk(target) {
+            streamer.service(&mut session)?;
+            session.update(Duration::from_millis(50));
+            anyhow::ensure!(Instant::now() < deadline, "returned chunk was not read");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), 2);
+        Ok(())
     }
 
     #[test]

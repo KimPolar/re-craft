@@ -475,6 +475,19 @@ impl SavedFullStream {
         self.deferred.iter().map(|entry| entry.request.position())
     }
 
+    #[cfg(test)]
+    pub fn unavailable_kind(&self, position: ChunkPos) -> Option<SavedFullUnavailable> {
+        self.deferred
+            .iter()
+            .chain(&self.pending)
+            .find(|entry| entry.request.position() == position)
+            .and_then(|entry| match entry.state {
+                PendingState::Missing => Some(SavedFullUnavailable::Missing),
+                PendingState::Incomplete => Some(SavedFullUnavailable::Incomplete),
+                _ => None,
+            })
+    }
+
     /// Transfer a missing/incomplete request to the generation path while
     /// preserving its original holder and executor identity.
     pub fn take_unavailable(&mut self) -> Option<(FullGenerationRequest, SavedFullUnavailable)> {

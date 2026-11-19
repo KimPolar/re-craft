@@ -84,6 +84,61 @@ pub(crate) fn copy_private_world(
     Ok(())
 }
 
+/// Add a synthetic protochunk only to a private world copy, in an otherwise
+/// empty region, so no user's saved chunk can be replaced by the test.
+fn write_private_protochunk(world: &std::path::Path, position: ChunkPos) -> Result<PathBuf> {
+    use std::io::Write;
+
+    use flate2::{Compression, write::ZlibEncoder};
+    use native_persistence::nbt::{self, NamedTag, Tag, TagType};
+
+    ensure!(
+        position.x.rem_euclid(32) == 0 && position.z.rem_euclid(32) == 0,
+        "test protochunk must start a region"
+    );
+    let document = NamedTag {
+        name: "".into(),
+        value: Tag::Compound(vec![
+            ("DataVersion".into(), Tag::Int(5023)),
+            ("xPos".into(), Tag::Int(position.x)),
+            ("zPos".into(), Tag::Int(position.z)),
+            ("Status".into(), Tag::String("minecraft:biomes".into())),
+            (
+                "sections".into(),
+                Tag::List {
+                    element_type: TagType::Compound,
+                    values: Vec::new(),
+                },
+            ),
+        ]),
+    };
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&nbt::write(&document)?)?;
+    let compressed = encoder.finish()?;
+    let record_len = compressed.len() + 1;
+    let sectors = (record_len + 4).div_ceil(4096);
+    let sectors = u8::try_from(sectors).context("test protochunk is too large")?;
+    let mut region = vec![0u8; 8192 + usize::from(sectors) * 4096];
+    region[2] = 2;
+    region[3] = sectors;
+    region[8192..8196].copy_from_slice(&u32::try_from(record_len)?.to_be_bytes());
+    region[8196] = 2;
+    region[8197..8197 + compressed.len()].copy_from_slice(&compressed);
+    let directory = world.join("dimensions/minecraft/overworld/region");
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join(format!(
+        "r.{}.{}.mca",
+        position.x.div_euclid(32),
+        position.z.div_euclid(32)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    file.write_all(&region)?;
+    Ok(path)
+}
+
 #[test]
 #[ignore = "requires a private generated 26.3 test world"]
 fn existing_generated_world_uses_captured_data_packs() -> Result<()> {
@@ -1057,6 +1112,12 @@ fn live_saved_holder_runtime_processes_real_ticking_callbacks() -> Result<()> {
         x: 1_000_000,
         z: 1_000_000,
     };
+    let proto = ChunkPos {
+        x: 1_000_128,
+        z: 1_000_128,
+    };
+    let proto_region = write_private_protochunk(&path, proto)?;
+    let proto_bytes = std::fs::read(&proto_region)?;
     let tickets = NamedTag {
         name: "".into(),
         value: Tag::Compound(vec![
@@ -1067,7 +1128,7 @@ fn live_saved_holder_runtime_processes_real_ticking_callbacks() -> Result<()> {
                     "tickets".into(),
                     Tag::List {
                         element_type: TagType::Compound,
-                        values: [center, absent]
+                        values: [center, absent, proto]
                             .into_iter()
                             .map(|position| {
                                 Tag::Compound(vec![
@@ -1098,6 +1159,34 @@ fn live_saved_holder_runtime_processes_real_ticking_callbacks() -> Result<()> {
     let before = reader
         .read_chunk(center.x, center.z)?
         .context("saved center missing")?;
+    let saved_proto = reader
+        .read_chunk(proto.x, proto.z)?
+        .context("saved protochunk missing")?;
+    assert!(!saved_proto.is_full());
+    let proto_options = crate::ViewOptions {
+        dimension: None,
+        chunk: Some((proto.x, proto.z)),
+        radius: 1,
+        smoke_test: false,
+        block_report: None,
+        play: true,
+        video: crate::menu_settings::VideoSettings::default(),
+    };
+    let error = match crate::prepare_world_with_session(
+        &path,
+        &game,
+        &[],
+        proto_options,
+        None,
+        Some(lock.clone()),
+    ) {
+        Ok(_) => anyhow::bail!("the initial area treated a protochunk as playable"),
+        Err(error) => error,
+    };
+    ensure!(
+        format!("{error:#}").contains("have not finished generation"),
+        "unexpected protochunk error: {error:#}"
+    );
     let options = crate::ViewOptions {
         dimension: None,
         chunk: Some((center.x, center.z)),
@@ -1167,8 +1256,13 @@ fn live_saved_holder_runtime_processes_real_ticking_callbacks() -> Result<()> {
             observed_wait_without_tick = true;
         }
         match runtime.block_state(center)? {
-            TickingFutureState::Available if runtime.is_unavailable(absent) => {
+            TickingFutureState::Available
+                if runtime.is_unavailable(absent)
+                    && runtime.is_unavailable(proto)
+                    && streamer.is_incomplete(proto) =>
+            {
                 assert_eq!(runtime.block_state(absent)?, TickingFutureState::Waiting);
+                assert_eq!(runtime.block_state(proto)?, TickingFutureState::Waiting);
                 break;
             }
             TickingFutureState::Exceptional => anyhow::bail!("real holder callback failed"),
@@ -1184,6 +1278,12 @@ fn live_saved_holder_runtime_processes_real_ticking_callbacks() -> Result<()> {
     assert!(
         observed_wait_without_tick,
         "worker wait did not preserve the tick boundary"
+    );
+    assert!(!session.has_resident_or_parked_chunk(proto));
+    let (bridge, _) = runtime.generation_parts();
+    assert_eq!(
+        bridge.unavailable_kind(proto),
+        Some(crate::saved_full_stream::SavedFullUnavailable::Incomplete)
     );
     eprintln!("largest debug runtime update in this fixture: {max_update:?}");
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -1202,6 +1302,7 @@ fn live_saved_holder_runtime_processes_real_ticking_callbacks() -> Result<()> {
         std::thread::sleep(Duration::from_millis(5));
     };
     let generated_position = assignment.position();
+    assert_ne!(generated_position, proto);
     let (bridge, holders) = runtime.generation_parts();
     assert_ne!(
         holders.full_result(generated_position),
@@ -1245,6 +1346,7 @@ fn live_saved_holder_runtime_processes_real_ticking_callbacks() -> Result<()> {
         nbt::fingerprint(&before.document)?,
         nbt::fingerprint(&after.document)?
     );
+    assert_eq!(std::fs::read(proto_region)?, proto_bytes);
     Ok(())
 }
 

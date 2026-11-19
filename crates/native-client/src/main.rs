@@ -874,7 +874,24 @@ fn prepare_world_with_session(
     } else {
         reader.read_area(center, if play { radius.min(1) } else { radius })?
     };
+    let mut incomplete_count = 0;
+    if play {
+        let mut incomplete = Vec::new();
+        area.chunks.retain(|position, chunk| {
+            if chunk.is_full() {
+                true
+            } else {
+                incomplete.push(*position);
+                false
+            }
+        });
+        incomplete_count = incomplete.len();
+        area.missing.extend(incomplete);
+    }
     if area.chunks.is_empty() && initial_spawn.is_none() {
+        if incomplete_count > 0 {
+            bail!("saved chunks in the selected area have not finished generation");
+        }
         bail!("no saved chunks found in the selected area");
     }
     let mut resources = ResourceStack::open(minecraft_dir)?;

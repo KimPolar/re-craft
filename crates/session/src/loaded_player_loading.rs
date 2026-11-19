@@ -240,4 +240,33 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn single_tick_budget_preserves_accumulated_time_and_player_input() {
+        use crate::{GameSession, PlayerCommand};
+        use std::time::Duration;
+
+        let mut direct = super::super::tests::session();
+        let mut stepped = super::super::tests::session();
+        for session in [&mut direct, &mut stepped] {
+            session.submit_command(PlayerCommand::Move {
+                forward: 1.0,
+                strafe: 0.25,
+                jump: true,
+            });
+        }
+        direct.update(Duration::from_millis(275));
+        stepped.update_at_most_one_tick(Duration::from_millis(275));
+        assert_eq!(stepped.snapshot().tick, 1);
+        for expected in 2..=5 {
+            stepped.update_at_most_one_tick(Duration::ZERO);
+            assert_eq!(stepped.snapshot().tick, expected);
+        }
+        let direct = direct.snapshot();
+        let stepped_snapshot = stepped.snapshot();
+        assert_eq!(direct.tick, stepped_snapshot.tick);
+        assert_eq!(direct.player.position, stepped_snapshot.player.position);
+        assert_eq!(direct.game_time, stepped_snapshot.game_time);
+        assert_eq!(stepped.partial_tick(), 0.5);
+    }
 }

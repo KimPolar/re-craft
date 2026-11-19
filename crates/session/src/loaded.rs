@@ -1970,6 +1970,7 @@ pub struct LoadedSession {
     unresolved_chunk_preparation: BTreeMap<(ChunkPos, Option<[u8; 32]>), String>,
     completed_saved_postprocessing: BTreeMap<ChunkPos, CompletedSavedPostprocessing>,
     pending_saved_tick_activation: BTreeMap<ChunkPos, PendingSavedTickActivation>,
+    holder_managed_saved_ticks: bool,
     dirty_chunks: BTreeSet<ChunkPos>,
     chest_contents: BTreeMap<(i32, i32, i32), crate::saved_chest::SavedChest>,
     placed_chests: BTreeSet<(i32, i32, i32)>,
@@ -7445,14 +7446,26 @@ impl LoadedSession {
     /// Require original saved terrain identities before drafting changed chunks.
     /// Generated sessions may opt in only after loading their published world.
     pub fn require_saved_chunk_sources(&mut self) -> anyhow::Result<()> {
+        self.require_saved_chunk_sources_inner(false)
+    }
+
+    fn require_saved_chunk_sources_inner(&mut self, holder_managed: bool) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.tick == 0,
             "terrain source tracking must start before the first tick"
         );
         if self.require_saved_chunk_sources {
+            anyhow::ensure!(
+                !holder_managed || self.holder_managed_saved_ticks,
+                "saved tick activation was already initialized without holders"
+            );
             return Ok(());
         }
         if self.generated_ticks_installed {
+            anyhow::ensure!(
+                !holder_managed,
+                "generated ticks cannot be converted into pending saved ticks"
+            );
             // These schedules were already activated by generation rather
             // than loaded as pending saved tick containers.
             self.random_tick_revision = None;
@@ -7495,7 +7508,8 @@ impl LoadedSession {
         }
         let positions: Vec<_> = self.world.chunks.keys().copied().collect();
         for pos in positions {
-            if self.world.chunks[&pos].status.as_deref() == Some("minecraft:full")
+            if !holder_managed
+                && self.world.chunks[&pos].status.as_deref() == Some("minecraft:full")
                 && self.check_saved_chunk_preparation(pos).is_ok()
             {
                 continue;
@@ -7521,6 +7535,7 @@ impl LoadedSession {
         }
         self.random_tick_revision = None;
         self.require_saved_chunk_sources = true;
+        self.holder_managed_saved_ticks = holder_managed;
         if let Some(registration) = registration {
             self.install_saved_tick_orders(&registration)?;
         }
@@ -7625,7 +7640,7 @@ impl LoadedSession {
         }
         for (pos, fingerprint) in accepted {
             if self.pending_saved_tick_activation.contains_key(&pos)
-                && !self.world.chunks.contains_key(&pos)
+                && (self.holder_managed_saved_ticks || !self.world.chunks.contains_key(&pos))
             {
                 continue;
             }
@@ -7680,11 +7695,29 @@ impl LoadedSession {
         &mut self,
         session: native_persistence::save::WorldSessionGuard,
     ) -> anyhow::Result<()> {
+        self.bind_saved_world_session_inner(session, false)
+    }
+
+    /// Defer every saved FULL chunk's tick unpacking to its actual holder
+    /// callback. Install player loading and drive the holder executor before
+    /// relying on this mode for simulation.
+    pub fn bind_saved_world_session_with_loading(
+        &mut self,
+        session: native_persistence::save::WorldSessionGuard,
+    ) -> anyhow::Result<()> {
+        self.bind_saved_world_session_inner(session, true)
+    }
+
+    fn bind_saved_world_session_inner(
+        &mut self,
+        session: native_persistence::save::WorldSessionGuard,
+        holder_managed: bool,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.tick == 0 && self.saved_world_session.is_none(),
             "world session must be bound once before the first tick"
         );
-        self.require_saved_chunk_sources()?;
+        self.require_saved_chunk_sources_inner(holder_managed)?;
         self.saved_world_session = Some(session);
         Ok(())
     }
@@ -10170,6 +10203,7 @@ impl LoadedSession {
             unresolved_chunk_preparation: BTreeMap::new(),
             completed_saved_postprocessing: BTreeMap::new(),
             pending_saved_tick_activation: BTreeMap::new(),
+            holder_managed_saved_ticks: false,
             dirty_chunks: BTreeSet::new(),
             chest_contents: BTreeMap::new(),
             placed_chests: BTreeSet::new(),
@@ -13293,6 +13327,11 @@ impl LoadedSession {
         self.validate_saved_chunk_preparation()?;
         self.validate_simulation_ticket_progress()?;
         ensure!(
+            !self.holder_managed_saved_ticks
+                || !self.pending_saved_tick_activation.contains_key(&pos),
+            "saved chunk ticking callback has not completed"
+        );
+        ensure!(
             !self.unresolved_bubble_tick,
             "bubble column effects are not yet fully tracked for saving"
         );
@@ -13653,6 +13692,11 @@ impl LoadedSession {
     /// The returned data is only one part of a safe world save.
     pub fn draft_fluid_ticks(&self, pos: ChunkPos) -> anyhow::Result<Vec<SavedFluidTick>> {
         use anyhow::{Context, ensure};
+        ensure!(
+            !self.holder_managed_saved_ticks
+                || !self.pending_saved_tick_activation.contains_key(&pos),
+            "saved chunk ticking callback has not completed"
+        );
         self.validate_stair_updates()?;
         self.validate_speleothem_updates()?;
         self.validate_lichen_updates()?;
@@ -28722,14 +28766,17 @@ fn validate_poi_chunk(pos: ChunkPos, data: &SavedPoiData) -> anyhow::Result<()> 
     Ok(())
 }
 
-impl GameSession for LoadedSession {
-    fn submit_command(&mut self, command: PlayerCommand) {
-        self.commands.push_back(command);
+impl LoadedSession {
+    /// Add elapsed time and advance no more than one fixed tick. Remaining
+    /// time stays accumulated so the caller can run holder work between ticks.
+    pub fn update_at_most_one_tick(&mut self, delta: Duration) {
+        self.update_with_tick_limit(delta, 1);
     }
-    fn update(&mut self, delta: Duration) {
+
+    fn update_with_tick_limit(&mut self, delta: Duration, limit: usize) {
         self.accumulated = self.accumulated.saturating_add(delta);
         let mut processed = 0;
-        while self.accumulated >= TICK && processed < MAX_TICKS_PER_UPDATE {
+        while self.accumulated >= TICK && processed < limit {
             self.accumulated -= TICK;
             self.advance_tick();
             self.update_player_simulation();
@@ -28820,6 +28867,17 @@ impl GameSession for LoadedSession {
             });
         }
     }
+}
+
+impl GameSession for LoadedSession {
+    fn submit_command(&mut self, command: PlayerCommand) {
+        self.commands.push_back(command);
+    }
+
+    fn update(&mut self, delta: Duration) {
+        self.update_with_tick_limit(delta, MAX_TICKS_PER_UPDATE);
+    }
+
     fn snapshot(&self) -> Arc<WorldSnapshot> {
         Arc::clone(&self.snapshot)
     }

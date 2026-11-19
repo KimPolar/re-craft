@@ -206,6 +206,155 @@ impl SavedTickQueueCapture {
 }
 
 impl LoadedSession {
+    /// Sample the live fluid rules for a saved-chunk worker at this boundary.
+    pub fn saved_ticking_rules(&self) -> (bool, crate::worldgen::GeneratedLavaRules) {
+        (
+            self.water_source_conversion,
+            crate::worldgen::GeneratedLavaRules {
+                fast_lava: self.fast_lava,
+                source_conversion: self.lava_source_conversion,
+            },
+        )
+    }
+
+    /// Dispatch a holder callback without a worker when its saved chunk has
+    /// no postprocessing work, or that work was already reconciled for this
+    /// same source. `false` leaves the queued callback untouched for a worker.
+    /// The caller must use the actual holder and preserve executor order.
+    pub fn dispatch_simple_saved_ticking(
+        &mut self,
+        future: &mut crate::ticking_preparation::TickingPreparation,
+    ) -> Result<bool> {
+        use crate::ticking_preparation::{FullFutureResult, ticking_dependencies};
+
+        ensure!(
+            self.holder_managed_saved_ticks,
+            "saved ticks are not holder-managed"
+        );
+        if !future.has_ready_callback() {
+            return future.dispatch(
+                |_| anyhow::bail!("unexpected ticking preparation"),
+                |_| Ok(()),
+                |_| Ok(()),
+            );
+        }
+        ensure!(
+            future.accepts_prepared_callback(),
+            "saved ticking callback is not owned by a holder"
+        );
+        let center = future.center();
+        let source = self
+            .world
+            .saved_chunk_source(center)
+            .context("saved ticking source is missing")?;
+        let completed = self.completed_saved_postprocessing.get(&center);
+        if let Some(completed) = completed {
+            ensure!(
+                completed.source == source,
+                "completed postprocessing source changed"
+            );
+        } else if self.check_saved_chunk_preparation(center).is_err() {
+            return Ok(false);
+        }
+        let pending = self.pending_saved_tick_activation.get(&center);
+        if completed.is_some() {
+            ensure!(
+                pending.is_none(),
+                "completed saved ticks became pending again"
+            );
+        } else if pending.is_none() {
+            ensure!(
+                self.checked_chunk_preparation.get(&center) == Some(&source),
+                "saved tick activation is missing"
+            );
+        }
+        let stamp = self
+            .world_data_packs
+            .as_ref()
+            .context("session data packs are not captured")?
+            .stamp()
+            .clone();
+        let _lease = stamp.lock_current()?;
+        let ticks = self.capture_saved_tick_queues()?;
+        let expected = ticking_dependencies(center);
+        ensure!(
+            future.dependencies().len() == expected.len(),
+            "saved ticking holder dependencies changed"
+        );
+        for ((position, dependency), expected_position) in future.dependencies().zip(expected) {
+            ensure!(
+                position == expected_position && dependency.result == Some(FullFutureResult::Full),
+                "saved ticking holder dependencies are not FULL"
+            );
+            let chunk = self
+                .world
+                .chunks
+                .get(&position)
+                .or_else(|| self.parked_chunks.get(&position))
+                .context("FULL neighbor is not available")?;
+            ensure!(
+                chunk.status.as_deref() == Some("minecraft:full"),
+                "saved ticking neighbor is not FULL"
+            );
+            let current_source = self
+                .world
+                .saved_chunk_source(position)
+                .context("FULL neighbor saved source is missing")?;
+            if let Some(completed) = completed {
+                ensure!(
+                    completed.dependencies.get(&position) == Some(&current_source),
+                    "completed postprocessing dependency changed"
+                );
+            }
+            ensure!(
+                ticks.blocks.container(position).is_some()
+                    && ticks.fluids.container(position).is_some(),
+                "FULL neighbor tick containers are no longer registered"
+            );
+        }
+        let block_pending = ticks
+            .blocks
+            .container(center)
+            .unwrap()
+            .pending_saved()
+            .is_some();
+        let fluid_pending = ticks
+            .fluids
+            .container(center)
+            .unwrap()
+            .pending_saved()
+            .is_some();
+        ensure!(
+            block_pending == pending.is_some() && fluid_pending == pending.is_some(),
+            "saved ticking container activation changed"
+        );
+        if let Some(pending) = pending {
+            self.plan_pending_saved_tick_activation(center, pending, self.scheduled_tick())?;
+        }
+        let activate = pending.is_some();
+        // The capture only validates the indexes. Releasing its shared Arcs
+        // lets an uncontended activation update them without cloning the full
+        // registered-chunk maps on the simulation thread.
+        drop(ticks);
+        let dispatched = future.dispatch_prepared(
+            |position| {
+                if activate {
+                    self.activate_pending_saved_ticks(position)?;
+                    self.checked_chunk_preparation.insert(position, source);
+                    self.rejected_chunk_preparation.remove(&position);
+                    self.unresolved_chunk_preparation
+                        .remove(&(position, Some(source)));
+                    self.random_tick_revision = None;
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+        )?;
+        ensure!(dispatched, "saved ticking callback was not queued");
+        Ok(true)
+    }
+
     /// Apply a completed saved-chunk callback only when postprocessing made
     /// no block, lighting, entity, or new scheduling changes. The real holder
     /// future stays pending unless completed externally and otherwise becomes

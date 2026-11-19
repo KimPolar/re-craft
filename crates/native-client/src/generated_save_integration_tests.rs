@@ -1032,6 +1032,173 @@ fn saved_holder_stream_waits_for_an_actual_outside_chunk() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires the generated seed -1 portal fixture with FULL ticking neighbors"]
+fn live_saved_holder_runtime_processes_real_ticking_callbacks() -> Result<()> {
+    use native_persistence::nbt::{self, NamedTag, Tag, TagType};
+    use native_session::ticking_preparation::TickingFutureState;
+
+    let root = std::fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/region-test-temp"),
+    )?;
+    let fixture = std::fs::canonicalize(
+        std::env::var_os("RECRAFT_SAVED_TICKING_TEST_WORLD").context("test world not set")?,
+    )?;
+    ensure!(
+        fixture != root && fixture.starts_with(&root),
+        "test world is outside the private directory"
+    );
+    let copy = tempfile::Builder::new()
+        .prefix("live-saved-holders-")
+        .tempdir_in(&root)?;
+    let path = copy.path().join("world");
+    copy_private_world(&fixture, &path)?;
+    let center = ChunkPos { x: 20, z: 20 };
+    let absent = ChunkPos {
+        x: 1_000_000,
+        z: 1_000_000,
+    };
+    let tickets = NamedTag {
+        name: "".into(),
+        value: Tag::Compound(vec![
+            ("DataVersion".into(), Tag::Int(5023)),
+            (
+                "data".into(),
+                Tag::Compound(vec![(
+                    "tickets".into(),
+                    Tag::List {
+                        element_type: TagType::Compound,
+                        values: [center, absent]
+                            .into_iter()
+                            .map(|position| {
+                                Tag::Compound(vec![
+                                    (
+                                        "chunk_pos".into(),
+                                        Tag::IntArray(vec![position.x, position.z]),
+                                    ),
+                                    ("type".into(), Tag::String("minecraft:forced".into())),
+                                    ("level".into(), Tag::Int(32)),
+                                    ("ticks_left".into(), Tag::Long(0)),
+                                ])
+                            })
+                            .collect(),
+                    },
+                )]),
+            ),
+        ]),
+    };
+    let ticket_path = path.join("dimensions/minecraft/overworld/data/minecraft/chunk_tickets.dat");
+    std::fs::create_dir_all(ticket_path.parent().context("ticket directory missing")?)?;
+    std::fs::write(ticket_path, nbt::write(&tickets)?)?;
+
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let mut reader = WorldReader::open_for_session(&path, DimensionId::parse("overworld")?)?;
+    let lock = reader.session_guard().context("test world lock missing")?;
+    let before = reader
+        .read_chunk(center.x, center.z)?
+        .context("saved center missing")?;
+    let options = crate::ViewOptions {
+        dimension: None,
+        chunk: Some((center.x, center.z)),
+        radius: 1,
+        smoke_test: false,
+        block_report: None,
+        play: true,
+        video: crate::menu_settings::VideoSettings::default(),
+    };
+    let crate::PreparedWorld::Play(prepared) =
+        crate::prepare_world_with_session(&path, &game, &[], options, None, Some(lock))?
+    else {
+        anyhow::bail!("generated world did not open for play")
+    };
+    let crate::PreparedPlayWorld {
+        mut session,
+        mut streamer,
+        holder_runtime,
+        ..
+    } = *prepared;
+    let mut runtime = holder_runtime.context("saved holder runtime was not installed")?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut observed_center_worker = false;
+    let mut observed_wait_without_tick = false;
+    let mut max_update = Duration::ZERO;
+    let mut supplied_elapsed = Duration::ZERO;
+    let mut budget_yields = 0;
+    loop {
+        let running_before = runtime.running_position();
+        observed_center_worker |= running_before == Some(center);
+        let ready = runtime.service_with_limit(&mut session, &mut streamer, 1)?;
+        if running_before.is_some() && runtime.running_position() == running_before {
+            observed_wait_without_tick = true;
+        }
+        assert_eq!(session.snapshot().tick, 0);
+        if ready {
+            assert!(
+                !session.step_player_loading_dispatcher()?,
+                "the executor reported ready while dispatcher work remained"
+            );
+            assert!(
+                !session.step_player_loading_main()?,
+                "the executor reported ready while main work remained"
+            );
+            break;
+        }
+        budget_yields += 1;
+        ensure!(Instant::now() < deadline, "bounded executor did not settle");
+        if runtime.running_position().is_some() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(budget_yields > 0, "the bounded executor did not yield");
+    loop {
+        let running_before = runtime.running_position();
+        observed_center_worker |= running_before == Some(center);
+        let tick_before = session.snapshot().tick;
+        let started = Instant::now();
+        runtime.update(&mut session, &mut streamer, Duration::from_millis(10))?;
+        supplied_elapsed += Duration::from_millis(10);
+        max_update = max_update.max(started.elapsed());
+        let tick_after = session.snapshot().tick;
+        assert!(tick_after - tick_before <= 5);
+        assert!(Duration::from_millis(tick_after * 50) <= supplied_elapsed);
+        if running_before.is_some() && runtime.running_position() == running_before {
+            assert_eq!(session.snapshot().tick, tick_before);
+            observed_wait_without_tick = true;
+        }
+        match runtime.block_state(center)? {
+            TickingFutureState::Available if runtime.is_unavailable(absent) => {
+                assert_eq!(runtime.block_state(absent)?, TickingFutureState::Waiting);
+                break;
+            }
+            TickingFutureState::Exceptional => anyhow::bail!("real holder callback failed"),
+            _ => {}
+        }
+        ensure!(Instant::now() < deadline, "live holder runtime timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        observed_center_worker,
+        "real postprocessing worker was not started"
+    );
+    assert!(
+        observed_wait_without_tick,
+        "worker wait did not preserve the tick boundary"
+    );
+    eprintln!("largest debug runtime update in this fixture: {max_update:?}");
+    drop(runtime);
+    drop(streamer);
+    let after = reader
+        .read_chunk(center.x, center.z)?
+        .context("saved center missing")?;
+    assert_eq!(
+        nbt::fingerprint(&before.document)?,
+        nbt::fingerprint(&after.document)?
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the generated seed -1 portal fixture and Minecraft 26.3"]
 fn saved_holder_missing_chunk_starts_real_generation_without_completing_early() -> Result<()> {
     verify_saved_holder_missing_generation(false)

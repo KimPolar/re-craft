@@ -73,6 +73,7 @@ mod rain_fog;
 mod recipe_book_ui;
 mod renderer;
 mod saved_full_stream;
+mod saved_holder_runtime;
 mod saved_ticking_worker;
 mod screen_blur;
 mod screenshot;
@@ -600,6 +601,7 @@ struct PreparedPlayWorld {
     session: LoadedSession,
     resources: ResourceStack,
     streamer: chunk_stream::ChunkStreamer,
+    holder_runtime: Option<saved_holder_runtime::SavedHolderRuntime>,
     smoke_test: bool,
     assets: Option<Arc<MenuAssets>>,
     player_skin: Option<Arc<player_skin::PlayerSkin>>,
@@ -651,6 +653,7 @@ fn run_prepared_world(
                 session,
                 resources,
                 streamer,
+                holder_runtime,
                 smoke_test,
                 assets,
                 player_skin,
@@ -669,6 +672,7 @@ fn run_prepared_world(
                 session,
                 resources,
                 streamer,
+                holder_runtime,
                 smoke_test,
                 assets,
                 player_skin,
@@ -976,6 +980,7 @@ fn prepare_world_with_session(
             )
         }
     };
+    let holder_mode = world_packs.is_some() && pack_warnings.is_empty();
     let saved_dimensions = reader
         .saved_dimension_types()
         .context("cannot read saved dimension mappings")?;
@@ -1225,11 +1230,14 @@ fn prepare_world_with_session(
         if let Some(level) = gameplay_sky_level {
             session.set_gameplay_sky_level(level);
         }
-        session.bind_saved_world_session(
-            reader
-                .session_guard()
-                .context("playable world requires a session lock")?,
-        )?;
+        let world_guard = reader
+            .session_guard()
+            .context("playable world requires a session lock")?;
+        if holder_mode {
+            session.bind_saved_world_session_with_loading(world_guard.clone())?;
+        } else {
+            session.bind_saved_world_session(world_guard.clone())?;
+        }
         if let Some(world_packs) = world_packs {
             session.bind_world_data_packs(world_packs)?;
         }
@@ -1545,12 +1553,21 @@ fn prepare_world_with_session(
         let saved_tickets = reader
             .capture_chunk_tickets()
             .context("cannot capture saved simulation tickets")?;
-        session.install_player_simulation(
-            &saved_tickets,
-            u32::from(options.video.simulation_distance),
-            radius,
-            rules.spectators_generate_chunks,
-        )?;
+        if holder_mode {
+            session.install_player_simulation_with_loading(
+                &saved_tickets,
+                u32::from(options.video.simulation_distance),
+                radius,
+                rules.spectators_generate_chunks,
+            )?;
+        } else {
+            session.install_player_simulation(
+                &saved_tickets,
+                u32::from(options.video.simulation_distance),
+                radius,
+                rules.spectators_generate_chunks,
+            )?;
+        }
         if matches!(
             mode,
             native_session::GameMode::Spectator | native_session::GameMode::Creative
@@ -2031,6 +2048,30 @@ fn prepare_world_with_session(
             area.chunks.len(),
             area.missing.len()
         );
+        let holder_runtime = if holder_mode {
+            let (water_source_conversion, lava_rules) = session.saved_ticking_rules();
+            Some(saved_holder_runtime::SavedHolderRuntime::start(
+                &session,
+                saved_ticking_worker::SavedTickingRequest {
+                    minecraft_dir: minecraft_dir.to_path_buf(),
+                    world_dir: world_dir.to_path_buf(),
+                    world_session: world_guard,
+                    dimension: reader.dimension().clone(),
+                    bounds: BuildBounds { min_y, max_y },
+                    packs: resources
+                        .data_pack_snapshot()
+                        .context("world pack snapshot missing")?,
+                    selection: resources
+                        .data_pack_snapshot_selection()
+                        .context("world pack selection missing")?
+                        .clone(),
+                    water_source_conversion,
+                    lava_rules,
+                },
+            )?)
+        } else {
+            None
+        };
         let streamer = chunk_stream::ChunkStreamer::start(
             reader,
             defaults,
@@ -2059,6 +2100,7 @@ fn prepare_world_with_session(
             session,
             resources,
             streamer,
+            holder_runtime,
             smoke_test,
             assets,
             player_skin,

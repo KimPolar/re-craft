@@ -498,6 +498,11 @@ impl TickingPreparations {
         self.queued.len()
     }
 
+    /// Inspect the callback at the head before consuming its executor event.
+    pub fn next_queued_id(&self) -> Option<TickingRequestId> {
+        self.queued.front().copied()
+    }
+
     #[cfg(test)]
     pub(crate) fn tracked_full_future_count(&self) -> usize {
         self.futures.len()

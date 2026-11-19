@@ -291,6 +291,7 @@ pub fn run_play(
     session: LoadedSession,
     mut resources: ResourceStack,
     streamer: ChunkStreamer,
+    holder_runtime: Option<crate::saved_holder_runtime::SavedHolderRuntime>,
     smoke_test: bool,
     assets: Option<Arc<MenuAssets>>,
     skin: Option<Arc<crate::player_skin::PlayerSkin>>,
@@ -355,6 +356,7 @@ pub fn run_play(
         Some(PlayState {
             session,
             streamer,
+            holder_runtime,
             mesher,
             trims,
             enchantments,
@@ -499,6 +501,7 @@ fn run_inner(
 struct PlayState {
     session: LoadedSession,
     streamer: ChunkStreamer,
+    holder_runtime: Option<crate::saved_holder_runtime::SavedHolderRuntime>,
     mesher: MeshWorker,
     trims: Arc<crate::equipment_visual::TrimRegistry>,
     enchantments: Arc<crate::enchantment_tooltip::Registry>,
@@ -754,9 +757,13 @@ impl Viewer {
 
     fn update(&mut self, elapsed: Duration) -> Result<()> {
         if let Some(play) = &mut self.play {
-            play.streamer.service(&mut play.session)?;
-            play.session.update(elapsed);
-            play.streamer.service(&mut play.session)?;
+            if let Some(holders) = &mut play.holder_runtime {
+                holders.update(&mut play.session, &mut play.streamer, elapsed)?;
+            } else {
+                play.streamer.service(&mut play.session)?;
+                play.session.update(elapsed);
+                play.streamer.service(&mut play.session)?;
+            }
             let snapshot = play.session.snapshot();
             let particles = play.session.take_consume_particles();
             let plant_breaks = play.session.take_plant_break_particles();

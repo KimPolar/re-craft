@@ -973,6 +973,16 @@ fn live_callback_fixture_with_guard(
     LiveCallbackFixture,
     native_persistence::save::WorldSessionGuard,
 )> {
+    live_callback_fixture_with_guard_mode(mark_x, false)
+}
+
+fn live_callback_fixture_with_guard_mode(
+    mark_x: i32,
+    holder_managed: bool,
+) -> Result<(
+    LiveCallbackFixture,
+    native_persistence::save::WorldSessionGuard,
+)> {
     use flate2::{Compression, write::GzEncoder};
     use glam::{IVec3, Vec3};
     use std::io::Write;
@@ -984,7 +994,9 @@ fn live_callback_fixture_with_guard(
         unreachable!()
     };
     let mut marks = PostProcessing::new(0, 16).unwrap();
-    assert!(marks.mark(mark_x, 8, 8));
+    if mark_x >= 0 {
+        assert!(marks.mark(mark_x, 8, 8));
+    }
     fields
         .iter_mut()
         .find(|(name, _)| name.matches("PostProcessing"))
@@ -1032,7 +1044,11 @@ fn live_callback_fixture_with_guard(
     let reader = native_persistence::world::WorldReader::open_for_session(root.path(), dimension)?;
     let packs = reader.capture_world_data_packs()?;
     let guard = reader.session_guard().context("missing session lock")?;
-    session.bind_saved_world_session(guard.clone())?;
+    if holder_managed {
+        session.bind_saved_world_session_with_loading(guard.clone())?;
+    } else {
+        session.bind_saved_world_session(guard.clone())?;
+    }
     session.bind_world_data_packs(packs)?;
     session
         .set_initial_game_time(100)
@@ -1548,6 +1564,158 @@ fn completed_live_callback_invalidates_old_capture_without_replaying_marks() -> 
             .apply_no_effect_saved_ticking(&mut duplicate, &current, &replay)
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+fn holder_managed_empty_postprocessing_unpacks_only_at_the_holder_callback() -> Result<()> {
+    use crate::{GameSession, ticking_preparation::TickingFutureState};
+    use std::time::Duration;
+
+    let ((_, _, _, registration, mut session, _, _), _guard) =
+        live_callback_fixture_with_guard_mode(-1, true)?;
+    let center = ChunkPos { x: 0, z: 0 };
+    session.update(Duration::from_millis(150));
+    let before = session.capture_saved_tick_queues()?;
+    assert_eq!(before.game_time(), 103);
+    assert!(
+        before
+            .isolated_region_ticks()?
+            .chunk(center)
+            .unwrap()
+            .blocks
+            .pending_saved()
+            .is_some()
+    );
+    assert!(
+        format!("{:#}", session.draft_block_ticks(center).unwrap_err())
+            .contains("saved chunk ticking callback has not completed")
+    );
+
+    let mut future = ready_future(center, &registration)?;
+    assert!(session.dispatch_simple_saved_ticking(&mut future)?);
+    assert_eq!(future.state(), TickingFutureState::Available);
+    let after = session.capture_saved_tick_queues()?;
+    let region = after.isolated_region_ticks()?;
+    let center_ticks = &region.chunk(center).unwrap().blocks;
+    assert!(center_ticks.pending_saved().is_none());
+    assert_eq!(center_ticks.pack(after.game_time())[0].delay, 0);
+    let neighbor = registration[0];
+    assert!(
+        region
+            .chunk(neighbor)
+            .unwrap()
+            .blocks
+            .pending_saved()
+            .is_some()
+    );
+
+    let mut next_holder = ready_future(center, &registration)?;
+    assert!(session.dispatch_simple_saved_ticking(&mut next_holder)?);
+    assert_eq!(next_holder.state(), TickingFutureState::Available);
+    session.verify_saved_tick_queues(&after)?;
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+fn holder_managed_postprocessing_waits_for_worker_and_is_not_replayed() -> Result<()> {
+    use crate::ticking_preparation::TickingFutureState;
+
+    let ((_, area, ids, registration, mut session, terrain, ticks), _guard) =
+        live_callback_fixture_with_guard_mode(9, true)?;
+    let center = ChunkPos { x: 0, z: 0 };
+    let mut future = ready_future(center, &registration)?;
+    assert!(!session.dispatch_simple_saved_ticking(&mut future)?);
+    assert!(future.has_queued_callback());
+    session.verify_saved_tick_queues(&ticks)?;
+
+    let mut worker = future.fork_queued_callback()?;
+    let mut batch = begin_no_effect_fixture(&area, &ids, &terrain, &ticks)?;
+    assert!(batch.dispatch(&mut worker, ticks.game_time())?);
+    let result = batch.finish()?;
+    session.apply_scheduled_saved_ticking(&mut future, &terrain, &result)?;
+    assert_eq!(future.state(), TickingFutureState::Available);
+    let after = session.capture_saved_tick_queues()?;
+
+    let mut next_holder = ready_future(center, &registration)?;
+    assert!(session.dispatch_simple_saved_ticking(&mut next_holder)?);
+    assert_eq!(next_holder.state(), TickingFutureState::Available);
+    session.verify_saved_tick_queues(&after)?;
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn holder_managed_repeated_callback_matches_java() -> Result<()> {
+    use crate::GameSession;
+    use std::time::Duration;
+
+    for mark_x in [-1, 9] {
+        let ((_, area, ids, registration, mut session, terrain, _), _guard) =
+            live_callback_fixture_with_guard_mode(mark_x, true)?;
+        let center = ChunkPos { x: 0, z: 0 };
+        session.update(Duration::from_millis(150));
+        let ticks = session.capture_saved_tick_queues()?;
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("chunk.nbt");
+        let output = temp.path().join("postprocessed.nbt");
+        std::fs::write(
+            &input,
+            native_persistence::nbt::write(&area.chunks[&area.center].document)?,
+        )?;
+        let game_time = ticks.game_time().to_string();
+        let counter = ticks.next_sub_tick().to_string();
+        let expected = super::super::postprocessing_world::tests::java_results_with_args(
+            "SavedFullPostprocessingOracle",
+            include_str!("../../tests/java/SavedFullPostprocessingOracle.java"),
+            &[
+                input.to_str().context("invalid NBT input path")?,
+                output.to_str().context("invalid NBT output path")?,
+                "unpack",
+                &game_time,
+                &counter,
+                "repeat",
+            ],
+        );
+        let mut first = ready_future(center, &registration)?;
+        if mark_x < 0 {
+            assert!(session.dispatch_simple_saved_ticking(&mut first)?);
+        } else {
+            assert!(!session.dispatch_simple_saved_ticking(&mut first)?);
+            let mut worker = first.fork_queued_callback()?;
+            let mut batch = begin_no_effect_fixture(&area, &ids, &terrain, &ticks)?;
+            assert!(batch.dispatch(&mut worker, ticks.game_time())?);
+            let result = batch.finish()?;
+            session.apply_scheduled_saved_ticking(&mut first, &terrain, &result)?;
+        }
+        let mut again = ready_future(center, &registration)?;
+        assert!(session.dispatch_simple_saved_ticking(&mut again)?);
+        let after = session.capture_saved_tick_queues()?;
+        let region = after.isolated_region_ticks()?;
+        let mut actual = region
+            .chunk(center)
+            .unwrap()
+            .blocks
+            .pack(after.game_time())
+            .into_iter()
+            .map(|tick| {
+                format!(
+                    "{} {},{},{} {} {}",
+                    tick.kind,
+                    tick.position[0],
+                    tick.position[1],
+                    tick.position[2],
+                    tick.delay,
+                    tick.priority
+                )
+            })
+            .collect::<Vec<_>>();
+        actual.push(format!("counter {}", after.next_sub_tick()));
+        assert_eq!(actual, expected, "mark_x={mark_x}");
+    }
     Ok(())
 }
 

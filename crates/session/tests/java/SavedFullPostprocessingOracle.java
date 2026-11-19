@@ -123,6 +123,10 @@ public class SavedFullPostprocessingOracle {
         }
         chunk.postProcessGeneration(level);
         if (liveTick || unpackOnly) ticks.unpack(gameTime);
+        if (args.length > 5 && args[5].equals("repeat")) {
+            chunk.postProcessGeneration(level);
+            if (liveTick || unpackOnly) ticks.unpack(gameTime);
+        }
         if (args.length > 1) {
             var pack = SerializableChunkData.class.getDeclaredMethod("packOffsets",
                     it.unimi.dsi.fastutil.shorts.ShortList[].class);

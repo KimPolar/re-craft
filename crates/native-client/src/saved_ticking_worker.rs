@@ -36,6 +36,7 @@ use native_session::{
 };
 
 /// Frozen settings from the same live session and data-pack snapshot.
+#[derive(Clone)]
 pub(crate) struct SavedTickingRequest {
     pub minecraft_dir: PathBuf,
     pub world_dir: PathBuf,

@@ -1186,6 +1186,56 @@ fn live_saved_holder_runtime_processes_real_ticking_callbacks() -> Result<()> {
         "worker wait did not preserve the tick boundary"
     );
     eprintln!("largest debug runtime update in this fixture: {max_update:?}");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let assignment = loop {
+        runtime.update(&mut session, &mut streamer, Duration::ZERO)?;
+        let (bridge, holders) = runtime.generation_parts();
+        let deferred: BTreeSet<_> = bridge.deferred_positions().collect();
+        if let Some(assignment) = bridge.begin_missing_generation(holders, &streamer, &session)? {
+            assert!(deferred.contains(&assignment.position()));
+            break assignment;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "live generation request timed out"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let generated_position = assignment.position();
+    let (bridge, holders) = runtime.generation_parts();
+    assert_ne!(
+        holders.full_result(generated_position),
+        Some(native_session::ticking_preparation::FullFutureResult::Full)
+    );
+    let mut capture = bridge
+        .start_missing_capture(assignment, holders, &streamer, &session)
+        .map_err(|failure| failure.error)?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let captured = loop {
+        let (bridge, holders) = runtime.generation_parts();
+        if let Some(captured) = capture.try_result(bridge, holders, &streamer, &session)? {
+            break captured;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "live generation capture timed out"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(captured.targets(), &[generated_position]);
+    crate::generation_staging::discard_async(captured);
+    let (bridge, holders) = runtime.generation_parts();
+    assert_ne!(
+        holders.full_result(generated_position),
+        Some(native_session::ticking_preparation::FullFutureResult::Full)
+    );
+    assert!(bridge.end_missing_generation(capture.into_generation(), false)?);
+    bridge.defer_unavailable(4_096);
+    assert!(
+        bridge
+            .deferred_positions()
+            .any(|position| position == generated_position)
+    );
     drop(runtime);
     drop(streamer);
     let after = reader
@@ -1284,14 +1334,21 @@ fn verify_saved_holder_missing_generation(advance_ticks: bool) -> Result<()> {
     let mut play_ticks = 0;
     let generation = loop {
         bridge.service(&mut holders, &mut streamer, &mut session)?;
+        bridge.defer_unavailable(4_096);
+        bridge.retire_deferred(&mut holders, 32)?;
         if advance_ticks {
             session.update(Duration::from_millis(50));
             play_ticks += 1;
         }
+        let deferred: BTreeSet<_> = bridge.deferred_positions().collect();
         if (!advance_ticks || play_ticks >= 20)
             && let Some(generation) =
                 bridge.begin_missing_generation(&holders, &streamer, &session)?
         {
+            assert!(
+                deferred.contains(&generation.position()),
+                "generation did not take the request retained by the play queue"
+            );
             break generation;
         }
         ensure!(
@@ -1403,6 +1460,8 @@ fn verify_saved_holder_missing_generation(advance_ticks: bool) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         bridge.service(&mut holders, &mut streamer, &mut session)?;
+        bridge.defer_unavailable(4_096);
+        bridge.retire_deferred(&mut holders, 32)?;
         if bridge
             .unavailable_positions()
             .any(|position| position == target)
@@ -1413,6 +1472,20 @@ fn verify_saved_holder_missing_generation(advance_ticks: bool) -> Result<()> {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_ne!(holders.full_result(target), Some(FullFutureResult::Full));
+    assert!(
+        bridge
+            .deferred_positions()
+            .any(|position| position == target)
+    );
+    assert!(player.remove_ticket(center, TicketKind::Forced, 32));
+    while updates.run(&mut player, &mut holders)? {}
+    bridge.retire_deferred(&mut holders, 4_096)?;
+    assert!(
+        !bridge
+            .deferred_positions()
+            .any(|position| position == target),
+        "a demoted holder retained its missing generation request"
+    );
     bridge.return_pending(&mut holders)?;
     Ok(())
 }

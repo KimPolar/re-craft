@@ -1,6 +1,6 @@
 //! Drive saved-world holders from the same player and executor as gameplay.
 
-use std::{collections::VecDeque, time::Duration};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use native_persistence::save::WorldIoBusy;
@@ -8,13 +8,13 @@ use native_session::{
     GameSession,
     distance_updates::DistanceUpdates,
     loaded::LoadedSession,
-    loading_holders::{FullGenerationRequest, LoadingHolders},
+    loading_holders::LoadingHolders,
     ticking_preparation::{TickingExecutorEvent, TickingPreparation, TickingRequestId},
 };
 
 use crate::{
     chunk_stream::ChunkStreamer,
-    saved_full_stream::{SavedFullStream, SavedFullUnavailable},
+    saved_full_stream::SavedFullStream,
     saved_ticking_worker::{PreparedSavedTicking, SavedTickingRequest, SavedTickingWorker},
 };
 
@@ -36,7 +36,6 @@ pub(crate) struct SavedHolderRuntime {
     stream: SavedFullStream,
     request: SavedTickingRequest,
     running: Option<RunningTicking>,
-    unavailable: VecDeque<(FullGenerationRequest, SavedFullUnavailable)>,
     deferred_elapsed: Duration,
 }
 
@@ -56,9 +55,14 @@ impl SavedHolderRuntime {
 
     #[cfg(test)]
     pub fn is_unavailable(&self, position: native_world::loaded::ChunkPos) -> bool {
-        self.unavailable
-            .iter()
-            .any(|(request, _)| request.position() == position)
+        self.stream
+            .unavailable_positions()
+            .any(|pending| pending == position)
+    }
+
+    #[cfg(test)]
+    pub fn generation_parts(&mut self) -> (&mut SavedFullStream, &mut LoadingHolders) {
+        (&mut self.stream, &mut self.holders)
     }
 
     pub fn start(session: &LoadedSession, request: SavedTickingRequest) -> Result<Self> {
@@ -76,7 +80,6 @@ impl SavedHolderRuntime {
             stream,
             request,
             running: None,
-            unavailable: VecDeque::new(),
             deferred_elapsed: Duration::ZERO,
         })
     }
@@ -136,7 +139,8 @@ impl SavedHolderRuntime {
         if !self.service_stream(session, streamer)? {
             return Ok(false);
         }
-        self.retire_unavailable()?;
+        self.stream
+            .retire_deferred(&mut self.holders, MAX_UNAVAILABLE_CHECKS)?;
         let mut need_distance = true;
         let mut settled = false;
         for _ in 0..max_steps {
@@ -214,25 +218,8 @@ impl SavedHolderRuntime {
             Err(error) if error.is::<WorldIoBusy>() => return Ok(false),
             Err(error) => return Err(error),
         }
-        while self.unavailable.len() < MAX_UNAVAILABLE {
-            let Some(request) = self.stream.take_unavailable() else {
-                break;
-            };
-            self.unavailable.push_back(request);
-        }
+        self.stream.defer_unavailable(MAX_UNAVAILABLE);
         Ok(true)
-    }
-
-    fn retire_unavailable(&mut self) -> Result<()> {
-        for _ in 0..self.unavailable.len().min(MAX_UNAVAILABLE_CHECKS) {
-            let (request, reason) = self.unavailable.pop_front().expect("unavailable request");
-            if self.holders.generation_request_needed(&request)? {
-                self.unavailable.push_back((request, reason));
-            } else {
-                self.holders.discard_unneeded_generation_request(request)?;
-            }
-        }
-        Ok(())
     }
 
     /// `true` means the queued event was consumed; `false` means either a

@@ -186,6 +186,7 @@ pub(crate) struct SavedFullStream {
     replies: Receiver<ReadReply>,
     stopped: Arc<AtomicBool>,
     pending: VecDeque<Pending>,
+    deferred: VecDeque<Pending>,
     next_id: u64,
 }
 
@@ -277,6 +278,7 @@ impl SavedFullStream {
             replies,
             stopped,
             pending: VecDeque::new(),
+            deferred: VecDeque::new(),
             next_id: 0,
         })
     }
@@ -456,31 +458,81 @@ impl SavedFullStream {
 
     /// Missing or unfinished saved chunks need generation, not a fake FULL result.
     pub fn unavailable_positions(&self) -> impl Iterator<Item = ChunkPos> + '_ {
-        self.pending.iter().filter_map(|entry| {
-            matches!(
-                entry.state,
-                PendingState::Missing | PendingState::Incomplete
-            )
-            .then_some(entry.request.position())
-        })
+        self.deferred
+            .iter()
+            .chain(&self.pending)
+            .filter_map(|entry| {
+                matches!(
+                    entry.state,
+                    PendingState::Missing | PendingState::Incomplete
+                )
+                .then_some(entry.request.position())
+            })
+    }
+
+    #[cfg(test)]
+    pub fn deferred_positions(&self) -> impl Iterator<Item = ChunkPos> + '_ {
+        self.deferred.iter().map(|entry| entry.request.position())
     }
 
     /// Transfer a missing/incomplete request to the generation path while
     /// preserving its original holder and executor identity.
     pub fn take_unavailable(&mut self) -> Option<(FullGenerationRequest, SavedFullUnavailable)> {
-        let index = self.pending.iter().position(|entry| {
-            matches!(
-                entry.state,
-                PendingState::Missing | PendingState::Incomplete
-            )
-        })?;
-        let pending = self.pending.remove(index)?;
+        let pending = if let Some(pending) = self.deferred.pop_front() {
+            pending
+        } else {
+            let index = self.pending.iter().position(|entry| {
+                matches!(
+                    entry.state,
+                    PendingState::Missing | PendingState::Incomplete
+                )
+            })?;
+            self.pending.remove(index)?
+        };
         let kind = match pending.state {
             PendingState::Missing => SavedFullUnavailable::Missing,
             PendingState::Incomplete => SavedFullUnavailable::Incomplete,
             _ => unreachable!("unavailable state was checked"),
         };
         Some((pending.request, kind))
+    }
+
+    /// Keep unavailable requests owned by this reader while freeing bounded
+    /// disk-read slots. The same requests remain eligible for generation.
+    pub fn defer_unavailable(&mut self, limit: usize) {
+        while self.deferred.len() < limit {
+            let Some(index) = self.pending.iter().position(|entry| {
+                matches!(
+                    entry.state,
+                    PendingState::Missing | PendingState::Incomplete
+                )
+            }) else {
+                break;
+            };
+            self.deferred
+                .push_back(self.pending.remove(index).expect("pending request exists"));
+        }
+    }
+
+    /// Retire a bounded number of deferred requests whose holders no longer
+    /// need them. A failed holder-identity check retains that request.
+    pub fn retire_deferred(&mut self, holders: &mut LoadingHolders, budget: usize) -> Result<()> {
+        ensure!(
+            holders.belongs_to_owner(&self.owner),
+            "saved FULL reader belongs to another holder coordinator"
+        );
+        for _ in 0..self.deferred.len().min(budget) {
+            let pending = self.deferred.pop_front().expect("deferred request exists");
+            match holders.generation_request_needed(&pending.request) {
+                Ok(true) => self.deferred.push_back(pending),
+                Ok(false) => holders.discard_unneeded_generation_request(pending.request)?,
+                Err(error) => {
+                    self.deferred.push_front(pending);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Assign an absent holder request to generation once the regular chunk
@@ -504,29 +556,65 @@ impl SavedFullStream {
         session.validate_saved_holder_world(&self.stamp, &self.dimension)?;
         streamer.validate_holder_world(&self.stamp, &self.dimension)?;
         let mut candidates = Vec::new();
+        for (index, pending) in self.deferred.iter().enumerate() {
+            if !matches!(pending.state, PendingState::Missing)
+                || !holders.generation_request_needed(&pending.request)?
+            {
+                continue;
+            }
+            candidates.push((true, index, pending.request.position()));
+        }
         for (index, pending) in self.pending.iter().enumerate() {
             if !matches!(pending.state, PendingState::Missing)
                 || !holders.generation_request_needed(&pending.request)?
             {
                 continue;
             }
-            candidates.push((index, pending.request.position()));
+            candidates.push((false, index, pending.request.position()));
         }
         if candidates.is_empty() {
             return Ok(None);
         }
         let Some(targets) = streamer.first_missing_holder_generation_target(
             session,
-            candidates.iter().map(|(_, position)| *position),
+            candidates.iter().map(|(_, _, position)| *position),
         ) else {
             return Ok(None);
         };
         let position = targets.targets()[0];
-        let index = candidates
+        let (deferred, index) = candidates
             .into_iter()
-            .find_map(|(index, candidate)| (candidate == position).then_some(index))
+            .find_map(|(deferred, index, candidate)| {
+                (candidate == position).then_some((deferred, index))
+            })
             .expect("selected generation candidate exists");
-        let pending = &mut self.pending[index];
+        if deferred {
+            if self.pending.len() >= MAX_PENDING {
+                let Some(displaced) = self.pending.iter().position(|entry| {
+                    matches!(
+                        entry.state,
+                        PendingState::Missing | PendingState::Incomplete
+                    )
+                }) else {
+                    return Ok(None);
+                };
+                self.deferred.push_back(
+                    self.pending
+                        .remove(displaced)
+                        .expect("pending request exists"),
+                );
+            }
+            let pending = self
+                .deferred
+                .remove(index)
+                .expect("deferred request exists");
+            self.pending.push_back(pending);
+        }
+        let pending = if deferred {
+            self.pending.back_mut().expect("generation request exists")
+        } else {
+            &mut self.pending[index]
+        };
         pending.state = PendingState::Generating;
         Ok(Some(MissingHolderGeneration {
             stream: Arc::clone(&self.identity),
@@ -650,12 +738,16 @@ impl SavedFullStream {
             holders.belongs_to_owner(&self.owner),
             "saved FULL reader belongs to another holder coordinator"
         );
-        for pending in &self.pending {
+        for pending in self.deferred.iter().chain(&self.pending) {
             holders.generation_request_needed(&pending.request)?;
         }
         self.stopped.store(true, Ordering::Release);
         self.requests.take();
-        while let Some(pending) = self.pending.pop_front() {
+        while let Some(pending) = self
+            .deferred
+            .pop_front()
+            .or_else(|| self.pending.pop_front())
+        {
             holders.defer_generation_request(pending.request)?;
         }
         Ok(())

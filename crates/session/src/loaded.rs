@@ -1711,6 +1711,32 @@ struct PlayerSimulationState {
     view_distance: u32,
 }
 
+/// Inputs sampled by a world-generation worker at the moment they are needed.
+/// A snapshot is immutable even as the running session publishes later ticks.
+#[derive(Clone, Debug)]
+pub struct LiveGenerationEnvironmentSnapshot {
+    pub difficulty: Option<native_persistence::world::Difficulty>,
+    pub clocks: Option<BTreeMap<native_resources::packs::ResourceId, i64>>,
+}
+
+/// Shares complete tick-boundary generation inputs without sharing the mutable
+/// game session. Each session owns a separate handle.
+#[derive(Clone)]
+pub struct LiveGenerationEnvironment {
+    shared: Arc<std::sync::RwLock<Arc<LiveGenerationEnvironmentSnapshot>>>,
+}
+
+impl LiveGenerationEnvironment {
+    pub fn snapshot(&self) -> Arc<LiveGenerationEnvironmentSnapshot> {
+        Arc::clone(
+            &self
+                .shared
+                .read()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
+    }
+}
+
 pub struct LoadedSession {
     generation_identity: Arc<()>,
     world: Arc<World>,
@@ -2078,6 +2104,9 @@ pub struct LoadedSession {
     bounce_suppression_tag: Option<Arc<BTreeSet<String>>>,
     world_clocks:
         BTreeMap<native_persistence::world::DimensionId, native_persistence::world::SavedClock>,
+    generation_clocks_initialized: bool,
+    generation_difficulty_initialized: bool,
+    generation_environment: Arc<std::sync::RwLock<Arc<LiveGenerationEnvironmentSnapshot>>>,
     // None: not captured; Some(None): verified absent; Some(Some): existing NBT.
     saved_clock_source: Option<Option<Vec<u8>>>,
     advance_time: bool,
@@ -3705,6 +3734,8 @@ impl LoadedSession {
 
     pub fn set_survival_rules(&mut self, rules: crate::survival::SurvivalRules) {
         self.survival_rules = rules;
+        self.generation_difficulty_initialized = true;
+        self.publish_generation_environment();
     }
 
     pub fn set_random_tick_speed(&mut self, speed: u32) {
@@ -8658,7 +8689,7 @@ impl LoadedSession {
         let Some(clock) = self.world_clocks.get_mut(&id) else {
             return Message::CommandUnavailable;
         };
-        match &command.action {
+        let message = match &command.action {
             TimeAction::QueryGameTime => unreachable!(),
             TimeAction::QueryClock => Message::TimeClock {
                 name,
@@ -8750,7 +8781,9 @@ impl LoadedSession {
                     already,
                 }
             }
-        }
+        };
+        self.publish_generation_environment();
+        message
     }
 
     pub fn set_default_clock(
@@ -10230,6 +10263,14 @@ impl LoadedSession {
             wall_tags: None,
             bounce_suppression_tag: None,
             world_clocks: BTreeMap::new(),
+            generation_clocks_initialized: false,
+            generation_difficulty_initialized: false,
+            generation_environment: Arc::new(std::sync::RwLock::new(Arc::new(
+                LiveGenerationEnvironmentSnapshot {
+                    difficulty: None,
+                    clocks: None,
+                },
+            ))),
             saved_clock_source: None,
             advance_time: true,
             fast_lava,
@@ -14653,7 +14694,9 @@ impl LoadedSession {
     ) {
         self.saved_clock_source = None;
         self.world_clocks = clocks;
+        self.generation_clocks_initialized = true;
         self.advance_time = advance_time;
+        self.publish_generation_environment();
         if self.tick == 0 {
             self.refresh_respawn_darkness();
             self.refresh_gameplay_sky_darken();
@@ -14778,6 +14821,46 @@ impl LoadedSession {
     ) -> BTreeMap<native_persistence::world::DimensionId, native_persistence::world::SavedClock>
     {
         self.world_clocks.clone()
+    }
+
+    /// Obtain live generation inputs for this session. Publishing is skipped
+    /// when no worker holds a handle, avoiding a clock-map copy on every tick.
+    pub fn live_generation_environment(&self) -> LiveGenerationEnvironment {
+        let handle = LiveGenerationEnvironment {
+            shared: Arc::clone(&self.generation_environment),
+        };
+        self.publish_generation_environment();
+        handle
+    }
+
+    fn publish_generation_environment(&self) {
+        if Arc::strong_count(&self.generation_environment) == 1 {
+            return;
+        }
+        let clocks = self.generation_clocks_initialized.then(|| {
+            self.world_clocks
+                .iter()
+                .map(|(id, clock)| {
+                    (
+                        native_resources::packs::ResourceId {
+                            namespace: id.namespace.clone(),
+                            path: id.path.clone(),
+                        },
+                        clock.total_ticks,
+                    )
+                })
+                .collect()
+        });
+        let next = Arc::new(LiveGenerationEnvironmentSnapshot {
+            difficulty: self
+                .generation_difficulty_initialized
+                .then_some(self.survival_rules.difficulty),
+            clocks,
+        });
+        *self
+            .generation_environment
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = next;
     }
 
     fn apply_streaming(&mut self) {
@@ -25975,6 +26058,7 @@ impl LoadedSession {
         for clock in self.world_clocks.values_mut() {
             clock.tick(self.advance_time);
         }
+        self.publish_generation_environment();
         if let Some(weather) = &mut self.weather {
             for level in &mut self.weather_tick_order {
                 match level {
@@ -82365,6 +82449,69 @@ pub(crate) mod tests {
                 session.simulation_cell(pos) == fluid_sim::Cell::Air
             });
         }
+    }
+
+    #[test]
+    fn live_generation_environment_samples_ticks_commands_and_difficulty() {
+        use native_persistence::world::{Difficulty, DimensionId, SavedClock};
+        use native_resources::packs::ResourceId;
+        let id = DimensionId::parse("example:clock").unwrap();
+        let resource = ResourceId::parse("example:clock").unwrap();
+        let mut session = session();
+        session.set_survival_rules(Default::default());
+        session.set_world_clocks(
+            BTreeMap::from([(
+                id.clone(),
+                SavedClock {
+                    total_ticks: 10,
+                    ..Default::default()
+                },
+            )]),
+            true,
+        );
+        let idle = Arc::clone(&session.generation_environment.read().unwrap());
+        session.update(TICK);
+        assert!(Arc::ptr_eq(
+            &idle,
+            &session.generation_environment.read().unwrap()
+        ));
+
+        let environment = session.live_generation_environment();
+        let initial = environment.snapshot();
+        assert_eq!(initial.difficulty, Some(Difficulty::Normal));
+        assert_eq!(initial.clocks.as_ref().unwrap().get(&resource), Some(&11));
+
+        let (ready, wait) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            wait.recv().unwrap();
+            environment.snapshot()
+        });
+        session.set_survival_rules(crate::survival::SurvivalRules {
+            difficulty: Difficulty::Hard,
+            ..Default::default()
+        });
+        session.update(TICK);
+        session.set_game_master_permission(true);
+        session.set_registered_clocks(Arc::new(BTreeSet::from([id])));
+        session.saved_clock_source = Some(None);
+        let command = crate::time_command::TimeCommand {
+            clock: Some(resource.clone()),
+            action: crate::time_command::TimeAction::Set(6000),
+        };
+        assert!(matches!(
+            session.execute_time_command(&command),
+            crate::SystemMessageKind::TimeSet { ticks: 6000, .. }
+        ));
+        ready.send(()).unwrap();
+        let observed = worker.join().unwrap();
+        assert_eq!(observed.difficulty, Some(Difficulty::Hard));
+        assert_eq!(observed.clocks.as_ref().unwrap().get(&resource), Some(&6000));
+        assert_eq!(initial.difficulty, Some(Difficulty::Normal));
+        assert_eq!(initial.clocks.as_ref().unwrap().get(&resource), Some(&11));
+
+        let other = self::session().live_generation_environment().snapshot();
+        assert!(other.clocks.is_none());
+        assert_eq!(other.difficulty, None);
     }
 
     #[test]

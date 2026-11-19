@@ -1283,7 +1283,8 @@ pub(crate) struct MissingGenerationStagedFeatureWorker {
 
 impl MissingGenerationStagedFeatureWorker {
     /// A feature that needs light is rejected unless an observed engine was
-    /// bound to the same terrain revision; no brightness is guessed.
+    /// bound to the same terrain revision. Ocean ruin spawns sample the live
+    /// session environment without sharing its mutable game state.
     pub fn start(
         terrain: StagedMissingTerrain,
         streamer: &ChunkStreamer,
@@ -1299,6 +1300,7 @@ impl MissingGenerationStagedFeatureWorker {
             return Err(StagedMissingFeatureStartError { terrain, error });
         }
         let observed = terrain.observed.clone();
+        let environment = session.live_generation_environment();
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
         let (sender, result) = mpsc::channel();
@@ -1314,18 +1316,14 @@ impl MissingGenerationStagedFeatureWorker {
                         terrain.observed.stamp.is_current(),
                         "staged terrain is stale"
                     );
-                    match terrain.queued_light.as_mut() {
-                        Some(light) => terrain
-                            .generator
-                            .run_staged_live_features_with_queued_light(
-                                &mut terrain.batch,
-                                position,
-                                light,
-                            ),
-                        None => terrain
-                            .generator
-                            .run_staged_live_features(&mut terrain.batch, position),
-                    }
+                    terrain
+                        .generator
+                        .run_staged_live_features_with_session_environment(
+                            &mut terrain.batch,
+                            position,
+                            terrain.queued_light.as_mut(),
+                            &environment,
+                        )
                 })();
                 let outcome = match result {
                     Ok(placements) => StagedMissingFeatureResult::Completed {

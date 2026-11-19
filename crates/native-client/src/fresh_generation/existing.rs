@@ -42,6 +42,10 @@ pub(crate) struct PreparedExistingGenerator {
     mob_placement_assets: Option<SavedMobPlacementAssets>,
     farm_variants: [Option<native_resources::animal_variants::FarmAnimalSpawnVariants>; 3],
     farm_moon: Option<native_resources::moon_phase::Environment>,
+    ocean_environment: Option<(
+        Arc<super::InitialOceanGeneration>,
+        Arc<native_resources::moon_phase::Environment>,
+    )>,
     captured_entity_ids: Option<KnownEntityIds>,
     generated_entity_ids: Option<(Arc<()>, KnownEntityIds)>,
 }
@@ -7906,43 +7910,12 @@ impl PreparedExistingGenerator {
         Ok(result)
     }
 
-    /// Use the actual drowned and ocean-template placement path with the
-    /// captured structure references, biomes and caller-provided world clocks.
-    /// The caller must revalidate live inputs before publishing this result.
-    pub fn run_staged_live_features_with_drowned<C, E, D, H>(
+    fn prepare_staged_feature_plan(
         &mut self,
-        batch: &mut StagedLiveTerrainBatch,
+        batch: &StagedLiveTerrainBatch,
         position: native_world::loaded::ChunkPos,
-        light: Option<&mut CapturedQueuedLight>,
-        inputs: &mut native_session::worldgen::ocean_ruin::DrownedPlacementInputs<'_, C, E, D, H>,
-        moon_phase_at: &dyn Fn(
-            [i32; 3],
-            &native_session::worldgen::BiomeNeighborhood,
-        ) -> Result<u8>,
-    ) -> Result<Vec<bool>>
-    where
-        C: Clone + FnMut() -> Result<Option<native_session::worldgen::FreshCreatureRandom>>,
-        E: native_session::worldgen::ocean_ruin::DrownedSpawnEffects,
-        D: Clone
-            + FnMut(
-                [i32; 3],
-                &native_world::loaded::World,
-                &native_session::worldgen::BiomeNeighborhood,
-            )
-                -> Result<native_session::worldgen::ocean_ruin::GenerationDifficultyInputs>,
-        H: Clone + FnMut() -> Result<bool>,
-    {
-        use native_session::worldgen::{
-            ocean_ruin::DrownedGenerationContext, schedule::ContextualDrowned,
-        };
-
+    ) -> Result<(SavedDecorationContext, Option<SavedStructurePlan>)> {
         batch.require_ready_features(position)?;
-        if let Some(light) = light.as_deref() {
-            ensure!(
-                light.matches_batch(&batch.batch),
-                "feature light belongs to another terrain revision"
-            );
-        }
         let context = self.prepare_captured_decoration(
             &batch.batch,
             native_persistence::world::ChunkPos {
@@ -7969,6 +7942,82 @@ impl PreparedExistingGenerator {
         } else {
             None
         };
+        Ok((context, structures))
+    }
+
+    /// Use the actual drowned and ocean-template placement path with the
+    /// captured structure references, biomes and caller-provided world clocks.
+    /// The caller must revalidate live inputs before publishing this result.
+    pub fn run_staged_live_features_with_drowned<C, E, D, H>(
+        &mut self,
+        batch: &mut StagedLiveTerrainBatch,
+        position: native_world::loaded::ChunkPos,
+        light: Option<&mut CapturedQueuedLight>,
+        inputs: &mut native_session::worldgen::ocean_ruin::DrownedPlacementInputs<'_, C, E, D, H>,
+        moon_phase_at: &dyn Fn(
+            [i32; 3],
+            &native_session::worldgen::BiomeNeighborhood,
+        ) -> Result<u8>,
+    ) -> Result<Vec<bool>>
+    where
+        C: Clone + FnMut() -> Result<Option<native_session::worldgen::FreshCreatureRandom>>,
+        E: native_session::worldgen::ocean_ruin::DrownedSpawnEffects,
+        D: Clone
+            + FnMut(
+                [i32; 3],
+                &native_world::loaded::World,
+                &native_session::worldgen::BiomeNeighborhood,
+            )
+                -> Result<native_session::worldgen::ocean_ruin::GenerationDifficultyInputs>,
+        H: Clone + FnMut() -> Result<bool>,
+    {
+        let (context, structures) = self.prepare_staged_feature_plan(batch, position)?;
+        self.run_prepared_staged_features_with_drowned(
+            batch,
+            position,
+            context,
+            structures,
+            light,
+            inputs,
+            moon_phase_at,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_prepared_staged_features_with_drowned<C, E, D, H>(
+        &mut self,
+        batch: &mut StagedLiveTerrainBatch,
+        position: native_world::loaded::ChunkPos,
+        context: SavedDecorationContext,
+        structures: Option<SavedStructurePlan>,
+        light: Option<&mut CapturedQueuedLight>,
+        inputs: &mut native_session::worldgen::ocean_ruin::DrownedPlacementInputs<'_, C, E, D, H>,
+        moon_phase_at: &dyn Fn(
+            [i32; 3],
+            &native_session::worldgen::BiomeNeighborhood,
+        ) -> Result<u8>,
+    ) -> Result<Vec<bool>>
+    where
+        C: Clone + FnMut() -> Result<Option<native_session::worldgen::FreshCreatureRandom>>,
+        E: native_session::worldgen::ocean_ruin::DrownedSpawnEffects,
+        D: Clone
+            + FnMut(
+                [i32; 3],
+                &native_world::loaded::World,
+                &native_session::worldgen::BiomeNeighborhood,
+            )
+                -> Result<native_session::worldgen::ocean_ruin::GenerationDifficultyInputs>,
+        H: Clone + FnMut() -> Result<bool>,
+    {
+        use native_session::worldgen::{
+            ocean_ruin::DrownedGenerationContext, schedule::ContextualDrowned,
+        };
+        if let Some(light) = light.as_deref() {
+            ensure!(
+                light.matches_batch(&batch.batch),
+                "feature light belongs to another terrain revision"
+            );
+        }
         let structure_lookup = if structures
             .as_ref()
             .is_some_and(|plan| !plan.ocean_ruins.is_empty())
@@ -8036,6 +8085,126 @@ impl PreparedExistingGenerator {
         }
         batch.feature_order.push(position);
         Ok(result)
+    }
+
+    /// Run a staged feature using the active pack and the session's current
+    /// generation environment. The shared session state is sampled only when
+    /// a drowned actually asks for local difficulty.
+    pub fn run_staged_live_features_with_session_environment(
+        &mut self,
+        batch: &mut StagedLiveTerrainBatch,
+        position: native_world::loaded::ChunkPos,
+        light: Option<&mut CapturedQueuedLight>,
+        environment: &native_session::loaded::LiveGenerationEnvironment,
+    ) -> Result<Vec<bool>> {
+        let (context, structures) = self.prepare_staged_feature_plan(batch, position)?;
+        if let Some(light) = light.as_deref() {
+            ensure!(
+                light.matches_batch(&batch.batch),
+                "feature light belongs to another terrain revision"
+            );
+        }
+        if !structures
+            .as_ref()
+            .is_some_and(|plan| !plan.ocean_ruins.is_empty())
+        {
+            let mut engine = light.as_deref().map(|light| light.engine.clone());
+            let result = self.run_captured_features_with_ocean_inner(
+                &mut batch.batch,
+                &context,
+                structures,
+                None,
+                Some(&mut batch.mineshaft_starts),
+                Some(&mut batch.ocean_starts),
+                engine.as_mut(),
+                &mut UnavailableOceanPlacement,
+            )?;
+            if let (Some(light), Some(engine)) = (light, engine) {
+                light.engine = engine;
+                light.revision = Arc::clone(&batch.batch.revision);
+            }
+            batch.feature_order.push(position);
+            return Ok(result);
+        }
+        if self.ocean_environment.is_none() {
+            self.ensure_terrain_assets()?;
+            let assets = self
+                .terrain_assets
+                .as_ref()
+                .expect("terrain assets initialized");
+            let ocean = super::InitialOceanGeneration::load(
+                &mut self.resources,
+                &assets.block_ids,
+                Arc::new(assets.blocks.clone()),
+            )?;
+            let moon = native_resources::moon_phase::Environment::from_definition(
+                &mut self.resources,
+                &self.dimension_definition,
+            )?;
+            self.ocean_environment = Some((Arc::new(ocean), Arc::new(moon)));
+        }
+        let (ocean, moon) = self
+            .ocean_environment
+            .as_ref()
+            .expect("ocean environment initialized");
+        let ocean = Arc::clone(ocean);
+        let moon = Arc::clone(moon);
+        let drowned = ResourceId::parse("minecraft:drowned")?;
+        let difficulty =
+            |point,
+             _: &native_world::loaded::World,
+             biomes: &native_session::worldgen::BiomeNeighborhood| {
+                let sample = environment.snapshot();
+                native_session::worldgen::ocean_ruin::GenerationDifficultyEnvironment {
+                    difficulty: sample
+                        .difficulty
+                        .context("session difficulty is unavailable")?,
+                    moon: &moon,
+                    clocks: sample
+                        .clocks
+                        .as_ref()
+                        .context("session world clocks are unavailable")?,
+                }
+                .sample(point, biomes)
+            };
+        let moon_phase = |point: [i32; 3], biomes: &native_session::worldgen::BiomeNeighborhood| {
+            let biome = if moon.has_biome_layer {
+                let id = biomes.biome_at_block(point[0], point[1], point[2])?;
+                Some(format!("{}:{}", id.namespace, id.path))
+            } else {
+                None
+            };
+            Ok(moon
+                .sample_static(biome.as_deref())
+                .context("static moon phase is unavailable")?
+                .index() as u8)
+        };
+        let mut inputs = native_session::worldgen::ocean_ruin::DrownedPlacementInputs {
+            ice_tags: &ocean.ice_tags,
+            water_fluids: &ocean.water_fluids,
+            bubble_fluids: &ocean.bubble_fluids,
+            registry: &ocean.registry,
+            biome_tags: &ocean.biome_tags,
+            sea_level: self.generator.sea_level(),
+            construct: || {
+                Ok(Some(
+                    native_session::worldgen::FreshCreatureRandom::from_entropy(&drowned)?,
+                ))
+            },
+            effects: ocean.effects.clone(),
+            difficulty_at: difficulty,
+            halloween_at: crate::screenshot::is_halloween,
+            last_region_random: None,
+        };
+        self.run_prepared_staged_features_with_drowned(
+            batch,
+            position,
+            context,
+            structures,
+            light,
+            &mut inputs,
+            &moon_phase,
+        )
     }
 
     fn run_captured_features_inner(
@@ -11463,6 +11632,7 @@ pub(crate) fn prepare_existing_generator(
         mob_placement_assets: None,
         farm_variants: [None, None, None],
         farm_moon: None,
+        ocean_environment: None,
         captured_entity_ids: None,
         generated_entity_ids: None,
     })
@@ -14690,6 +14860,7 @@ mod tests {
                     },
                 )]),
             };
+            let dynamic_oceans = staged.ocean_starts.clone();
             let tracker = native_world::generation_light::QueuedSectionLightTracker::fresh(
                 true,
                 lighting.has_skylight,
@@ -14785,6 +14956,106 @@ mod tests {
             assert_eq!(staged.feature_order, vec![target]);
             assert!(inputs.last_region_random.is_some());
             assert!(!staged.batch.has_entity_free_feature_coverage(target));
+
+            // The session-backed path loads the active pack itself and sees
+            // clock and difficulty changes made after the handle was acquired.
+            let mut dynamic_biomes = actual.generator.biome_neighborhood()?;
+            for (pos, _) in batch.schedule.requirements() {
+                if let Some(biome) = batch.biomes.chunk([pos.x, pos.z]) {
+                    dynamic_biomes.insert(Arc::clone(biome))?;
+                }
+            }
+            let mut dynamic = StagedLiveTerrainBatch {
+                batch: CapturedTerrainBatch {
+                    identity: Arc::clone(&batch.identity),
+                    schedule: batch.schedule.clone(),
+                    biomes: dynamic_biomes,
+                    terrain: batch.terrain.clone(),
+                    sources: batch.sources.clone(),
+                    saved_stages: batch.saved_stages.clone(),
+                    generated_references: BTreeMap::from([(
+                        target,
+                        CapturedGeneratedReferences {
+                            original: None,
+                            references: ocean_batch.generated_references[&target]
+                                .references
+                                .clone(),
+                        },
+                    )]),
+                    generated_starts: batch.generated_starts.clone(),
+                    treasure_starts: batch.treasure_starts.clone(),
+                    feature_entity_sources: ResumedFeatureEntitySources::default(),
+                    revision: Arc::clone(&batch.revision),
+                },
+                feature_order: Vec::new(),
+                mineshaft_starts: BTreeMap::new(),
+                ocean_starts: dynamic_oceans,
+            };
+            let dynamic_tracker = native_world::generation_light::QueuedSectionLightTracker::fresh(
+                true,
+                lighting.has_skylight,
+                [],
+            )
+            .context("test light tracker unavailable")?;
+            let mut dynamic_light = actual.bind_staged_live_queued_light(
+                &dynamic,
+                dynamic_tracker,
+                [],
+                BTreeMap::new(),
+            )?;
+            let environment = live.live_generation_environment();
+            let before_dynamic = dynamic.snapshot();
+            assert!(actual.ocean_environment.is_none());
+            let error = actual
+                .run_staged_live_features_with_session_environment(
+                    &mut dynamic,
+                    target,
+                    Some(&mut dynamic_light),
+                    &environment,
+                )
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("session difficulty is unavailable"),
+                "unexpected live environment error: {error:#}"
+            );
+            assert!(Arc::ptr_eq(&before_dynamic, &dynamic.snapshot()));
+            assert!(dynamic_light.matches_batch(&dynamic.batch));
+            assert!(dynamic.feature_order.is_empty());
+            let clocks = native_resources::world_clock::registered_clocks(&mut resources)?
+                .into_iter()
+                .map(|id| {
+                    (
+                        native_persistence::world::DimensionId {
+                            namespace: id.namespace,
+                            path: id.path,
+                        },
+                        native_persistence::world::SavedClock {
+                            total_ticks: 16000,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            live.set_world_clocks(clocks, true);
+            live.set_survival_rules(native_session::survival::SurvivalRules {
+                difficulty: native_persistence::world::Difficulty::Hard,
+                ..Default::default()
+            });
+            assert!(
+                actual
+                    .run_staged_live_features_with_session_environment(
+                        &mut dynamic,
+                        target,
+                        Some(&mut dynamic_light),
+                        &environment,
+                    )?
+                    .is_empty()
+            );
+            assert!(actual.ocean_environment.is_some());
+            assert!(dynamic_light.matches_batch(&dynamic.batch));
+            assert_eq!(dynamic.feature_order, vec![target]);
+            assert_eq!(dynamic.recorded_generated_entities(target)?.len(), 1);
+            assert!(!dynamic.batch.has_entity_free_feature_coverage(target));
             actual.feature_schedule = previous_schedule;
             actual.feature_entity_evidence = previous_evidence;
             actual.generate_structures = false;

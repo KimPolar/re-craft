@@ -3710,6 +3710,7 @@ impl ChunkStreamer {
             *at <= now
                 && !self.pending.contains(pos)
                 && !self.awaiting_attachment.contains(pos)
+                && !self.awaiting_competing_attachment.contains(pos)
                 && !self.failed.contains_key(pos)
                 && !self.missing.contains(pos)
                 && !self.incomplete.contains(pos)
@@ -3718,6 +3719,7 @@ impl ChunkStreamer {
             *at <= now
                 && !self.pending.contains(pos)
                 && !self.awaiting_attachment.contains(pos)
+                && !self.awaiting_competing_attachment.contains(pos)
                 && !self.missing.contains(pos)
                 && !self.incomplete.contains(pos)
                 && !session.has_chunk_or_pending(*pos)
@@ -3730,6 +3732,7 @@ impl ChunkStreamer {
                 || self.incomplete.contains(&pos)
                 || self.pending.contains(&pos)
                 || self.awaiting_attachment.contains(&pos)
+                || self.awaiting_competing_attachment.contains(&pos)
                 || session.has_chunk_or_pending(pos)
                 || self.failed.get(&pos).is_some_and(|(at, _)| *at > now)
             {
@@ -3786,6 +3789,7 @@ impl ChunkStreamer {
                     || (self.failed.contains_key(&pos) && !terrain_retry)
                     || self.pending.contains(&pos)
                     || self.awaiting_attachment.contains(&pos)
+                    || self.awaiting_competing_attachment.contains(&pos)
                     || (session.has_chunk_or_pending(pos) && !retry)
                 {
                     continue;
@@ -3842,6 +3846,7 @@ impl ChunkStreamer {
                 || (self.failed.contains_key(&pos) && !terrain_retry)
                 || self.pending.contains(&pos)
                 || self.awaiting_attachment.contains(&pos)
+                || self.awaiting_competing_attachment.contains(&pos)
                 || (session.has_chunk_or_pending(pos) && !retry)
             {
                 continue;
@@ -6708,6 +6713,150 @@ mod tests {
             assert!(!request.entities_only);
             assert!(!streamer.missing.contains(&target));
         }
+    }
+
+    #[test]
+    fn competing_attachment_waits_for_sidecars_before_retrying_terrain() {
+        let home = ChunkPos { x: 0, z: 0 };
+        let target = ChunkPos { x: 1, z: 0 };
+        let other = ChunkPos { x: -1, z: 0 };
+        let player = PlayerState {
+            position: Vec3::new(8.5, 1.0, 8.5),
+            yaw: 0.0,
+            pitch: 0.0,
+            vertical_velocity: 0.0,
+            on_ground: false,
+            pose: native_session::PlayerPose::Standing,
+        };
+        let mut session = LoadedSession::new(
+            chunk_world(home),
+            IVec3::ZERO,
+            BuildBounds {
+                min_y: 0,
+                max_y: 32,
+            },
+            player,
+        )
+        .unwrap();
+        session.queue_loaded_chunk(target, World::new("minecraft:the_nether"));
+        let mut streamer = ChunkStreamer::with_source(1, BTreeSet::new(), |_| Ok(None)).unwrap();
+        let (response_tx, responses) = mpsc::channel();
+        let (requests, request_rx) = mpsc::sync_channel(8);
+        streamer.responses = responses;
+        streamer.requests = Some(requests);
+        streamer.center = Some(home);
+        streamer.targets = vec![target];
+        streamer.pending.insert(target);
+        response_tx
+            .send(Response {
+                pos: target,
+                result: Ok(None),
+                stale: false,
+                entities_only: false,
+                stamp: None,
+            })
+            .unwrap();
+        streamer.service(&mut session).unwrap();
+        assert!(streamer.awaiting_competing_attachment.contains(&target));
+        assert!(request_rx.try_recv().is_err());
+
+        // The competing terrain is rejected, but a separate sidecar is still
+        // awaiting the next tick. An unrelated read can trigger a window scan.
+        session.update(Duration::from_millis(50));
+        assert!(!session.has_chunk_or_pending(target));
+        session.queue_entity_chunk(target, SavedEntityData::Empty);
+        streamer.pending.insert(other);
+        response_tx
+            .send(Response {
+                pos: other,
+                result: Ok(None),
+                stale: false,
+                entities_only: false,
+                stamp: None,
+            })
+            .unwrap();
+        streamer.service(&mut session).unwrap();
+        assert!(streamer.awaiting_competing_attachment.contains(&target));
+        assert!(
+            request_rx.try_recv().is_err(),
+            "terrain was requested while the competing sidecar was pending"
+        );
+
+        session.update(Duration::from_millis(50));
+        streamer.service(&mut session).unwrap();
+        let request = request_rx.try_recv().expect("terrain was not retried");
+        assert_eq!(request.pos, target);
+        assert!(!request.entities_only);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn holder_dependency_waits_for_competing_sidecars_before_retry() {
+        let (_world, reader) = locked_world_fixture();
+        let guard = reader.session_guard().unwrap();
+        let stamp = guard.read_stamp().unwrap();
+        let dimension = native_persistence::world::DimensionId::parse("overworld").unwrap();
+        let home = ChunkPos { x: 0, z: 0 };
+        let target = ChunkPos { x: 3, z: 0 };
+        let player = PlayerState {
+            position: Vec3::new(8.5, 1.0, 8.5),
+            yaw: 0.0,
+            pitch: 0.0,
+            vertical_velocity: 0.0,
+            on_ground: false,
+            pose: native_session::PlayerPose::Standing,
+        };
+        let mut session = LoadedSession::new(
+            chunk_world(home),
+            IVec3::ZERO,
+            BuildBounds {
+                min_y: 0,
+                max_y: 32,
+            },
+            player,
+        )
+        .unwrap();
+        session.bind_saved_world_session(guard).unwrap();
+        session
+            .set_holder_dependencies(&stamp, &dimension, Arc::new(BTreeSet::from([target])))
+            .unwrap();
+        session.queue_loaded_chunk(target, World::new("minecraft:the_nether"));
+        let mut streamer = ChunkStreamer::with_source(1, BTreeSet::new(), |_| Ok(None)).unwrap();
+        let (response_tx, responses) = mpsc::channel();
+        let (requests, request_rx) = mpsc::sync_channel(8);
+        streamer.responses = responses;
+        streamer.requests = Some(requests);
+        streamer.center = Some(home);
+        streamer.targets.clear();
+        streamer.pending.insert(target);
+        response_tx
+            .send(Response {
+                pos: target,
+                result: Ok(None),
+                stale: false,
+                entities_only: false,
+                stamp: None,
+            })
+            .unwrap();
+        streamer.service(&mut session).unwrap();
+        assert!(streamer.awaiting_competing_attachment.contains(&target));
+        assert!(request_rx.try_recv().is_err());
+
+        session.update(Duration::from_millis(50));
+        assert!(!session.has_chunk_or_pending(target));
+        session.queue_entity_chunk(target, SavedEntityData::Empty);
+        streamer.service(&mut session).unwrap();
+        assert!(streamer.awaiting_competing_attachment.contains(&target));
+        assert!(request_rx.try_recv().is_err());
+
+        session.update(Duration::from_millis(50));
+        streamer.service(&mut session).unwrap();
+        let request = request_rx
+            .try_recv()
+            .expect("holder terrain was not retried");
+        assert_eq!(request.pos, target);
+        assert!(!request.entities_only);
+        assert!(request.priority_required);
     }
 
     #[test]

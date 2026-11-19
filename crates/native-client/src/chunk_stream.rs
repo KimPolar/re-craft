@@ -4036,6 +4036,8 @@ mod tests {
         let (directory, reader) = locked_world_fixture();
         let guard = reader.session_guard().context("world lock missing")?;
         let dimension = DimensionId::parse("overworld")?;
+        let mut blocking_reader =
+            WorldReader::open_with_session(directory.path(), dimension.clone(), guard.clone())?;
         let home = ChunkPos { x: 0, z: 0 };
         let center = ChunkPos { x: 4, z: 0 };
         let player = PlayerState {
@@ -4067,7 +4069,7 @@ mod tests {
         let mut bridge = SavedFullStream::start(
             directory.path().to_path_buf(),
             dimension,
-            guard,
+            guard.clone(),
             &session,
             &holders,
         )?;
@@ -4151,6 +4153,41 @@ mod tests {
             holders.full_result(second_target),
             Some(FullFutureResult::Full)
         );
+        // Hold a read-only capture across demotion, making the busy path
+        // deterministic instead of relying on the capture worker's timing.
+        let (entered, capturing) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let blocking = thread::spawn(move || -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let result =
+                    blocking_reader.capture_generation_sources(std::iter::once_with(|| {
+                        entered.send(()).unwrap();
+                        released.recv_timeout(Duration::from_secs(10)).unwrap();
+                        native_persistence::world::ChunkPos { x: 0, z: 0 }
+                    }));
+                match result {
+                    Ok(_) => return Ok(()),
+                    Err(error)
+                        if error
+                            .to_string()
+                            .contains("another world write is already in progress")
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        });
+        capturing.recv_timeout(Duration::from_secs(10))?;
+        assert!(
+            guard
+                .read_stamp()
+                .err()
+                .context("test capture did not reserve world I/O")?
+                .is::<native_persistence::save::WorldIoBusy>()
+        );
         let mut second_capture = bridge
             .start_missing_capture(second, &holders, &streamer, &session)
             .map_err(|rejected| rejected.error)?;
@@ -4166,6 +4203,10 @@ mod tests {
         assert!(!bridge.missing_generation_is_current(&second, &holders, &streamer, &session)?);
         bridge.service(&mut holders, &mut streamer, &mut session)?;
         assert!(!bridge.end_missing_generation(second, false)?);
+        release.send(())?;
+        blocking
+            .join()
+            .map_err(|_| anyhow::anyhow!("capture thread panicked"))??;
         assert_ne!(
             holders.full_result(second_target),
             Some(FullFutureResult::Full)

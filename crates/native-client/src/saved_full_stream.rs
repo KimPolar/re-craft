@@ -308,12 +308,25 @@ impl SavedFullStream {
             Ok(current) => current,
             Err(error) if error.is::<WorldIoBusy>() => {
                 // A read-only source capture temporarily reserves disk I/O.
-                // Retain dependencies and retry without blocking the caller;
+                // Retire demoted holder requests without waiting for that I/O;
                 // an actual writer advances the epoch and is still rejected.
                 ensure!(
                     self.stamp.is_current(),
                     "saved FULL world changed; reopen the holder coordinator"
                 );
+                for _ in 0..self.pending.len() {
+                    let pending = self.pending.pop_front().expect("pending read exists");
+                    match holders.generation_request_needed(&pending.request) {
+                        Ok(false) => {
+                            holders.discard_unneeded_generation_request(pending.request)?
+                        }
+                        Ok(true) => self.pending.push_back(pending),
+                        Err(error) => {
+                            self.pending.push_front(pending);
+                            return Err(error);
+                        }
+                    }
+                }
                 return Ok(0);
             }
             Err(error) => return Err(error),

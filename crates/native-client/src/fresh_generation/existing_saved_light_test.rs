@@ -522,6 +522,7 @@ fn captured_generator_streams_restored_saved_light() -> Result<()> {
         batch,
         feature_order: Vec::new(),
         mineshaft_starts: BTreeMap::new(),
+        ocean_starts: BTreeMap::new(),
     };
     let mut light = CapturedQueuedLight {
         identity: Arc::clone(&generator.identity),

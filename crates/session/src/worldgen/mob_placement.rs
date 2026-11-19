@@ -816,6 +816,40 @@ enum PlacementBlockFacts {
     Leaves { waterlogged: bool },
 }
 
+/// Checks the terrain actually read by a resumed spawn against the private
+/// postprocessing revision. Changed height columns remain conservative until
+/// their captured and postprocessed heightmaps can be reconciled.
+#[derive(Clone)]
+pub struct GeneratedCreatureTerrainGuard {
+    world: Arc<World>,
+    changed_columns: Arc<BTreeSet<(i32, i32)>>,
+}
+
+impl GeneratedCreatureTerrainGuard {
+    pub(super) fn new(world: Arc<World>, changed_columns: BTreeSet<(i32, i32)>) -> Self {
+        Self {
+            world,
+            changed_columns: Arc::new(changed_columns),
+        }
+    }
+
+    pub(super) fn check_block(&self, position: IVec3, expected: &BlockState) -> Result<()> {
+        ensure!(
+            self.world.block(position.x, position.y, position.z) == Some(expected),
+            "postprocessing changed creature spawn block at {position:?}"
+        );
+        Ok(())
+    }
+
+    pub(super) fn check_height(&self, x: i32, z: i32) -> Result<()> {
+        ensure!(
+            !self.changed_columns.contains(&(x, z)),
+            "postprocessing changed creature spawn height column ({x}, {z})"
+        );
+        Ok(())
+    }
+}
+
 pub struct GeneratedMobPlacementView<'a> {
     source: PlacementSource<'a>,
     world: Arc<World>,
@@ -831,6 +865,7 @@ pub struct GeneratedMobPlacementView<'a> {
     computed_heights: BTreeMap<(i32, i32), i32>,
     rule_light: BTreeMap<ChunkPos, native_world::generation_light::VisibleLightSnapshot>,
     fluid_states: BTreeMap<native_world::loaded::BlockStateId, bool>,
+    terrain_guard: Option<GeneratedCreatureTerrainGuard>,
 }
 
 impl<'a> GeneratedMobPlacementView<'a> {
@@ -867,6 +902,7 @@ impl<'a> GeneratedMobPlacementView<'a> {
             computed_heights: BTreeMap::new(),
             rule_light: BTreeMap::new(),
             fluid_states: BTreeMap::new(),
+            terrain_guard: None,
         })
     }
 
@@ -922,8 +958,18 @@ impl<'a> GeneratedMobPlacementView<'a> {
             computed_heights: BTreeMap::new(),
             rule_light: BTreeMap::new(),
             fluid_states: BTreeMap::new(),
+            terrain_guard: None,
         })
     }
+
+    /// The caller must also verify the light-engine revision and input order.
+    pub fn set_terrain_guard(&mut self, guard: GeneratedCreatureTerrainGuard) {
+        // A prior fact lookup may have observed this position before the
+        // guard was installed; force the next lookup to validate it again.
+        self.last_facts = None;
+        self.terrain_guard = Some(guard);
+    }
+
     fn block(&self, pos: IVec3) -> Result<&BlockState> {
         let chunk = ChunkPos {
             x: pos.x.div_euclid(16),
@@ -936,9 +982,14 @@ impl<'a> GeneratedMobPlacementView<'a> {
         if pos.y < self.min_y || pos.y >= self.max_y {
             return Ok(&self.void_air);
         }
-        self.world
+        let state = self
+            .world
             .block(pos.x, pos.y, pos.z)
-            .context("mob placement block is missing")
+            .context("mob placement block is missing")?;
+        if let Some(guard) = &self.terrain_guard {
+            guard.check_block(pos, state)?;
+        }
+        Ok(state)
     }
     fn block_facts(&mut self, pos: IVec3) -> Result<PlacementBlockFacts> {
         if let Some((cached_pos, facts)) = self.last_facts {
@@ -1016,6 +1067,13 @@ impl super::mob_obstruction::FluidScanWorld for GeneratedMobPlacementView<'_> {
             .world
             .block_id(pos.x, pos.y, pos.z)
             .context("creature obstruction block is missing")?;
+        if let Some(guard) = &self.terrain_guard {
+            let state = self
+                .world
+                .state(id)
+                .context("creature obstruction state is missing")?;
+            guard.check_block(pos, state)?;
+        }
         if let Some(&fluid) = self.fluid_states.get(&id) {
             return Ok(fluid);
         }
@@ -1083,6 +1141,9 @@ impl native_resources::worldgen_mob_rules::AnimalInstanceSpawnWorld
 
 impl MobPlacementWorld for GeneratedMobPlacementView<'_> {
     fn height(&mut self, x: i32, z: i32) -> Result<i32> {
+        if let Some(guard) = &self.terrain_guard {
+            guard.check_height(x, z)?;
+        }
         let primed = match &self.source {
             PlacementSource::Fresh(batch) => batch.primed_mob_spawn_height(x, z, self.heightmap)?,
             PlacementSource::Captured { terrain, .. } => {

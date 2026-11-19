@@ -117,7 +117,8 @@ pub use local_difficulty::LocalDifficulty;
 pub use mob_placement::{
     GeneratedCreatureCollisionProgress, GeneratedCreatureInstanceRuleProgress,
     GeneratedCreatureObstructionProgress, GeneratedCreaturePose, GeneratedCreatureProbe,
-    GeneratedCreatureProbeProgress, GeneratedCreatureRuleProgress, GeneratedMobPlacementView,
+    GeneratedCreatureProbeProgress, GeneratedCreatureRuleProgress, GeneratedCreatureTerrainGuard,
+    GeneratedMobPlacementView,
 };
 pub use mob_spawner::{
     FreshCreatureConstruction, GeneratedSheepSpawner, SheepSpawnInputs, SheepSpawnProgress,

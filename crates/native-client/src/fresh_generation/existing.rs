@@ -40,6 +40,7 @@ pub(crate) struct PreparedExistingGenerator {
         native_resources::entity_category::EntityCategoryRegistry,
     )>,
     mob_placement_assets: Option<SavedMobPlacementAssets>,
+    creature_terrain_guard: Option<native_session::worldgen::GeneratedCreatureTerrainGuard>,
     farm_variants: [Option<native_resources::animal_variants::FarmAnimalSpawnVariants>; 3],
     farm_moon: Option<native_resources::moon_phase::Environment>,
     ocean_environment: Option<(
@@ -1325,6 +1326,16 @@ pub(crate) struct CapturedMixedPostprocessingStage {
 impl CapturedMixedPostprocessingStage {
     pub fn waiting_neighbor(&self) -> Option<native_world::loaded::ChunkPos> {
         self.waiting_neighbor
+    }
+
+    pub fn creature_spawn_terrain_guard(
+        &self,
+    ) -> Option<native_session::worldgen::GeneratedCreatureTerrainGuard> {
+        self.stage.creature_spawn_terrain_guard()
+    }
+
+    pub fn generated_drop_uuids(&self) -> impl Iterator<Item = [i32; 4]> + '_ {
+        self.stage.generated_drop_uuids()
     }
 
     pub fn matches_state(
@@ -5337,6 +5348,14 @@ impl PreparedExistingGenerator {
         })
     }
 
+    /// Constrain captured creature reads to a checked postprocessing snapshot.
+    pub fn set_creature_terrain_guard(
+        &mut self,
+        guard: Option<native_session::worldgen::GeneratedCreatureTerrainGuard>,
+    ) {
+        self.creature_terrain_guard = guard;
+    }
+
     /// Complete one captured spawn stage without publishing its entities.
     /// `used_uuids` also covers earlier chunks in this generation pass. A
     /// caller must still check identities outside the captured generation area.
@@ -5805,6 +5824,9 @@ impl PreparedExistingGenerator {
             &assets.prevent_inside,
             &assets.height_tags,
         )?;
+        if let Some(guard) = &self.creature_terrain_guard {
+            view.set_terrain_guard(guard.clone());
+        }
         let probe = plan.probe.get_or_insert_with(|| {
             native_session::worldgen::GeneratedCreatureProbe::new(
                 attempt,
@@ -6112,6 +6134,9 @@ impl PreparedExistingGenerator {
             &assets.prevent_inside,
             &assets.height_tags,
         )?;
+        if let Some(guard) = &self.creature_terrain_guard {
+            view.set_terrain_guard(guard.clone());
+        }
         let probe = plan.probe.as_mut().context("creature probe missing")?;
         if !plan.instance_passed {
             match probe.check_instance_rules(&mut plan.planner, &mut view)? {
@@ -11630,6 +11655,7 @@ pub(crate) fn prepare_existing_generator(
         captured_structure_starts: BTreeMap::new(),
         creature_environment: None,
         mob_placement_assets: None,
+        creature_terrain_guard: None,
         farm_variants: [None, None, None],
         farm_moon: None,
         ocean_environment: None,
@@ -15620,9 +15646,35 @@ mod tests {
                 Err(failure) => failure,
             };
             assert!(rejected.error.to_string().contains("no captured spawn"));
+            let mut cancelled = crate::chunk_stream::MissingGenerationPostprocessingWorker::start(
+                rejected.spawned,
+                &streamer,
+                &worker_session,
+                vec![target, second],
+                post_worker_inputs.clone(),
+            )
+            .map_err(|failure| failure.error)?;
+            cancelled.cancel();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            let spawned = loop {
+                match cancelled.try_result(&streamer, &worker_session, &post_worker_inputs)? {
+                    Some(
+                        crate::chunk_stream::MissingGenerationPostprocessingResult::Cancelled {
+                            spawned,
+                        },
+                    ) => break spawned,
+                    Some(_) => bail!("cancelled postprocessing returned another outcome"),
+                    None => {}
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "postprocessing cancellation timed out"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
             let mut post_worker =
                 crate::chunk_stream::MissingGenerationPostprocessingWorker::start(
-                    rejected.spawned,
+                    spawned,
                     &streamer,
                     &worker_session,
                     vec![target, second],
@@ -15647,40 +15699,68 @@ mod tests {
                     .try_result(&streamer, &worker_session, &post_worker_inputs)?
                     .is_none()
             );
-            let (spawned, completed) = match result {
-                crate::chunk_stream::MissingGenerationPostprocessingResult::NeedsChunk {
-                    spawned,
-                    position,
-                } if spawn_mobs => {
+            let mut result = result;
+            let mut resumed_count = 0;
+            while let crate::chunk_stream::MissingGenerationPostprocessingResult::NeedsChunk {
+                paused,
+                position,
+            } = result
+            {
+                ensure!(
+                    spawn_mobs,
+                    "unexpected missing neighbor for complete inputs"
+                );
+                if resumed_count == 0 {
                     assert_eq!(position, neighbor);
-                    let mut cancelled =
-                        crate::chunk_stream::MissingGenerationPostprocessingWorker::start(
-                            spawned,
-                            &streamer,
-                            &worker_session,
-                            vec![target, second],
-                            post_worker_inputs.clone(),
-                        )
-                        .map_err(|failure| failure.error)?;
-                    cancelled.cancel();
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-                    let spawned = loop {
-                        match cancelled.try_result(&streamer, &worker_session, &post_worker_inputs)? {
-                            Some(crate::chunk_stream::MissingGenerationPostprocessingResult::Cancelled { spawned }) => break spawned,
-                            Some(_) => bail!("cancelled postprocessing returned another outcome"),
-                            None => {}
-                        }
-                        ensure!(
-                            std::time::Instant::now() < deadline,
-                            "postprocessing cancellation timed out"
-                        );
-                        std::thread::sleep(std::time::Duration::from_millis(2));
-                    };
-                    (spawned, None)
                 }
+                assert_eq!(paused.waiting_neighbor(), Some(position));
+                assert!(paused.is_current(&streamer, &worker_session, &post_worker_inputs));
+                let mut stale = post_worker_inputs.clone();
+                stale.next_sub_tick += 1;
+                assert!(!paused.is_current(&streamer, &worker_session, &stale));
+                let rejected =
+                    match crate::chunk_stream::MissingGenerationPostprocessingWorker::resume(
+                        paused,
+                        &streamer,
+                        &worker_session,
+                        stale,
+                    ) {
+                        Ok(_) => bail!("stale paused postprocessing was accepted"),
+                        Err(failure) => failure,
+                    };
+                assert!(rejected.error.to_string().contains("stale"));
+                let mut resumed =
+                    crate::chunk_stream::MissingGenerationPostprocessingWorker::resume(
+                        rejected.paused,
+                        &streamer,
+                        &worker_session,
+                        post_worker_inputs.clone(),
+                    )
+                    .map_err(|failure| failure.error)?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+                result = loop {
+                    if let Some(result) =
+                        resumed.try_result(&streamer, &worker_session, &post_worker_inputs)?
+                    {
+                        break result;
+                    }
+                    ensure!(
+                        std::time::Instant::now() < deadline,
+                        "resumed postprocessing timed out"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                };
+                resumed_count += 1;
+                ensure!(
+                    resumed_count <= 16,
+                    "too many missing postprocessing neighbors"
+                );
+            }
+            assert_eq!(resumed_count > 0, spawn_mobs);
+            let (spawned, completed) = match result {
                 crate::chunk_stream::MissingGenerationPostprocessingResult::Completed(
                     completed,
-                ) if !spawn_mobs => {
+                ) => {
                     assert_eq!(completed.targets(), &[target, second]);
                     let mut stale = post_worker_inputs.clone();
                     stale.next_sub_tick += 1;
@@ -15703,6 +15783,11 @@ mod tests {
                     ..
                 } => {
                     return Err(error.context("postprocessing worker failed"));
+                }
+                crate::chunk_stream::MissingGenerationPostprocessingResult::ResumeFailed {
+                    error,
+                } => {
+                    return Err(error.context("resumed postprocessing worker failed"));
                 }
                 _ => bail!("unexpected postprocessing outcome"),
             };
@@ -15812,7 +15897,7 @@ mod tests {
                 assert_eq!(actual_sections.sections(), expected_sections.sections());
             }
             batch.schedule = spawn_schedule.clone();
-            for position in spawn_positions {
+            for position in spawns.iter().map(CapturedCompletedSpawn::position) {
                 staged.completed_creature_spawns.remove(&position);
                 staged.completed_empty_spawns.remove(&position);
             }

@@ -2397,6 +2397,9 @@ pub(crate) struct SpawnedMissingGeneration {
     initialized: InitializedMissingGenerationLight,
     inputs: MissingGenerationSpawnInputs,
     spawns: Vec<crate::fresh_generation::existing::CapturedCompletedSpawn>,
+    // Include attempted constructions as well as completed creatures so a
+    // later neighbor uses the same uniqueness set as the original batch.
+    used_uuids: BTreeSet<[i32; 4]>,
 }
 
 impl SpawnedMissingGeneration {
@@ -2528,6 +2531,7 @@ impl MissingGenerationSpawnWorker {
                         initialized,
                         inputs: worker_inputs,
                         spawns,
+                        used_uuids,
                     })
                 })();
                 let _ = sender.send(work);
@@ -2678,21 +2682,143 @@ pub(crate) struct MissingGenerationPostprocessingStartError {
     pub error: anyhow::Error,
 }
 
-/// Missing neighbors and failed callbacks leave the original spawn result
-/// available so the caller can expand the inputs or retry from a clean pass.
+/// A private pass stopped before the callback that needs this neighbor.
+/// The completed callbacks and tick ordering belong to the same captured
+/// inputs and cannot be published without the later live and save checks.
+pub(crate) struct PausedMissingPostprocessing {
+    spawned: SpawnedMissingGeneration,
+    inputs: MissingGenerationPostprocessingInputs,
+    targets: Vec<ChunkPos>,
+    next_target: usize,
+    stage: crate::fresh_generation::existing::CapturedMixedPostprocessingStage,
+}
+
+impl PausedMissingPostprocessing {
+    pub fn waiting_neighbor(&self) -> Option<ChunkPos> {
+        self.stage.waiting_neighbor()
+    }
+
+    pub fn is_current(
+        &self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> bool {
+        self.inputs == *inputs
+            && self.next_target < self.targets.len()
+            && self.stage.waiting_neighbor().is_some()
+            && self.spawned.is_current(streamer, session, &inputs.spawn)
+            && self.stage.matches_state(
+                &self.spawned.initialized.state.batch,
+                &self.spawned.initialized.light,
+                inputs.captured(),
+            )
+    }
+
+    /// Discard the partial callback pass while retaining its original spawns.
+    pub fn into_spawned(
+        self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> Result<SpawnedMissingGeneration> {
+        if !self.is_current(streamer, session, inputs) {
+            crate::generation_staging::discard_async(self);
+            anyhow::bail!("paused postprocessing is stale");
+        }
+        let Self { spawned, stage, .. } = self;
+        crate::generation_staging::discard_async(stage);
+        Ok(spawned)
+    }
+}
+
+pub(crate) struct MissingGenerationPostprocessingResumeError {
+    pub paused: PausedMissingPostprocessing,
+    pub error: anyhow::Error,
+}
+
+/// Missing neighbors preserve the private pass for an ordered retry. A failed
+/// neighbor spawn may invalidate its batch, so that state is discarded.
 pub(crate) enum MissingGenerationPostprocessingResult {
     Completed(PostprocessedMissingGeneration),
     Cancelled {
         spawned: SpawnedMissingGeneration,
     },
     NeedsChunk {
-        spawned: SpawnedMissingGeneration,
+        paused: PausedMissingPostprocessing,
         position: ChunkPos,
     },
     Failed {
         spawned: SpawnedMissingGeneration,
         error: anyhow::Error,
     },
+    ResumeFailed {
+        error: anyhow::Error,
+    },
+    CancelledDuringResume,
+}
+
+enum PostprocessingAdvance {
+    Completed(crate::fresh_generation::existing::CapturedMixedPostprocessedRegion),
+    NeedsChunk {
+        stage: crate::fresh_generation::existing::CapturedMixedPostprocessingStage,
+        next_target: usize,
+        position: ChunkPos,
+    },
+}
+
+fn advance_missing_postprocessing(
+    spawned: &mut SpawnedMissingGeneration,
+    inputs: &MissingGenerationPostprocessingInputs,
+    targets: &[ChunkPos],
+    next_target: usize,
+    mut stage: crate::fresh_generation::existing::CapturedMixedPostprocessingStage,
+    cancelled: &AtomicBool,
+) -> Result<PostprocessingAdvance> {
+    use native_session::worldgen::PostprocessingAttempt;
+    let initialized = &mut spawned.initialized;
+    let state = &mut initialized.state;
+    let check = || -> Result<()> {
+        anyhow::ensure!(
+            !cancelled.load(Ordering::Acquire),
+            "postprocessing cancelled"
+        );
+        anyhow::ensure!(
+            state.observed.stamp.is_current(),
+            "terrain assembly is stale"
+        );
+        Ok(())
+    };
+    let captured = inputs.captured();
+    for (index, &position) in targets.iter().enumerate().skip(next_target) {
+        loop {
+            check()?;
+            match stage.try_poll(&state.batch, &initialized.light, captured, position, 256)? {
+                PostprocessingAttempt::Progress { complete: true } => break,
+                PostprocessingAttempt::Progress { complete: false } => {}
+                PostprocessingAttempt::NeedsChunk(position) => {
+                    return Ok(PostprocessingAdvance::NeedsChunk {
+                        stage,
+                        next_target: index,
+                        position,
+                    });
+                }
+            }
+        }
+    }
+    check()?;
+    state.generator.drain_captured_mixed_postprocessing_light(
+        &state.batch,
+        &initialized.light,
+        &mut stage,
+        captured,
+    )?;
+    check()?;
+    Ok(PostprocessingAdvance::Completed(stage.finish(
+        &state.batch,
+        &initialized.light,
+        captured,
+    )?))
 }
 
 pub(crate) struct MissingGenerationPostprocessingWorker {
@@ -2705,7 +2831,7 @@ pub(crate) struct MissingGenerationPostprocessingWorker {
 
 impl MissingGenerationPostprocessingWorker {
     /// Convert all supplied spawns and process the selected chunks in order.
-    /// A missing neighbor discards the private pass and reports its position.
+    /// A missing neighbor preserves the interrupted private pass.
     pub fn start(
         spawned: SpawnedMissingGeneration,
         streamer: &ChunkStreamer,
@@ -2742,12 +2868,7 @@ impl MissingGenerationPostprocessingWorker {
         crate::generation_staging::spawn_with_payload(
             spawned,
             move |mut spawned| {
-                enum Outcome {
-                    Completed(crate::fresh_generation::existing::CapturedMixedPostprocessedRegion),
-                    NeedsChunk(ChunkPos),
-                }
-                let work = (|| -> Result<Outcome> {
-                    use native_session::worldgen::PostprocessingAttempt;
+                let stage = (|| -> Result<_> {
                     let initialized = &mut spawned.initialized;
                     let state = &mut initialized.state;
                     let check = || -> Result<()> {
@@ -2773,47 +2894,26 @@ impl MissingGenerationPostprocessingWorker {
                         captured,
                     )?;
                     check()?;
-                    let mut stage = state.generator.run_captured_mixed_postprocessing(
+                    state.generator.run_captured_mixed_postprocessing(
                         &state.batch,
                         &initialized.light,
                         converted,
                         targets.iter().copied(),
                         captured,
-                    )?;
-                    for &position in &targets {
-                        loop {
-                            check()?;
-                            match stage.try_poll(
-                                &state.batch,
-                                &initialized.light,
-                                captured,
-                                position,
-                                256,
-                            )? {
-                                PostprocessingAttempt::Progress { complete: true } => break,
-                                PostprocessingAttempt::Progress { complete: false } => {}
-                                PostprocessingAttempt::NeedsChunk(missing) => {
-                                    return Ok(Outcome::NeedsChunk(missing));
-                                }
-                            }
-                        }
-                    }
-                    check()?;
-                    state.generator.drain_captured_mixed_postprocessing_light(
-                        &state.batch,
-                        &initialized.light,
-                        &mut stage,
-                        captured,
-                    )?;
-                    check()?;
-                    Ok(Outcome::Completed(stage.finish(
-                        &state.batch,
-                        &initialized.light,
-                        captured,
-                    )?))
+                    )
                 })();
+                let work = stage.and_then(|stage| {
+                    advance_missing_postprocessing(
+                        &mut spawned,
+                        &worker_inputs,
+                        &targets,
+                        0,
+                        stage,
+                        &worker_cancelled,
+                    )
+                });
                 let outcome = match work {
-                    Ok(Outcome::Completed(completed)) => {
+                    Ok(PostprocessingAdvance::Completed(completed)) => {
                         MissingGenerationPostprocessingResult::Completed(
                             PostprocessedMissingGeneration {
                                 spawned,
@@ -2823,9 +2923,20 @@ impl MissingGenerationPostprocessingWorker {
                             },
                         )
                     }
-                    Ok(Outcome::NeedsChunk(position)) => {
-                        MissingGenerationPostprocessingResult::NeedsChunk { spawned, position }
-                    }
+                    Ok(PostprocessingAdvance::NeedsChunk {
+                        stage,
+                        next_target,
+                        position,
+                    }) => MissingGenerationPostprocessingResult::NeedsChunk {
+                        paused: PausedMissingPostprocessing {
+                            spawned,
+                            inputs: worker_inputs,
+                            targets,
+                            next_target,
+                            stage,
+                        },
+                        position,
+                    },
                     Err(error) => MissingGenerationPostprocessingResult::Failed { spawned, error },
                 };
                 let _ = sender.send(outcome);
@@ -2841,6 +2952,194 @@ impl MissingGenerationPostprocessingWorker {
             |(spawned, error)| MissingGenerationPostprocessingStartError {
                 spawned,
                 error: anyhow::Error::new(error).context("cannot start postprocessing"),
+            },
+        )?;
+        Ok(Self {
+            observed,
+            inputs,
+            cancelled,
+            result,
+            finished: false,
+        })
+    }
+
+    /// Resume after the requested neighbor has reached the LIGHT stage in the
+    /// same captured batch. Its spawn is completed before retrying the exact
+    /// interrupted callback; no finished callback is repeated.
+    pub fn resume(
+        paused: PausedMissingPostprocessing,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: MissingGenerationPostprocessingInputs,
+    ) -> std::result::Result<Self, MissingGenerationPostprocessingResumeError> {
+        use native_session::worldgen::schedule::GenerationStage;
+        let neighbor = paused.waiting_neighbor();
+        let terrain_guard = paused.stage.creature_spawn_terrain_guard();
+        let drop_uuids: BTreeSet<_> = paused.stage.generated_drop_uuids().collect();
+        let error = if !paused.is_current(streamer, session, &inputs) {
+            Some("paused postprocessing is stale")
+        } else if terrain_guard.is_none() {
+            Some("postprocessing light was drained or the pass failed")
+        } else if drop_uuids
+            .iter()
+            .any(|uuid| paused.spawned.used_uuids.contains(uuid))
+        {
+            Some("postprocessing drop conflicts with a generated creature UUID")
+        } else if neighbor.is_none() {
+            Some("postprocessing is not waiting for a neighbor")
+        } else if neighbor.is_some_and(|pos| {
+            paused
+                .spawned
+                .spawns
+                .iter()
+                .any(|spawn| spawn.position() == pos)
+                || !paused
+                    .spawned
+                    .initialized
+                    .state
+                    .batch
+                    .schedule()
+                    .ready(pos, GenerationStage::Spawn)
+        }) {
+            Some("neighbor spawn dependencies are incomplete or already registered")
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            return Err(MissingGenerationPostprocessingResumeError {
+                paused,
+                error: anyhow::anyhow!(error),
+            });
+        }
+        let neighbor = neighbor.expect("validated waiting neighbor");
+        let terrain_guard = terrain_guard.expect("validated postprocessing terrain guard");
+        let observed = paused.spawned.initialized.state.observed.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let (sender, result) = mpsc::channel();
+        crate::generation_staging::spawn_with_payload(
+            paused,
+            move |paused| {
+                let PausedMissingPostprocessing {
+                    mut spawned,
+                    inputs: worker_inputs,
+                    targets,
+                    next_target,
+                    mut stage,
+                } = paused;
+                if worker_cancelled.load(Ordering::Acquire) {
+                    crate::generation_staging::discard_async(stage);
+                    let _ =
+                        sender.send(MissingGenerationPostprocessingResult::Cancelled { spawned });
+                    return;
+                }
+                let next = (|| -> Result<_> {
+                    let stamp = spawned.initialized.state.observed.stamp.clone();
+                    let mut check = || -> Result<()> {
+                        anyhow::ensure!(
+                            !worker_cancelled.load(Ordering::Acquire),
+                            "neighbor spawn cancelled"
+                        );
+                        anyhow::ensure!(stamp.is_current(), "terrain assembly is stale");
+                        Ok(())
+                    };
+                    let mut construct = |id: &native_resources::packs::ResourceId| {
+                        let construction =
+                            native_session::worldgen::FreshCreatureRandom::from_entropy(id)?
+                                .construction;
+                        anyhow::ensure!(
+                            !drop_uuids.contains(&construction.uuid),
+                            "generated creature UUID conflicts with a postprocessing drop"
+                        );
+                        Ok(construction)
+                    };
+                    let initialized = &mut spawned.initialized;
+                    let state = &mut initialized.state;
+                    state
+                        .generator
+                        .set_creature_terrain_guard(Some(terrain_guard));
+                    let result = state.generator.complete_captured_spawn(
+                        &mut state.batch,
+                        &mut initialized.light,
+                        neighbor,
+                        worker_inputs.spawn.captured(),
+                        &mut spawned.used_uuids,
+                        &mut construct,
+                        &mut check,
+                    );
+                    state.generator.set_creature_terrain_guard(None);
+                    result
+                })();
+                let next = match next {
+                    Ok(next) => next,
+                    Err(error) => {
+                        let _ = sender
+                            .send(MissingGenerationPostprocessingResult::ResumeFailed { error });
+                        return;
+                    }
+                };
+                let initialized = &mut spawned.initialized;
+                let state = &mut initialized.state;
+                if let Err(error) = state.generator.add_captured_mixed_postprocessing_neighbor(
+                    &state.batch,
+                    &initialized.light,
+                    &mut stage,
+                    next.as_postprocessing_spawn(),
+                    worker_inputs.captured(),
+                ) {
+                    let _ =
+                        sender.send(MissingGenerationPostprocessingResult::ResumeFailed { error });
+                    return;
+                }
+                spawned.spawns.push(next);
+                let work = advance_missing_postprocessing(
+                    &mut spawned,
+                    &worker_inputs,
+                    &targets,
+                    next_target,
+                    stage,
+                    &worker_cancelled,
+                );
+                let outcome = match work {
+                    Ok(PostprocessingAdvance::Completed(completed)) => {
+                        MissingGenerationPostprocessingResult::Completed(
+                            PostprocessedMissingGeneration {
+                                spawned,
+                                inputs: worker_inputs,
+                                targets,
+                                completed,
+                            },
+                        )
+                    }
+                    Ok(PostprocessingAdvance::NeedsChunk {
+                        stage,
+                        next_target,
+                        position,
+                    }) => MissingGenerationPostprocessingResult::NeedsChunk {
+                        paused: PausedMissingPostprocessing {
+                            spawned,
+                            inputs: worker_inputs,
+                            targets,
+                            next_target,
+                            stage,
+                        },
+                        position,
+                    },
+                    Err(error) => MissingGenerationPostprocessingResult::Failed { spawned, error },
+                };
+                let _ = sender.send(outcome);
+            },
+            |task| {
+                thread::Builder::new()
+                    .name("missing-generation-postprocessing-resume".into())
+                    .spawn(task)
+                    .map(|_| ())
+            },
+        )
+        .map_err(
+            |(paused, error)| MissingGenerationPostprocessingResumeError {
+                paused,
+                error: anyhow::Error::new(error).context("cannot resume postprocessing"),
             },
         )?;
         Ok(Self {
@@ -2882,11 +3181,16 @@ impl MissingGenerationPostprocessingWorker {
             MissingGenerationPostprocessingResult::Completed(completed) => {
                 completed.is_current(streamer, session, inputs)
             }
+            MissingGenerationPostprocessingResult::NeedsChunk { paused, position } => {
+                paused.waiting_neighbor() == Some(*position)
+                    && paused.is_current(streamer, session, inputs)
+            }
             MissingGenerationPostprocessingResult::Cancelled { spawned }
-            | MissingGenerationPostprocessingResult::NeedsChunk { spawned, .. }
             | MissingGenerationPostprocessingResult::Failed { spawned, .. } => {
                 spawned.is_current(streamer, session, &inputs.spawn)
             }
+            MissingGenerationPostprocessingResult::ResumeFailed { .. }
+            | MissingGenerationPostprocessingResult::CancelledDuringResume => true,
         };
         if !current {
             crate::generation_staging::discard_async(result);
@@ -2901,9 +3205,19 @@ impl MissingGenerationPostprocessingWorker {
                     crate::generation_staging::discard_async(completed);
                     spawned
                 }
+                MissingGenerationPostprocessingResult::NeedsChunk { paused, .. } => {
+                    let PausedMissingPostprocessing { spawned, stage, .. } = paused;
+                    crate::generation_staging::discard_async(stage);
+                    spawned
+                }
                 MissingGenerationPostprocessingResult::Cancelled { spawned }
-                | MissingGenerationPostprocessingResult::NeedsChunk { spawned, .. }
                 | MissingGenerationPostprocessingResult::Failed { spawned, .. } => spawned,
+                MissingGenerationPostprocessingResult::ResumeFailed { .. }
+                | MissingGenerationPostprocessingResult::CancelledDuringResume => {
+                    return Ok(Some(
+                        MissingGenerationPostprocessingResult::CancelledDuringResume,
+                    ));
+                }
             };
             return Ok(Some(MissingGenerationPostprocessingResult::Cancelled {
                 spawned,

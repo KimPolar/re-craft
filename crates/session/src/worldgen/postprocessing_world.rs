@@ -749,6 +749,26 @@ pub(super) fn drain_postprocessing_light(
 }
 
 impl GeneratedPostprocessing {
+    /// Compare later creature reads with this private terrain revision. Until
+    /// a light drain occurs, queued checks do not alter published light. A
+    /// caller must additionally bind the guard to the same captured engine.
+    pub fn creature_spawn_terrain_guard(&self) -> Option<super::GeneratedCreatureTerrainGuard> {
+        if self.failed || self.light_checkpoint.is_some() {
+            return None;
+        }
+        Some(super::GeneratedCreatureTerrainGuard::new(
+            Arc::clone(&self.world),
+            self.edits.iter().map(|pos| (pos.x, pos.z)).collect(),
+        ))
+    }
+
+    /// Drop UUIDs produced so far must also be excluded from later spawns.
+    pub fn generated_drop_uuids(&self) -> impl Iterator<Item = [i32; 4]> + '_ {
+        self.block_drops
+            .iter()
+            .flat_map(|drops| drops.uuids().iter().copied())
+    }
+
     pub(super) fn initial_heightmaps(
         &self,
     ) -> &BTreeMap<ChunkPos, native_persistence::heightmap::FullHeightmaps> {
@@ -6222,7 +6242,22 @@ pub(super) mod tests {
                 .region
                 .tasks
                 .insert(chunk, PostprocessingTask::new(Arc::new(marks), chunk));
+            let original = stage.source.block(8, 8, 8).unwrap().clone();
             while !stage.poll(chunk, 1).unwrap() {}
+            let guard = stage.creature_spawn_terrain_guard().unwrap();
+            assert_eq!(
+                guard
+                    .check_block(glam::IVec3::new(8, 8, 8), &original)
+                    .is_ok(),
+                !tagged
+            );
+            assert_eq!(guard.check_height(8, 8).is_ok(), !tagged);
+            assert!(
+                guard
+                    .check_block(glam::IVec3::ZERO, stage.source.block(0, 0, 0).unwrap(),)
+                    .is_ok()
+            );
+            assert!(guard.check_height(0, 0).is_ok());
             let result = stage.finish().unwrap();
             assert_eq!(
                 result.world.block(8, 8, 8).unwrap().properties["snowy"],

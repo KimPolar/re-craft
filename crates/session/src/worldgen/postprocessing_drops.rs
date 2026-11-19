@@ -280,6 +280,10 @@ impl GeneratedBlockDrops {
             .map_or(&[], |records| records.as_slice())
     }
 
+    pub fn uuids(&self) -> &BTreeSet<[i32; 4]> {
+        &self.uuids
+    }
+
     pub fn item_chunks(&self) -> impl Iterator<Item = ChunkPos> + '_ {
         self.records.keys().copied()
     }

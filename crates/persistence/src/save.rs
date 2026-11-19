@@ -1571,6 +1571,42 @@ impl WorldSavePlan {
         Ok(())
     }
 
+    /// Stage captured structure-source updates alongside generated chunks.
+    /// This validates disk provenance and the supported treasure moves only;
+    /// live state and all other generation effects still need reconciliation.
+    /// On error the plan is unchanged.
+    pub fn add_captured_treasure_sources(
+        &mut self,
+        dimension: DimensionId,
+        sources: &[SavedTreasureSource<'_>],
+    ) -> Result<()> {
+        ensure!(
+            self.generation_settings.is_some()
+                && self.generation_packs.is_some()
+                && self.generation_source_session.is_some(),
+            "complete generation context is required"
+        );
+        let captured: BTreeMap<_, _> = self
+            .generation_dependencies
+            .iter()
+            .map(|entry| {
+                (
+                    (&entry.dimension, entry.kind, entry.position),
+                    entry.source_nbt.as_deref(),
+                )
+            })
+            .collect();
+        for source in sources {
+            let original = nbt::write(source.source)?;
+            ensure!(
+                captured.get(&(&dimension, RegionKind::Blocks, source.position))
+                    == Some(&Some(original.as_slice())),
+                "treasure source differs from generation capture"
+            );
+        }
+        self.add_saved_treasure_sources(dimension, sources)
+    }
+
     /// Require the exact generator settings used for generation to remain on
     /// disk until this plan commits. Other inputs, including packs and unsaved
     /// session changes, still require their own protection.
@@ -9702,6 +9738,11 @@ mod tests {
         let session = reader.session_guard().context("session missing")?;
         let capture = reader.capture_generation_context([source_pos, generated_pos])?;
         let mut no_context = WorldSavePlan::new();
+        assert!(
+            no_context
+                .add_captured_treasure_sources(dimension.clone(), &[entry()])
+                .is_err()
+        );
         no_context.add_generated_regions_with_treasure_sources(
             dimension.clone(),
             make_regions()?,
@@ -9778,15 +9819,74 @@ mod tests {
         assert!(writer.write_plan(plan, |_, _| Ok(())).is_err());
         assert_eq!(fs::read(&region_path)?, region);
         assert!(!generated_region.exists());
+        drop(writer);
         store_record(&mut region, 1, 3, &source, 1_001);
         fs::write(&region_path, &region)?;
+        let generated = editable_chunk(generated_pos.x);
+        let captured_chunk = CapturedGeneratedChunk {
+            position: generated_pos,
+            source_terrain: None,
+            source_entities: None,
+            source_poi: None,
+            terrain: &generated,
+            entities: None,
+            poi: None,
+            region_timestamp_seconds: 11,
+        };
+        let missing_source_capture = reader.capture_generation_context([generated_pos])?;
+        let mut missing_source = WorldSavePlan::new();
+        missing_source.add_generation_context(&missing_source_capture)?;
+        missing_source.add_captured_generated_chunks(dimension.clone(), &[captured_chunk])?;
+        assert!(
+            missing_source
+                .add_captured_treasure_sources(dimension.clone(), &[entry()])
+                .is_err()
+        );
+        assert_eq!(missing_source.chunk_count(), 1);
+        let captured_chunk = CapturedGeneratedChunk {
+            position: generated_pos,
+            source_terrain: None,
+            source_entities: None,
+            source_poi: None,
+            terrain: &generated,
+            entities: None,
+            poi: None,
+            region_timestamp_seconds: 11,
+        };
         let mut plan = WorldSavePlan::new();
         plan.add_generation_context(&capture)?;
-        plan.add_generated_regions_with_treasure_sources(
-            dimension.clone(),
-            make_regions()?,
-            &[entry()],
-        )?;
+        plan.add_captured_generated_chunks(dimension.clone(), &[captured_chunk])?;
+        assert!(
+            plan.add_captured_treasure_sources(dimension.clone(), &[entry(), entry()])
+                .is_err()
+        );
+        assert_eq!(plan.chunk_count(), 1);
+        let changed_entry = SavedTreasureSource {
+            source: &changed,
+            ..entry()
+        };
+        assert!(
+            plan.add_captured_treasure_sources(dimension.clone(), &[changed_entry])
+                .is_err()
+        );
+        assert_eq!(plan.chunk_count(), 1);
+        let invalid_entry = SavedTreasureSource {
+            expected: &wrong,
+            ..entry()
+        };
+        assert!(
+            plan.add_captured_treasure_sources(dimension.clone(), &[invalid_entry])
+                .is_err()
+        );
+        assert_eq!(plan.chunk_count(), 1);
+        plan.add_captured_treasure_sources(dimension.clone(), &[entry()])?;
+        assert_eq!(plan.chunk_count(), 2);
+        assert!(
+            plan.add_captured_treasure_sources(dimension.clone(), &[entry()])
+                .is_err()
+        );
+        assert_eq!(plan.chunk_count(), 2);
+        let mut writer = session.acquire_write()?;
         writer.write_plan(plan, |_, _| Ok(()))?;
         assert!(generated_region.exists());
         drop(writer);

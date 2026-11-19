@@ -4653,10 +4653,10 @@ impl PreparedExistingGenerator {
         })
     }
 
-    /// Assemble a source-bound storage plan for the selected FULL drafts.
-    /// This is only an isolated candidate: callers must still account for
-    /// unselected and deferred chunks, structure edits, drops, events, live
-    /// entities and world clocks before publishing anything to a live world.
+    /// Assemble a source-bound storage plan for the selected FULL drafts and
+    /// their captured external treasure sources. This is still an isolated
+    /// candidate: unselected chunks, drops, events, live entities and clocks
+    /// must be reconciled before publishing anything to a live world.
     pub fn stage_captured_mixed_full_save_plan(
         &self,
         batch: &CapturedTerrainBatch,
@@ -4742,7 +4742,77 @@ impl PreparedExistingGenerator {
         let mut plan = WorldSavePlan::new();
         plan.add_generation_context(&self.context)?;
         plan.add_captured_generated_chunks(sources.dimension().clone(), &chunks)?;
+        self.stage_captured_external_treasure_sources(
+            batch,
+            &components.external_structure_sources,
+            &mut plan,
+            region_timestamp_seconds,
+        )?;
         Ok(CapturedMixedSaveCandidate { _plan: plan })
+    }
+
+    /// Bind external saved treasure starts to the same generation capture as
+    /// the FULL drafts. The persistence layer reconstructs and validates every
+    /// move before adding any of these sources to the isolated plan.
+    fn stage_captured_external_treasure_sources(
+        &self,
+        batch: &CapturedTerrainBatch,
+        drafts: &BTreeMap<native_world::loaded::ChunkPos, ResumedStructureDraft>,
+        plan: &mut native_persistence::save::WorldSavePlan,
+        region_timestamp_seconds: u32,
+    ) -> Result<()> {
+        use native_persistence::save::{SavedTreasureMove, SavedTreasureSource};
+
+        ensure!(
+            Arc::ptr_eq(&self.identity, &batch.identity),
+            "structure belongs to another generation capture"
+        );
+        if drafts.is_empty() {
+            return Ok(());
+        }
+        let mut moves = BTreeMap::<_, Vec<_>>::new();
+        for ((id, position), start) in &batch.treasure_starts {
+            if drafts.contains_key(position) {
+                moves.entry(*position).or_default().push(SavedTreasureMove {
+                    structure_id: id.clone(),
+                    new_y: start.placement.bounds.min[1],
+                });
+            }
+        }
+        let captured = self.context.inputs().sources();
+        let mut sources = Vec::with_capacity(drafts.len());
+        for (&position, draft) in drafts {
+            let position = native_persistence::world::ChunkPos {
+                x: position.x,
+                z: position.z,
+            };
+            let source = captured
+                .chunks()
+                .get(&position)
+                .and_then(|chunk| chunk.terrain.as_ref())
+                .context("external treasure source was not captured")?
+                .document
+                .as_ref();
+            ensure!(
+                draft.matches_source(source)?,
+                "external treasure source differs"
+            );
+            let live_position = native_world::loaded::ChunkPos {
+                x: position.x,
+                z: position.z,
+            };
+            let moves = moves
+                .get(&live_position)
+                .context("external treasure moves are missing")?;
+            sources.push(SavedTreasureSource {
+                position,
+                source,
+                moves,
+                expected: draft.document(),
+                region_timestamp_seconds,
+            });
+        }
+        plan.add_captured_treasure_sources(captured.dimension().clone(), &sources)
     }
 
     /// Prepare an isolated converted region in the caller's registration
@@ -22407,6 +22477,48 @@ mod tests {
         assert_eq!(captured_sources.len(), 1);
         assert_eq!(captured_sources[&center].document(), draft.document());
         assert!(captured_sources[&center].matches_source(&treasure.source)?);
+        let mut source_plan = native_persistence::save::WorldSavePlan::new();
+        source_plan.add_generation_context(&restored.context)?;
+        restored.stage_captured_external_treasure_sources(
+            &captured,
+            &captured_sources,
+            &mut source_plan,
+            10,
+        )?;
+        assert_eq!(source_plan.chunk_count(), 1);
+        assert!(
+            restored
+                .stage_captured_external_treasure_sources(
+                    &captured,
+                    &captured_sources,
+                    &mut source_plan,
+                    10,
+                )
+                .is_err()
+        );
+        assert_eq!(source_plan.chunk_count(), 1);
+        let mut incorrect = ResumedStructureDraft {
+            source_nbt: captured_sources[&center].source_nbt.clone(),
+            document: captured_sources[&center].document.clone(),
+        };
+        let Tag::Compound(fields) = &mut incorrect.document.value else {
+            unreachable!()
+        };
+        fields.push(("unsupported_change".into(), Tag::Int(1)));
+        let incorrect = BTreeMap::from([(center, incorrect)]);
+        let mut rejected_plan = native_persistence::save::WorldSavePlan::new();
+        rejected_plan.add_generation_context(&restored.context)?;
+        assert!(
+            restored
+                .stage_captured_external_treasure_sources(
+                    &captured,
+                    &incorrect,
+                    &mut rejected_plan,
+                    10,
+                )
+                .is_err()
+        );
+        assert_eq!(rejected_plan.chunk_count(), 0);
         assert_eq!(
             captured.treasure_starts[&key].placement.bounds,
             treasure.placement.bounds

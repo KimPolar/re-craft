@@ -1191,6 +1191,16 @@ fn saved_holder_stream_waits_for_an_actual_outside_chunk() -> Result<()> {
 #[test]
 #[ignore = "requires the generated seed -1 portal fixture with FULL ticking neighbors"]
 fn live_saved_holder_runtime_processes_real_ticking_callbacks() -> Result<()> {
+    verify_live_saved_holder_runtime(false)
+}
+
+#[test]
+#[ignore = "requires the generated seed -1 portal fixture, Minecraft 26.3 and Java 25"]
+fn live_saved_holder_runtime_prepares_missing_terrain_after_play() -> Result<()> {
+    verify_live_saved_holder_runtime(true)
+}
+
+fn verify_live_saved_holder_runtime(generate_after_ticks: bool) -> Result<()> {
     use native_persistence::nbt::{self, NamedTag, Tag, TagType};
     use native_session::ticking_preparation::TickingFutureState;
 
@@ -1388,6 +1398,11 @@ fn live_saved_holder_runtime_processes_real_ticking_callbacks() -> Result<()> {
         Some(crate::saved_full_stream::SavedFullUnavailable::Incomplete)
     );
     eprintln!("largest debug runtime update in this fixture: {max_update:?}");
+    if generate_after_ticks {
+        for _ in 0..20 {
+            advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+        }
+    }
     let deadline = Instant::now() + Duration::from_secs(120);
     let assignment = loop {
         runtime.update(&mut session, &mut streamer, Duration::ZERO)?;
@@ -1415,6 +1430,7 @@ fn live_saved_holder_runtime_processes_real_ticking_callbacks() -> Result<()> {
         .map_err(|failure| failure.error)?;
     let deadline = Instant::now() + Duration::from_secs(120);
     let captured = loop {
+        runtime.update(&mut session, &mut streamer, Duration::ZERO)?;
         let (bridge, holders) = runtime.generation_parts();
         if let Some(captured) = capture.try_result(bridge, holders, &streamer, &session)? {
             break captured;
@@ -1426,13 +1442,25 @@ fn live_saved_holder_runtime_processes_real_ticking_callbacks() -> Result<()> {
         std::thread::sleep(Duration::from_millis(5));
     };
     assert_eq!(captured.targets(), &[generated_position]);
-    crate::generation_staging::discard_async(captured);
+    let assignment = capture.into_generation();
+    if generate_after_ticks {
+        verify_live_missing_terrain(
+            &mut runtime,
+            &mut streamer,
+            &mut session,
+            &assignment,
+            captured,
+            &game,
+        )?;
+    } else {
+        crate::generation_staging::discard_async(captured);
+    }
     let (bridge, holders) = runtime.generation_parts();
     assert_ne!(
         holders.full_result(generated_position),
         Some(native_session::ticking_preparation::FullFutureResult::Full)
     );
-    assert!(bridge.end_missing_generation(capture.into_generation(), false)?);
+    assert!(bridge.end_missing_generation(assignment, false)?);
     bridge.defer_unavailable(4_096);
     assert!(
         bridge
@@ -1449,6 +1477,124 @@ fn live_saved_holder_runtime_processes_real_ticking_callbacks() -> Result<()> {
         nbt::fingerprint(&after.document)?
     );
     assert_eq!(std::fs::read(proto_region)?, proto_bytes);
+    Ok(())
+}
+
+/// Exercise the same holder assignment and tick executor used by gameplay;
+/// intermediate generation must not complete a holder or modify the world.
+fn verify_live_missing_terrain(
+    runtime: &mut crate::saved_holder_runtime::SavedHolderRuntime,
+    streamer: &mut crate::chunk_stream::ChunkStreamer,
+    session: &mut native_session::loaded::LoadedSession,
+    assignment: &crate::saved_full_stream::MissingHolderGeneration,
+    captured: crate::chunk_stream::CapturedMissingGeneration,
+    game: &std::path::Path,
+) -> Result<()> {
+    use crate::chunk_stream::{
+        MissingGenerationBiomeWorker, MissingGenerationPrepareWorker,
+        MissingGenerationTerrainWorker,
+    };
+    use native_session::ticking_preparation::FullFutureResult;
+
+    let target = assignment.position();
+    let check = |runtime: &mut crate::saved_holder_runtime::SavedHolderRuntime,
+                 streamer: &crate::chunk_stream::ChunkStreamer,
+                 session: &native_session::loaded::LoadedSession|
+     -> Result<()> {
+        let (bridge, holders) = runtime.generation_parts();
+        ensure!(
+            bridge.missing_generation_is_current(assignment, holders, streamer, session)?,
+            "live generation assignment changed"
+        );
+        ensure!(
+            holders.full_result(target) != Some(FullFutureResult::Full),
+            "unfinished generation completed the holder"
+        );
+        Ok(())
+    };
+    check(runtime, streamer, session)?;
+    let mut prepare =
+        MissingGenerationPrepareWorker::start(captured, streamer, session, game.to_path_buf())
+            .map_err(|failure| failure.error)?;
+    let before = session.snapshot().tick;
+    advance_saved_play_tick(runtime, session, streamer)?;
+    ensure!(
+        session.snapshot().tick == before + 1,
+        "gameplay did not advance while generation inputs were prepared"
+    );
+    check(runtime, streamer, session)?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut prepared = loop {
+        runtime.update(session, streamer, Duration::ZERO)?;
+        check(runtime, streamer, session)?;
+        if let Some(prepared) = prepare.try_result(streamer, session)? {
+            break prepared;
+        }
+        ensure!(Instant::now() < deadline, "live generation setup timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut biomes = loop {
+        match MissingGenerationBiomeWorker::start(prepared, streamer, session) {
+            Ok(worker) => break worker,
+            Err(failure) if failure.pending().is_some() => {
+                ensure!(
+                    Instant::now() < deadline,
+                    "live terrain did not settle: {:#}",
+                    failure.error
+                );
+                prepared = failure.prepared;
+                advance_saved_play_tick(runtime, session, streamer)?;
+                check(runtime, streamer, session)?;
+            }
+            Err(failure) => return Err(failure.error),
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let biomed = loop {
+        runtime.update(session, streamer, Duration::ZERO)?;
+        check(runtime, streamer, session)?;
+        if let Some(biomed) = biomes.try_result(streamer, session)? {
+            break biomed;
+        }
+        ensure!(Instant::now() < deadline, "live biome generation timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let biome = biomed
+        .biome_chunk(target)
+        .context("generated biome missing")?;
+    compare_private_generated_biomes_with_java(game, target, &biome)?;
+    let mut terrain = MissingGenerationTerrainWorker::start(
+        biomed,
+        streamer,
+        session,
+        1,
+        std::collections::BTreeMap::new(),
+    )
+    .map_err(|failure| failure.error)?;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let generated = loop {
+        runtime.update(session, streamer, Duration::ZERO)?;
+        check(runtime, streamer, session)?;
+        if let Some(generated) = terrain.try_result(streamer, session)? {
+            break generated;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "live terrain generation timed out"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    ensure!(
+        generated.generated() == [target],
+        "requested terrain was not generated"
+    );
+    check(runtime, streamer, session)?;
+    ensure!(
+        !session.has_resident_or_parked_chunk(target),
+        "partial terrain entered the session"
+    );
+    crate::generation_staging::discard_async(generated);
     Ok(())
 }
 

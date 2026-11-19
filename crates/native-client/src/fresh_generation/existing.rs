@@ -809,6 +809,7 @@ pub(crate) struct CapturedNewLitDraft {
     identity: Arc<()>,
     revision: Arc<()>,
     light_revision: Arc<()>,
+    heightmap_revision: native_session::worldgen::GeneratedHeightmapRevision,
     document: NamedTag,
     entity_sidecar: Option<Arc<NamedTag>>,
     feature_entity_coverage: bool,
@@ -828,6 +829,15 @@ impl CapturedNewLitDraft {
     }
 
     pub fn matches_state(&self, batch: &CapturedTerrainBatch, light: &CapturedStagedLight) -> bool {
+        self.heightmap_revision.is_current(&batch.terrain)
+            && self.matches_terrain_revision(batch, light)
+    }
+
+    fn matches_terrain_revision(
+        &self,
+        batch: &CapturedTerrainBatch,
+        light: &CapturedStagedLight,
+    ) -> bool {
         Arc::ptr_eq(&self.identity, &batch.identity)
             && Arc::ptr_eq(&self.revision, &batch.revision)
             && Arc::ptr_eq(&self.identity, &light.identity)
@@ -841,6 +851,7 @@ pub(crate) struct CapturedSavedLitDraft {
     identity: Arc<()>,
     revision: Arc<()>,
     light_revision: Arc<()>,
+    heightmap_revision: native_session::worldgen::GeneratedHeightmapRevision,
     source_nbt: Vec<u8>,
     document: NamedTag,
     entity_sidecar: Option<Arc<NamedTag>>,
@@ -865,6 +876,15 @@ impl CapturedSavedLitDraft {
     }
 
     pub fn matches_state(&self, batch: &CapturedTerrainBatch, light: &CapturedStagedLight) -> bool {
+        self.heightmap_revision.is_current(&batch.terrain)
+            && self.matches_terrain_revision(batch, light)
+    }
+
+    fn matches_terrain_revision(
+        &self,
+        batch: &CapturedTerrainBatch,
+        light: &CapturedStagedLight,
+    ) -> bool {
         Arc::ptr_eq(&self.identity, &batch.identity)
             && Arc::ptr_eq(&self.revision, &batch.revision)
             && Arc::ptr_eq(&self.identity, &light.identity)
@@ -876,6 +896,68 @@ impl CapturedSavedLitDraft {
 enum CapturedLitChunkDraft {
     New(CapturedNewLitDraft),
     Saved(CapturedSavedLitDraft),
+}
+
+impl CapturedLitChunkDraft {
+    fn matches_terrain_revision(
+        &self,
+        batch: &CapturedTerrainBatch,
+        light: &CapturedStagedLight,
+    ) -> bool {
+        match self {
+            Self::New(draft) => draft.matches_terrain_revision(batch, light),
+            Self::Saved(draft) => draft.matches_terrain_revision(batch, light),
+        }
+    }
+
+    fn refresh_heightmaps(
+        &mut self,
+        position: native_world::loaded::ChunkPos,
+        batch: &CapturedTerrainBatch,
+        light: &CapturedStagedLight,
+    ) -> Result<()> {
+        ensure!(
+            self.matches_terrain_revision(batch, light),
+            "spawn terrain is stale"
+        );
+        let key = native_persistence::world::ChunkPos {
+            x: position.x,
+            z: position.z,
+        };
+        let source = batch
+            .sources
+            .get(&key)
+            .context("spawn source was not captured")?;
+        let (document, revision) = match (self, source.as_deref()) {
+            (Self::New(draft), None) => (&mut draft.document, &mut draft.heightmap_revision),
+            (Self::Saved(draft), Some(source)) => {
+                ensure!(draft.matches_source(source)?, "spawn source changed");
+                (&mut draft.document, &mut draft.heightmap_revision)
+            }
+            _ => bail!("spawn source differs"),
+        };
+        if revision.is_current(&batch.terrain) {
+            return Ok(());
+        }
+        ensure!(
+            revision.is_same_terrain(&batch.terrain),
+            "spawn terrain changed"
+        );
+        let original = source
+            .as_deref()
+            .map(preserved_heightmap_fields)
+            .transpose()?
+            .unwrap_or_default();
+        let generated = batch.terrain.generated_heightmap_data(position)?;
+        let maps = merge_captured_postprocessed_heightmaps(&original, generated)?;
+        let mut updated = document.clone();
+        replace_unique_root_field(&mut updated, "Heightmaps", maps)?;
+        native_persistence::nbt::write(&updated)?;
+        let next_revision = batch.terrain.mob_heightmap_revision(position)?;
+        *document = updated;
+        *revision = next_revision;
+        Ok(())
+    }
 }
 
 /// Spawn draft containing planned creature records. It does not authorize a
@@ -1016,6 +1098,7 @@ pub(crate) struct CapturedConvertedHeightmaps {
     identity: Arc<()>,
     revision: Arc<()>,
     light_revision: Arc<()>,
+    heightmap_revision: native_session::worldgen::GeneratedHeightmapRevision,
     position: native_world::loaded::ChunkPos,
     spawn_mobs: bool,
     source: Option<Arc<NamedTag>>,
@@ -1058,6 +1141,7 @@ impl CapturedConvertedHeightmaps {
         spawn_mobs: bool,
     ) -> bool {
         Arc::ptr_eq(&self.identity, &batch.identity)
+            && self.heightmap_revision.is_current(&batch.terrain)
             && Arc::ptr_eq(&self.revision, &batch.revision)
             && Arc::ptr_eq(&self.identity, &light.identity)
             && Arc::ptr_eq(&self.revision, &light.revision)
@@ -1202,6 +1286,49 @@ impl CapturedCompletedSpawn {
                 spawn.border.map(|_| inputs.border),
             ),
         }
+    }
+
+    /// A later protochunk spawn may have primed this chunk's heightmap. Refresh
+    /// only that recorded metadata while retaining the completed spawn.
+    pub fn refresh_heightmaps(
+        &mut self,
+        batch: &CapturedTerrainBatch,
+        light: &CapturedStagedLight,
+        inputs: CapturedCreatureSpawnInputs<'_>,
+    ) -> Result<()> {
+        use native_session::worldgen::schedule::GenerationStage;
+        let (position, lit) = match self {
+            Self::Empty(spawn) => {
+                ensure!(
+                    spawn.spawn_mobs == inputs.spawn_mobs
+                        && light.completed_empty_spawns.get(&spawn.position)
+                            == Some(&inputs.spawn_mobs),
+                    "empty spawn completion changed"
+                );
+                (spawn.position, &mut spawn.lit)
+            }
+            Self::Planned(spawn) => {
+                ensure!(
+                    inputs.spawn_mobs
+                        && spawn.clocks == *inputs.clocks
+                        && spawn.border.is_none_or(|border| border == inputs.border)
+                        && light
+                            .completed_creature_spawns
+                            .get(&spawn.position)
+                            .is_some_and(|completion| Arc::ptr_eq(completion, &spawn.completion)),
+                    "creature spawn completion changed"
+                );
+                (spawn.position, &mut spawn.lit)
+            }
+        };
+        ensure!(
+            batch
+                .schedule
+                .completed(position)
+                .is_some_and(|stage| stage >= GenerationStage::Spawn),
+            "spawn stage is incomplete"
+        );
+        lit.refresh_heightmaps(position, batch, light)
     }
 }
 
@@ -2706,6 +2833,7 @@ impl ResumedCreaturePlan {
 /// construction, collision, live rules and publication remain separate.
 pub(crate) struct CapturedCreaturePlan {
     inner: ResumedCreaturePlan,
+    heightmap_priming: native_session::worldgen::GeneratedMobHeightmapPriming,
 }
 
 impl CapturedCreaturePlan {
@@ -2718,6 +2846,7 @@ impl CapturedCreaturePlan {
     ) -> bool {
         spawn_mobs
             && self.inner.clocks == *clocks
+            && self.heightmap_priming.is_current(&batch.terrain)
             && Arc::ptr_eq(&self.inner.identity, &batch.identity)
             && Arc::ptr_eq(&self.inner.revision, &batch.revision)
             && Arc::ptr_eq(&light.identity, &batch.identity)
@@ -3300,6 +3429,7 @@ impl PreparedExistingGenerator {
             identity: Arc::clone(&batch.identity),
             revision: Arc::clone(&batch.revision),
             light_revision: Arc::clone(&light.light_revision),
+            heightmap_revision: batch.terrain.mob_heightmap_revision(key)?,
             document,
             entity_sidecar,
             feature_entity_coverage: batch.feature_entity_sources.covers(key),
@@ -3392,6 +3522,7 @@ impl PreparedExistingGenerator {
             identity: Arc::clone(&batch.identity),
             revision: Arc::clone(&batch.revision),
             light_revision: Arc::clone(&light.light_revision),
+            heightmap_revision: batch.terrain.mob_heightmap_revision(key)?,
             source_nbt,
             document,
             entity_sidecar,
@@ -3634,6 +3765,7 @@ impl PreparedExistingGenerator {
             identity: Arc::clone(&batch.identity),
             revision: Arc::clone(&batch.revision),
             light_revision: Arc::clone(&light.light_revision),
+            heightmap_revision: batch.terrain.mob_heightmap_revision(spawn_position)?,
             position: spawn_position,
             spawn_mobs,
             source,
@@ -5345,6 +5477,7 @@ impl PreparedExistingGenerator {
                 &light.light_revision,
                 clocks,
             )?,
+            heightmap_priming: batch.terrain.mob_heightmap_priming()?,
         })
     }
 
@@ -5611,46 +5744,61 @@ impl PreparedExistingGenerator {
         ensure!(plan.inner.finished, "creature attempts are incomplete");
         ensure!(plan.inner.border == border, "creature spawn border differs");
         self.validate_captured_spawn(batch, light, plan.inner.position)?;
-        let position = native_persistence::world::ChunkPos {
-            x: plan.inner.position.x,
-            z: plan.inner.position.z,
+        let previous_terrain = if plan.heightmap_priming.is_empty() {
+            None
+        } else {
+            let mut terrain = batch.terrain.clone();
+            terrain.apply_mob_heightmap_priming(&plan.heightmap_priming)?;
+            Some(std::mem::replace(&mut batch.terrain, terrain))
         };
-        let mut lit = match batch
-            .sources
-            .get(&position)
-            .context("terrain source was not captured")?
-        {
-            None => CapturedLitChunkDraft::New(self.draft_captured_new_lit_chunk(
-                batch,
-                light,
-                position,
-                last_update,
-            )?),
-            Some(_) => CapturedLitChunkDraft::Saved(
-                self.draft_captured_saved_lit_chunk(batch, light, position)?,
-            ),
-        };
-        let document = match &mut lit {
-            CapturedLitChunkDraft::New(draft) => &mut draft.document,
-            CapturedLitChunkDraft::Saved(draft) => &mut draft.document,
-        };
-        Self::append_creature_records(document, position, &plan.inner.additions)?;
-        replace_unique_root_field(document, "Status", Tag::String("minecraft:spawn".into()))?;
-        native_persistence::nbt::write(document)?;
-        batch
-            .schedule
-            .complete(plan.inner.position, GenerationStage::Spawn)?;
-        let completion = Arc::new(());
-        light
-            .completed_creature_spawns
-            .insert(plan.inner.position, Arc::clone(&completion));
-        Ok(CapturedPlannedSpawn {
-            lit,
-            position: plan.inner.position,
-            clocks: plan.inner.clocks.clone(),
-            border: plan.inner.border,
-            completion,
-        })
+        let work = (|| -> Result<CapturedPlannedSpawn> {
+            let position = native_persistence::world::ChunkPos {
+                x: plan.inner.position.x,
+                z: plan.inner.position.z,
+            };
+            let mut lit = match batch
+                .sources
+                .get(&position)
+                .context("terrain source was not captured")?
+            {
+                None => CapturedLitChunkDraft::New(self.draft_captured_new_lit_chunk(
+                    batch,
+                    light,
+                    position,
+                    last_update,
+                )?),
+                Some(_) => CapturedLitChunkDraft::Saved(
+                    self.draft_captured_saved_lit_chunk(batch, light, position)?,
+                ),
+            };
+            let document = match &mut lit {
+                CapturedLitChunkDraft::New(draft) => &mut draft.document,
+                CapturedLitChunkDraft::Saved(draft) => &mut draft.document,
+            };
+            Self::append_creature_records(document, position, &plan.inner.additions)?;
+            replace_unique_root_field(document, "Status", Tag::String("minecraft:spawn".into()))?;
+            native_persistence::nbt::write(document)?;
+            batch
+                .schedule
+                .complete(plan.inner.position, GenerationStage::Spawn)?;
+            let completion = Arc::new(());
+            light
+                .completed_creature_spawns
+                .insert(plan.inner.position, Arc::clone(&completion));
+            Ok(CapturedPlannedSpawn {
+                lit,
+                position: plan.inner.position,
+                clocks: plan.inner.clocks.clone(),
+                border: plan.inner.border,
+                completion,
+            })
+        })();
+        if work.is_err() {
+            if let Some(previous) = previous_terrain {
+                batch.terrain = previous;
+            }
+        }
+        work
     }
 
     fn append_creature_records(
@@ -5702,7 +5850,7 @@ impl PreparedExistingGenerator {
             "creature plan is stale"
         );
         self.validate_resumed_spawn(world, schedule, light, plan.position)?;
-        self.check_creature_candidate(&world.terrain, &light.engine, plan, border, budget)
+        self.check_creature_candidate(&world.terrain, &light.engine, plan, border, budget, None)
     }
 
     /// Test a mixed-terrain candidate without creating or publishing an entity.
@@ -5728,6 +5876,7 @@ impl PreparedExistingGenerator {
             &mut plan.inner,
             border,
             budget,
+            Some(&mut plan.heightmap_priming),
         )
     }
 
@@ -5738,6 +5887,7 @@ impl PreparedExistingGenerator {
         plan: &mut ResumedCreaturePlan,
         border: native_session::respawn::RespawnBorder,
         budget: usize,
+        heightmap_priming: Option<&mut native_session::worldgen::GeneratedMobHeightmapPriming>,
     ) -> Result<ResumedCreatureCheck> {
         use native_resources::worldgen_mob_spawner::CreatureSpawnProgress;
         use native_session::worldgen::{
@@ -5826,6 +5976,9 @@ impl PreparedExistingGenerator {
         )?;
         if let Some(guard) = &self.creature_terrain_guard {
             view.set_terrain_guard(guard.clone());
+        }
+        if let Some(priming) = heightmap_priming {
+            view.set_heightmap_priming(priming)?;
         }
         let probe = plan.probe.get_or_insert_with(|| {
             native_session::worldgen::GeneratedCreatureProbe::new(
@@ -11698,6 +11851,222 @@ mod tests {
     use super::*;
     use native_persistence::nbt::{JavaString, TagType};
     use serde_json::json;
+
+    #[test]
+    fn completed_spawn_refreshes_primed_heightmaps_and_invalidates_old_conversion() -> Result<()> {
+        use native_persistence::heightmap::{
+            FullHeightmaps, HeightBounds, generated_full_heightmaps,
+        };
+        use native_resources::{
+            heightmap_tags::HeightmapTags, mob_spawn_placement::MobSpawnHeightmap,
+        };
+        use native_session::worldgen::{
+            BiomeNeighborhood, CarvedTerrainWorld, FreshGenerationLightTracker, QuartBiomeChunk,
+            StagedGenerationLightEngine, materialize_carved_terrain, schedule::GenerationStage,
+        };
+        use native_world::loaded::ChunkPos;
+        struct Tags;
+        impl ResourceProvider for Tags {
+            fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+                Ok(path
+                    .contains("blocks_motion_in_heightmap")
+                    .then(|| br#"{"values":[]}"#.to_vec()))
+            }
+        }
+        let position = ChunkPos { x: 0, z: 0 };
+        let biome = QuartBiomeChunk::from_values(
+            [0, 0],
+            0,
+            0,
+            16,
+            vec![ResourceId::parse("minecraft:plains")?; 64],
+        )?;
+        let chunk = native_resources::surface_pass::SurfaceStageChunk {
+            chunk_position: [0, 0],
+            min_y: 0,
+            height: 16,
+            states: vec![Arc::new(json!("minecraft:air")); 4096],
+            fluid_updates: vec![false; 4096],
+            noise_postprocessing: None,
+            surface_postprocessing: None,
+            carver_postprocessing: None,
+        };
+        let terrain = CarvedTerrainWorld::new(materialize_carved_terrain(
+            chunk,
+            &biome,
+            "minecraft:overworld",
+            |_| {
+                Ok(BlockState {
+                    name: "minecraft:air".into(),
+                    properties: BTreeMap::new(),
+                })
+            },
+        )?);
+        let tracker = FreshGenerationLightTracker::new(&terrain, false)?;
+        let source = Arc::new(NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![(
+                "Heightmaps".into(),
+                Tag::Compound(vec![("example:map".into(), Tag::Int(37))]),
+            )]),
+        });
+        let mut schedule = GenerationSchedule::new();
+        schedule.request(position, GenerationStage::Spawn)?;
+        schedule.restore_imported([(position, GenerationStage::Spawn)])?;
+        let identity = Arc::new(());
+        let revision = Arc::new(());
+        let light_revision = Arc::new(());
+        let key = native_persistence::world::ChunkPos { x: 0, z: 0 };
+        let mut batch = CapturedTerrainBatch {
+            identity: Arc::clone(&identity),
+            schedule,
+            biomes: BiomeNeighborhood::new(0, 0, 16)?,
+            terrain,
+            sources: BTreeMap::from([(key, Some(Arc::clone(&source)))]),
+            saved_stages: BTreeMap::new(),
+            generated_references: BTreeMap::new(),
+            generated_starts: CapturedGeneratedStarts::default(),
+            treasure_starts: BTreeMap::new(),
+            feature_entity_sources: ResumedFeatureEntitySources::default(),
+            revision: Arc::clone(&revision),
+        };
+        let light = CapturedStagedLight {
+            identity: Arc::clone(&identity),
+            revision: Arc::clone(&revision),
+            engine: StagedGenerationLightEngine::new(tracker),
+            initialized: BTreeSet::new(),
+            activated: BTreeSet::from([position]),
+            light_revision: Arc::clone(&light_revision),
+            completed_empty_spawns: BTreeMap::from([(position, false)]),
+            completed_creature_spawns: BTreeMap::new(),
+        };
+        let maps = generated_full_heightmaps(
+            HeightBounds {
+                min_y: 0,
+                max_y: 16,
+            },
+            &batch.terrain.generated_heightmap_data(position)?,
+        )?;
+        let old_conversion = CapturedConvertedHeightmaps {
+            identity: Arc::clone(&identity),
+            revision: Arc::clone(&revision),
+            light_revision: Arc::clone(&light_revision),
+            heightmap_revision: batch.terrain.mob_heightmap_revision(position)?,
+            position,
+            spawn_mobs: false,
+            source: Some(Arc::clone(&source)),
+            heightmaps: FullHeightmaps::from_converted(
+                HeightBounds {
+                    min_y: 0,
+                    max_y: 16,
+                },
+                &maps,
+            )?,
+            other_fields: preserved_heightmap_fields(&source)?,
+        };
+        let mut spawn = CapturedCompletedSpawn::Empty(CapturedEmptySpawnDraft {
+            lit: CapturedLitChunkDraft::Saved(CapturedSavedLitDraft {
+                identity,
+                revision,
+                light_revision,
+                heightmap_revision: batch.terrain.mob_heightmap_revision(position)?,
+                source_nbt: native_persistence::nbt::write(&source)?,
+                document: NamedTag {
+                    name: "".into(),
+                    value: Tag::Compound(vec![
+                        (
+                            "Heightmaps".into(),
+                            Tag::Compound(vec![("example:map".into(), Tag::Int(37))]),
+                        ),
+                        ("example:entity".into(), Tag::Int(23)),
+                    ]),
+                },
+                entity_sidecar: None,
+                feature_entity_coverage: false,
+            }),
+            position,
+            spawn_mobs: false,
+        });
+        let clocks = BTreeMap::new();
+        let inputs = CapturedCreatureSpawnInputs {
+            spawn_mobs: false,
+            clocks: &clocks,
+            last_update: 0,
+            border: native_session::respawn::RespawnBorder {
+                min_x: -10.0,
+                max_x: 10.0,
+                min_z: -10.0,
+                max_z: 10.0,
+            },
+        };
+        assert!(spawn.matches_state(&batch, &light, inputs));
+        assert!(old_conversion.matches_state(&batch, &light, false));
+        let tags = HeightmapTags::load(&mut Tags, &BTreeSet::from(["minecraft:air".to_owned()]))?;
+        let mut priming = batch.terrain.mob_heightmap_priming()?;
+        assert_eq!(
+            priming.height(
+                &batch.terrain,
+                0,
+                0,
+                MobSpawnHeightmap::MotionBlockingNoLeaves,
+                &tags
+            )?,
+            0
+        );
+        batch.terrain.apply_mob_heightmap_priming(&priming)?;
+        assert!(!spawn.matches_state(&batch, &light, inputs));
+        assert!(!old_conversion.matches_state(&batch, &light, false));
+        spawn.refresh_heightmaps(&batch, &light, inputs)?;
+        assert!(spawn.matches_state(&batch, &light, inputs));
+        assert_eq!(
+            unique_root_field(spawn.document(), "example:entity")?,
+            Some(&Tag::Int(23))
+        );
+        let Some(Tag::Compound(fields)) = unique_root_field(spawn.document(), "Heightmaps")? else {
+            bail!("refreshed heightmaps missing")
+        };
+        assert!(
+            fields
+                .iter()
+                .any(|(name, value)| name.matches("example:map") && *value == Tag::Int(37))
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|(name, _)| name.matches("MOTION_BLOCKING_NO_LEAVES"))
+        );
+        let before = native_persistence::nbt::write(spawn.document())?;
+        let other_biome = QuartBiomeChunk::from_values(
+            [1, 0],
+            0,
+            0,
+            16,
+            vec![ResourceId::parse("minecraft:plains")?; 64],
+        )?;
+        let other = native_resources::surface_pass::SurfaceStageChunk {
+            chunk_position: [1, 0],
+            min_y: 0,
+            height: 16,
+            states: vec![Arc::new(json!("minecraft:air")); 4096],
+            fluid_updates: vec![false; 4096],
+            noise_postprocessing: None,
+            surface_postprocessing: None,
+            carver_postprocessing: None,
+        };
+        let other = materialize_carved_terrain(other, &other_biome, "minecraft:overworld", |_| {
+            Ok(BlockState {
+                name: "minecraft:air".into(),
+                properties: BTreeMap::new(),
+            })
+        })?;
+        batch.terrain.insert(&other)?;
+        assert!(spawn.refresh_heightmaps(&batch, &light, inputs).is_err());
+        assert_eq!(native_persistence::nbt::write(spawn.document())?, before);
+        Ok(())
+    }
 
     #[test]
     fn saved_light_registration_unblocks_mixed_chunk_schedule_atomically() -> Result<()> {

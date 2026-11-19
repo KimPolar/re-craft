@@ -2526,6 +2526,13 @@ impl MissingGenerationSpawnWorker {
                             &mut check,
                         )?);
                     }
+                    for spawn in &mut spawns {
+                        spawn.refresh_heightmaps(
+                            &initialized.state.batch,
+                            &initialized.light,
+                            worker_inputs.captured(),
+                        )?;
+                    }
                     check()?;
                     Ok(SpawnedMissingGeneration {
                         initialized,

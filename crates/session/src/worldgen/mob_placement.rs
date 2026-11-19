@@ -816,6 +816,229 @@ enum PlacementBlockFacts {
     Leaves { waterlogged: bool },
 }
 
+struct PrimedMobHeightmaps {
+    original: Option<Arc<super::ore::FinalHeightmaps>>,
+    updated: super::ore::FinalHeightmaps,
+}
+
+/// Identity of a chunk's captured generation heightmaps.
+#[derive(Clone)]
+pub struct GeneratedHeightmapRevision {
+    source: Arc<World>,
+    position: ChunkPos,
+    maps: Option<Arc<super::ore::FinalHeightmaps>>,
+}
+
+impl GeneratedHeightmapRevision {
+    pub fn is_same_terrain(&self, terrain: &super::CarvedTerrainWorld) -> bool {
+        Arc::ptr_eq(&self.source, &terrain.world)
+    }
+
+    pub fn is_current(&self, terrain: &super::CarvedTerrainWorld) -> bool {
+        self.is_same_terrain(terrain)
+            && match (&self.maps, terrain.final_heightmaps.get(&self.position)) {
+                (None, None) => true,
+                (Some(before), Some(current)) => Arc::ptr_eq(before, current),
+                _ => false,
+            }
+    }
+}
+
+/// Unpublished lazy heightmap priming tied to a single terrain snapshot.
+/// A first query primes every column, as Java's ProtoChunk.getHeight does.
+pub struct GeneratedMobHeightmapPriming {
+    source: Arc<World>,
+    min_y: i32,
+    max_y: i32,
+    entries: BTreeMap<ChunkPos, PrimedMobHeightmaps>,
+}
+
+fn heightmap_index(kind: MobSpawnHeightmap) -> usize {
+    match kind {
+        MobSpawnHeightmap::WorldSurface => 0,
+        MobSpawnHeightmap::OceanFloor => 1,
+        MobSpawnHeightmap::MotionBlocking => 2,
+        MobSpawnHeightmap::MotionBlockingNoLeaves => 3,
+    }
+}
+
+impl GeneratedMobHeightmapPriming {
+    fn matches_terrain(&self, terrain: &super::CarvedTerrainWorld) -> bool {
+        Arc::ptr_eq(&self.source, &terrain.world)
+            && self.entries.iter().all(|(pos, entry)| {
+                match (&entry.original, terrain.final_heightmaps.get(pos)) {
+                    (None, None) => true,
+                    (Some(original), Some(current)) => Arc::ptr_eq(original, current),
+                    _ => false,
+                }
+            })
+    }
+
+    /// Check whether this unpublished history can still be applied.
+    pub fn is_current(&self, terrain: &super::CarvedTerrainWorld) -> bool {
+        self.matches_terrain(terrain)
+    }
+
+    /// Whether any previously missing map was actually initialized.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Query one position, priming its complete missing protochunk map in the
+    /// private history. The captured terrain itself is not modified.
+    pub fn height(
+        &mut self,
+        terrain: &super::CarvedTerrainWorld,
+        x: i32,
+        z: i32,
+        kind: MobSpawnHeightmap,
+        tags: &native_resources::heightmap_tags::HeightmapTags,
+    ) -> Result<i32> {
+        ensure!(
+            self.matches_terrain(terrain),
+            "mob heightmap priming is stale"
+        );
+        let pos = ChunkPos {
+            x: x.div_euclid(16),
+            z: z.div_euclid(16),
+        };
+        let index = heightmap_index(kind);
+        let column = (x.rem_euclid(16) + z.rem_euclid(16) * 16) as usize;
+        if let Some(entry) = self.entries.get(&pos) {
+            if entry.updated.primed & (1 << index) != 0 {
+                return Ok(entry.updated.values[index][column]);
+            }
+        } else if let Some(height) = terrain.primed_mob_spawn_height(x, z, kind)? {
+            return Ok(height);
+        }
+        let chunk = self
+            .source
+            .chunks
+            .get(&pos)
+            .context("mob heightmap chunk is missing")?;
+        ensure!(
+            self.min_y.rem_euclid(16) == 0 && self.max_y.rem_euclid(16) == 0,
+            "invalid mob heightmap bounds"
+        );
+        let mut values = [self.min_y; 256];
+        let mut pending = [true; 256];
+        let mut remaining = pending.len();
+        let mut predicates = BTreeMap::new();
+        let mut matches = |id| -> Result<bool> {
+            if let Some(&matches) = predicates.get(&id) {
+                return Ok(matches);
+            }
+            let state = self
+                .source
+                .state(id)
+                .context("mob heightmap state is missing")?;
+            let result = unprimed_heightmap_matches(state, kind, tags)?;
+            predicates.insert(id, result);
+            Ok(result)
+        };
+        for section_y in (self.min_y.div_euclid(16)..self.max_y.div_euclid(16)).rev() {
+            let section = chunk
+                .sections
+                .get(&i8::try_from(section_y)?)
+                .context("mob heightmap section is missing")?;
+            let blocks = section
+                .blocks
+                .as_ref()
+                .context("mob heightmap blocks are missing")?;
+            let first = blocks[0];
+            if blocks.iter().all(|&id| id == first) {
+                if matches(first)? {
+                    for column in 0..256 {
+                        if pending[column] {
+                            values[column] = section_y * 16 + 16;
+                        }
+                    }
+                    break;
+                }
+                continue;
+            }
+            for column in 0..256 {
+                if !pending[column] {
+                    continue;
+                }
+                for local_y in (0..16usize).rev() {
+                    let id = blocks[column + local_y * 256];
+                    if matches(id)? {
+                        values[column] = section_y * 16 + local_y as i32 + 1;
+                        pending[column] = false;
+                        remaining -= 1;
+                        break;
+                    }
+                }
+            }
+            if remaining == 0 {
+                break;
+            }
+        }
+        let entry = self.entries.entry(pos).or_insert_with(|| {
+            let original = terrain.final_heightmaps.get(&pos).cloned();
+            let updated =
+                original
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_else(|| super::ore::FinalHeightmaps {
+                        values: Box::new([[self.min_y; 256]; 4]),
+                        primed: 0,
+                    });
+            PrimedMobHeightmaps { original, updated }
+        });
+        entry.updated.values[index] = values;
+        entry.updated.primed |= 1 << index;
+        Ok(values[column])
+    }
+}
+
+impl super::CarvedTerrainWorld {
+    pub fn mob_heightmap_revision(&self, position: ChunkPos) -> Result<GeneratedHeightmapRevision> {
+        ensure!(
+            self.world.chunks.contains_key(&position),
+            "mob heightmap chunk is missing"
+        );
+        Ok(GeneratedHeightmapRevision {
+            source: self.snapshot(),
+            position,
+            maps: self.final_heightmaps.get(&position).cloned(),
+        })
+    }
+
+    /// Prepare a private heightmap history without changing the terrain.
+    pub fn mob_heightmap_priming(&self) -> Result<GeneratedMobHeightmapPriming> {
+        let max_y = self
+            .min_y
+            .checked_add(self.height)
+            .context("mob heightmap bounds overflow")?;
+        ensure!(self.height > 0, "invalid mob heightmap bounds");
+        Ok(GeneratedMobHeightmapPriming {
+            source: self.snapshot(),
+            min_y: self.min_y,
+            max_y,
+            entries: BTreeMap::new(),
+        })
+    }
+
+    /// Commit all primed maps together; unrelated and already primed maps are
+    /// retained exactly. A stale source leaves every chunk unchanged.
+    pub fn apply_mob_heightmap_priming(
+        &mut self,
+        priming: &GeneratedMobHeightmapPriming,
+    ) -> Result<()> {
+        ensure!(
+            priming.matches_terrain(self),
+            "mob heightmap priming is stale"
+        );
+        for (&position, entry) in &priming.entries {
+            self.final_heightmaps
+                .insert(position, Arc::new(entry.updated.clone()));
+        }
+        Ok(())
+    }
+}
+
 /// Checks the terrain actually read by a resumed spawn against the private
 /// postprocessing revision, including the converted chunk's heightmaps.
 #[derive(Clone)]
@@ -898,6 +1121,7 @@ pub struct GeneratedMobPlacementView<'a> {
     rule_light: BTreeMap<ChunkPos, native_world::generation_light::VisibleLightSnapshot>,
     fluid_states: BTreeMap<native_world::loaded::BlockStateId, bool>,
     terrain_guard: Option<GeneratedCreatureTerrainGuard>,
+    heightmap_priming: Option<&'a mut GeneratedMobHeightmapPriming>,
 }
 
 impl<'a> GeneratedMobPlacementView<'a> {
@@ -935,6 +1159,7 @@ impl<'a> GeneratedMobPlacementView<'a> {
             rule_light: BTreeMap::new(),
             fluid_states: BTreeMap::new(),
             terrain_guard: None,
+            heightmap_priming: None,
         })
     }
 
@@ -991,6 +1216,7 @@ impl<'a> GeneratedMobPlacementView<'a> {
             rule_light: BTreeMap::new(),
             fluid_states: BTreeMap::new(),
             terrain_guard: None,
+            heightmap_priming: None,
         })
     }
 
@@ -1000,6 +1226,23 @@ impl<'a> GeneratedMobPlacementView<'a> {
         // guard was installed; force the next lookup to validate it again.
         self.last_facts = None;
         self.terrain_guard = Some(guard);
+    }
+
+    /// Preserve first-use priming for unconverted chunks in the caller's
+    /// private spawn history. Converted FULL chunks already own their maps.
+    pub fn set_heightmap_priming(
+        &mut self,
+        priming: &'a mut GeneratedMobHeightmapPriming,
+    ) -> Result<()> {
+        let PlacementSource::Captured { terrain, .. } = &self.source else {
+            anyhow::bail!("heightmap priming requires captured terrain");
+        };
+        ensure!(
+            priming.is_current(terrain),
+            "mob heightmap priming is stale"
+        );
+        self.heightmap_priming = Some(priming);
+        Ok(())
     }
 
     fn source_block(&self, pos: IVec3) -> Result<&BlockState> {
@@ -1185,8 +1428,27 @@ impl MobPlacementWorld for GeneratedMobPlacementView<'_> {
                 terrain.primed_mob_spawn_height(x, z, self.heightmap)?
             }
         };
+        let chunk = ChunkPos {
+            x: x.div_euclid(16),
+            z: z.div_euclid(16),
+        };
+        let converted = self
+            .terrain_guard
+            .as_ref()
+            .is_some_and(|guard| guard.converted_chunks.contains(&chunk));
         let height = if let Some(height) = primed {
             height
+        } else if !converted && self.heightmap_priming.is_some() {
+            let PlacementSource::Captured { terrain, .. } = &self.source else {
+                unreachable!("heightmap priming requires captured terrain");
+            };
+            self.heightmap_priming.as_deref_mut().unwrap().height(
+                terrain,
+                x,
+                z,
+                self.heightmap,
+                self.height_tags,
+            )?
         } else if let Some(&height) = self.computed_heights.get(&(x, z)) {
             height
         } else {
@@ -1325,6 +1587,263 @@ mod tests {
                 .map(|(k, v)| (k.into(), v.into()))
                 .collect(),
         }
+    }
+
+    fn priming_fixture() -> (super::super::CarvedTerrainWorld, HeightmapTags, ChunkPos) {
+        use native_world::loaded::{BLOCK_COUNT, Chunk, Section};
+        let pos = ChunkPos { x: -1, z: 0 };
+        let mut world = World::new("minecraft:overworld");
+        let air = world.intern_state(state("air", None));
+        let stone = world.intern_state(state("stone", None));
+        let water = world.intern_state(state("water", Some(("level", "0"))));
+        let mut lower = Box::new([air; BLOCK_COUNT]);
+        lower[15 * 256] = stone;
+        lower[1 + 7 * 256] = water;
+        let section = |blocks| {
+            Arc::new(Section {
+                blocks: Some(blocks),
+                biomes: None,
+                block_light: None,
+                sky_light: None,
+            })
+        };
+        world.chunks.insert(
+            pos,
+            Arc::new(Chunk {
+                position: pos,
+                status: Some("minecraft:light".into()),
+                block_light_correct: false,
+                sections: BTreeMap::from([
+                    (-1, section(lower)),
+                    (0, section(Box::new([air; BLOCK_COUNT]))),
+                ]),
+            }),
+        );
+        let terrain = super::super::CarvedTerrainWorld::new(super::super::MaterializedTerrain {
+            world,
+            position: pos,
+            seed: 42,
+            min_y: -16,
+            height: 32,
+            postprocessing: vec![false; 8192].into(),
+            noise_postprocessing: None,
+            surface_postprocessing: None,
+            carver_postprocessing: None,
+        });
+        let registry = ["air", "stone", "water", "short_grass", "oak_leaves"]
+            .into_iter()
+            .map(|name| format!("minecraft:{name}"))
+            .collect();
+        let tags = HeightmapTags::load(&mut Data, &registry).unwrap();
+        (terrain, tags, pos)
+    }
+
+    #[test]
+    fn mob_priming_records_every_column_and_rejects_stale_terrain() {
+        let (mut terrain, tags, pos) = priming_fixture();
+        let before_maps = terrain.mob_heightmap_revision(pos).unwrap();
+        let mut history = terrain.mob_heightmap_priming().unwrap();
+        let kind = MobSpawnHeightmap::MotionBlockingNoLeaves;
+        assert_eq!(history.height(&terrain, -16, 0, kind, &tags).unwrap(), 0);
+        assert_eq!(history.height(&terrain, -15, 0, kind, &tags).unwrap(), -8);
+        assert_eq!(history.height(&terrain, -14, 0, kind, &tags).unwrap(), -16);
+        assert!(
+            terrain
+                .primed_mob_spawn_height(-16, 0, kind)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!history.is_empty());
+        terrain.apply_mob_heightmap_priming(&history).unwrap();
+        assert!(!before_maps.is_current(&terrain));
+        for (x, expected) in [(-16, 0), (-15, -8), (-14, -16)] {
+            assert_eq!(
+                terrain.primed_mob_spawn_height(x, 0, kind).unwrap(),
+                Some(expected)
+            );
+        }
+        assert!(terrain.apply_mob_heightmap_priming(&history).is_err());
+
+        let mut preserving = terrain.mob_heightmap_priming().unwrap();
+        let ocean = MobSpawnHeightmap::OceanFloor;
+        assert_eq!(
+            preserving.height(&terrain, -15, 0, ocean, &tags).unwrap(),
+            -16
+        );
+        terrain.apply_mob_heightmap_priming(&preserving).unwrap();
+        assert_eq!(
+            terrain.primed_mob_spawn_height(-15, 0, kind).unwrap(),
+            Some(-8)
+        );
+        assert_eq!(
+            terrain.primed_mob_spawn_height(-15, 0, ocean).unwrap(),
+            Some(-16)
+        );
+
+        let mut stale = terrain.mob_heightmap_priming().unwrap();
+        let other = MobSpawnHeightmap::WorldSurface;
+        assert_eq!(stale.height(&terrain, -15, 0, other, &tags).unwrap(), -8);
+        let snapshot = terrain.snapshot();
+        let changed = Arc::make_mut(&mut terrain.world);
+        let stone = changed.intern_state(state("stone", None));
+        changed.set_block_id(-15, -9, 0, stone).unwrap();
+        assert!(!Arc::ptr_eq(&snapshot, &terrain.snapshot()));
+        assert!(terrain.apply_mob_heightmap_priming(&stale).is_err());
+        assert_eq!(
+            terrain.primed_mob_spawn_height(-15, 0, other).unwrap(),
+            None
+        );
+        assert_eq!(
+            terrain.primed_mob_spawn_height(-15, 0, kind).unwrap(),
+            Some(-8)
+        );
+        assert!(terrain.final_heightmaps.contains_key(&pos));
+    }
+
+    #[test]
+    fn conflicting_mob_priming_keeps_the_first_map() {
+        let (mut terrain, tags, pos) = priming_fixture();
+        let mut first = terrain.mob_heightmap_priming().unwrap();
+        let mut second = terrain.mob_heightmap_priming().unwrap();
+        first
+            .height(&terrain, -16, 0, MobSpawnHeightmap::WorldSurface, &tags)
+            .unwrap();
+        second
+            .height(&terrain, -16, 0, MobSpawnHeightmap::OceanFloor, &tags)
+            .unwrap();
+        terrain.apply_mob_heightmap_priming(&first).unwrap();
+        assert!(!second.is_current(&terrain));
+        assert!(terrain.apply_mob_heightmap_priming(&second).is_err());
+        assert_eq!(
+            terrain
+                .primed_mob_spawn_height(-16, 0, MobSpawnHeightmap::WorldSurface)
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            terrain
+                .primed_mob_spawn_height(-16, 0, MobSpawnHeightmap::OceanFloor)
+                .unwrap(),
+            None
+        );
+        assert!(terrain.final_heightmaps.contains_key(&pos));
+    }
+
+    #[test]
+    fn failed_mob_priming_does_not_record_a_partial_map() {
+        let (mut terrain, tags, _) = priming_fixture();
+        let world = Arc::make_mut(&mut terrain.world);
+        let unknown = world.intern_state(state("unsupported", None));
+        world.set_block_id(-1, -1, 15, unknown).unwrap();
+        let mut history = terrain.mob_heightmap_priming().unwrap();
+        let kind = MobSpawnHeightmap::MotionBlockingNoLeaves;
+        assert!(history.height(&terrain, -16, 0, kind, &tags).is_err());
+        assert!(history.is_empty());
+        assert_eq!(terrain.primed_mob_spawn_height(-16, 0, kind).unwrap(), None);
+    }
+
+    #[test]
+    #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn mob_priming_matches_all_java_heightmap_columns() {
+        let java = super::super::postprocessing_world::tests::java_results_with_args(
+            "CreatureHeightmapPrimingOracle",
+            include_str!("../../tests/java/CreatureHeightmapPrimingOracle.java"),
+            &[],
+        );
+        let kinds = [
+            (MobSpawnHeightmap::WorldSurface, "WORLD_SURFACE"),
+            (MobSpawnHeightmap::OceanFloor, "OCEAN_FLOOR"),
+            (MobSpawnHeightmap::MotionBlocking, "MOTION_BLOCKING"),
+            (
+                MobSpawnHeightmap::MotionBlockingNoLeaves,
+                "MOTION_BLOCKING_NO_LEAVES",
+            ),
+        ];
+        let mut actual = Vec::new();
+        for (kind, name) in kinds {
+            let (terrain, tags, pos) = priming_fixture();
+            let mut history = terrain.mob_heightmap_priming().unwrap();
+            history.height(&terrain, -16, 0, kind, &tags).unwrap();
+            let values = &history.entries[&pos].updated.values[heightmap_index(kind)];
+            let mut line = name.to_string();
+            for value in values {
+                line.push_str(&format!(" {value}"));
+            }
+            actual.push(line);
+        }
+        assert_eq!(java, actual);
+    }
+
+    #[test]
+    #[ignore = "requires installed Minecraft Java Edition 26.3"]
+    fn captured_creature_height_records_unconverted_map_priming() -> Result<()> {
+        use native_world::generation_light::VisibleLightSnapshot;
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let mut resources = native_resources::packs::ResourceStack::open(&game)?;
+        let registry = resources.vanilla_generated_block_registry()?;
+        let (mut terrain, tags, pos) = priming_fixture();
+        let light = VisibleLightSnapshot::new(true, false);
+        let border = RespawnBorder {
+            min_x: -100.0,
+            max_x: 100.0,
+            min_z: -100.0,
+            max_z: 100.0,
+        };
+        let prevent_inside = BTreeSet::new();
+        let kind = MobSpawnHeightmap::MotionBlockingNoLeaves;
+        let mut history = terrain.mob_heightmap_priming()?;
+        {
+            let mut view = GeneratedMobPlacementView::from_captured_terrain(
+                &terrain,
+                &light,
+                &registry,
+                0.0,
+                -16,
+                32,
+                0,
+                kind,
+                border,
+                &prevent_inside,
+                &tags,
+            )?;
+            view.set_heightmap_priming(&mut history)?;
+            assert_eq!(view.height(-16, 0)?, 0);
+            assert_eq!(view.height(-15, 0)?, -8);
+        }
+        assert!(!history.is_empty());
+        assert_eq!(terrain.primed_mob_spawn_height(-15, 0, kind)?, None);
+        terrain.apply_mob_heightmap_priming(&history)?;
+        assert_eq!(terrain.primed_mob_spawn_height(-15, 0, kind)?, Some(-8));
+
+        let (terrain, _, _) = priming_fixture();
+        let mut converted_history = terrain.mob_heightmap_priming()?;
+        {
+            let mut view = GeneratedMobPlacementView::from_captured_terrain(
+                &terrain,
+                &light,
+                &registry,
+                0.0,
+                -16,
+                32,
+                0,
+                kind,
+                border,
+                &prevent_inside,
+                &tags,
+            )?;
+            view.set_terrain_guard(GeneratedCreatureTerrainGuard::new(
+                terrain.snapshot(),
+                BTreeSet::from([pos]),
+                BTreeMap::new(),
+                -16,
+            ));
+            view.set_heightmap_priming(&mut converted_history)?;
+            assert!(view.height(-16, 0).is_err());
+        }
+        assert!(converted_history.is_empty());
+        Ok(())
     }
     #[test]
     fn missing_heightmap_predicates_follow_active_tags_and_fluid_state() {

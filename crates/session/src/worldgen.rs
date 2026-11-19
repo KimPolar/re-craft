@@ -118,7 +118,7 @@ pub use mob_placement::{
     GeneratedCreatureCollisionProgress, GeneratedCreatureInstanceRuleProgress,
     GeneratedCreatureObstructionProgress, GeneratedCreaturePose, GeneratedCreatureProbe,
     GeneratedCreatureProbeProgress, GeneratedCreatureRuleProgress, GeneratedCreatureTerrainGuard,
-    GeneratedMobPlacementView,
+    GeneratedHeightmapRevision, GeneratedMobHeightmapPriming, GeneratedMobPlacementView,
 };
 pub use mob_spawner::{
     FreshCreatureConstruction, GeneratedSheepSpawner, SheepSpawnInputs, SheepSpawnProgress,

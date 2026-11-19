@@ -76,15 +76,15 @@ impl std::error::Error for BlockEditError {}
 
 #[derive(Clone, Debug)]
 struct Registry<T> {
-    entries: Vec<T>,
-    lookup: BTreeMap<T, u32>,
+    entries: Arc<Vec<T>>,
+    lookup: Arc<BTreeMap<T, u32>>,
 }
 
 impl<T: Ord + Clone> Default for Registry<T> {
     fn default() -> Self {
         Self {
-            entries: Vec::new(),
-            lookup: BTreeMap::new(),
+            entries: Arc::new(Vec::new()),
+            lookup: Arc::new(BTreeMap::new()),
         }
     }
 }
@@ -95,8 +95,8 @@ impl<T: Ord + Clone> Registry<T> {
             return *id;
         }
         let id = u32::try_from(self.entries.len()).expect("registry exceeds u32 capacity");
-        self.entries.push(value.clone());
-        self.lookup.insert(value, id);
+        Arc::make_mut(&mut self.entries).push(value.clone());
+        Arc::make_mut(&mut self.lookup).insert(value, id);
         id
     }
 
@@ -801,6 +801,49 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn world_snapshots_share_registries_until_a_new_value_is_interned() {
+        let mut world = World::new("minecraft:overworld");
+        let stone = BlockState {
+            name: "minecraft:stone".into(),
+            properties: BTreeMap::new(),
+        };
+        let stone_id = world.intern_state(stone.clone());
+        let plains_id = world.intern_biome("minecraft:plains".into());
+        let snapshot = world.clone();
+        assert!(Arc::ptr_eq(&world.states.entries, &snapshot.states.entries));
+        assert!(Arc::ptr_eq(&world.states.lookup, &snapshot.states.lookup));
+        assert!(Arc::ptr_eq(&world.biomes.entries, &snapshot.biomes.entries));
+        assert!(Arc::ptr_eq(&world.biomes.lookup, &snapshot.biomes.lookup));
+
+        assert_eq!(world.intern_state(stone.clone()), stone_id);
+        assert_eq!(world.intern_biome("minecraft:plains".into()), plains_id);
+        assert!(Arc::ptr_eq(&world.states.entries, &snapshot.states.entries));
+        assert!(Arc::ptr_eq(&world.biomes.entries, &snapshot.biomes.entries));
+
+        let dirt = world.intern_state(BlockState {
+            name: "minecraft:dirt".into(),
+            properties: BTreeMap::new(),
+        });
+        let forest = world.intern_biome("minecraft:forest".into());
+        assert!(!Arc::ptr_eq(
+            &world.states.entries,
+            &snapshot.states.entries
+        ));
+        assert!(!Arc::ptr_eq(&world.states.lookup, &snapshot.states.lookup));
+        assert!(!Arc::ptr_eq(
+            &world.biomes.entries,
+            &snapshot.biomes.entries
+        ));
+        assert!(!Arc::ptr_eq(&world.biomes.lookup, &snapshot.biomes.lookup));
+        assert_eq!(snapshot.state(stone_id), Some(&stone));
+        assert_eq!(snapshot.state(dirt), None);
+        assert_eq!(snapshot.biome_by_id(plains_id), Some("minecraft:plains"));
+        assert_eq!(snapshot.biome_by_id(forest), None);
+        assert_eq!(world.state(dirt).unwrap().name, "minecraft:dirt");
+        assert_eq!(world.biome_by_id(forest), Some("minecraft:forest"));
+    }
 
     #[test]
     fn chunk_fingerprint_compares_terrain_across_registry_orders() {

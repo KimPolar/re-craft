@@ -123,6 +123,136 @@ fn tracked_tick_session() -> (LoadedSession, ChunkPos, ChunkPos, NamedTag) {
 }
 
 #[test]
+fn holder_dependencies_register_parked_ticks_and_restore_them_without_duplicates() {
+    for required_before_attachment in [false, true] {
+        let mut session = session();
+        let home = session.player_chunk().unwrap();
+        let remote = ChunkPos {
+            x: home.x + 3,
+            z: home.z,
+        };
+        let world = Arc::make_mut(&mut session.world);
+        world.remember_saved_chunk_source_with_activation(
+            home,
+            [17; 32],
+            SavedChunkActivation::Empty,
+        );
+        world
+            .saved_block_entities
+            .insert(home, SavedBlockEntities::Empty);
+        session.require_saved_chunk_sources().unwrap();
+        configure_index(&mut session, true);
+        session.simulation_dependencies = Arc::new(BTreeSet::from([remote]));
+        if required_before_attachment {
+            session.holder_dependencies = Arc::new(BTreeSet::from([remote]));
+        }
+        let (source, _) = ticked_source(remote);
+        session.queue_chunk_window(home, 0);
+        queue_tracked_source(&mut session, remote, source);
+        session.apply_streaming();
+        assert!(session.parked_chunks.contains_key(&remote));
+        assert!(!session.fluid_chunks_seen.contains(&remote));
+        if !required_before_attachment {
+            session.holder_dependencies = Arc::new(BTreeSet::from([remote]));
+            session.apply_streaming();
+        }
+        // The real holder calls this only after its saved FULL read and the
+        // attached source have been matched under the world's read lease.
+        session.register_holder_tick_orders(remote);
+        assert!(session.fluid_chunks_seen.contains(&remote));
+        assert!(session.pending_saved_tick_activation.contains_key(&remote));
+        for order in [
+            &session.generated_block_order,
+            &session.generated_fluid_order,
+        ] {
+            assert!(order.as_ref().unwrap().queue.container(remote).is_some());
+        }
+        let block_sequence = session.block_tick_sequence;
+        let fluid_sequence = session.fluid_sequence;
+
+        session.holder_dependencies = Arc::new(BTreeSet::new());
+        session.apply_streaming();
+        assert!(session.parked_chunks.contains_key(&remote));
+        for order in [
+            &session.generated_block_order,
+            &session.generated_fluid_order,
+        ] {
+            let order = order.as_ref().unwrap();
+            assert!(order.queue.container(remote).is_none());
+            assert!(order.parked.contains_key(&remote));
+        }
+
+        session.holder_dependencies = Arc::new(BTreeSet::from([remote]));
+        if required_before_attachment {
+            session.apply_streaming();
+            session.register_holder_tick_orders(remote);
+        }
+        session.queue_chunk_window(remote, 0);
+        session.apply_streaming();
+        assert!(session.world.chunks.contains_key(&remote));
+        for order in [
+            &session.generated_block_order,
+            &session.generated_fluid_order,
+        ] {
+            assert!(order.as_ref().unwrap().queue.container(remote).is_some());
+        }
+        // A chunk can become visible before the holder's FULL read finishes.
+        // Completing it later must not register the same saved ticks twice.
+        if !required_before_attachment {
+            session.register_holder_tick_orders(remote);
+        }
+        assert_eq!(session.block_tick_sequence, block_sequence);
+        assert_eq!(session.fluid_sequence, fluid_sequence);
+    }
+}
+
+#[test]
+fn parked_holder_ticks_follow_full_completion_order() {
+    let mut session = session();
+    let home = session.player_chunk().unwrap();
+    let first = ChunkPos {
+        x: home.x + 3,
+        z: home.z,
+    };
+    let second = ChunkPos {
+        x: home.x + 4,
+        z: home.z,
+    };
+    let world = Arc::make_mut(&mut session.world);
+    world.remember_saved_chunk_source_with_activation(home, [17; 32], SavedChunkActivation::Empty);
+    world
+        .saved_block_entities
+        .insert(home, SavedBlockEntities::Empty);
+    session.require_saved_chunk_sources().unwrap();
+    configure_index(&mut session, true);
+    session.holder_dependencies = Arc::new(BTreeSet::from([first, second]));
+    session.queue_chunk_window(home, 0);
+    for position in [first, second] {
+        queue_tracked_source(&mut session, position, ticked_source(position).0);
+    }
+    session.apply_streaming();
+    assert!(session.parked_chunks.contains_key(&first));
+    assert!(session.parked_chunks.contains_key(&second));
+
+    // The holder for the later coordinate can finish first.
+    session.register_holder_tick_orders(second);
+    session.register_holder_tick_orders(first);
+    for order in [
+        &session.generated_block_order,
+        &session.generated_fluid_order,
+    ] {
+        assert!(
+            order
+                .as_ref()
+                .unwrap()
+                .queue
+                .registration_order()
+                .ends_with(&[second, first])
+        );
+    }
+}
+
+#[test]
 fn streamed_pending_ticks_keep_delays_across_unload_and_reload() {
     for indexed in [false, true] {
         let mut session = session();

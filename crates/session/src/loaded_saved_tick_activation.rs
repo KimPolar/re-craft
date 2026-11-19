@@ -579,7 +579,8 @@ impl LoadedSession {
                 .world
                 .chunks
                 .get(&position)
-                .context("FULL neighbor is not resident")?;
+                .or_else(|| self.parked_chunks.get(&position))
+                .context("FULL neighbor is not available")?;
             ensure!(
                 current.status.as_deref() == Some("minecraft:full")
                     && terrain

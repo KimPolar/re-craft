@@ -609,16 +609,22 @@ fn save_reconciled_ticking_chunk(
 #[test]
 #[ignore = "requires the generated seed -1 portal fixture with FULL ticking neighbors"]
 fn saved_holder_stream_runs_a_real_ticking_callback() -> Result<()> {
-    verify_saved_holder_callback(false)
+    verify_saved_holder_callback(false, false)
 }
 
 #[test]
 #[ignore = "requires the generated seed -1 portal fixture with FULL ticking neighbors"]
 fn saved_holder_stream_rebases_a_real_callback_after_game_ticks() -> Result<()> {
-    verify_saved_holder_callback(true)
+    verify_saved_holder_callback(true, false)
 }
 
-fn verify_saved_holder_callback(advance_ticks: bool) -> Result<()> {
+#[test]
+#[ignore = "requires the generated seed -1 portal fixture with FULL ticking neighbors"]
+fn saved_holder_stream_ticks_with_neighbors_outside_the_render_window() -> Result<()> {
+    verify_saved_holder_callback(false, true)
+}
+
+fn verify_saved_holder_callback(advance_ticks: bool, park_neighbors: bool) -> Result<()> {
     use crate::{
         saved_full_stream::{SavedFullStream, SavedFullUnavailable},
         saved_ticking_worker::{SavedTickingRequest, SavedTickingWorker},
@@ -759,8 +765,6 @@ fn verify_saved_holder_callback(advance_ticks: bool) -> Result<()> {
         .data_pack_snapshot_selection()
         .context("session pack selection missing")?
         .clone();
-    let before_worker = session.capture_saved_tick_queues()?;
-    let before_sub_tick = before_worker.next_sub_tick();
     let before_chunk = reader
         .read_chunk(center.x, center.z)?
         .context("saved center missing")?;
@@ -799,6 +803,22 @@ fn verify_saved_holder_callback(advance_ticks: bool) -> Result<()> {
         .fork_next_background()?
         .context("saved callback missing")?;
     assert_eq!(id, expected);
+    if park_neighbors {
+        // Keep the queued holder and its FULL dependencies while the
+        // rendering window no longer includes the neighboring chunks.
+        session.queue_chunk_window(center, 0);
+        session.update(Duration::from_millis(50));
+        let visible = session.snapshot();
+        let visible = visible.world.loaded().context("live world missing")?;
+        for position in native_session::ticking_preparation::ticking_dependencies(center) {
+            if position != center {
+                assert!(!visible.chunks.contains_key(&position));
+                assert!(session.has_resident_or_parked_chunk(position));
+            }
+        }
+    }
+    let before_worker = session.capture_saved_tick_queues()?;
+    let before_sub_tick = before_worker.next_sub_tick();
     let mut worker = SavedTickingWorker::start(
         &fork,
         &session,
@@ -887,6 +907,8 @@ fn verify_saved_holder_callback(advance_ticks: bool) -> Result<()> {
             format!("{error:#}").contains("saved chunk preparation could not be preserved"),
             "unexpected save guard failure: {error:#}"
         );
+    }
+    if advance_ticks || park_neighbors {
         let unchanged = reader
             .read_chunk(center.x, center.z)?
             .context("saved center missing")?;
@@ -1002,6 +1024,8 @@ fn saved_holder_stream_waits_for_an_actual_outside_chunk() -> Result<()> {
             .chunks
             .contains_key(&target)
     );
+    let queues = session.capture_saved_tick_queues()?;
+    assert!(queues.registration_order().contains(&target));
     assert_eq!(holders.block_state(center)?, TickingFutureState::Waiting);
     bridge.return_pending(&mut holders)?;
     Ok(())

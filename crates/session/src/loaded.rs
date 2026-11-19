@@ -1923,6 +1923,7 @@ pub struct LoadedSession {
     entity_ticking_chunks: Option<Arc<BTreeSet<ChunkPos>>>,
     simulation_dependencies: Arc<BTreeSet<ChunkPos>>,
     holder_dependencies: Arc<BTreeSet<ChunkPos>>,
+    registered_holder_dependencies: Arc<BTreeSet<ChunkPos>>,
     gameplay_sky_level: Option<Arc<native_resources::sky_light::SkyLevel>>,
     gameplay_sky_darken: Option<u8>,
     flight_speed: f32,
@@ -10123,6 +10124,7 @@ impl LoadedSession {
             entity_ticking_chunks: None,
             simulation_dependencies: Arc::new(BTreeSet::new()),
             holder_dependencies: Arc::new(BTreeSet::new()),
+            registered_holder_dependencies: Arc::new(BTreeSet::new()),
             gameplay_sky_level: None,
             gameplay_sky_darken: None,
             flight_speed: 0.05,
@@ -13959,6 +13961,30 @@ impl LoadedSession {
         Ok(true)
     }
 
+    /// Register tick containers at a verified holder FULL completion. The
+    /// caller must hold the matching read lease until that completion is
+    /// delivered, so neither source identity nor registration order can race.
+    pub fn register_saved_holder_ticks(
+        &mut self,
+        stamp: &native_persistence::save::WorldReadStamp,
+        dimension: &native_persistence::world::DimensionId,
+        pos: ChunkPos,
+        source: [u8; 32],
+    ) -> anyhow::Result<bool> {
+        if !self.saved_full_chunk_attached(stamp, dimension, pos, source)? {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            !self.advancing_tick && self.holder_dependencies.contains(&pos),
+            "saved FULL holder is not current at the session tick boundary"
+        );
+        self.register_holder_tick_orders(pos);
+        if !self.registered_holder_dependencies.contains(&pos) {
+            Arc::make_mut(&mut self.registered_holder_dependencies).insert(pos);
+        }
+        Ok(true)
+    }
+
     pub fn player_chunk(&self) -> Option<ChunkPos> {
         let x = i64::from(self.origin.x).checked_add(self.motion.position.x.floor() as i64)?;
         let z = i64::from(self.origin.z).checked_add(self.motion.position.z.floor() as i64)?;
@@ -14914,6 +14940,7 @@ impl LoadedSession {
         let mut release_budget = RELEASED_TICK_TERRAIN_BUDGET;
         let required_shapes = self.required_shape_update_chunks();
         let required_sky = self.sky_lighting.required_chunks();
+        self.synchronize_holder_tick_orders();
         let required_simulation = Arc::clone(&self.simulation_dependencies);
         let required_holders = Arc::clone(&self.holder_dependencies);
         if let Some(window) = self.pending_respawn_window.take()
@@ -14988,12 +15015,18 @@ impl LoadedSession {
                     &mut self.generated_block_order,
                 ] {
                     if order.as_mut().is_some_and(|order| {
-                        !outside.iter().copied().all(|pos| order.park(pos))
+                        !outside
+                            .iter()
+                            .copied()
+                            .filter(|pos| !required_holders.contains(pos))
+                            .all(|pos| order.park(pos))
                             || !restore
                                 .iter()
                                 .copied()
                                 .filter(|pos| seen.contains(pos))
-                                .all(|pos| order.restore(pos))
+                                .all(|pos| {
+                                    order.queue.container(pos).is_some() || order.restore(pos)
+                                })
                     }) {
                         *order = None;
                     }
@@ -15418,7 +15451,7 @@ impl LoadedSession {
                                         &saved_sand_ticks,
                                     );
                                 } else {
-                                    self.restore_streamed_tick_orders(pos);
+                                    self.retain_streamed_tick_orders(pos);
                                 }
                                 self.register_saved_sculk_chunk(pos);
                                 changed = true;
@@ -15465,7 +15498,7 @@ impl LoadedSession {
                         .unwrap_or_default();
                     self.enqueue_streamed_ticks(pos, &fluids, &blocks);
                 } else {
-                    self.restore_streamed_tick_orders(pos);
+                    self.retain_streamed_tick_orders(pos);
                 }
                 self.register_saved_sculk_chunk(pos);
                 temporary_shapes.push(pos);
@@ -15489,12 +15522,14 @@ impl LoadedSession {
             {
                 continue;
             }
-            for order in [
-                &mut self.generated_fluid_order,
-                &mut self.generated_block_order,
-            ] {
-                if order.as_mut().is_some_and(|order| !order.park(pos)) {
-                    *order = None;
+            if !required_holders.contains(&pos) {
+                for order in [
+                    &mut self.generated_fluid_order,
+                    &mut self.generated_block_order,
+                ] {
+                    if order.as_mut().is_some_and(|order| !order.park(pos)) {
+                        *order = None;
+                    }
                 }
             }
             let chunk = Arc::make_mut(&mut self.world)
@@ -20917,6 +20952,79 @@ impl LoadedSession {
             &mut self.generated_block_order,
         ] {
             if order.as_mut().is_some_and(|order| !order.restore(pos)) {
+                *order = None;
+            }
+        }
+    }
+
+    /// Holder FULL dependencies remain registered even when their terrain is
+    /// parked outside the render window. Retire registrations when the holder
+    /// set changes; additions are registered in FULL-completion order.
+    fn synchronize_holder_tick_orders(&mut self) {
+        if Arc::ptr_eq(
+            &self.registered_holder_dependencies,
+            &self.holder_dependencies,
+        ) {
+            return;
+        }
+        let current = Arc::clone(&self.holder_dependencies);
+        let removed: Vec<_> = self
+            .registered_holder_dependencies
+            .difference(&current)
+            .copied()
+            .collect();
+        for pos in removed {
+            if self.parked_chunks.contains_key(&pos) && self.fluid_chunks_seen.contains(&pos) {
+                self.park_streamed_tick_orders(pos);
+            }
+        }
+        self.registered_holder_dependencies = current;
+    }
+
+    fn register_holder_tick_orders(&mut self, pos: ChunkPos) {
+        if self.fluid_chunks_seen.insert(pos) {
+            let fluids = self
+                .world
+                .saved_fluid_ticks
+                .get(&pos)
+                .cloned()
+                .unwrap_or_default();
+            let blocks = self
+                .world
+                .saved_block_ticks
+                .get(&pos)
+                .cloned()
+                .unwrap_or_default();
+            self.enqueue_streamed_ticks(pos, &fluids, &blocks);
+        } else {
+            self.retain_streamed_tick_orders(pos);
+        }
+    }
+
+    /// A parked chunk can already be active in the tick indexes for a holder.
+    fn retain_streamed_tick_orders(&mut self, pos: ChunkPos) {
+        for order in [
+            &mut self.generated_fluid_order,
+            &mut self.generated_block_order,
+        ] {
+            if order
+                .as_mut()
+                .is_some_and(|order| order.queue.container(pos).is_none() && !order.restore(pos))
+            {
+                *order = None;
+            }
+        }
+    }
+
+    fn park_streamed_tick_orders(&mut self, pos: ChunkPos) {
+        for order in [
+            &mut self.generated_fluid_order,
+            &mut self.generated_block_order,
+        ] {
+            if order
+                .as_mut()
+                .is_some_and(|order| !order.parked.contains_key(&pos) && !order.park(pos))
+            {
                 *order = None;
             }
         }
@@ -35064,6 +35172,69 @@ pub(crate) mod tests {
                 .saved_full_chunk_attached(&stamp, &dimension, home, source)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn holder_tick_registration_retires_even_if_requirement_changes_before_a_tick() {
+        let (_directory, reader, mut session) = locked_session_for_save();
+        let guard = reader.session_guard().unwrap();
+        let stamp = guard.read_stamp().unwrap();
+        let dimension = native_persistence::world::DimensionId::parse("overworld").unwrap();
+        let home = session.player_chunk().unwrap();
+        let source = [7; 32];
+        let world = Arc::make_mut(&mut session.world);
+        world.remember_saved_chunk_source_with_activation(
+            home,
+            source,
+            native_world::loaded::SavedChunkActivation::Empty,
+        );
+        world
+            .saved_block_entities
+            .insert(home, native_world::loaded::SavedBlockEntities::Empty);
+        session.set_initial_game_time(100).unwrap();
+        assert_eq!(
+            session.install_saved_tick_orders(&[home]).unwrap(),
+            (true, true)
+        );
+        session.simulation_dependencies = Arc::new(BTreeSet::from([home]));
+        session.queue_chunk_window(
+            ChunkPos {
+                x: home.x + 4,
+                z: home.z,
+            },
+            0,
+        );
+        session.update(TICK);
+        assert!(session.parked_chunks.contains_key(&home));
+
+        session
+            .set_holder_dependencies(&stamp, &dimension, Arc::new(BTreeSet::from([home])))
+            .unwrap();
+        let lease = stamp.lock_current().unwrap();
+        assert!(
+            session
+                .register_saved_holder_ticks(&stamp, &dimension, home, source)
+                .unwrap()
+        );
+        for order in [
+            &session.generated_block_order,
+            &session.generated_fluid_order,
+        ] {
+            assert!(order.as_ref().unwrap().queue.container(home).is_some());
+        }
+        session
+            .set_holder_dependencies(&stamp, &dimension, Arc::new(BTreeSet::new()))
+            .unwrap();
+        drop(lease);
+        session.update(TICK);
+        for order in [
+            &session.generated_block_order,
+            &session.generated_fluid_order,
+        ] {
+            let order = order.as_ref().unwrap();
+            assert!(order.queue.container(home).is_none());
+            assert!(order.parked.contains_key(&home));
+        }
     }
 
     #[test]

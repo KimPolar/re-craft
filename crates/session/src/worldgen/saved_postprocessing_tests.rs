@@ -1551,6 +1551,54 @@ fn completed_live_callback_invalidates_old_capture_without_replaying_marks() -> 
     Ok(())
 }
 
+#[test]
+#[cfg(target_os = "windows")]
+fn saved_ticking_can_use_holder_required_chunks_outside_the_render_window() -> Result<()> {
+    use crate::{GameSession, ticking_preparation::TickingFutureState};
+    use std::time::Duration;
+
+    for mark_x in [7, 9] {
+        let ((_, area, ids, registration, mut session, _, _), guard) =
+            live_callback_fixture_with_guard(mark_x)?;
+        let center = ChunkPos { x: 0, z: 0 };
+        let dimension = DimensionId::parse("overworld")?;
+        let stamp = guard.read_stamp()?;
+        session.set_holder_dependencies(
+            &stamp,
+            &dimension,
+            Arc::new(registration.iter().copied().collect()),
+        )?;
+        session.queue_chunk_window(ChunkPos { x: 5, z: 0 }, 0);
+        session.update(Duration::from_millis(50));
+        let snapshot = session.snapshot();
+        let visible = snapshot.world.loaded().context("loaded world missing")?;
+        for &position in &registration {
+            assert!(!visible.chunks.contains_key(&position));
+            assert!(session.has_resident_or_parked_chunk(position));
+        }
+        let source = Arc::new(area.materialize(&dimension)?);
+        let terrain =
+            session.capture_generation_terrain_stage(source, registration.iter().copied())?;
+        let ticks = session.capture_saved_tick_queues()?;
+        for &position in &registration {
+            assert!(ticks.registration_order().contains(&position));
+        }
+        let mut future = ready_future(center, &registration)?;
+        let mut worker = future.fork_queued_callback()?;
+        let mut batch = begin_no_effect_fixture(&area, &ids, &terrain, &ticks)?;
+        assert!(batch.dispatch(&mut worker, ticks.game_time())?);
+        let result = batch.finish()?;
+        if mark_x == 7 {
+            session.apply_no_effect_saved_ticking(&mut future, &terrain, &result)?;
+        } else {
+            session.apply_scheduled_saved_ticking(&mut future, &terrain, &result)?;
+        }
+        assert_eq!(future.state(), TickingFutureState::Available);
+        assert!(session.has_resident_or_parked_chunk(center));
+    }
+    Ok(())
+}
+
 fn write_ticking_fixture_regions(root: &std::path::Path, area: &ChunkArea) -> Result<()> {
     use flate2::{Compression, write::ZlibEncoder};
     use std::io::Write;

@@ -389,7 +389,7 @@ impl SavedFullStream {
                 return Err(error);
             }
             let ready = if let PendingState::Full(source) = pending.state {
-                match session.saved_full_chunk_attached(
+                match session.register_saved_holder_ticks(
                     &self.stamp,
                     &self.dimension,
                     pending.request.position(),

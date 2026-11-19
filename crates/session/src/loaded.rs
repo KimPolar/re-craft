@@ -1922,6 +1922,7 @@ pub struct LoadedSession {
     player_loading_dependencies_dirty: bool,
     entity_ticking_chunks: Option<Arc<BTreeSet<ChunkPos>>>,
     simulation_dependencies: Arc<BTreeSet<ChunkPos>>,
+    last_tick_parked_terrain: Vec<ChunkPos>,
     holder_dependencies: Arc<BTreeSet<ChunkPos>>,
     registered_holder_dependencies: Arc<BTreeSet<ChunkPos>>,
     gameplay_sky_level: Option<Arc<native_resources::sky_light::SkyLevel>>,
@@ -10167,6 +10168,7 @@ impl LoadedSession {
             player_loading_dependencies_dirty: false,
             entity_ticking_chunks: None,
             simulation_dependencies: Arc::new(BTreeSet::new()),
+            last_tick_parked_terrain: Vec::new(),
             holder_dependencies: Arc::new(BTreeSet::new()),
             registered_holder_dependencies: Arc::new(BTreeSet::new()),
             gameplay_sky_level: None,
@@ -14989,6 +14991,63 @@ impl LoadedSession {
             .generation_environment
             .write()
             .unwrap_or_else(|error| error.into_inner()) = next;
+    }
+
+    /// Make parked FULL neighbors available to one holder-managed game tick.
+    /// The render snapshot is published only after these chunks are parked
+    /// again, so a shorter render window does not limit simulation reads.
+    fn expose_ticking_terrain(&mut self) -> Vec<ChunkPos> {
+        let positions: Vec<_> = if self.holder_managed_saved_ticks
+            && self.player_simulation.is_some()
+            && !self.parked_chunks.is_empty()
+        {
+            self.simulation_dependencies
+                .iter()
+                .copied()
+                .filter(|position| {
+                    self.parked_chunks
+                        .get(position)
+                        .is_some_and(|chunk| chunk.status.as_deref() == Some("minecraft:full"))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if self.last_tick_parked_terrain != positions {
+            self.last_tick_parked_terrain.clone_from(&positions);
+            self.random_tick_revision = None;
+        }
+        if !positions.is_empty() {
+            let world = Arc::make_mut(&mut self.world);
+            for position in &positions {
+                let chunk = self
+                    .parked_chunks
+                    .remove(position)
+                    .expect("parked ticking terrain was checked");
+                assert!(world.chunks.insert(*position, chunk).is_none());
+            }
+        }
+        positions
+    }
+
+    /// Respawning may change the render window during a tick. Keep terrain
+    /// that has become visible, and park only the chunks still outside it.
+    fn repark_ticking_terrain(&mut self, positions: Vec<ChunkPos>) {
+        if positions.is_empty() {
+            return;
+        }
+        let world = Arc::make_mut(&mut self.world);
+        for position in positions {
+            if self
+                .stream_window
+                .is_some_and(|window| within_window(position, window))
+            {
+                continue;
+            }
+            if let Some(chunk) = world.chunks.remove(&position) {
+                assert!(self.parked_chunks.insert(position, chunk).is_none());
+            }
+        }
     }
 
     fn apply_streaming(&mut self) {
@@ -26274,11 +26333,45 @@ impl LoadedSession {
 
     fn advance_tick(&mut self) {
         self.advancing_tick = true;
-        self.advance_tick_inner();
+        let exposed = self.advance_tick_inner();
         self.advancing_tick = false;
+        self.update_player_simulation();
+        self.chest_lids.tick(self.inventory.menu());
+        crate::collect_pickup_sounds(
+            &mut self.pickup_sounds,
+            &mut self.dropped_items,
+            &mut self.experience_orbs,
+        );
+        crate::collect_extinguish_sounds(
+            &mut self.extinguish_sounds,
+            &mut self.dropped_items,
+            &mut self.experience_orbs,
+        );
+        crate::collect_water_entry_sounds(&mut self.consume_sounds, &mut self.dropped_items);
+        let vibrations: Vec<_> = self.dropped_items.drain_vibrations().collect();
+        for vibration in vibrations {
+            match vibration {
+                crate::items::ItemVibration::Splash(entry) => self.dispatch_item_splash(entry),
+                crate::items::ItemVibration::CactusDamage(position) => {
+                    self.dispatch_vibration("minecraft:entity_damage", position, None, None, None)
+                }
+            }
+        }
+        let entries: Vec<_> = self.dropped_items.drain_water_entries().collect();
+        for mut entry in entries {
+            entry.tick = self.tick;
+            if self.item_water_entries.len() == 4096 {
+                self.item_water_entries.pop_front();
+            }
+            self.item_water_entries.push_back(entry);
+        }
+        // Server block entities run after entity ticks, so an item event cannot
+        // replace a vibration that is still in flight during this tick.
+        self.advance_saved_sculk_listeners();
+        self.repark_ticking_terrain(exposed);
     }
 
-    fn advance_tick_inner(&mut self) {
+    fn advance_tick_inner(&mut self) -> Vec<ChunkPos> {
         self.game_time = self.game_time.wrapping_add(1);
         // MinecraftServer advances shared clocks before ticking its levels.
         for clock in self.world_clocks.values_mut() {
@@ -26317,6 +26410,7 @@ impl LoadedSession {
         self.refresh_movement_speed();
         let camera_speed = self.movement_speed(camera_sprinting);
         self.apply_streaming();
+        let exposed = self.expose_ticking_terrain();
         self.advance_pending_lighting();
         // ServerLevel runs its scheduled block ticks before its fluid ticks.
         self.advance_block_ticks();
@@ -26346,7 +26440,7 @@ impl LoadedSession {
                     Ok(true) => {
                         self.tick += 1;
                         self.mark_advanced_saved_tick_chunks_dirty();
-                        return;
+                        return exposed;
                     }
                     Ok(false) => {}
                     Err(error) => self
@@ -26480,7 +26574,7 @@ impl LoadedSession {
             self.tick_experience_orbs(false);
             self.tick += 1;
             self.mark_advanced_saved_tick_chunks_dirty();
-            return;
+            return exposed;
         }
         self.damage_cooldown.tick();
         self.player_effect_tick = self.player_effect_tick.wrapping_add(1);
@@ -28622,6 +28716,7 @@ impl LoadedSession {
         }
         self.tick += 1;
         self.mark_advanced_saved_tick_chunks_dirty();
+        exposed
     }
 
     fn tick_experience_orbs(&mut self, alive: bool) {
@@ -28809,43 +28904,6 @@ impl LoadedSession {
         while self.accumulated >= TICK && processed < limit {
             self.accumulated -= TICK;
             self.advance_tick();
-            self.update_player_simulation();
-            self.chest_lids.tick(self.inventory.menu());
-            crate::collect_pickup_sounds(
-                &mut self.pickup_sounds,
-                &mut self.dropped_items,
-                &mut self.experience_orbs,
-            );
-            crate::collect_extinguish_sounds(
-                &mut self.extinguish_sounds,
-                &mut self.dropped_items,
-                &mut self.experience_orbs,
-            );
-            crate::collect_water_entry_sounds(&mut self.consume_sounds, &mut self.dropped_items);
-            let vibrations: Vec<_> = self.dropped_items.drain_vibrations().collect();
-            for vibration in vibrations {
-                match vibration {
-                    crate::items::ItemVibration::Splash(entry) => self.dispatch_item_splash(entry),
-                    crate::items::ItemVibration::CactusDamage(position) => self.dispatch_vibration(
-                        "minecraft:entity_damage",
-                        position,
-                        None,
-                        None,
-                        None,
-                    ),
-                }
-            }
-            let entries: Vec<_> = self.dropped_items.drain_water_entries().collect();
-            for mut entry in entries {
-                entry.tick = self.tick;
-                if self.item_water_entries.len() == 4096 {
-                    self.item_water_entries.pop_front();
-                }
-                self.item_water_entries.push_back(entry);
-            }
-            // Server block entities run after entity ticks, so an item event cannot
-            // replace a vibration that is still in flight during this tick.
-            self.advance_saved_sculk_listeners();
             processed += 1;
         }
         if processed > 0 {
@@ -35170,6 +35228,290 @@ pub(crate) mod tests {
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].0, fluid_order);
         assert_eq!(ready[0].1.key, fluid.key);
+    }
+
+    #[test]
+    fn holder_managed_ticks_run_outside_the_render_window_without_exposing_terrain() {
+        let (_directory, _reader, mut session, home, east, missing) =
+            incomplete_saved_ticking_session();
+        stream_full_ticking_neighbor(&mut session, home, missing);
+        session.holder_managed_saved_ticks = true;
+        session.holder_block_ticking = Arc::new(BTreeSet::from([east]));
+        session.holder_entity_ticking = Arc::new(BTreeSet::from([east]));
+        session.refresh_entity_ticking_chunks();
+        session.simulation_dependencies = Arc::new(session.world.chunks.keys().copied().collect());
+        session.holder_dependencies = Arc::clone(&session.simulation_dependencies);
+        session.random_tick_speed = 0;
+
+        let home_sand = IVec3::new(2, 2, 2);
+        let east_sand = IVec3::new(18, 2, 2);
+        let sand = session.intern_block(state("minecraft:sand", &[]));
+        assert!(session.set(home_sand, sand));
+        assert!(session.set(east_sand, sand));
+        let home_key = *session
+            .sand_pending
+            .iter()
+            .find(|key| key.x == session.origin.x + 2)
+            .unwrap();
+        let east_key = *session
+            .sand_pending
+            .iter()
+            .find(|key| key.x == session.origin.x + 18)
+            .unwrap();
+        let water = FluidState {
+            kind: FluidKind::Water,
+            amount: 8,
+            source: true,
+            falling: false,
+        };
+        session.schedule_fluid(IVec3::new(3, 2, 3), water, 0);
+        session.schedule_fluid(IVec3::new(19, 2, 3), water, 0);
+        let previous = Arc::clone(&session.world);
+        let east_absolute = session.origin + east_sand;
+
+        let incomplete = ChunkPos {
+            x: east.x + 1,
+            z: east.z + 1,
+        };
+        Arc::make_mut(
+            Arc::make_mut(&mut session.world)
+                .chunks
+                .get_mut(&incomplete)
+                .unwrap(),
+        )
+        .status = Some("minecraft:noise".into());
+        session.queue_chunk_window(home, 0);
+        session.update(TICK * 2);
+        assert!(session.parked_chunks.contains_key(&east));
+        assert!(session.sand_pending.contains(&home_key));
+        assert!(session.sand_pending.contains(&east_key));
+        assert_eq!(session.fluid_pending.len(), 2);
+        assert!(
+            !session
+                .snapshot()
+                .world
+                .loaded()
+                .unwrap()
+                .chunks
+                .contains_key(&east)
+        );
+
+        Arc::make_mut(session.parked_chunks.get_mut(&incomplete).unwrap()).status =
+            Some("minecraft:full".into());
+        session.update(TICK);
+        assert!(session.sand_pending.contains(&home_key));
+        assert!(!session.sand_pending.contains(&east_key));
+        assert_eq!(session.fluid_pending.len(), 1);
+        assert!(session.dirty_chunk_positions().contains(&east));
+        assert_eq!(session.falling_sand.len(), 1);
+        assert!(session.falling_sand[0].motion.age > 0);
+        assert!(
+            !session
+                .snapshot()
+                .world
+                .loaded()
+                .unwrap()
+                .chunks
+                .contains_key(&east)
+        );
+        assert!(session.parked_chunks.contains_key(&east));
+        assert_eq!(
+            previous
+                .block(east_absolute.x, east_absolute.y, east_absolute.z)
+                .unwrap()
+                .name,
+            "minecraft:sand"
+        );
+        let mut offscreen = session.world.as_ref().clone();
+        offscreen
+            .chunks
+            .insert(east, Arc::clone(&session.parked_chunks[&east]));
+        assert_eq!(
+            offscreen
+                .block(east_absolute.x, east_absolute.y, east_absolute.z)
+                .unwrap()
+                .name,
+            "minecraft:air"
+        );
+
+        session.holder_block_ticking = Arc::new(BTreeSet::from([home, east]));
+        session.holder_entity_ticking = Arc::new(BTreeSet::from([home, east]));
+        session.refresh_entity_ticking_chunks();
+        session.queue_chunk_window(home, 1);
+        session.update(TICK);
+        assert!(!session.sand_pending.contains(&home_key));
+        assert!(!session.sand_pending.contains(&east_key));
+        assert!(session.fluid_pending.is_empty());
+        assert!(
+            session
+                .snapshot()
+                .world
+                .loaded()
+                .unwrap()
+                .chunks
+                .contains_key(&east)
+        );
+        assert_eq!(session.falling_sand.len(), 2);
+    }
+
+    #[test]
+    fn offscreen_ticking_uses_indexed_saved_block_and_fluid_queues() {
+        use crate::worldgen::chunk_ticks::{
+            ChunkTicks, ConvertedChunkTicks, RegionTicks, SavedTick, TickRegistry,
+        };
+        let (_directory, _reader, mut session, home, east, missing) =
+            incomplete_saved_ticking_session();
+        stream_full_ticking_neighbor(&mut session, home, missing);
+        let registration: Vec<_> = session.world.chunks.keys().copied().collect();
+        let chunks = registration
+            .iter()
+            .copied()
+            .map(|pos| {
+                let relative = if pos == home {
+                    Some(IVec3::new(2, 2, 2))
+                } else if pos == east {
+                    Some(IVec3::new(18, 2, 2))
+                } else {
+                    None
+                };
+                let make = |kind: &str| {
+                    relative
+                        .map(|relative| SavedTick {
+                            kind: kind.into(),
+                            position: (session.origin + relative).to_array(),
+                            delay: 0,
+                            priority: 0,
+                        })
+                        .into_iter()
+                        .collect()
+                };
+                (
+                    pos,
+                    ConvertedChunkTicks {
+                        blocks: ChunkTicks::from_saved(pos, make("minecraft:sand")).unwrap(),
+                        fluids: ChunkTicks::from_saved(pos, make("minecraft:water")).unwrap(),
+                    },
+                )
+            })
+            .collect();
+        let region = RegionTicks::new_ordered(chunks, 42, 0, &registration).unwrap();
+        let snapshot = region.activated_snapshot();
+        session.install_generated_ticks(&snapshot).unwrap();
+        session
+            .install_generated_block_order(
+                &snapshot,
+                region
+                    .captured_indexed_queue(TickRegistry::Block, &registration)
+                    .unwrap(),
+            )
+            .unwrap();
+        session
+            .install_generated_fluid_order(
+                &snapshot,
+                region
+                    .captured_indexed_queue(TickRegistry::Fluid, &registration)
+                    .unwrap(),
+            )
+            .unwrap();
+        session.holder_managed_saved_ticks = true;
+        session.holder_block_ticking = Arc::new(BTreeSet::from([east]));
+        session.holder_entity_ticking = Arc::new(BTreeSet::from([east]));
+        session.refresh_entity_ticking_chunks();
+        session.simulation_dependencies = Arc::new(registration.iter().copied().collect());
+        session.holder_dependencies = Arc::clone(&session.simulation_dependencies);
+        session.random_tick_speed = 0;
+        session.queue_chunk_window(home, 0);
+        session.update(TICK);
+
+        assert!(session.parked_chunks.contains_key(&east));
+        assert!(session.generated_block_order.is_some());
+        assert!(session.generated_fluid_order.is_some());
+        assert_eq!(session.sand_ticks.len(), 1);
+        assert_eq!(
+            session.sand_ticks.values().next().unwrap().x,
+            session.origin.x + 2
+        );
+        assert_eq!(session.fluid_ticks.len(), 1);
+        assert_eq!(
+            session.fluid_ticks.values().next().unwrap().key.x,
+            session.origin.x + 2
+        );
+        assert!(
+            !session
+                .snapshot()
+                .world
+                .loaded()
+                .unwrap()
+                .chunks
+                .contains_key(&east)
+        );
+    }
+
+    #[test]
+    fn offscreen_random_tick_cache_tracks_exposed_full_neighbors() {
+        let (_directory, _reader, mut session, home, east, missing) =
+            incomplete_saved_ticking_session();
+        stream_full_ticking_neighbor(&mut session, home, missing);
+        session.holder_managed_saved_ticks = true;
+        session.holder_block_ticking = Arc::new(BTreeSet::from([east]));
+        session.holder_entity_ticking = Arc::new(BTreeSet::from([east]));
+        session.simulation_dependencies = Arc::new(session.world.chunks.keys().copied().collect());
+        session.holder_dependencies = Arc::clone(&session.simulation_dependencies);
+        session.queue_chunk_window(home, 0);
+        session.apply_streaming();
+
+        let exposed = session.expose_ticking_terrain();
+        session.refresh_random_tick_sections();
+        assert!(
+            session
+                .active_random_tick_sections
+                .iter()
+                .any(|entry| entry.0 == east)
+        );
+        let revision = session.random_tick_revision;
+        session.repark_ticking_terrain(exposed);
+        let exposed = session.expose_ticking_terrain();
+        assert_eq!(session.random_tick_revision, revision);
+        session.repark_ticking_terrain(exposed);
+
+        let incomplete = ChunkPos {
+            x: east.x + 1,
+            z: east.z + 1,
+        };
+        Arc::make_mut(session.parked_chunks.get_mut(&incomplete).unwrap()).status =
+            Some("minecraft:noise".into());
+        let exposed = session.expose_ticking_terrain();
+        assert_eq!(session.random_tick_revision, None);
+        session.refresh_random_tick_sections();
+        assert!(
+            !session
+                .active_random_tick_sections
+                .iter()
+                .any(|entry| entry.0 == east)
+        );
+        session.repark_ticking_terrain(exposed);
+    }
+
+    #[test]
+    fn offscreen_ticking_terrain_follows_a_window_change_during_the_tick() {
+        let (_directory, _reader, mut session, home, east, missing) =
+            incomplete_saved_ticking_session();
+        stream_full_ticking_neighbor(&mut session, home, missing);
+        session.holder_managed_saved_ticks = true;
+        session.simulation_dependencies = Arc::new(session.world.chunks.keys().copied().collect());
+        session.holder_dependencies = Arc::clone(&session.simulation_dependencies);
+        session.queue_chunk_window(home, 0);
+        session.apply_streaming();
+        let exposed = session.expose_ticking_terrain();
+        assert!(exposed.contains(&east));
+
+        session.queue_chunk_window(east, 0);
+        session.apply_streaming();
+        session.repark_ticking_terrain(exposed);
+        assert!(session.world.chunks.contains_key(&east));
+        assert!(!session.parked_chunks.contains_key(&east));
+        assert!(!session.world.chunks.contains_key(&home));
+        assert!(session.parked_chunks.contains_key(&home));
     }
 
     #[test]

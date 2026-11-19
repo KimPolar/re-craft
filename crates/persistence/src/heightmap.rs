@@ -654,6 +654,13 @@ fn full_predicates(flags: BlockHeightFlags) -> [bool; 4] {
 }
 
 impl FullHeightmaps {
+    /// First available Y for each FULL map, in the order WORLD_SURFACE,
+    /// OCEAN_FLOOR, MOTION_BLOCKING, and MOTION_BLOCKING_NO_LEAVES.
+    pub fn first_available_heights(&self, x: i32, z: i32) -> [i32; 4] {
+        let column = (x.rem_euclid(16) + z.rem_euclid(16) * 16) as usize;
+        std::array::from_fn(|kind| self.bounds.min_y + self.values[kind][column] as i32)
+    }
+
     /// First available Y for the final map used by the initial bonus chest.
     pub fn motion_blocking_no_leaves(&self, x: i32, z: i32) -> i32 {
         let column = (x.rem_euclid(16) + z.rem_euclid(16) * 16) as usize;
@@ -1197,6 +1204,11 @@ mod tests {
                 .collect(),
         );
         let mut full = FullHeightmaps::from_converted(bounds, &tag).unwrap();
+        assert_eq!(full.first_available_heights(0, 0), [-64, -27, 10, 47]);
+        assert_eq!(
+            full.first_available_heights(-1, -1),
+            std::array::from_fn(|kind| -64 + values[kind][255] as i32)
+        );
         let encoded_view = |full: &FullHeightmaps| {
             SpawnHeightmaps::read(
                 &NamedTag {
@@ -1225,6 +1237,7 @@ mod tests {
         let stone = classify(&block("minecraft:stone")).unwrap();
         full.update_after_change(0, 319, 0, stone, |_, _, _| unreachable!())
             .unwrap();
+        assert_eq!(full.first_available_heights(0, 0), [320; 4]);
         assert_eq!(full.spawn_heightmaps(), encoded_view(&full));
         assert_eq!(
             full.spawn_heightmaps()

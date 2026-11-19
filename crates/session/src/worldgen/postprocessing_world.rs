@@ -756,9 +756,20 @@ impl GeneratedPostprocessing {
         if self.failed || self.light_checkpoint.is_some() {
             return None;
         }
+        let mut changed_heights = BTreeMap::new();
+        for position in &self.edits {
+            let chunk = position.chunk();
+            let maps = self.heightmaps.get(&chunk)?;
+            changed_heights.insert(
+                (position.x, position.z),
+                maps.first_available_heights(position.x, position.z),
+            );
+        }
         Some(super::GeneratedCreatureTerrainGuard::new(
             Arc::clone(&self.world),
-            self.edits.iter().map(|pos| (pos.x, pos.z)).collect(),
+            self.heightmaps.keys().copied().collect(),
+            changed_heights,
+            self.min_y,
         ))
     }
 
@@ -6251,13 +6262,58 @@ pub(super) mod tests {
                     .is_ok(),
                 !tagged
             );
-            assert_eq!(guard.check_height(8, 8).is_ok(), !tagged);
+            let height = stage.heightmaps[&chunk].first_available_heights(8, 8)[0];
+            assert!(
+                guard
+                    .check_height(
+                        8,
+                        8,
+                        native_resources::mob_spawn_placement::MobSpawnHeightmap::WorldSurface,
+                        true,
+                        height,
+                    )
+                    .is_ok()
+            );
+            if tagged {
+                assert!(
+                    guard
+                        .check_height(
+                            8,
+                            8,
+                            native_resources::mob_spawn_placement::MobSpawnHeightmap::WorldSurface,
+                            true,
+                            height - 1,
+                        )
+                        .is_err()
+                );
+            }
             assert!(
                 guard
                     .check_block(glam::IVec3::ZERO, stage.source.block(0, 0, 0).unwrap(),)
                     .is_ok()
             );
-            assert!(guard.check_height(0, 0).is_ok());
+            assert!(
+                guard
+                    .check_height(
+                        0,
+                        0,
+                        native_resources::mob_spawn_placement::MobSpawnHeightmap::WorldSurface,
+                        false,
+                        0,
+                    )
+                    .is_ok()
+            );
+            assert!(
+                guard
+                    .check_height(
+                        0,
+                        0,
+                        native_resources::mob_spawn_placement::MobSpawnHeightmap::WorldSurface,
+                        false,
+                        16,
+                    )
+                    .is_err()
+            );
             let result = stage.finish().unwrap();
             assert_eq!(
                 result.world.block(8, 8, 8).unwrap().properties["snowy"],
@@ -6265,6 +6321,108 @@ pub(super) mod tests {
             );
             assert_eq!(result.edits.len(), usize::from(tagged));
         }
+    }
+
+    fn resumed_creature_height_trace() -> Vec<String> {
+        use native_persistence::heightmap::{
+            BlockHeightFlags, FullHeightmaps, GeneratedHeightmaps, HeightBounds,
+            encode_generated_heightmaps, generated_full_heightmaps,
+        };
+        use native_resources::mob_spawn_placement::MobSpawnHeightmap;
+
+        let bounds = HeightBounds {
+            min_y: 0,
+            max_y: 16,
+        };
+        let mut original = [0; 256];
+        original[0] = 8;
+        let kinds = [
+            (MobSpawnHeightmap::WorldSurface, "WORLD_SURFACE"),
+            (MobSpawnHeightmap::OceanFloor, "OCEAN_FLOOR"),
+            (MobSpawnHeightmap::MotionBlocking, "MOTION_BLOCKING"),
+            (
+                MobSpawnHeightmap::MotionBlockingNoLeaves,
+                "MOTION_BLOCKING_NO_LEAVES",
+            ),
+        ];
+        let mut trace = Vec::new();
+        for primed in [false, true] {
+            for edit in ["none", "same", "raised", "liquid"] {
+                let present = primed.then_some(&original);
+                let source = encode_generated_heightmaps(
+                    bounds,
+                    &GeneratedHeightmaps {
+                        world_surface: present,
+                        ocean_floor: present,
+                        motion_blocking: present,
+                        motion_blocking_no_leaves: present,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let converted = generated_full_heightmaps(bounds, &source).unwrap();
+                let mut maps = FullHeightmaps::from_converted(bounds, &converted).unwrap();
+                if edit != "none" {
+                    let y = if edit == "same" { 7 } else { 10 };
+                    maps.update_after_change(
+                        0,
+                        y,
+                        0,
+                        BlockHeightFlags {
+                            is_air: false,
+                            blocks_motion: edit != "liquid",
+                            blocks_motion_no_leaves: edit != "liquid",
+                            has_fluid: edit == "liquid",
+                        },
+                        |_, _, _| unreachable!(),
+                    )
+                    .unwrap();
+                }
+                let heights = maps.first_available_heights(0, 0);
+                let guard = super::super::GeneratedCreatureTerrainGuard::new(
+                    Arc::new(World::new("minecraft:overworld")),
+                    BTreeSet::from([ChunkPos { x: 0, z: 0 }]),
+                    if edit == "none" {
+                        BTreeMap::new()
+                    } else {
+                        BTreeMap::from([((0, 0), heights)])
+                    },
+                    0,
+                );
+                for ((kind, name), height) in kinds.into_iter().zip(heights) {
+                    assert_eq!(
+                        guard.check_height(0, 0, kind, primed, 8).is_ok(),
+                        height == 8,
+                        "{primed} {edit} {name}"
+                    );
+                    trace.push(format!("{primed} {edit} {name} 8 {height}"));
+                }
+            }
+        }
+        trace
+    }
+
+    #[test]
+    fn resumed_creature_height_guard_checks_converted_maps() {
+        let trace = resumed_creature_height_trace();
+        assert_eq!(trace.len(), 32);
+        assert!(trace.contains(&"false none WORLD_SURFACE 8 0".into()));
+        assert!(trace.contains(&"false same WORLD_SURFACE 8 8".into()));
+        assert!(trace.contains(&"true raised MOTION_BLOCKING_NO_LEAVES 8 11".into()));
+        assert!(trace.contains(&"true liquid OCEAN_FLOOR 8 8".into()));
+        assert!(trace.contains(&"true liquid WORLD_SURFACE 8 11".into()));
+    }
+
+    #[test]
+    #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn resumed_creature_height_maps_match_java() {
+        assert_eq!(
+            java_results(
+                "ResumedCreatureHeightOracle",
+                include_str!("../../tests/java/ResumedCreatureHeightOracle.java"),
+            ),
+            resumed_creature_height_trace()
+        );
     }
 
     #[test]

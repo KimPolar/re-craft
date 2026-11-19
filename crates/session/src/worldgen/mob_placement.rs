@@ -817,19 +817,27 @@ enum PlacementBlockFacts {
 }
 
 /// Checks the terrain actually read by a resumed spawn against the private
-/// postprocessing revision. Changed height columns remain conservative until
-/// their captured and postprocessed heightmaps can be reconciled.
+/// postprocessing revision, including the converted chunk's heightmaps.
 #[derive(Clone)]
 pub struct GeneratedCreatureTerrainGuard {
     world: Arc<World>,
-    changed_columns: Arc<BTreeSet<(i32, i32)>>,
+    converted_chunks: Arc<BTreeSet<ChunkPos>>,
+    changed_heights: Arc<BTreeMap<(i32, i32), [i32; 4]>>,
+    min_y: i32,
 }
 
 impl GeneratedCreatureTerrainGuard {
-    pub(super) fn new(world: Arc<World>, changed_columns: BTreeSet<(i32, i32)>) -> Self {
+    pub(super) fn new(
+        world: Arc<World>,
+        converted_chunks: BTreeSet<ChunkPos>,
+        changed_heights: BTreeMap<(i32, i32), [i32; 4]>,
+        min_y: i32,
+    ) -> Self {
         Self {
             world,
-            changed_columns: Arc::new(changed_columns),
+            converted_chunks: Arc::new(converted_chunks),
+            changed_heights: Arc::new(changed_heights),
+            min_y,
         }
     }
 
@@ -841,10 +849,34 @@ impl GeneratedCreatureTerrainGuard {
         Ok(())
     }
 
-    pub(super) fn check_height(&self, x: i32, z: i32) -> Result<()> {
+    pub(super) fn check_height(
+        &self,
+        x: i32,
+        z: i32,
+        kind: MobSpawnHeightmap,
+        primed: bool,
+        height: i32,
+    ) -> Result<()> {
+        let index = match kind {
+            MobSpawnHeightmap::WorldSurface => 0,
+            MobSpawnHeightmap::OceanFloor => 1,
+            MobSpawnHeightmap::MotionBlocking => 2,
+            MobSpawnHeightmap::MotionBlockingNoLeaves => 3,
+        };
+        let chunk = ChunkPos {
+            x: x.div_euclid(16),
+            z: z.div_euclid(16),
+        };
+        // Conversion copies already-primed maps and initializes missing FULL
+        // maps to zero. Only edited columns can subsequently change them.
+        let converted = self
+            .changed_heights
+            .get(&(x, z))
+            .map(|heights| heights[index])
+            .or_else(|| (!primed && self.converted_chunks.contains(&chunk)).then_some(self.min_y));
         ensure!(
-            !self.changed_columns.contains(&(x, z)),
-            "postprocessing changed creature spawn height column ({x}, {z})"
+            converted.is_none_or(|converted| converted == height),
+            "postprocessing changed creature spawn height at ({x}, {z})"
         );
         Ok(())
     }
@@ -970,7 +1002,7 @@ impl<'a> GeneratedMobPlacementView<'a> {
         self.terrain_guard = Some(guard);
     }
 
-    fn block(&self, pos: IVec3) -> Result<&BlockState> {
+    fn source_block(&self, pos: IVec3) -> Result<&BlockState> {
         let chunk = ChunkPos {
             x: pos.x.div_euclid(16),
             z: pos.z.div_euclid(16),
@@ -982,10 +1014,16 @@ impl<'a> GeneratedMobPlacementView<'a> {
         if pos.y < self.min_y || pos.y >= self.max_y {
             return Ok(&self.void_air);
         }
-        let state = self
-            .world
+        self.world
             .block(pos.x, pos.y, pos.z)
-            .context("mob placement block is missing")?;
+            .context("mob placement block is missing")
+    }
+
+    fn block(&self, pos: IVec3) -> Result<&BlockState> {
+        let state = self.source_block(pos)?;
+        if pos.y < self.min_y || pos.y >= self.max_y {
+            return Ok(state);
+        }
         if let Some(guard) = &self.terrain_guard {
             guard.check_block(pos, state)?;
         }
@@ -1141,33 +1179,34 @@ impl native_resources::worldgen_mob_rules::AnimalInstanceSpawnWorld
 
 impl MobPlacementWorld for GeneratedMobPlacementView<'_> {
     fn height(&mut self, x: i32, z: i32) -> Result<i32> {
-        if let Some(guard) = &self.terrain_guard {
-            guard.check_height(x, z)?;
-        }
         let primed = match &self.source {
             PlacementSource::Fresh(batch) => batch.primed_mob_spawn_height(x, z, self.heightmap)?,
             PlacementSource::Captured { terrain, .. } => {
                 terrain.primed_mob_spawn_height(x, z, self.heightmap)?
             }
         };
-        if let Some(height) = primed {
-            return Ok(height);
-        }
-        if let Some(&height) = self.computed_heights.get(&(x, z)) {
-            return Ok(height);
-        }
-        // LIGHT-complete chunks are frozen against generation writes. A
-        // requested column can therefore be scanned lazily without changing
-        // the externally visible heightmap or recomputing an existing one.
-        let mut height = self.min_y;
-        for y in (self.min_y..self.max_y).rev() {
-            let state = self.block(IVec3::new(x, y, z))?;
-            if unprimed_heightmap_matches(state, self.heightmap, self.height_tags)? {
-                height = y + 1;
-                break;
+        let height = if let Some(height) = primed {
+            height
+        } else if let Some(&height) = self.computed_heights.get(&(x, z)) {
+            height
+        } else {
+            // This scan resolves one source heightmap value. Its individual
+            // block reads are not exposed to the spawn; compare the final
+            // value with the converted map before returning it instead.
+            let mut height = self.min_y;
+            for y in (self.min_y..self.max_y).rev() {
+                let state = self.source_block(IVec3::new(x, y, z))?;
+                if unprimed_heightmap_matches(state, self.heightmap, self.height_tags)? {
+                    height = y + 1;
+                    break;
+                }
             }
+            self.computed_heights.insert((x, z), height);
+            height
+        };
+        if let Some(guard) = &self.terrain_guard {
+            guard.check_height(x, z, self.heightmap, primed.is_some(), height)?;
         }
-        self.computed_heights.insert((x, z), height);
         Ok(height)
     }
     fn is_air(&mut self, pos: IVec3) -> Result<bool> {

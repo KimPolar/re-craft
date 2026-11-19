@@ -6583,6 +6583,48 @@ mod tests {
                 assert_eq!(view.height(8, 8).unwrap(), 16);
                 assert_eq!(view.height(8, 8).unwrap(), 16);
             }
+            let changed_position = IVec3::new(8, 15, 8);
+            let mut postprocessed = Arc::clone(&before);
+            let world = Arc::make_mut(&mut postprocessed);
+            let original = world.block(8, 15, 8).unwrap();
+            let replacement = if original.name == "minecraft:stone" {
+                "minecraft:dirt"
+            } else {
+                "minecraft:stone"
+            };
+            let replacement = world.intern_state(BlockState {
+                name: replacement.into(),
+                properties: BTreeMap::new(),
+            });
+            assert!(world.set_block_id(8, 15, 8, replacement).unwrap());
+            for kind in [
+                MobSpawnHeightmap::WorldSurface,
+                MobSpawnHeightmap::OceanFloor,
+                MobSpawnHeightmap::MotionBlocking,
+                MobSpawnHeightmap::MotionBlockingNoLeaves,
+            ] {
+                let mut view =
+                    GeneratedMobPlacementView::new(&batch, kind, border, &tag, &mob_height_tags)
+                        .unwrap();
+                // Cache the source facts first: installing the guard must not
+                // allow a subsequent block query to bypass validation.
+                assert!(view.is_air(changed_position).is_ok());
+                view.set_terrain_guard(GeneratedCreatureTerrainGuard::new(
+                    Arc::clone(&postprocessed),
+                    BTreeSet::from([center]),
+                    BTreeMap::from([((8, 8), [16; 4])]),
+                    0,
+                ));
+                assert_eq!(view.height(8, 8).unwrap(), 16);
+                assert!(view.is_air(changed_position).is_err());
+                view.set_terrain_guard(GeneratedCreatureTerrainGuard::new(
+                    Arc::clone(&postprocessed),
+                    BTreeSet::from([center]),
+                    BTreeMap::from([((8, 8), [15; 4])]),
+                    0,
+                ));
+                assert!(view.height(8, 8).is_err());
+            }
             assert!(Arc::ptr_eq(&before, &batch.snapshot().unwrap()));
         }
         let mut mob_spawns = native_resources::mob_spawns::CreatureSpawns::default();

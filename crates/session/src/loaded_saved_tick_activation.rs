@@ -29,6 +29,13 @@ struct NewTickSchedules {
     next_sub_tick: i64,
 }
 
+struct RebasedTickQueues {
+    blocks: Arc<IndexedRegionQueue>,
+    fluids: Arc<IndexedRegionQueue>,
+    attempts: Vec<CapturedTickAttempt>,
+    next_sub_tick: i64,
+}
+
 struct PostprocessingBlockEdit {
     relative: glam::IVec3,
     position: glam::IVec3,
@@ -145,6 +152,56 @@ impl SavedTickQueueCapture {
             "postprocessing schedules do not reproduce the captured indexes"
         );
         Ok(())
+    }
+
+    /// Replay a verified callback against the current queues. Requiring the
+    /// same outcomes keeps the worker's control flow valid if queues changed.
+    fn rebase_postprocessing_schedules(
+        &self,
+        original: &SavedTickQueueCapture,
+        center: ChunkPos,
+        attempts: &[CapturedTickAttempt],
+        original_next_sub_tick: i64,
+    ) -> Result<RebasedTickQueues> {
+        let mut blocks = self.blocks.as_ref().clone();
+        let mut fluids = self.fluids.as_ref().clone();
+        let mut next = self.next_sub_tick;
+        let mut old_next = original.next_sub_tick;
+        let mut rebased = Vec::with_capacity(attempts.len());
+        for attempt in attempts {
+            ensure!(
+                attempt.tick.sub_tick == old_next,
+                "captured schedule order changed"
+            );
+            old_next = old_next.wrapping_add(1);
+            let delay = i32::try_from(attempt.tick.trigger.wrapping_sub(original.game_time))
+                .context("captured schedule delay is outside the Java integer range")?;
+            let mut updated = attempt.clone();
+            updated.tick.trigger = self.game_time.wrapping_add(i64::from(delay));
+            updated.tick.sub_tick = next;
+            next = next.wrapping_add(1);
+            let queue = match updated.registry {
+                TickRegistry::Block => &mut blocks,
+                TickRegistry::Fluid => &mut fluids,
+            };
+            ensure!(
+                queue.schedule(updated.tick.clone())? == updated.outcome,
+                "postprocessing schedule outcome changed while preparing the callback"
+            );
+            rebased.push(updated);
+        }
+        ensure!(
+            old_next == original_next_sub_tick,
+            "captured schedule counter changed"
+        );
+        blocks.unpack_container(center, self.game_time)?;
+        fluids.unpack_container(center, self.game_time)?;
+        Ok(RebasedTickQueues {
+            blocks: Arc::new(blocks),
+            fluids: Arc::new(fluids),
+            attempts: rebased,
+            next_sub_tick: next,
+        })
     }
 }
 
@@ -269,6 +326,102 @@ impl LoadedSession {
                     .as_mut()
                     .expect("validated fluid index")
                     .queue = Arc::clone(&result.fluid_ticks);
+                self.install_postprocessing_blocks(
+                    block_plan.take().expect("one saved ticking callback"),
+                );
+                self.mark_saved_ticking_completed(
+                    position,
+                    completion.take().expect("one saved ticking callback"),
+                );
+                Ok(())
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+        )?;
+        ensure!(dispatched, "saved ticking callback was not queued");
+        Ok(())
+    }
+
+    /// Reconcile an off-thread callback after the session has advanced. The
+    /// terrain and active rules must still match; each schedule is replayed
+    /// at the actual callback time with the current shared sub-tick counter.
+    /// Changed duplicate or missing-container outcomes are rejected atomically.
+    pub fn apply_rebased_scheduled_saved_ticking(
+        &mut self,
+        future: &mut crate::ticking_preparation::TickingPreparation,
+        terrain: &GenerationTerrainStage,
+        result: &crate::worldgen::saved_postprocessing::SavedTickingResult,
+    ) -> Result<()> {
+        let (capture, attempts, changes, entity_chunks) = result.verify_scheduled_live_callback(
+            terrain,
+            future,
+            self.water_source_conversion,
+            crate::worldgen::GeneratedLavaRules {
+                fast_lava: self.fast_lava,
+                source_conversion: self.lava_source_conversion,
+            },
+        )?;
+        if self.verify_saved_tick_queues(capture).is_ok() {
+            return self.apply_scheduled_saved_ticking(future, terrain, result);
+        }
+        if attempts.is_empty() && changes.is_empty() {
+            return self.apply_no_effect_saved_ticking(future, terrain, result);
+        }
+        let stamp = capture
+            .data_packs()
+            .context("captured data packs are unavailable")?
+            .stamp()
+            .clone();
+        let _read_lease = stamp.lock_current()?;
+        self.verify_generation_terrain_stage(terrain)?;
+        self.verify_no_effect_tick_environment(capture)?;
+        let current = self.capture_saved_tick_queues()?;
+        let center = future.center();
+        let queues = current.rebase_postprocessing_schedules(
+            capture,
+            center,
+            attempts,
+            result.region.ticks().next_sub_tick(),
+        )?;
+        let mut completion = Some(self.verify_ready_saved_ticking_input(future, terrain)?);
+        self.verify_generation_block_entities(terrain, entity_chunks.iter().copied())?;
+        let mut block_plan = Some(self.plan_postprocessing_blocks(terrain, result, changes)?);
+        let plan = self.plan_postprocessing_schedules(
+            &current,
+            center,
+            &queues.attempts,
+            queues.next_sub_tick,
+        )?;
+        let pending = self
+            .pending_saved_tick_activation
+            .get(&center)
+            .context("saved chunk ticks are not pending")?;
+        let (block_moves, fluid_moves, _, _) =
+            self.plan_pending_saved_tick_activation(center, pending, self.scheduled_tick())?;
+        let moved_blocks: BTreeSet<_> = block_moves.iter().map(|entry| entry.new).collect();
+        let moved_fluids: BTreeSet<_> = fluid_moves.iter().map(|entry| entry.new).collect();
+        ensure!(
+            plan.blocks
+                .iter()
+                .all(|(order, _)| !moved_blocks.contains(order))
+                && plan
+                    .fluids
+                    .iter()
+                    .all(|(order, _)| !moved_fluids.contains(order)),
+            "postprocessing schedule collides with a saved tick activation"
+        );
+        let dispatched = future.dispatch_prepared(
+            |position| {
+                self.activate_pending_saved_ticks_inner(position, false)?;
+                self.install_postprocessing_schedules(&plan);
+                self.generated_block_order
+                    .as_mut()
+                    .expect("validated block index")
+                    .queue = Arc::clone(&queues.blocks);
+                self.generated_fluid_order
+                    .as_mut()
+                    .expect("validated fluid index")
+                    .queue = Arc::clone(&queues.fluids);
                 self.install_postprocessing_blocks(
                     block_plan.take().expect("one saved ticking callback"),
                 );

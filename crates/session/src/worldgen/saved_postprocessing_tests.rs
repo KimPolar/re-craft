@@ -2417,6 +2417,162 @@ fn live_scheduled_callback_rejects_stale_clock_queues_and_modified_results() -> 
 
 #[test]
 #[cfg(target_os = "windows")]
+fn rebased_scheduled_callback_matches_a_callback_started_at_the_current_tick() -> Result<()> {
+    use crate::{GameSession, falling_block::FallingKind, ticking_preparation::TickingFutureState};
+    use std::time::Duration;
+
+    let (_root_a, area_a, ids_a, registration_a, mut delayed, terrain_a, old_ticks) =
+        live_callback_fixture(9)?;
+    let (_root_b, area_b, ids_b, registration_b, mut direct, terrain_b, _) =
+        live_callback_fixture(9)?;
+    let center = ChunkPos { x: 0, z: 0 };
+    let mut delayed_future = ready_future(center, &registration_a)?;
+    let mut worker = delayed_future.fork_queued_callback()?;
+    let mut batch = begin_no_effect_fixture(&area_a, &ids_a, &terrain_a, &old_ticks)?;
+    assert!(batch.dispatch(&mut worker, old_ticks.game_time())?);
+    let delayed_result = batch.finish()?;
+
+    for session in [&mut delayed, &mut direct] {
+        session.update(Duration::from_millis(150));
+        session.schedule_sand_for_postprocessing_test(
+            glam::IVec3::new(24, 8, 8),
+            FallingKind::RedSand,
+        );
+    }
+    let direct_ticks = direct.capture_saved_tick_queues()?;
+    assert_eq!(direct_ticks.game_time(), 103);
+    assert_eq!(
+        direct_ticks.next_sub_tick(),
+        old_ticks.next_sub_tick().wrapping_add(1)
+    );
+    let mut direct_future = ready_future(center, &registration_b)?;
+    let mut direct_worker = direct_future.fork_queued_callback()?;
+    let mut direct_batch = begin_no_effect_fixture(&area_b, &ids_b, &terrain_b, &direct_ticks)?;
+    assert!(direct_batch.dispatch(&mut direct_worker, direct_ticks.game_time())?);
+    let direct_result = direct_batch.finish()?;
+
+    delayed.apply_rebased_scheduled_saved_ticking(
+        &mut delayed_future,
+        &terrain_a,
+        &delayed_result,
+    )?;
+    direct.apply_scheduled_saved_ticking(&mut direct_future, &terrain_b, &direct_result)?;
+    assert_eq!(delayed_future.state(), TickingFutureState::Available);
+    assert_eq!(direct_future.state(), TickingFutureState::Available);
+    let delayed_ticks = delayed.capture_saved_tick_queues()?;
+    let direct_ticks = direct.capture_saved_tick_queues()?;
+    assert_eq!(delayed_ticks.next_sub_tick(), direct_ticks.next_sub_tick());
+    let delayed_region = delayed_ticks.isolated_region_ticks()?;
+    let direct_region = direct_ticks.isolated_region_ticks()?;
+    for registry in [TickRegistry::Block, TickRegistry::Fluid] {
+        assert!(
+            delayed_region.captured_indexed_queue_for(registry, &[])?
+                == direct_region.captured_indexed_queue_for(registry, &[])?,
+            "rebased {registry:?} queue differs from direct execution"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+fn rebased_callback_rejects_changed_duplicate_without_partial_effects() -> Result<()> {
+    use crate::{GameSession, falling_block::FallingKind, ticking_preparation::TickingFutureState};
+    use std::time::Duration;
+
+    let (_root, area, ids, registration, mut session, terrain, ticks) = live_callback_fixture(9)?;
+    let center = ChunkPos { x: 0, z: 0 };
+    let mut future = ready_future(center, &registration)?;
+    let mut worker = future.fork_queued_callback()?;
+    let mut batch = begin_no_effect_fixture(&area, &ids, &terrain, &ticks)?;
+    assert!(batch.dispatch(&mut worker, ticks.game_time())?);
+    let result = batch.finish()?;
+    session.update(Duration::from_millis(50));
+    session.schedule_sand_for_postprocessing_test(glam::IVec3::new(9, 8, 8), FallingKind::RedSand);
+    let before = session.capture_saved_tick_queues()?;
+    let world = session.world_for_postprocessing_test();
+    let error = session
+        .apply_rebased_scheduled_saved_ticking(&mut future, &terrain, &result)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("schedule outcome changed"),
+        "{error:#}"
+    );
+    assert_eq!(future.state(), TickingFutureState::Waiting);
+    assert!(future.has_queued_callback());
+    session.verify_saved_tick_queues(&before)?;
+    assert!(Arc::ptr_eq(
+        &world,
+        &session.world_for_postprocessing_test()
+    ));
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn rebased_scheduled_callback_matches_java_at_the_actual_tick() -> Result<()> {
+    use crate::{GameSession, falling_block::FallingKind};
+    use std::time::Duration;
+
+    let (_root, area, ids, registration, mut session, terrain, ticks) = live_callback_fixture(9)?;
+    let center = ChunkPos { x: 0, z: 0 };
+    let mut future = ready_future(center, &registration)?;
+    let mut worker = future.fork_queued_callback()?;
+    let mut batch = begin_no_effect_fixture(&area, &ids, &terrain, &ticks)?;
+    assert!(batch.dispatch(&mut worker, ticks.game_time())?);
+    let result = batch.finish()?;
+    session.update(Duration::from_millis(150));
+    session.schedule_sand_for_postprocessing_test(glam::IVec3::new(24, 8, 8), FallingKind::RedSand);
+    let current = session.capture_saved_tick_queues()?;
+    let temp = tempfile::tempdir()?;
+    let input = temp.path().join("chunk.nbt");
+    let output = temp.path().join("postprocessed.nbt");
+    std::fs::write(
+        &input,
+        native_persistence::nbt::write(&area.chunks[&area.center].document)?,
+    )?;
+    let game_time = current.game_time().to_string();
+    let counter = current.next_sub_tick().to_string();
+    let expected = super::super::postprocessing_world::tests::java_results_with_args(
+        "SavedFullPostprocessingOracle",
+        include_str!("../../tests/java/SavedFullPostprocessingOracle.java"),
+        &[
+            input.to_str().context("invalid NBT input path")?,
+            output.to_str().context("invalid NBT output path")?,
+            "unpack",
+            &game_time,
+            &counter,
+        ],
+    );
+    session.apply_rebased_scheduled_saved_ticking(&mut future, &terrain, &result)?;
+    let after = session.capture_saved_tick_queues()?;
+    let region = after.isolated_region_ticks()?;
+    let mut actual = region
+        .chunk(center)
+        .unwrap()
+        .blocks
+        .pack(after.game_time())
+        .into_iter()
+        .map(|tick| {
+            format!(
+                "{} {},{},{} {} {}",
+                tick.kind,
+                tick.position[0],
+                tick.position[1],
+                tick.position[2],
+                tick.delay,
+                tick.priority
+            )
+        })
+        .collect::<Vec<_>>();
+    actual.push(format!("counter {}", after.next_sub_tick()));
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "windows")]
 #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
 fn live_scheduled_callback_matches_java_saved_ticks() -> Result<()> {
     for (marked_x, elapsed) in [(8, 0), (9, 0), (9, 150)] {

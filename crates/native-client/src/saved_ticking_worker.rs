@@ -95,14 +95,15 @@ impl PreparedSavedTicking {
         }
     }
 
-    /// Apply supported block and schedule effects at the captured tick and
-    /// callback position. Save coordination and holder lifecycle are separate.
+    /// Apply supported block and schedule effects at the original callback
+    /// position, rebasing their timing if the session advanced meanwhile.
+    /// Save coordination and holder lifecycle are separate.
     pub fn apply_scheduled(
         self,
         session: &mut LoadedSession,
         callback: &mut TickingPreparation,
     ) -> std::result::Result<(), SavedTickingApplyError> {
-        match session.apply_scheduled_saved_ticking(callback, &self.terrain, &self.result) {
+        match session.apply_rebased_scheduled_saved_ticking(callback, &self.terrain, &self.result) {
             Ok(()) => {
                 crate::generation_staging::discard_async(self);
                 Ok(())

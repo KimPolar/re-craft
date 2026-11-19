@@ -609,6 +609,16 @@ fn save_reconciled_ticking_chunk(
 #[test]
 #[ignore = "requires the generated seed -1 portal fixture with FULL ticking neighbors"]
 fn saved_holder_stream_runs_a_real_ticking_callback() -> Result<()> {
+    verify_saved_holder_callback(false)
+}
+
+#[test]
+#[ignore = "requires the generated seed -1 portal fixture with FULL ticking neighbors"]
+fn saved_holder_stream_rebases_a_real_callback_after_game_ticks() -> Result<()> {
+    verify_saved_holder_callback(true)
+}
+
+fn verify_saved_holder_callback(advance_ticks: bool) -> Result<()> {
     use crate::{
         saved_full_stream::{SavedFullStream, SavedFullUnavailable},
         saved_ticking_worker::{SavedTickingRequest, SavedTickingWorker},
@@ -749,7 +759,8 @@ fn saved_holder_stream_runs_a_real_ticking_callback() -> Result<()> {
         .data_pack_snapshot_selection()
         .context("session pack selection missing")?
         .clone();
-    let before_sub_tick = session.capture_saved_tick_queues()?.next_sub_tick();
+    let before_worker = session.capture_saved_tick_queues()?;
+    let before_sub_tick = before_worker.next_sub_tick();
     let before_chunk = reader
         .read_chunk(center.x, center.z)?
         .context("saved center missing")?;
@@ -814,6 +825,18 @@ fn saved_holder_stream_runs_a_real_ticking_callback() -> Result<()> {
         holders.preparations_mut().begin_next_background(&fork)?,
         Some(expected)
     );
+    if advance_ticks {
+        // The callback was prepared against the old clock while the game kept
+        // running. Applying it must use the current clock and shared tick order.
+        session.update(Duration::from_millis(150));
+    }
+    let before_apply = session.capture_saved_tick_queues()?;
+    assert_eq!(
+        before_apply.game_time(),
+        before_worker
+            .game_time()
+            .wrapping_add(if advance_ticks { 3 } else { 0 })
+    );
     let deadline = Instant::now() + Duration::from_secs(120);
     let prepared = loop {
         if let Some(result) = worker.try_result()? {
@@ -848,7 +871,7 @@ fn saved_holder_stream_runs_a_real_ticking_callback() -> Result<()> {
         session
             .capture_saved_tick_queues()?
             .next_sub_tick()
-            .wrapping_sub(before_sub_tick),
+            .wrapping_sub(before_apply.next_sub_tick()),
         12
     );
     bridge.return_pending(&mut holders)?;
@@ -856,6 +879,23 @@ fn saved_holder_stream_runs_a_real_ticking_callback() -> Result<()> {
     drop(holders);
     drop(streamer);
     drop(worker);
+    if advance_ticks {
+        // Other loaded chunks still require their own saved postprocessing.
+        // Never bypass that independent save guard to make this test pass.
+        let error = session.draft_block_ticks(center).unwrap_err();
+        ensure!(
+            format!("{error:#}").contains("saved chunk preparation could not be preserved"),
+            "unexpected save guard failure: {error:#}"
+        );
+        let unchanged = reader
+            .read_chunk(center.x, center.z)?
+            .context("saved center missing")?;
+        assert_eq!(
+            native_persistence::nbt::fingerprint(&unchanged.document)?,
+            native_persistence::nbt::fingerprint(&before_chunk.document)?
+        );
+        return Ok(());
+    }
     save_reconciled_ticking_chunk(
         session,
         reader,

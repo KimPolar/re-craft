@@ -2638,6 +2638,8 @@ pub(crate) struct ResumedStructureDraft {
 pub(crate) struct ResumedFeatureDraft {
     identity: Arc<()>,
     revision: Arc<()>,
+    position: native_world::loaded::ChunkPos,
+    heightmap_revision: native_session::worldgen::GeneratedHeightmapRevision,
     source_nbt: Vec<u8>,
     entity_sidecar: Option<Arc<NamedTag>>,
     feature_entity_coverage: bool,
@@ -2700,6 +2702,7 @@ pub(crate) struct ResumedCreaturePlan {
     construction: Option<native_resources::worldgen_mob_geometry::CreatureSpawnGeometry>,
     border: Option<native_session::respawn::RespawnBorder>,
     rule_light: Option<native_world::generation_light::VisibleLightSnapshot>,
+    heightmap_priming: Option<native_session::worldgen::GeneratedMobHeightmapPriming>,
     random: native_resources::worldgen_region_random::RegionRandom,
     group_id: Option<u64>,
     sheep_group: native_resources::worldgen_region_random::AnimalGroupData,
@@ -2760,6 +2763,23 @@ impl ResumedPlannedSpawn {
             && self.border == border
             && self.lit.matches_state(world, light)
     }
+
+    /// Refresh a completed spawn after a later protochunk read primed this
+    /// chunk's heightmaps. No entities or other saved fields are changed.
+    pub fn refresh_heightmaps(
+        &mut self,
+        world: &ResumedTerrainWorld,
+        light: &ResumedStagedLight,
+        spawn_mobs: bool,
+        clocks: &BTreeMap<ResourceId, i64>,
+        border: Option<native_session::respawn::RespawnBorder>,
+    ) -> Result<()> {
+        ensure!(
+            spawn_mobs && self.clocks == *clocks && self.border == border,
+            "creature spawn inputs changed"
+        );
+        self.lit.refresh_heightmaps(world, light)
+    }
 }
 
 impl ResumedCreaturePlan {
@@ -2781,6 +2801,10 @@ impl ResumedCreaturePlan {
     ) -> bool {
         spawn_mobs
             && self.clocks == *clocks
+            && self
+                .heightmap_priming
+                .as_ref()
+                .is_some_and(|priming| priming.is_current(&world.terrain))
             && matches_resumed_revision(&self.identity, &self.revision, world)
             && matches_resumed_revision(&light.identity, &light.revision, world)
             && Arc::ptr_eq(&self.light_revision, &light.light_revision)
@@ -2899,6 +2923,21 @@ impl ResumedSpawnDraft {
     ) -> bool {
         self.spawn_mobs == spawn_mobs && self.lit.matches_state(world, light)
     }
+
+    pub fn refresh_heightmaps(
+        &mut self,
+        world: &ResumedTerrainWorld,
+        light: &ResumedStagedLight,
+        spawn_mobs: bool,
+    ) -> Result<()> {
+        ensure!(
+            self.spawn_mobs == spawn_mobs
+                && light.completed_empty_spawns.get(&self.lit.feature.position)
+                    == Some(&spawn_mobs),
+            "empty spawn completion changed"
+        );
+        self.lit.refresh_heightmaps(world, light)
+    }
 }
 
 impl ResumedLitDraft {
@@ -2914,6 +2953,19 @@ impl ResumedLitDraft {
         self.feature.matches_world(world)
             && matches_resumed_revision(&light.identity, &light.revision, world)
             && Arc::ptr_eq(&self.light_revision, &light.light_revision)
+    }
+
+    pub fn refresh_heightmaps(
+        &mut self,
+        world: &ResumedTerrainWorld,
+        light: &ResumedStagedLight,
+    ) -> Result<()> {
+        ensure!(
+            matches_resumed_revision(&light.identity, &light.revision, world)
+                && Arc::ptr_eq(&self.light_revision, &light.light_revision),
+            "spawn light revision changed"
+        );
+        self.feature.refresh_heightmaps(world)
     }
 }
 
@@ -2956,7 +3008,45 @@ impl ResumedFeatureDraft {
         Ok(native_persistence::nbt::write(source)? == self.source_nbt)
     }
     pub fn matches_world(&self, world: &ResumedTerrainWorld) -> bool {
+        self.heightmap_revision.is_current(&world.terrain) && self.matches_terrain_revision(world)
+    }
+
+    fn matches_terrain_revision(&self, world: &ResumedTerrainWorld) -> bool {
         Arc::ptr_eq(&self.identity, &world.identity) && Arc::ptr_eq(&self.revision, &world.revision)
+    }
+
+    /// Update only generated heightmaps for the same terrain and source.
+    pub fn refresh_heightmaps(&mut self, world: &ResumedTerrainWorld) -> Result<()> {
+        ensure!(
+            self.matches_terrain_revision(world),
+            "feature terrain revision changed"
+        );
+        let position = native_persistence::world::ChunkPos {
+            x: self.position.x,
+            z: self.position.z,
+        };
+        let source = world
+            .sources
+            .get(&position)
+            .context("feature source was not captured")?;
+        ensure!(self.matches_source(source)?, "feature source changed");
+        if self.heightmap_revision.is_current(&world.terrain) {
+            return Ok(());
+        }
+        ensure!(
+            self.heightmap_revision.is_same_terrain(&world.terrain),
+            "feature terrain changed"
+        );
+        let original = preserved_heightmap_fields(source)?;
+        let generated = world.terrain.generated_heightmap_data(self.position)?;
+        let maps = merge_captured_postprocessed_heightmaps(&original, generated)?;
+        let mut document = self.document.clone();
+        replace_unique_root_field(&mut document, "Heightmaps", maps)?;
+        native_persistence::nbt::write(&document)?;
+        let revision = world.terrain.mob_heightmap_revision(self.position)?;
+        self.document = document;
+        self.heightmap_revision = revision;
+        Ok(())
     }
     /// Whether nine neighboring feature passes have finished and the selected
     /// placed features in every completed pass were proven entity-free.
@@ -3017,6 +3107,30 @@ pub(crate) struct ResumedTerrainWorld {
     treasure_starts: BTreeMap<SavedStructureKey, ResumedTreasureStart>,
     feature_entity_sources: ResumedFeatureEntitySources,
     revision: Arc<()>,
+}
+
+/// Apply a spawn's private heightmap history only while producing the draft.
+/// A failed draft leaves the original intermediate world unchanged.
+fn with_resumed_heightmap_priming<T>(
+    world: &mut ResumedTerrainWorld,
+    priming: &native_session::worldgen::GeneratedMobHeightmapPriming,
+    build: impl FnOnce(&ResumedTerrainWorld) -> Result<T>,
+) -> Result<T> {
+    ensure!(
+        priming.is_current(&world.terrain),
+        "creature heightmap history is stale"
+    );
+    if priming.is_empty() {
+        return build(world);
+    }
+    let mut terrain = world.terrain.clone();
+    terrain.apply_mob_heightmap_priming(priming)?;
+    let previous = std::mem::replace(&mut world.terrain, terrain);
+    let result = build(world);
+    if result.is_err() {
+        world.terrain = previous;
+    }
+    result
 }
 
 #[derive(Default)]
@@ -5441,13 +5555,15 @@ impl PreparedExistingGenerator {
                 .context("noise settings are missing disable_mob_generation")?,
             "generator disables mob generation"
         );
-        self.build_creature_plan(
+        let mut plan = self.build_creature_plan(
             position,
             &context.biomes,
             &world.revision,
             &light.light_revision,
             clocks,
-        )
+        )?;
+        plan.heightmap_priming = Some(world.terrain.mob_heightmap_priming()?);
+        Ok(plan)
     }
 
     /// Prepare the same world-generation creature stream for mixed saved and
@@ -5674,6 +5790,7 @@ impl PreparedExistingGenerator {
             construction: None,
             border: None,
             rule_light: None,
+            heightmap_priming: None,
             random: self.generator.region_random(position),
             group_id: None,
             sheep_group: Default::default(),
@@ -5692,10 +5809,10 @@ impl PreparedExistingGenerator {
     /// Plans with an unresolved candidate cannot complete the scheduler.
     pub fn finish_resumed_creatures(
         &mut self,
-        world: &ResumedTerrainWorld,
+        world: &mut ResumedTerrainWorld,
         schedule: &mut GenerationSchedule,
         light: &ResumedStagedLight,
-        plan: ResumedCreaturePlan,
+        mut plan: ResumedCreaturePlan,
         spawn_mobs: bool,
         clocks: &BTreeMap<ResourceId, i64>,
         border: Option<native_session::respawn::RespawnBorder>,
@@ -5708,17 +5825,23 @@ impl PreparedExistingGenerator {
         ensure!(plan.finished, "creature attempts are incomplete");
         ensure!(plan.border == border, "creature spawn border differs");
         self.validate_resumed_spawn(world, schedule, light, plan.position)?;
-        let position = native_persistence::world::ChunkPos {
-            x: plan.position.x,
-            z: plan.position.z,
-        };
-        let mut lit = self.draft_resumed_lit_chunk(world, light, position)?;
-        Self::append_creature_records(&mut lit.feature.document, position, &plan.additions)?;
-        schedule.complete(plan.position, GenerationStage::Spawn)?;
-        Ok(ResumedPlannedSpawn {
-            lit,
-            clocks: plan.clocks,
-            border: plan.border,
+        let priming = plan
+            .heightmap_priming
+            .take()
+            .context("creature heightmap history is missing")?;
+        with_resumed_heightmap_priming(world, &priming, |world| {
+            let position = native_persistence::world::ChunkPos {
+                x: plan.position.x,
+                z: plan.position.z,
+            };
+            let mut lit = self.draft_resumed_lit_chunk(world, light, position)?;
+            Self::append_creature_records(&mut lit.feature.document, position, &plan.additions)?;
+            schedule.complete(plan.position, GenerationStage::Spawn)?;
+            Ok(ResumedPlannedSpawn {
+                lit,
+                clocks: plan.clocks,
+                border: plan.border,
+            })
         })
     }
 
@@ -5850,7 +5973,20 @@ impl PreparedExistingGenerator {
             "creature plan is stale"
         );
         self.validate_resumed_spawn(world, schedule, light, plan.position)?;
-        self.check_creature_candidate(&world.terrain, &light.engine, plan, border, budget, None)
+        let mut priming = plan
+            .heightmap_priming
+            .take()
+            .context("creature heightmap history is missing")?;
+        let result = self.check_creature_candidate(
+            &world.terrain,
+            &light.engine,
+            plan,
+            border,
+            budget,
+            Some(&mut priming),
+        );
+        plan.heightmap_priming = Some(priming);
+        result
     }
 
     /// Test a mixed-terrain candidate without creating or publishing an entity.
@@ -6969,6 +7105,8 @@ impl PreparedExistingGenerator {
         Ok(ResumedFeatureDraft {
             identity: Arc::clone(&self.identity),
             revision: Arc::clone(&world.revision),
+            position: key,
+            heightmap_revision: world.terrain.mob_heightmap_revision(key)?,
             source_nbt,
             entity_sidecar,
             feature_entity_coverage: world.feature_entity_sources.covers(key),
@@ -11853,6 +11991,203 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn resumed_spawn_priming_rolls_back_and_refreshes_stale_drafts() -> Result<()> {
+        use native_resources::{
+            heightmap_tags::HeightmapTags, mob_spawn_placement::MobSpawnHeightmap,
+        };
+        use native_session::worldgen::{
+            CarvedTerrainWorld, FreshGenerationLightTracker, QuartBiomeChunk,
+            StagedGenerationLightEngine, materialize_carved_terrain,
+        };
+        use native_world::loaded::ChunkPos;
+        struct Tags;
+        impl ResourceProvider for Tags {
+            fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+                Ok(path
+                    .contains("blocks_motion_in_heightmap")
+                    .then(|| br#"{"values":[]}"#.to_vec()))
+            }
+        }
+        let position = ChunkPos { x: 0, z: 0 };
+        let biome = QuartBiomeChunk::from_values(
+            [0, 0],
+            0,
+            0,
+            16,
+            vec![ResourceId::parse("minecraft:plains")?; 64],
+        )?;
+        let chunk = native_resources::surface_pass::SurfaceStageChunk {
+            chunk_position: [0, 0],
+            min_y: 0,
+            height: 16,
+            states: vec![Arc::new(json!("minecraft:air")); 4096],
+            fluid_updates: vec![false; 4096],
+            noise_postprocessing: None,
+            surface_postprocessing: None,
+            carver_postprocessing: None,
+        };
+        let terrain = CarvedTerrainWorld::new(materialize_carved_terrain(
+            chunk,
+            &biome,
+            "minecraft:overworld",
+            |_| {
+                Ok(BlockState {
+                    name: "minecraft:air".into(),
+                    properties: BTreeMap::new(),
+                })
+            },
+        )?);
+        let tracker = FreshGenerationLightTracker::new(&terrain, false)?;
+        let identity = Arc::new(());
+        let revision = Arc::new(());
+        let light_revision = Arc::new(());
+        let source = Arc::new(NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![(
+                "Heightmaps".into(),
+                Tag::Compound(vec![("example:map".into(), Tag::Int(37))]),
+            )]),
+        });
+        let key = native_persistence::world::ChunkPos { x: 0, z: 0 };
+        let mut world = ResumedTerrainWorld {
+            identity: Arc::clone(&identity),
+            terrain,
+            sources: BTreeMap::from([(key, Arc::clone(&source))]),
+            feature_touched: BTreeSet::new(),
+            treasure_starts: BTreeMap::new(),
+            feature_entity_sources: ResumedFeatureEntitySources::default(),
+            revision: Arc::clone(&revision),
+        };
+        let mut light = ResumedStagedLight {
+            identity: Arc::clone(&identity),
+            revision: Arc::clone(&revision),
+            engine: StagedGenerationLightEngine::new(tracker),
+            initialized: BTreeSet::new(),
+            activated: BTreeSet::from([position]),
+            light_revision: Arc::clone(&light_revision),
+            completed_empty_spawns: BTreeMap::from([(position, false)]),
+        };
+        let make_lit = || -> Result<ResumedLitDraft> {
+            Ok(ResumedLitDraft {
+                feature: ResumedFeatureDraft {
+                    identity: Arc::clone(&identity),
+                    revision: Arc::clone(&revision),
+                    position,
+                    heightmap_revision: world.terrain.mob_heightmap_revision(position)?,
+                    source_nbt: native_persistence::nbt::write(&source)?,
+                    entity_sidecar: None,
+                    feature_entity_coverage: false,
+                    document: NamedTag {
+                        name: "".into(),
+                        value: Tag::Compound(vec![
+                            (
+                                "Heightmaps".into(),
+                                Tag::Compound(vec![("example:map".into(), Tag::Int(37))]),
+                            ),
+                            ("example:entity".into(), Tag::Int(23)),
+                        ]),
+                    },
+                },
+                light_revision: Arc::clone(&light_revision),
+            })
+        };
+        let clocks = BTreeMap::new();
+        let mut planned = ResumedPlannedSpawn {
+            lit: make_lit()?,
+            clocks: clocks.clone(),
+            border: None,
+        };
+        let mut empty = ResumedSpawnDraft {
+            lit: make_lit()?,
+            spawn_mobs: false,
+        };
+        let tags = HeightmapTags::load(&mut Tags, &BTreeSet::from(["minecraft:air".to_owned()]))?;
+        let mut priming = world.terrain.mob_heightmap_priming()?;
+        let kind = MobSpawnHeightmap::MotionBlockingNoLeaves;
+        assert_eq!(priming.height(&world.terrain, 0, 0, kind, &tags)?, 0);
+        let before = world.terrain.generated_heightmap_data(position)?;
+        assert!(
+            with_resumed_heightmap_priming(&mut world, &priming, |_| -> Result<()> {
+                bail!("injected draft failure")
+            })
+            .is_err()
+        );
+        assert_eq!(world.terrain.generated_heightmap_data(position)?, before);
+        assert!(planned.matches_state(&world, &light, true, &clocks, None));
+        assert!(priming.is_current(&world.terrain));
+        with_resumed_heightmap_priming(&mut world, &priming, |prepared| {
+            assert_eq!(
+                prepared.terrain.primed_mob_spawn_height(0, 0, kind)?,
+                Some(0)
+            );
+            Ok(())
+        })?;
+        assert!(!planned.matches_state(&world, &light, true, &clocks, None));
+        assert!(!empty.matches_state(&world, &light, false));
+        let before_document = native_persistence::nbt::write(planned.document())?;
+        assert!(
+            planned
+                .refresh_heightmaps(&world, &light, false, &clocks, None)
+                .is_err()
+        );
+        assert_eq!(
+            native_persistence::nbt::write(planned.document())?,
+            before_document
+        );
+        let old_light_revision = Arc::clone(&light.light_revision);
+        light.light_revision = Arc::new(());
+        assert!(
+            planned
+                .refresh_heightmaps(&world, &light, true, &clocks, None)
+                .is_err()
+        );
+        light.light_revision = old_light_revision;
+        planned.refresh_heightmaps(&world, &light, true, &clocks, None)?;
+        empty.refresh_heightmaps(&world, &light, false)?;
+        assert!(planned.matches_state(&world, &light, true, &clocks, None));
+        assert!(empty.matches_state(&world, &light, false));
+        assert_eq!(
+            unique_root_field(planned.document(), "example:entity")?,
+            Some(&Tag::Int(23))
+        );
+        let Some(Tag::Compound(fields)) = unique_root_field(planned.document(), "Heightmaps")?
+        else {
+            bail!("refreshed heightmaps missing")
+        };
+        assert!(
+            fields
+                .iter()
+                .any(|(name, value)| name.matches("example:map") && *value == Tag::Int(37))
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|(name, _)| name.matches("MOTION_BLOCKING_NO_LEAVES"))
+        );
+        let before_document = native_persistence::nbt::write(planned.document())?;
+        world.sources.insert(
+            key,
+            Arc::new(NamedTag {
+                name: "".into(),
+                value: Tag::Compound(vec![("example:changed".into(), Tag::Int(1))]),
+            }),
+        );
+        assert!(
+            planned
+                .refresh_heightmaps(&world, &light, true, &clocks, None)
+                .is_err()
+        );
+        assert_eq!(
+            native_persistence::nbt::write(planned.document())?,
+            before_document
+        );
+        Ok(())
+    }
+
+    #[test]
     fn completed_spawn_refreshes_primed_heightmaps_and_invalidates_old_conversion() -> Result<()> {
         use native_persistence::heightmap::{
             FullHeightmaps, HeightBounds, generated_full_heightmaps,
@@ -12883,6 +13218,7 @@ mod tests {
                 }),
                 border: Some(border),
                 rule_light: None,
+                heightmap_priming: None,
                 random: RegionRandom::new(42, WorldgenRandom::Legacy, 0, 0),
                 group_id: None,
                 sheep_group: Default::default(),
@@ -20683,7 +21019,7 @@ mod tests {
         let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
         gzip.write_all(&native_persistence::nbt::write(&updated_level)?)?;
         std::fs::write(root.join("level.dat"), gzip.finish()?)?;
-        let positions = (0..=6).flat_map(|z| (0..=6).map(move |x| ChunkPos { x, z }));
+        let positions = (0..=7).flat_map(|z| (0..=7).map(move |x| ChunkPos { x, z }));
         let context = reader.capture_generation_context(positions)?;
         assert_eq!(context.selection().enabled, ["vanilla", "file/custom"]);
         std::fs::write(
@@ -20900,6 +21236,29 @@ mod tests {
                 terrain.insert(&chunk)?;
             }
         }
+        // Generate a separate outer protochunk with its complete captured
+        // biome neighborhood. The final mob map remains unprimed because this
+        // chunk is outside the feature-stage neighborhood.
+        let unprimed_saved = ChunkPos { x: 6, z: 6 };
+        let biome_order = (5..=7)
+            .flat_map(|z| (5..=7).map(move |x| ChunkPos { x, z }))
+            .collect::<Vec<_>>();
+        let (generated, biome) = actual.generate_saved_terrain_parts(
+            unprimed_saved,
+            &[],
+            &mut terrain_evaluator,
+            Some(&biome_order),
+        )?;
+        let unprimed_chunk = actual.materialize_saved_terrain(unprimed_saved, generated, &biome)?;
+        terrain.insert(&unprimed_chunk)?;
+        let unprimed_kind =
+            native_resources::mob_spawn_placement::MobSpawnHeightmap::MotionBlockingNoLeaves;
+        assert_eq!(
+            terrain
+                .terrain()
+                .primed_mob_spawn_height(104, 104, unprimed_kind)?,
+            None
+        );
         use native_session::worldgen::schedule::GenerationStage;
         schedule.request(center, GenerationStage::Light)?;
         let imported = schedule
@@ -21045,6 +21404,26 @@ mod tests {
             true,
             &clocks,
         )?;
+        let primed_height = forced
+            .heightmap_priming
+            .as_mut()
+            .context("spawn history missing")?
+            .height(
+                &terrain.terrain,
+                104,
+                104,
+                unprimed_kind,
+                actual
+                    .heightmap_tags
+                    .as_ref()
+                    .context("heightmap tags missing")?,
+            )?;
+        assert_eq!(
+            terrain
+                .terrain()
+                .primed_mob_spawn_height(104, 104, unprimed_kind)?,
+            None
+        );
         let attrs = json!({"gameplay/natural_mob_spawns":{"spawns_by_category":{"creature":[{"type":"minecraft:pig","weight":1,"count":1}]},"spawn_costs":{}}});
         let settings = native_resources::mob_spawns::resolve_creature_spawns(
             &json!({}),
@@ -21067,6 +21446,33 @@ mod tests {
             native_resources::worldgen_mob_spawner::CreatureSpawnProgress::Attempt(_)
         ));
         assert_eq!(forced.advance(&terrain, &staged, true, &clocks)?, attempt);
+        let invalid_border = native_session::respawn::RespawnBorder {
+            min_x: 0.0,
+            max_x: -1.0,
+            min_z: 0.0,
+            max_z: 1.0,
+        };
+        assert!(!invalid_border.is_valid());
+        assert!(
+            actual
+                .check_resumed_creature_candidate(
+                    &terrain,
+                    &rejected_schedule,
+                    &staged,
+                    &mut forced,
+                    true,
+                    &clocks,
+                    invalid_border,
+                    1,
+                )
+                .is_err()
+        );
+        assert!(
+            forced
+                .heightmap_priming
+                .as_ref()
+                .is_some_and(|history| history.is_current(&terrain.terrain))
+        );
         let excluded = native_session::respawn::RespawnBorder {
             min_x: 1000.0,
             max_x: 1001.0,
@@ -21128,7 +21534,7 @@ mod tests {
         }
         assert!(finished, "rejected candidates did not finish");
         let rejected_draft = actual.finish_resumed_creatures(
-            &terrain,
+            &mut terrain,
             &mut rejected_schedule,
             &staged,
             forced,
@@ -21136,6 +21542,13 @@ mod tests {
             &clocks,
             Some(excluded),
         )?;
+        assert_eq!(
+            terrain
+                .terrain()
+                .primed_mob_spawn_height(104, 104, unprimed_kind)?,
+            Some(primed_height)
+        );
+        assert!(lit.matches_state(&terrain, &staged));
         assert!(rejected_draft.matches_state(&terrain, &staged, true, &clocks, Some(excluded)));
         assert!(!rejected_draft.matches_state(&terrain, &staged, true, &clocks, None));
         assert_eq!(
@@ -21323,7 +21736,7 @@ mod tests {
             );
             let count = animal.additions.len();
             let animal_draft = actual.finish_resumed_creatures(
-                &terrain,
+                &mut terrain,
                 &mut animal_schedule,
                 &staged,
                 animal,
@@ -21372,7 +21785,7 @@ mod tests {
         assert!(
             actual
                 .finish_resumed_creatures(
-                    &terrain,
+                    &mut terrain,
                     &mut planned_schedule,
                     &staged,
                     forced,
@@ -21405,7 +21818,7 @@ mod tests {
             native_resources::worldgen_mob_spawner::CreatureSpawnProgress::Finished
         );
         let planned = actual.finish_resumed_creatures(
-            &terrain,
+            &mut terrain,
             &mut planned_schedule,
             &staged,
             plan,

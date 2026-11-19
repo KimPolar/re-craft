@@ -55,7 +55,7 @@ mod player_loading;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
         atomic::{AtomicU32, Ordering as AtomicOrdering},
     },
     time::Duration,
@@ -243,6 +243,21 @@ struct StagedTerrainChunk {
 struct CompletedSavedPostprocessing {
     source: [u8; 32],
     dependencies: BTreeMap<ChunkPos, [u8; 32]>,
+}
+
+/// Saved postprocessing that the holder has not started. A weak terrain
+/// reference detects copy-on-write changes without retaining evicted chunks.
+struct DeferredSavedPostprocessing {
+    chunk: Weak<native_world::loaded::Chunk>,
+    activation: native_world::loaded::SavedChunkActivation,
+    block_entities: native_world::loaded::SavedBlockEntities,
+}
+
+/// The deferred sources were checked against a locked save capture and the
+/// still-frozen session. This token never leaves the captured-save path.
+struct DeferredSavedPostprocessingProof {
+    session: Arc<()>,
+    sources: BTreeSet<(ChunkPos, [u8; 32])>,
 }
 
 /// Block and biome inputs for intermediate generation while live edits and
@@ -1969,6 +1984,7 @@ pub struct LoadedSession {
     checked_chunk_preparation: BTreeMap<ChunkPos, [u8; 32]>,
     rejected_chunk_preparation: BTreeMap<ChunkPos, [u8; 32]>,
     unresolved_chunk_preparation: BTreeMap<(ChunkPos, Option<[u8; 32]>), String>,
+    deferred_saved_postprocessing: BTreeMap<(ChunkPos, [u8; 32]), DeferredSavedPostprocessing>,
     completed_saved_postprocessing: BTreeMap<ChunkPos, CompletedSavedPostprocessing>,
     pending_saved_tick_activation: BTreeMap<ChunkPos, PendingSavedTickActivation>,
     holder_managed_saved_ticks: bool,
@@ -5361,7 +5377,7 @@ impl LoadedSession {
                 .is_none_or(|sequences| !sequences.data.is_dirty()),
             "changed random sequences require a coordinated world save"
         );
-        self.draft_player_and_dirty_chunks_inner(player, sources, tags, air_and_fluid)
+        self.draft_player_and_dirty_chunks_inner(player, sources, tags, air_and_fluid, None)
     }
 
     fn draft_player_and_dirty_chunks_inner(
@@ -5372,6 +5388,7 @@ impl LoadedSession {
         mut air_and_fluid: impl FnMut(
             &native_persistence::palette::BlockState,
         ) -> anyhow::Result<(bool, bool)>,
+        preparation: Option<&DeferredSavedPostprocessingProof>,
     ) -> anyhow::Result<PlayerWorldDraft> {
         self.validate_player_draft_source(player)?;
         anyhow::ensure!(
@@ -5383,13 +5400,19 @@ impl LoadedSession {
             sources.len() == dirty.len() && dirty.iter().all(|pos| sources.contains_key(pos)),
             "all dirty terrain chunks must be supplied exactly once"
         );
-        let player = self.draft_player_state_inner(player)?;
+        let player = self.draft_player_state_with_preparation(player, preparation)?;
         let chunks = sources
             .iter()
             .map(|(&pos, source)| {
                 Ok((
                     pos,
-                    self.draft_dirty_chunk_with_lighting(pos, source, tags, &mut air_and_fluid)?,
+                    self.draft_dirty_chunk_with_lighting_and_preparation(
+                        pos,
+                        source,
+                        tags,
+                        &mut air_and_fluid,
+                        preparation,
+                    )?,
                 ))
             })
             .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
@@ -5414,6 +5437,7 @@ impl LoadedSession {
             Some(clock),
             tags,
             air_and_fluid,
+            None,
         )
     }
 
@@ -5432,6 +5456,7 @@ impl LoadedSession {
             None,
             tags,
             air_and_fluid,
+            None,
         )
     }
 
@@ -5444,6 +5469,7 @@ impl LoadedSession {
         air_and_fluid: impl FnMut(
             &native_persistence::palette::BlockState,
         ) -> anyhow::Result<(bool, bool)>,
+        preparation: Option<&DeferredSavedPostprocessingProof>,
     ) -> anyhow::Result<PartialSessionSaveDraft> {
         if let Some((uuid, _)) = &self.new_player_source {
             anyhow::ensure!(
@@ -5451,8 +5477,13 @@ impl LoadedSession {
                 "new player identity changed"
             );
         }
-        let player_and_terrain =
-            self.draft_player_and_dirty_chunks_inner(player, terrain, tags, air_and_fluid)?;
+        let player_and_terrain = self.draft_player_and_dirty_chunks_inner(
+            player,
+            terrain,
+            tags,
+            air_and_fluid,
+            preparation,
+        )?;
         if !self.loot_events.is_empty()
             || player_and_terrain
                 .chunks
@@ -5597,6 +5628,7 @@ impl LoadedSession {
             resolve_saved_state,
             validate_state,
             validate_poi_type,
+            None,
         )
     }
 
@@ -5627,6 +5659,7 @@ impl LoadedSession {
             resolve_saved_state,
             validate_state,
             validate_poi_type,
+            None,
         )
     }
 
@@ -5653,6 +5686,7 @@ impl LoadedSession {
             resolve_saved_state,
             validate_state,
             validate_poi_type,
+            None,
         )
     }
 
@@ -5783,6 +5817,8 @@ impl LoadedSession {
             }
         };
         let captured = sources.chunks().chunks();
+        let preparation = self.prove_deferred_saved_postprocessing(sources.chunks())?;
+        self.validate_saved_chunk_preparation_with(Some(&preparation))?;
         let mut terrain = BTreeMap::new();
         for position in self.dirty_chunk_positions() {
             let key = native_persistence::world::ChunkPos {
@@ -5824,6 +5860,7 @@ impl LoadedSession {
             resolve_saved_state,
             validate_state,
             validate_poi_type,
+            Some(&preparation),
         )?;
         for &position in self.completed_saved_postprocessing.keys() {
             let draft = partial
@@ -5833,7 +5870,7 @@ impl LoadedSession {
                 .get_mut(&position)
                 .context("completed postprocessing chunk is absent from the save")?;
             draft.confirm_completed_postprocessing(
-                &self.draft_block_ticks(position)?,
+                &self.draft_block_ticks_with_preparation(position, Some(&preparation))?,
                 &self.draft_fluid_ticks(position)?,
             )?;
         }
@@ -5922,6 +5959,7 @@ impl LoadedSession {
         ) -> anyhow::Result<BlockState>,
         mut validate_state: impl FnMut(&BlockState) -> anyhow::Result<()>,
         mut validate_poi_type: impl FnMut(&native_persistence::nbt::JavaString) -> anyhow::Result<()>,
+        preparation: Option<&DeferredSavedPostprocessingProof>,
     ) -> anyhow::Result<PartialSessionPoiSaveDraft> {
         use anyhow::Context;
         let session = self.draft_player_terrain_entities_and_clocks_from(
@@ -5930,6 +5968,7 @@ impl LoadedSession {
             clock,
             tags,
             air_and_fluid,
+            preparation,
         )?;
         let mut poi = BTreeMap::new();
         for position in self.dirty_poi_chunk_positions() {
@@ -5993,7 +6032,15 @@ impl LoadedSession {
         &self,
         original: &native_persistence::nbt::NamedTag,
     ) -> anyhow::Result<crate::player_data::PlayerStateDraft> {
-        self.validate_saved_chunk_preparation()?;
+        self.draft_player_state_with_preparation(original, None)
+    }
+
+    fn draft_player_state_with_preparation(
+        &self,
+        original: &native_persistence::nbt::NamedTag,
+        preparation: Option<&DeferredSavedPostprocessingProof>,
+    ) -> anyhow::Result<crate::player_data::PlayerStateDraft> {
+        self.validate_saved_chunk_preparation_with(preparation)?;
         self.validate_simulation_ticket_progress()?;
         let mode_trace = self.game_mode_trace;
         if let Some(trace) = mode_trace {
@@ -6685,6 +6732,25 @@ impl LoadedSession {
             &native_persistence::palette::BlockState,
         ) -> anyhow::Result<(bool, bool)>,
     ) -> anyhow::Result<native_persistence::edit::ChunkDraft> {
+        self.draft_dirty_chunk_with_heightmaps_and_preparation(
+            position,
+            original,
+            tags,
+            air_and_fluid,
+            None,
+        )
+    }
+
+    fn draft_dirty_chunk_with_heightmaps_and_preparation(
+        &self,
+        position: ChunkPos,
+        original: &native_persistence::nbt::NamedTag,
+        tags: &native_resources::heightmap_tags::HeightmapTags,
+        air_and_fluid: impl FnMut(
+            &native_persistence::palette::BlockState,
+        ) -> anyhow::Result<(bool, bool)>,
+        preparation: Option<&DeferredSavedPostprocessingProof>,
+    ) -> anyhow::Result<native_persistence::edit::ChunkDraft> {
         if self.require_saved_chunk_sources {
             use anyhow::Context;
             let expected = self
@@ -6704,7 +6770,7 @@ impl LoadedSession {
             !matches!(self.inventory.menu(), Some(InventoryMenu::Chest { position: p, other }) if [Some(p), other].into_iter().flatten().any(|p| p.x.div_euclid(16) == position.x && p.z.div_euclid(16) == position.z)),
             "chest inventory is still open"
         );
-        let block_ticks = self.draft_block_ticks(position)?;
+        let block_ticks = self.draft_block_ticks_with_preparation(position, preparation)?;
         let fluid_ticks = self.draft_fluid_ticks(position)?;
         let has_block_edits = self
             .block_edits
@@ -6753,17 +6819,37 @@ impl LoadedSession {
             &native_persistence::palette::BlockState,
         ) -> anyhow::Result<(bool, bool)>,
     ) -> anyhow::Result<native_persistence::edit::ChunkDraft> {
+        self.draft_dirty_chunk_with_lighting_and_preparation(
+            position,
+            original,
+            tags,
+            air_and_fluid,
+            None,
+        )
+    }
+
+    fn draft_dirty_chunk_with_lighting_and_preparation(
+        &self,
+        position: ChunkPos,
+        original: &native_persistence::nbt::NamedTag,
+        tags: &native_resources::heightmap_tags::HeightmapTags,
+        air_and_fluid: impl FnMut(
+            &native_persistence::palette::BlockState,
+        ) -> anyhow::Result<(bool, bool)>,
+        preparation: Option<&DeferredSavedPostprocessingProof>,
+    ) -> anyhow::Result<native_persistence::edit::ChunkDraft> {
         use anyhow::{Context, ensure};
         use native_persistence::edit::{LightLayerChange, SectionLightChange};
         ensure!(
             self.pending_light.is_empty() && self.sky_lighting.settled(),
             "lighting updates are not complete"
         );
-        let mut draft = self.draft_dirty_chunk_with_heightmaps_and_simulated_ticks(
+        let mut draft = self.draft_dirty_chunk_with_heightmaps_and_preparation(
             position,
             original,
             tags,
             air_and_fluid,
+            preparation,
         )?;
         let Some(before) = self.original_light_chunks.get(&position) else {
             return Ok(draft);
@@ -7563,6 +7649,16 @@ impl LoadedSession {
         if self.checked_chunk_preparation.get(&pos) == Some(&fingerprint) {
             return Ok(fingerprint);
         }
+        self.read_saved_chunk_preparation(pos, false)?;
+        Ok(fingerprint)
+    }
+
+    fn read_saved_chunk_preparation(
+        &self,
+        pos: ChunkPos,
+        allow_postprocessing: bool,
+    ) -> anyhow::Result<native_core::postprocessing::PostProcessing> {
+        use anyhow::Context;
         let preparation = self
             .world
             .saved_chunk_activation(pos)
@@ -7572,7 +7668,7 @@ impl LoadedSession {
             .saved_block_entities
             .get(&pos)
             .context("saved block entities were not captured")?;
-        crate::saved_chunk_activation::check_saved_work(
+        crate::saved_chunk_activation::read_saved_work(
             preparation,
             entities,
             self.bounds,
@@ -7599,8 +7695,8 @@ impl LoadedSession {
                         )
                 },
             },
-        )?;
-        Ok(fingerprint)
+            allow_postprocessing,
+        )
     }
 
     /// Record unresolved saved preparation before this experimental session
@@ -7621,12 +7717,19 @@ impl LoadedSession {
         });
         let mut changed = previously_checked != self.checked_chunk_preparation.len();
         let mut accepted = Vec::new();
+        let mut deferred = Vec::new();
         // Parked chunks can also supply deferred shape or lighting updates.
         for (&pos, chunk) in self.world.chunks.iter().chain(&self.parked_chunks) {
             if chunk.status.as_deref() != Some("minecraft:full") {
                 continue;
             }
             let source = self.world.saved_chunk_source(pos);
+            if source.is_some_and(|fingerprint| {
+                self.deferred_saved_postprocessing
+                    .contains_key(&(pos, fingerprint))
+            }) {
+                continue;
+            }
             if source.is_some_and(|fingerprint| {
                 self.rejected_chunk_preparation.get(&pos) == Some(&fingerprint)
             }) {
@@ -7637,8 +7740,42 @@ impl LoadedSession {
                 Ok(fingerprint) => {
                     accepted.push((pos, fingerprint));
                 }
-                Err(error) => {
+                Err(mut error) => {
                     changed |= self.checked_chunk_preparation.remove(&pos).is_some();
+                    // A holder has not run this callback yet. Preserve the
+                    // original pending data only when all other saved work
+                    // is understood; a later captured save still has to prove
+                    // the terrain and side effects did not change.
+                    if self.holder_managed_saved_ticks
+                        && (self.pending_saved_tick_activation.contains_key(&pos)
+                            || !self.fluid_chunks_seen.contains(&pos))
+                        && let Some(fingerprint) = source
+                    {
+                        match self.read_saved_chunk_preparation(pos, true) {
+                            Ok(marks)
+                                if marks.sections().iter().any(|section| !section.is_empty()) =>
+                            {
+                                deferred.push((
+                                    (pos, fingerprint),
+                                    DeferredSavedPostprocessing {
+                                        chunk: Arc::downgrade(chunk),
+                                        activation: self
+                                            .world
+                                            .saved_chunk_activation(pos)
+                                            .expect("validated saved activation")
+                                            .clone(),
+                                        block_entities: self.world.saved_block_entities[&pos]
+                                            .clone(),
+                                    },
+                                ));
+                                continue;
+                            }
+                            Err(detail) => {
+                                error = detail.context("cannot preserve deferred saved work");
+                            }
+                            Ok(_) => {}
+                        }
+                    }
                     if let Some(fingerprint) = source {
                         self.rejected_chunk_preparation.insert(pos, fingerprint);
                     } else {
@@ -7650,6 +7787,7 @@ impl LoadedSession {
                 }
             }
         }
+        self.deferred_saved_postprocessing.extend(deferred);
         for (pos, fingerprint) in accepted {
             if self.pending_saved_tick_activation.contains_key(&pos)
                 && (self.holder_managed_saved_ticks || !self.world.chunks.contains_key(&pos))
@@ -7677,14 +7815,217 @@ impl LoadedSession {
     }
 
     fn validate_saved_chunk_preparation(&self) -> anyhow::Result<()> {
+        self.validate_saved_chunk_preparation_with(None)
+    }
+
+    fn validate_saved_chunk_preparation_with(
+        &self,
+        proof: Option<&DeferredSavedPostprocessingProof>,
+    ) -> anyhow::Result<()> {
         if let Some(error) = self.unresolved_chunk_preparation.values().next() {
             anyhow::bail!("saved chunk preparation could not be preserved: {error}");
+        }
+        if !self.deferred_saved_postprocessing.is_empty() {
+            anyhow::ensure!(
+                proof.is_some_and(|proof| {
+                    Arc::ptr_eq(&self.generation_identity, &proof.session)
+                        && proof.sources.len() == self.deferred_saved_postprocessing.len()
+                        && self
+                            .deferred_saved_postprocessing
+                            .keys()
+                            .all(|key| proof.sources.contains(key))
+                }),
+                "saved postprocessing is still waiting for its holder"
+            );
         }
         anyhow::ensure!(
             !self.unresolved_brushable_lifecycle,
             "a brushable block or falling entity could not be preserved"
         );
         Ok(())
+    }
+
+    /// Carry an unstarted callback through a captured partial save only if
+    /// its complete original data is untouched. The source snapshot is also
+    /// added to the eventual transaction, so commit rechecks it on disk.
+    fn prove_deferred_saved_postprocessing(
+        &self,
+        sources: &native_persistence::world::GenerationSourceSnapshot,
+    ) -> anyhow::Result<DeferredSavedPostprocessingProof> {
+        use anyhow::{Context, ensure};
+
+        let mut proven = BTreeSet::new();
+        if self.deferred_saved_postprocessing.is_empty() {
+            return Ok(DeferredSavedPostprocessingProof {
+                session: Arc::clone(&self.generation_identity),
+                sources: proven,
+            });
+        }
+        ensure!(
+            self.holder_managed_saved_ticks
+                && self.holder_ticking_owner.is_some()
+                && self.player_simulation.is_some(),
+            "saved postprocessing is not governed by a live holder"
+        );
+        let dirty = self.dirty_chunk_positions();
+        let world_edits = self.world.dirty_chunk_positions();
+        let poi = self.dirty_poi_chunk_positions();
+        let entities = self.tracked_entity_chunk_positions()?;
+        // Count each typed queue once, rather than rescanning every queue for
+        // every deferred chunk. This also catches untracked or missing ticks.
+        let targets: BTreeSet<_> = self
+            .deferred_saved_postprocessing
+            .keys()
+            .map(|(position, _)| *position)
+            .collect();
+        let mut queued: BTreeMap<ChunkPos, (usize, usize)> = BTreeMap::new();
+        macro_rules! count_blocks {
+            ($active:expr, $deferred:expr, $make:expr) => {
+                for &key in $active.values().chain($deferred.values()) {
+                    let tick: CollectedBlockTick = $make(key);
+                    let [x, _, z] = tick.identity().1;
+                    let position = ChunkPos {
+                        x: x.div_euclid(16),
+                        z: z.div_euclid(16),
+                    };
+                    if targets.contains(&position) {
+                        queued.entry(position).or_default().0 += 1;
+                    }
+                }
+            };
+        }
+        count_blocks!(self.air_ticks, self.air_deferred, CollectedBlockTick::Air);
+        count_blocks!(
+            self.sand_ticks,
+            self.sand_deferred,
+            CollectedBlockTick::Sand
+        );
+        count_blocks!(
+            self.button_ticks,
+            self.button_deferred,
+            CollectedBlockTick::Button
+        );
+        count_blocks!(self.soil_ticks, self.soil_deferred, |(pos, kind)| {
+            CollectedBlockTick::Soil(pos, kind)
+        });
+        count_blocks!(
+            self.lamp_ticks,
+            self.lamp_deferred,
+            CollectedBlockTick::Lamp
+        );
+        count_blocks!(self.ice_ticks, self.ice_deferred, CollectedBlockTick::Ice);
+        count_blocks!(
+            self.bubble_ticks,
+            self.bubble_deferred,
+            CollectedBlockTick::Bubble
+        );
+        count_blocks!(
+            self.sensor_ticks,
+            self.sensor_deferred,
+            CollectedBlockTick::Sensor
+        );
+        count_blocks!(
+            self.leaf_ticks,
+            self.leaf_deferred,
+            CollectedBlockTick::Leaf
+        );
+        count_blocks!(
+            self.speleothem_ticks,
+            self.speleothem_deferred,
+            CollectedBlockTick::Speleothem
+        );
+        for tick in self.fluid_ticks.values() {
+            let position = ChunkPos {
+                x: tick.key.x.div_euclid(16),
+                z: tick.key.z.div_euclid(16),
+            };
+            if targets.contains(&position) {
+                queued.entry(position).or_default().1 += 1;
+            }
+        }
+        for (&(position, fingerprint), deferred) in &self.deferred_saved_postprocessing {
+            let current = self
+                .world
+                .chunks
+                .get(&position)
+                .or_else(|| self.parked_chunks.get(&position))
+                .context("deferred saved terrain is no longer resident")?;
+            ensure!(
+                !self.holder_block_ticking.contains(&position)
+                    && !self.holder_entity_ticking.contains(&position)
+                    && deferred
+                        .chunk
+                        .upgrade()
+                        .is_some_and(|before| Arc::ptr_eq(current, &before))
+                    && self.world.saved_chunk_source(position) == Some(fingerprint)
+                    && self.world.saved_chunk_activation(position) == Some(&deferred.activation)
+                    && self.world.saved_block_entities.get(&position)
+                        == Some(&deferred.block_entities)
+                    && !self.world.live_block_entities.contains_key(&position)
+                    && !dirty.contains(&position)
+                    && !world_edits.contains(&position)
+                    && !poi.contains(&position)
+                    && !entities.contains(&position)
+                    && !self.block_edits.contains_key(&position)
+                    && !self.original_light_chunks.contains_key(&position),
+                "deferred saved chunk changed before its holder callback at {position:?}"
+            );
+            let (block_count, fluid_count) = queued.get(&position).copied().unwrap_or_default();
+            if let Some(pending) = self.pending_saved_tick_activation.get(&position) {
+                ensure!(
+                    pending.blocks.as_slice()
+                        == self
+                            .world
+                            .saved_block_ticks
+                            .get(&position)
+                            .map_or(&[][..], Vec::as_slice)
+                        && pending.fluids.as_slice()
+                            == self
+                                .world
+                                .saved_fluid_ticks
+                                .get(&position)
+                                .map_or(&[][..], Vec::as_slice)
+                        && block_count == pending.blocks.len()
+                        && fluid_count == pending.fluids.len(),
+                    "deferred saved ticks changed at {position:?}"
+                );
+                self.validate_unstarted_saved_ticks(position)?;
+            } else {
+                ensure!(
+                    !self.fluid_chunks_seen.contains(&position)
+                        && !self.tick_chunks_needing_dirty.contains(&position)
+                        && block_count == 0
+                        && fluid_count == 0
+                        && [&self.generated_block_order, &self.generated_fluid_order]
+                            .into_iter()
+                            .flatten()
+                            .all(|order| {
+                                order.queue.container(position).is_none()
+                                    && !order.parked.contains_key(&position)
+                            }),
+                    "deferred saved ticking state is missing at {position:?}"
+                );
+            }
+            let key = native_persistence::world::ChunkPos {
+                x: position.x,
+                z: position.z,
+            };
+            let captured = sources
+                .chunks()
+                .get(&key)
+                .and_then(|chunk| chunk.terrain.as_ref())
+                .context("deferred saved terrain source was not captured")?;
+            ensure!(
+                captured.is_full()
+                    && native_persistence::nbt::fingerprint(&captured.document)? == fingerprint,
+                "deferred saved terrain source changed at {position:?}"
+            );
+            proven.insert((position, fingerprint));
+        }
+        Ok(DeferredSavedPostprocessingProof {
+            session: Arc::clone(&self.generation_identity),
+            sources: proven,
+        })
     }
 
     fn validate_simulation_ticket_progress(&self) -> anyhow::Result<()> {
@@ -10214,6 +10555,7 @@ impl LoadedSession {
             checked_chunk_preparation: BTreeMap::new(),
             rejected_chunk_preparation: BTreeMap::new(),
             unresolved_chunk_preparation: BTreeMap::new(),
+            deferred_saved_postprocessing: BTreeMap::new(),
             completed_saved_postprocessing: BTreeMap::new(),
             pending_saved_tick_activation: BTreeMap::new(),
             holder_managed_saved_ticks: false,
@@ -13038,6 +13380,11 @@ impl LoadedSession {
         let mut positions = self.dirty_chunk_positions();
         positions.extend(self.dirty_poi_chunk_positions());
         positions.extend(self.tracked_entity_chunk_positions()?);
+        positions.extend(
+            self.deferred_saved_postprocessing
+                .keys()
+                .map(|(position, _)| *position),
+        );
         for completed in self.completed_saved_postprocessing.values() {
             positions.extend(completed.dependencies.keys().copied());
         }
@@ -13339,13 +13686,21 @@ impl LoadedSession {
     /// Collect supported block ticks in Java's saved
     /// sub-tick order. This alone does not authorize writing a chunk.
     pub fn draft_block_ticks(&self, pos: ChunkPos) -> anyhow::Result<Vec<SavedBlockTick>> {
+        self.draft_block_ticks_with_preparation(pos, None)
+    }
+
+    fn draft_block_ticks_with_preparation(
+        &self,
+        pos: ChunkPos,
+        preparation: Option<&DeferredSavedPostprocessingProof>,
+    ) -> anyhow::Result<Vec<SavedBlockTick>> {
         use anyhow::{Context, ensure};
-        self.validate_saved_chunk_preparation()?;
+        self.validate_saved_chunk_preparation_with(preparation)?;
         self.validate_simulation_ticket_progress()?;
         ensure!(
             !self.holder_managed_saved_ticks
                 || !self.pending_saved_tick_activation.contains_key(&pos),
-            "saved chunk ticking callback has not completed"
+            "saved chunk ticking callback has not completed at {pos:?}"
         );
         ensure!(
             !self.unresolved_bubble_tick,
@@ -13711,7 +14066,7 @@ impl LoadedSession {
         ensure!(
             !self.holder_managed_saved_ticks
                 || !self.pending_saved_tick_activation.contains_key(&pos),
-            "saved chunk ticking callback has not completed"
+            "saved chunk ticking callback has not completed at {pos:?}"
         );
         self.validate_stair_updates()?;
         self.validate_speleothem_updates()?;

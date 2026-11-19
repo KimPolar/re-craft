@@ -108,6 +108,7 @@ pub(crate) fn removed_brushable_entity(
     )))
 }
 
+#[cfg(test)]
 pub(crate) fn check_saved_work(
     saved: &SavedChunkActivation,
     entities: &SavedBlockEntities,

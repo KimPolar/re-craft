@@ -176,8 +176,11 @@ fn saved_play_rejection_preserves_the_fixture_and_untouched_copy() -> Result<()>
     drop(reader);
 
     if let Err(error) = verify_portal_play_save(&path, &game, lock, 40) {
+        let detail = format!("{error:#}");
         ensure!(
-            format!("{error:#}").contains("saved chunk preparation could not be preserved"),
+            detail.contains("saved chunk preparation could not be preserved")
+                || detail.contains("saved postprocessing is still waiting for its holder")
+                || detail.contains("saved chunk ticking callback has not completed"),
             "unexpected save rejection: {error:#}"
         );
         assert_eq!(private_world_files(&path)?, copy_before);
@@ -1060,8 +1063,10 @@ fn verify_saved_holder_callback(advance_ticks: bool, park_neighbors: bool) -> Re
         // Other loaded chunks still require their own saved postprocessing.
         // Never bypass that independent save guard to make this test pass.
         let error = session.draft_block_ticks(center).unwrap_err();
+        let detail = format!("{error:#}");
         ensure!(
-            format!("{error:#}").contains("saved chunk preparation could not be preserved"),
+            detail.contains("saved chunk preparation could not be preserved")
+                || detail.contains("saved postprocessing is still waiting for its holder"),
             "unexpected save guard failure: {error:#}"
         );
     }

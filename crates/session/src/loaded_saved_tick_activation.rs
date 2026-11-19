@@ -342,6 +342,8 @@ impl LoadedSession {
                     self.activate_pending_saved_ticks(position)?;
                     self.checked_chunk_preparation.insert(position, source);
                     self.rejected_chunk_preparation.remove(&position);
+                    self.deferred_saved_postprocessing
+                        .remove(&(position, source));
                     self.unresolved_chunk_preparation
                         .remove(&(position, Some(source)));
                     self.random_tick_revision = None;
@@ -800,6 +802,8 @@ impl LoadedSession {
         self.checked_chunk_preparation
             .insert(position, completion.source);
         self.rejected_chunk_preparation.remove(&position);
+        self.deferred_saved_postprocessing
+            .remove(&(position, completion.source));
         self.unresolved_chunk_preparation
             .remove(&(position, Some(completion.source)));
         let previous = self
@@ -1200,6 +1204,7 @@ fn validate_index(
     pos: ChunkPos,
     saved: Vec<SavedTick>,
     now: i128,
+    allow_parked: bool,
 ) -> Result<i64> {
     let time = i64::try_from(i128::from(order.base_time) + now)
         .context("saved tick activation time is outside the indexed clock")?;
@@ -1216,6 +1221,7 @@ fn validate_index(
     let existing = order
         .queue
         .container(pos)
+        .or_else(|| allow_parked.then(|| order.parked.get(&pos)).flatten())
         .context("pending saved tick container is not resident")?;
     ensure!(
         existing.pending_saved() == Some(pending),
@@ -1225,12 +1231,55 @@ fn validate_index(
 }
 
 impl LoadedSession {
+    /// Confirm that an unstarted holder has exactly its original tick data.
+    /// Unlike activation, preservation also permits a parked container.
+    pub(super) fn validate_unstarted_saved_ticks(&self, pos: ChunkPos) -> Result<()> {
+        let pending = self
+            .pending_saved_tick_activation
+            .get(&pos)
+            .context("saved chunk ticks are not pending")?;
+        self.plan_pending_saved_tick_activation_inner(pos, pending, self.scheduled_tick(), true)?;
+        match (&self.generated_block_order, &self.generated_fluid_order) {
+            (None, None) => {}
+            (Some(blocks), Some(fluids)) => {
+                for (order, saved) in [
+                    (blocks, saved_blocks(pending)),
+                    (fluids, saved_fluids(pending)),
+                ] {
+                    let resident = order.queue.container(pos);
+                    let parked = order.parked.get(&pos);
+                    ensure!(
+                        resident.is_some() != parked.is_some(),
+                        "pending saved tick container is missing or duplicated"
+                    );
+                    let current = resident.or(parked).expect("validated container");
+                    ensure!(
+                        *current == ChunkTicks::from_saved(pos, saved)?,
+                        "pending saved tick container has changed"
+                    );
+                }
+            }
+            _ => anyhow::bail!("saved block and fluid tick indexes are inconsistent"),
+        }
+        Ok(())
+    }
+
     /// Check every original entry and both indexes before changing any queue.
     fn plan_pending_saved_tick_activation(
         &self,
         pos: ChunkPos,
         pending: &PendingSavedTickActivation,
         now: i128,
+    ) -> Result<(Vec<BlockMove>, Vec<FluidMove>, Option<i64>, Option<i64>)> {
+        self.plan_pending_saved_tick_activation_inner(pos, pending, now, false)
+    }
+
+    fn plan_pending_saved_tick_activation_inner(
+        &self,
+        pos: ChunkPos,
+        pending: &PendingSavedTickActivation,
+        now: i128,
+        allow_parked: bool,
     ) -> Result<(Vec<BlockMove>, Vec<FluidMove>, Option<i64>, Option<i64>)> {
         ensure!(
             now >= pending.registered_at,
@@ -1255,12 +1304,12 @@ impl LoadedSession {
         let block_time = self
             .generated_block_order
             .as_ref()
-            .map(|order| validate_index(order, pos, saved_blocks(pending), now))
+            .map(|order| validate_index(order, pos, saved_blocks(pending), now, allow_parked))
             .transpose()?;
         let fluid_time = self
             .generated_fluid_order
             .as_ref()
-            .map(|order| validate_index(order, pos, saved_fluids(pending), now))
+            .map(|order| validate_index(order, pos, saved_fluids(pending), now, allow_parked))
             .transpose()?;
         let block_entries = blocks
             .pending_saved()

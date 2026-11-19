@@ -15,18 +15,7 @@ fn streamed_chunk_with_ticks(
     ticks: Vec<(native_persistence::nbt::JavaString, Tag)>,
 ) -> World {
     let saved_pos = native_persistence::world::ChunkPos { x: pos.x, z: pos.z };
-    let mut fields = vec![
-        ("DataVersion".into(), Tag::Int(TARGET_DATA_VERSION)),
-        ("xPos".into(), Tag::Int(pos.x)),
-        ("zPos".into(), Tag::Int(pos.z)),
-        ("Status".into(), Tag::String("minecraft:full".into())),
-        ("PostProcessing".into(), post),
-    ];
-    fields.extend(ticks);
-    let document = NamedTag {
-        name: "".into(),
-        value: Tag::Compound(fields),
-    };
+    let document = streamed_document(pos, post, ticks);
     let area = ChunkArea {
         center: saved_pos,
         radius: 0,
@@ -44,6 +33,25 @@ fn streamed_chunk_with_ticks(
     };
     area.materialize(&DimensionId::parse("overworld").unwrap())
         .unwrap()
+}
+
+fn streamed_document(
+    pos: ChunkPos,
+    post: Tag,
+    ticks: Vec<(native_persistence::nbt::JavaString, Tag)>,
+) -> NamedTag {
+    let mut fields = vec![
+        ("DataVersion".into(), Tag::Int(TARGET_DATA_VERSION)),
+        ("xPos".into(), Tag::Int(pos.x)),
+        ("zPos".into(), Tag::Int(pos.z)),
+        ("Status".into(), Tag::String("minecraft:full".into())),
+        ("PostProcessing".into(), post),
+    ];
+    fields.extend(ticks);
+    NamedTag {
+        name: "".into(),
+        value: Tag::Compound(fields),
+    }
 }
 
 fn captured_ticks(world: &World, pos: ChunkPos) -> SavedChunkActivation {
@@ -72,6 +80,381 @@ fn captured_ticks(world: &World, pos: ChunkPos) -> SavedChunkActivation {
         ]),
     };
     SavedChunkActivation::Encoded(native_persistence::nbt::write(&document).unwrap().into())
+}
+
+#[cfg(windows)]
+#[test]
+fn captured_save_proves_deferred_holder_data_is_unchanged() -> anyhow::Result<()> {
+    use flate2::{Compression, write::GzEncoder};
+    use native_persistence::{nbt, world::WorldReader};
+    use std::io::Write;
+
+    let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/session-save-test-temp");
+    std::fs::create_dir_all(&parent)?;
+    let directory = tempfile::Builder::new()
+        .prefix("deferred-save-proof-")
+        .tempdir_in(parent)?;
+    let level = NamedTag {
+        name: "".into(),
+        value: Tag::Compound(vec![(
+            "Data".into(),
+            Tag::Compound(vec![("DataVersion".into(), Tag::Int(TARGET_DATA_VERSION))]),
+        )]),
+    };
+    let mut compressed = GzEncoder::new(Vec::new(), Compression::default());
+    compressed.write_all(&nbt::write(&level)?)?;
+    std::fs::write(directory.path().join("level.dat"), compressed.finish()?)?;
+
+    let mut session = super::tests::session();
+    let home = session.player_chunk().unwrap();
+    let target = ChunkPos {
+        x: home.x + 1,
+        z: home.z,
+    };
+    let saved = native_persistence::world::ChunkPos {
+        x: target.x,
+        z: target.z,
+    };
+    let post = Tag::List {
+        element_type: TagType::List,
+        values: vec![
+            Tag::List {
+                element_type: TagType::Short,
+                values: vec![Tag::Short(0)],
+            },
+            Tag::List {
+                element_type: TagType::End,
+                values: vec![],
+            },
+        ],
+    };
+    let document = streamed_document(target, post, vec![]);
+    let encoded = nbt::write(&document)?;
+    assert!(encoded.len() + 5 <= 4096);
+    let mut region = vec![0_u8; 3 * 4096];
+    let index = (target.x.rem_euclid(32) + target.z.rem_euclid(32) * 32) as usize;
+    region[index * 4..index * 4 + 4].copy_from_slice(&((2_u32 << 8) | 1).to_be_bytes());
+    region[8192..8196].copy_from_slice(&((encoded.len() + 1) as u32).to_be_bytes());
+    region[8196] = 3;
+    region[8197..8197 + encoded.len()].copy_from_slice(&encoded);
+    let dimension = DimensionId::parse("overworld")?;
+    let region_dir = directory
+        .path()
+        .join("dimensions/minecraft/overworld/region");
+    std::fs::create_dir_all(&region_dir)?;
+    let path = region_dir.join(format!(
+        "r.{}.{}.mca",
+        target.x.div_euclid(32),
+        target.z.div_euclid(32)
+    ));
+    std::fs::write(&path, &region)?;
+
+    let mut reader = WorldReader::open_for_session(directory.path(), dimension.clone())?;
+    let guard = reader.session_guard().unwrap();
+    let source = reader.read_area(saved, 0)?.materialize(&dimension)?;
+    let home_world = Arc::make_mut(&mut session.world);
+    home_world.remember_saved_chunk_source_with_activation(
+        home,
+        [1; 32],
+        SavedChunkActivation::Empty,
+    );
+    home_world
+        .saved_block_entities
+        .insert(home, SavedBlockEntities::Empty);
+    session.bind_saved_world_session_with_loading(guard.clone())?;
+    let mut player = crate::simulation_player::PlayerSimulation::new(
+        crate::simulation_tickets::SimulationTickets::default(),
+        5,
+    );
+    player.observe_player(session.player_section().unwrap(), false, true);
+    player.run_updates();
+    session.player_simulation = Some(PlayerSimulationState {
+        player,
+        spectators_generate_chunks: true,
+        view_distance: 12,
+    });
+    session.holder_ticking_owner = Some(crate::loading_holders::LoadingHolders::new()?.owner());
+    session.queue_chunk_window(home, 1);
+    session.queue_streamed_chunk(
+        target,
+        Some(source),
+        Some(SavedEntityData::Empty),
+        Some(SavedPoiData::Missing),
+        None,
+        Some(guard.read_stamp()?),
+    );
+    session.apply_streaming();
+    assert_eq!(session.deferred_saved_postprocessing.len(), 1);
+    assert!(session.validate_saved_chunk_preparation().is_err());
+    assert!(session.partial_save_source_positions()?.contains(&saved));
+
+    let captured = reader.capture_generation_sources([saved])?;
+    let proof = session.prove_deferred_saved_postprocessing(&captured)?;
+    session.validate_saved_chunk_preparation_with(Some(&proof))?;
+    let unrelated = reader.capture_generation_sources([native_persistence::world::ChunkPos {
+        x: target.x + 1,
+        z: target.z,
+    }])?;
+    assert!(
+        session
+            .prove_deferred_saved_postprocessing(&unrelated)
+            .is_err()
+    );
+
+    session.tick_dirty_chunks.insert(target);
+    assert!(
+        session
+            .prove_deferred_saved_postprocessing(&captured)
+            .is_err()
+    );
+    session.tick_dirty_chunks.remove(&target);
+    let stray_order = (1, 0, 0, 0);
+    session.sand_ticks.insert(
+        stray_order,
+        SandTickKey {
+            x: target.x * 16,
+            y: 0,
+            z: target.z * 16,
+            kind: FallingKind::Sand,
+        },
+    );
+    assert!(
+        session
+            .prove_deferred_saved_postprocessing(&captured)
+            .is_err()
+    );
+    session.sand_ticks.remove(&stray_order);
+    session.fluid_ticks.insert(
+        stray_order,
+        ScheduledFluid {
+            key: FluidTickKey {
+                x: target.x * 16,
+                y: 0,
+                z: target.z * 16,
+                kind: FluidKind::Water,
+                source: true,
+            },
+        },
+    );
+    assert!(
+        session
+            .prove_deferred_saved_postprocessing(&captured)
+            .is_err()
+    );
+    session.fluid_ticks.remove(&stray_order);
+    session.holder_block_ticking = Arc::new(BTreeSet::from([target]));
+    assert!(
+        session
+            .prove_deferred_saved_postprocessing(&captured)
+            .is_err()
+    );
+    session.holder_block_ticking = Arc::new(BTreeSet::new());
+    session.holder_entity_ticking = Arc::new(BTreeSet::from([target]));
+    assert!(
+        session
+            .prove_deferred_saved_postprocessing(&captured)
+            .is_err()
+    );
+    session.holder_entity_ticking = Arc::new(BTreeSet::new());
+    let original = Arc::clone(&session.world.chunks[&target]);
+    Arc::make_mut(
+        Arc::make_mut(&mut session.world)
+            .chunks
+            .get_mut(&target)
+            .unwrap(),
+    )
+    .block_light_correct = !original.block_light_correct;
+    assert!(
+        session
+            .prove_deferred_saved_postprocessing(&captured)
+            .is_err()
+    );
+    Arc::make_mut(&mut session.world)
+        .chunks
+        .insert(target, original);
+    session.prove_deferred_saved_postprocessing(&captured)?;
+
+    let pending = session
+        .pending_saved_tick_activation
+        .get_mut(&target)
+        .unwrap();
+    pending.blocks.push(native_world::loaded::SavedBlockTick {
+        block: "minecraft:sand".into(),
+        position: [target.x * 16, 0, target.z * 16],
+        delay: 1,
+        priority: 0,
+    });
+    assert!(
+        session
+            .prove_deferred_saved_postprocessing(&captured)
+            .is_err()
+    );
+    session
+        .pending_saved_tick_activation
+        .get_mut(&target)
+        .unwrap()
+        .blocks
+        .clear();
+
+    let pending = session
+        .pending_saved_tick_activation
+        .remove(&target)
+        .unwrap();
+    session.fluid_chunks_seen.remove(&target);
+    session.prove_deferred_saved_postprocessing(&captured)?;
+    session.tick_chunks_needing_dirty.insert(target);
+    assert!(
+        session
+            .prove_deferred_saved_postprocessing(&captured)
+            .is_err()
+    );
+    session.tick_chunks_needing_dirty.remove(&target);
+    session.fluid_chunks_seen.insert(target);
+    assert!(
+        session
+            .prove_deferred_saved_postprocessing(&captured)
+            .is_err()
+    );
+    session
+        .pending_saved_tick_activation
+        .insert(target, pending);
+
+    session.set_initial_game_time(0).unwrap();
+    let registration: Vec<_> = session.world.chunks.keys().copied().collect();
+    assert_eq!(
+        session.install_saved_tick_orders(&registration)?,
+        (true, true)
+    );
+    session.prove_deferred_saved_postprocessing(&captured)?;
+    let blocks = session.generated_block_order.as_mut().unwrap();
+    let original = blocks.queue.container(target).unwrap().clone();
+    Arc::make_mut(&mut blocks.queue).schedule(crate::worldgen::chunk_ticks::ScheduledTick {
+        kind: "minecraft:sand".into(),
+        position: [target.x * 16, 0, target.z * 16],
+        trigger: 1,
+        priority: 0,
+        sub_tick: 0,
+    })?;
+    assert!(
+        session
+            .prove_deferred_saved_postprocessing(&captured)
+            .is_err()
+    );
+    let blocks = session.generated_block_order.as_mut().unwrap();
+    Arc::make_mut(&mut blocks.queue).add_container(target, original)?;
+    assert!(blocks.park(target));
+    assert!(session.generated_fluid_order.as_mut().unwrap().park(target));
+    session.prove_deferred_saved_postprocessing(&captured)?;
+    assert!(
+        session
+            .generated_block_order
+            .as_mut()
+            .unwrap()
+            .restore(target)
+    );
+    assert!(
+        session
+            .generated_fluid_order
+            .as_mut()
+            .unwrap()
+            .restore(target)
+    );
+
+    // An external source change must be rejected even if the session's
+    // in-memory terrain and holder state still appear unchanged.
+    let mut changed = region.clone();
+    changed[8197 + encoded.len() - 2] ^= 1;
+    std::fs::write(&path, changed)?;
+    match reader.capture_generation_sources([saved]) {
+        Ok(changed) => assert!(
+            session
+                .prove_deferred_saved_postprocessing(&changed)
+                .is_err()
+        ),
+        Err(_) => {} // A malformed replacement is rejected during capture.
+    }
+    Ok(())
+}
+
+#[test]
+fn parked_holder_defers_only_supported_unregistered_postprocessing() {
+    for unsupported_tick in [false, true] {
+        let mut session = super::tests::session();
+        let home = session.player_chunk().unwrap();
+        let target = ChunkPos {
+            x: home.x + 2,
+            z: home.z,
+        };
+        let world = Arc::make_mut(&mut session.world);
+        world.remember_saved_chunk_source_with_activation(
+            home,
+            [1; 32],
+            SavedChunkActivation::Empty,
+        );
+        world
+            .saved_block_entities
+            .insert(home, SavedBlockEntities::Empty);
+        session.require_saved_chunk_sources_inner(true).unwrap();
+        session.holder_dependencies = Arc::new(BTreeSet::from([target]));
+        session.queue_chunk_window(home, 0);
+        let post = Tag::List {
+            element_type: TagType::List,
+            values: vec![
+                Tag::List {
+                    element_type: TagType::Short,
+                    values: vec![Tag::Short(0)],
+                },
+                Tag::List {
+                    element_type: TagType::End,
+                    values: vec![],
+                },
+            ],
+        };
+        let ticks = if unsupported_tick {
+            vec![(
+                "block_ticks".into(),
+                Tag::List {
+                    element_type: TagType::Compound,
+                    values: vec![Tag::Compound(vec![
+                        ("i".into(), Tag::String("minecraft:observer".into())),
+                        ("x".into(), Tag::Int(target.x * 16)),
+                        ("y".into(), Tag::Int(1)),
+                        ("z".into(), Tag::Int(target.z * 16)),
+                        ("t".into(), Tag::Int(1)),
+                        ("p".into(), Tag::Int(0)),
+                    ])],
+                },
+            )]
+        } else {
+            vec![]
+        };
+        session.queue_streamed_chunk(
+            target,
+            Some(streamed_chunk_with_ticks(target, post, ticks)),
+            Some(SavedEntityData::Empty),
+            Some(SavedPoiData::Missing),
+            None,
+            None,
+        );
+        session.apply_streaming();
+        assert!(session.parked_chunks.contains_key(&target));
+        assert!(!session.fluid_chunks_seen.contains(&target));
+        assert!(!session.pending_saved_tick_activation.contains_key(&target));
+        assert!(session.validate_saved_chunk_preparation().is_err());
+        if unsupported_tick {
+            assert!(session.deferred_saved_postprocessing.is_empty());
+            assert!(
+                session
+                    .unresolved_chunk_preparation
+                    .keys()
+                    .any(|(position, _)| *position == target)
+            );
+        } else {
+            assert_eq!(session.deferred_saved_postprocessing.len(), 1);
+            assert!(session.unresolved_chunk_preparation.is_empty());
+        }
+    }
 }
 
 #[test]

@@ -1971,6 +1971,9 @@ pub struct LoadedSession {
     completed_saved_postprocessing: BTreeMap<ChunkPos, CompletedSavedPostprocessing>,
     pending_saved_tick_activation: BTreeMap<ChunkPos, PendingSavedTickActivation>,
     holder_managed_saved_ticks: bool,
+    holder_ticking_owner: Option<crate::loading_holders::LoadingHoldersOwner>,
+    holder_block_ticking: Arc<BTreeSet<ChunkPos>>,
+    holder_entity_ticking: Arc<BTreeSet<ChunkPos>>,
     dirty_chunks: BTreeSet<ChunkPos>,
     chest_contents: BTreeMap<(i32, i32, i32), crate::saved_chest::SavedChest>,
     placed_chests: BTreeSet<(i32, i32, i32)>,
@@ -3877,6 +3880,7 @@ impl LoadedSession {
     /// Java holder's ticking future depends.
     fn simulation_allows_block_ticks(&self, pos: ChunkPos) -> bool {
         self.saved_chunk_preparation_verified(pos)
+            && (!self.holder_managed_saved_ticks || self.holder_block_ticking.contains(&pos))
             && self
                 .player_simulation
                 .as_ref()
@@ -3987,7 +3991,14 @@ impl LoadedSession {
         let Some(state) = &self.player_simulation else {
             return;
         };
-        let chunks: BTreeSet<_> = state.player.tracker().entity_ticking_order().collect();
+        let chunks: BTreeSet<_> = state
+            .player
+            .tracker()
+            .entity_ticking_order()
+            .filter(|pos| {
+                !self.holder_managed_saved_ticks || self.holder_entity_ticking.contains(pos)
+            })
+            .collect();
         if self.entity_ticking_chunks.as_deref() == Some(&chunks) {
             return;
         }
@@ -10204,6 +10215,9 @@ impl LoadedSession {
             completed_saved_postprocessing: BTreeMap::new(),
             pending_saved_tick_activation: BTreeMap::new(),
             holder_managed_saved_ticks: false,
+            holder_ticking_owner: None,
+            holder_block_ticking: Arc::new(BTreeSet::new()),
+            holder_entity_ticking: Arc::new(BTreeSet::new()),
             dirty_chunks: BTreeSet::new(),
             chest_contents: BTreeMap::new(),
             placed_chests: BTreeSet::new(),
@@ -17978,6 +17992,9 @@ impl LoadedSession {
         for (&chunk_pos, chunk) in &self.world.chunks {
             if chunk.status.as_deref() != Some("minecraft:full")
                 || !self.saved_chunk_preparation_verified(chunk_pos)
+                || (self.holder_managed_saved_ticks
+                    && (!self.holder_entity_ticking.contains(&chunk_pos)
+                        || !self.holder_block_ticking.contains(&chunk_pos)))
                 || !self.ticking_neighbors_resident(chunk_pos)
             {
                 continue;
@@ -35090,6 +35107,69 @@ pub(crate) mod tests {
         assert_eq!(ready[0].1.key, fluid.key);
         assert!(!session.fluid_pending.contains(&fluid.key));
         assert!(session.collect_due_fluid_ticks().is_empty());
+    }
+
+    #[test]
+    fn holder_readiness_gates_saved_block_fluid_and_random_ticks() {
+        let (_directory, _reader, mut session, home, east, missing) =
+            incomplete_saved_ticking_session();
+        stream_full_ticking_neighbor(&mut session, home, missing);
+        session.holder_managed_saved_ticks = true;
+        session.holder_block_ticking = Arc::new(BTreeSet::from([east]));
+        session.holder_entity_ticking = Arc::new(BTreeSet::from([east]));
+        let water = FluidState {
+            kind: FluidKind::Water,
+            amount: 8,
+            source: true,
+            falling: false,
+        };
+        session.schedule_sand(IVec3::new(2, 2, 2), FallingKind::Sand);
+        session.schedule_sand(IVec3::new(18, 2, 2), FallingKind::Sand);
+        session.schedule_fluid(IVec3::new(3, 2, 3), water, 0);
+        session.schedule_fluid(IVec3::new(19, 2, 3), water, 0);
+        let (&sand_order, &sand_key) = session.sand_ticks.first_key_value().unwrap();
+        let (&fluid_order, &fluid) = session.fluid_ticks.first_key_value().unwrap();
+        session.tick = 2;
+        session.random_tick_revision = None;
+        session.refresh_random_tick_sections();
+        assert!(
+            !session
+                .active_random_tick_sections
+                .iter()
+                .any(|v| v.0 == home)
+        );
+        assert!(
+            session
+                .active_random_tick_sections
+                .iter()
+                .any(|v| v.0 == east)
+        );
+        session.advance_block_ticks();
+        let ready = session.collect_due_fluid_ticks();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].1.key.x, session.origin.x + 19);
+        assert_eq!(session.sand_ticks.get(&sand_order), Some(&sand_key));
+        assert_eq!(
+            session.fluid_ticks.get(&fluid_order).unwrap().key,
+            fluid.key
+        );
+
+        session.holder_block_ticking = Arc::new(BTreeSet::from([home, east]));
+        session.holder_entity_ticking = Arc::new(BTreeSet::from([home, east]));
+        session.random_tick_revision = None;
+        session.refresh_random_tick_sections();
+        assert!(
+            session
+                .active_random_tick_sections
+                .iter()
+                .any(|v| v.0 == home)
+        );
+        session.advance_block_ticks();
+        assert!(session.sand_ticks.is_empty());
+        let ready = session.collect_due_fluid_ticks();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].0, fluid_order);
+        assert_eq!(ready[0].1.key, fluid.key);
     }
 
     #[test]

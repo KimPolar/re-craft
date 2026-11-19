@@ -81,6 +81,9 @@ pub struct LoadingHolders {
     retired_entities: BTreeMap<EntityRequestId, ChunkPos>,
     required_full: Arc<BTreeSet<ChunkPos>>,
     required_full_dirty: bool,
+    block_ticking_ready: Arc<BTreeSet<ChunkPos>>,
+    entity_ticking_ready: Arc<BTreeSet<ChunkPos>>,
+    ticking_ready_dirty: bool,
     next_holder: u64,
     next_block: u64,
     next_entity: u64,
@@ -104,6 +107,9 @@ impl LoadingHolders {
             retired_entities: BTreeMap::new(),
             required_full: Arc::new(BTreeSet::new()),
             required_full_dirty: false,
+            block_ticking_ready: Arc::new(BTreeSet::new()),
+            entity_ticking_ready: Arc::new(BTreeSet::new()),
+            ticking_ready_dirty: false,
             next_holder: 0,
             next_block: 0,
             next_entity: 0,
@@ -154,6 +160,36 @@ impl LoadingHolders {
             self.required_full_dirty = false;
         }
         &self.required_full
+    }
+
+    /// Snapshot the current holder futures, not older callbacks retained for
+    /// executor ordering. Reuse the shared sets until a future or level changes.
+    pub fn ticking_ready_positions(
+        &mut self,
+    ) -> Result<(Arc<BTreeSet<ChunkPos>>, Arc<BTreeSet<ChunkPos>>)> {
+        if self.ticking_ready_dirty {
+            let mut blocks = BTreeSet::new();
+            let mut entities = BTreeSet::new();
+            for (&position, holder) in &self.holders {
+                if holder.block.state(&self.preparations)? == TickingFutureState::Available {
+                    blocks.insert(position);
+                }
+                if holder.entity.state(&self.preparations)? == TickingFutureState::Available {
+                    entities.insert(position);
+                }
+            }
+            if self.block_ticking_ready.as_ref() != &blocks {
+                self.block_ticking_ready = Arc::new(blocks);
+            }
+            if self.entity_ticking_ready.as_ref() != &entities {
+                self.entity_ticking_ready = Arc::new(entities);
+            }
+            self.ticking_ready_dirty = false;
+        }
+        Ok((
+            Arc::clone(&self.block_ticking_ready),
+            Arc::clone(&self.entity_ticking_ready),
+        ))
     }
 
     /// Take one FULL request without waiting for generation or disk I/O.
@@ -235,6 +271,7 @@ impl LoadingHolders {
     /// Deliver one independently validated FULL result. An old task may finish
     /// after a level change, but it cannot complete a replacement holder.
     pub fn complete_full_generation(&mut self, request: FullGenerationRequest) -> Result<()> {
+        self.ticking_ready_dirty = true;
         let holder = self
             .holders
             .get_mut(&request.position)
@@ -291,6 +328,7 @@ impl LoadingHolders {
 
     pub fn preparations_mut(&mut self) -> &mut TickingPreparations {
         self.required_full_dirty = true;
+        self.ticking_ready_dirty = true;
         &mut self.preparations
     }
 
@@ -339,6 +377,7 @@ impl LoadingHolders {
         self.holders.remove(&position);
         self.positions.remove(&identity.id);
         self.required_full_dirty = true;
+        self.ticking_ready_dirty = true;
         self.reap_retired();
         Ok(true)
     }
@@ -394,6 +433,7 @@ impl DistanceUpdateDriver for LoadingHolders {
     }
 
     fn schedule(&mut self, change: LoadingLevelChange) -> Result<Option<HolderIdentity>> {
+        self.ticking_ready_dirty = true;
         if let Some(holder) = self.holders.get_mut(&change.position) {
             if holder.level == change.level {
                 return Ok(None);
@@ -436,6 +476,7 @@ impl DistanceUpdateDriver for LoadingHolders {
     fn update_highest_allowed_status(&mut self, identity: HolderIdentity) -> Result<()> {
         let position = self.position(identity)?;
         self.required_full_dirty = true;
+        self.ticking_ready_dirty = true;
         let holder = self.holders.get_mut(&position).expect("scheduled holder");
         if let Some((id, result)) = holder
             .generation
@@ -449,6 +490,7 @@ impl DistanceUpdateDriver for LoadingHolders {
     fn update_futures(&mut self, identity: HolderIdentity) -> Result<()> {
         let position = self.position(identity)?;
         self.required_full_dirty = true;
+        self.ticking_ready_dirty = true;
         let block_needed = self.holders[&position].block.needs_new_ticking_request();
         let block_futures = if block_needed {
             self.full_futures(ticking_dependencies(position))?

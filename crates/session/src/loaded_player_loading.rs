@@ -38,6 +38,12 @@ impl LoadedSession {
         updates: &mut DistanceUpdates,
         holders: &mut LoadingHolders,
     ) -> Result<bool> {
+        if let Some(owner) = &self.holder_ticking_owner {
+            ensure!(
+                holders.belongs_to_owner(owner),
+                "holder ticking state belongs to another coordinator"
+            );
+        }
         let simulation_changed = self
             .player_simulation
             .as_ref()
@@ -46,6 +52,9 @@ impl LoadedSession {
             .tracker()
             .has_pending_updates();
         let changed = updates.run(self.loading_player_mut()?, holders)?;
+        if self.holder_managed_saved_ticks && self.holder_ticking_owner.is_none() {
+            self.holder_ticking_owner = Some(holders.owner());
+        }
         if simulation_changed || self.player_loading_dependencies_dirty {
             let state = self.player_simulation.as_ref().expect("player was checked");
             let dependencies =
@@ -60,6 +69,37 @@ impl LoadedSession {
             }
         }
         Ok(changed)
+    }
+
+    /// Publish the actual current holder futures at a tick boundary. Older
+    /// queued callbacks and FULL chunk presence are not ticking readiness.
+    pub fn synchronize_holder_ticking(&mut self, holders: &mut LoadingHolders) -> Result<()> {
+        ensure!(
+            self.holder_managed_saved_ticks,
+            "saved ticking is not holder-managed"
+        );
+        let owner = self
+            .holder_ticking_owner
+            .as_ref()
+            .context("player loading has not bound a holder coordinator")?;
+        ensure!(
+            holders.belongs_to_owner(owner),
+            "holder ticking state belongs to another coordinator"
+        );
+        let (blocks, entities) = holders.ticking_ready_positions()?;
+        let block_changed = !Arc::ptr_eq(&self.holder_block_ticking, &blocks);
+        let entity_changed = !Arc::ptr_eq(&self.holder_entity_ticking, &entities);
+        if block_changed {
+            self.holder_block_ticking = blocks;
+        }
+        if entity_changed {
+            self.holder_entity_ticking = entities;
+            self.refresh_entity_ticking_chunks();
+        }
+        if block_changed || entity_changed {
+            self.random_tick_revision = None;
+        }
+        Ok(())
     }
 
     /// Run one player-loading dispatcher task without consuming main events.
@@ -105,6 +145,12 @@ mod tests {
     use crate::ticking_preparation::{TickingExecutorEvent, entity_ticking_dependencies};
 
     fn player_loading_session() -> Result<(tempfile::TempDir, WorldReader, LoadedSession)> {
+        player_loading_session_with_holders(false)
+    }
+
+    fn player_loading_session_with_holders(
+        holder_managed: bool,
+    ) -> Result<(tempfile::TempDir, WorldReader, LoadedSession)> {
         let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/session-save-test-temp");
         std::fs::create_dir_all(&parent)?;
@@ -125,7 +171,11 @@ mod tests {
         let guard = reader.session_guard().context("session guard missing")?;
         let captured = reader.capture_chunk_tickets()?;
         let mut session = super::super::tests::session();
-        session.bind_saved_world_session(guard)?;
+        if holder_managed {
+            session.bind_saved_world_session_with_loading(guard)?;
+        } else {
+            session.bind_saved_world_session(guard)?;
+        }
         session.install_player_simulation_with_loading(&captured, 2, 2, true)?;
         Ok((dir, reader, session))
     }
@@ -237,6 +287,86 @@ mod tests {
             session
                 .update_player_loading_holders(&mut updates, &mut holders)
                 .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_holder_readiness_tracks_completion_demotion_and_owner() -> Result<()> {
+        let (_dir, _reader, mut session) = player_loading_session_with_holders(true)?;
+        let center = session.player_chunk().context("player chunk missing")?;
+        let mut holders = LoadingHolders::new()?;
+        assert!(session.synchronize_holder_ticking(&mut holders).is_err());
+        pump_player(&mut session)?;
+        let mut updates = DistanceUpdates::default();
+        while session.update_player_loading_holders(&mut updates, &mut holders)? {}
+        session.synchronize_holder_ticking(&mut holders)?;
+        assert!(!session.holder_block_ticking.contains(&center));
+        assert!(!session.holder_entity_ticking.contains(&center));
+        assert!(
+            !session
+                .entity_ticking_chunks
+                .as_ref()
+                .context("entity tick membership missing")?
+                .contains(&center)
+        );
+        let mut foreign = LoadingHolders::new()?;
+        assert!(session.synchronize_holder_ticking(&mut foreign).is_err());
+
+        let mut requested = BTreeMap::new();
+        while let Some(request) = holders.next_generation_request() {
+            assert!(requested.insert(request.position(), request).is_none());
+        }
+        for position in entity_ticking_dependencies(center) {
+            holders.complete_full_generation(
+                requested
+                    .remove(&position)
+                    .context("FULL neighbor missing")?,
+            )?;
+        }
+        session.synchronize_holder_ticking(&mut holders)?;
+        assert!(session.holder_entity_ticking.contains(&center));
+        assert!(!session.holder_block_ticking.contains(&center));
+        assert!(
+            session
+                .entity_ticking_chunks
+                .as_ref()
+                .unwrap()
+                .contains(&center)
+        );
+        while let Some(event) = holders.next_executor_event() {
+            match event {
+                TickingExecutorEvent::BlockQueued(expected) => {
+                    let (actual, consumed) = holders
+                        .preparations_mut()
+                        .dispatch_next(|callback| {
+                            callback.dispatch(|_| Ok(()), |_| Ok(()), |_| Ok(()))
+                        })?
+                        .context("block callback missing")?;
+                    ensure!(actual == expected && consumed, "callback order changed");
+                }
+                TickingExecutorEvent::EntityListener { listener, state } => {
+                    session.deliver_player_loading_entity_event(&mut holders, listener, state)?;
+                }
+            }
+        }
+        session.synchronize_holder_ticking(&mut holders)?;
+        assert!(session.holder_block_ticking.contains(&center));
+
+        session.motion.position.x += 256.0;
+        session.update_player_simulation();
+        while session.update_player_loading_holders(&mut updates, &mut holders)? {}
+        pump_player(&mut session)?;
+        while session.update_player_loading_holders(&mut updates, &mut holders)? {}
+        session.synchronize_holder_ticking(&mut holders)?;
+        assert!(!session.holder_block_ticking.contains(&center));
+        assert!(!session.holder_entity_ticking.contains(&center));
+        assert!(
+            !session
+                .entity_ticking_chunks
+                .as_ref()
+                .unwrap()
+                .contains(&center)
         );
         Ok(())
     }

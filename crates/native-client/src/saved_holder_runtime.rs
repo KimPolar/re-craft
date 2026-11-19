@@ -205,7 +205,12 @@ impl SavedHolderRuntime {
         }
         self.holders.reap_retired();
         let ready = self.service_stream(session, streamer)?;
-        Ok(ready && settled && !need_distance && self.holders.peek_executor_event().is_none())
+        let ready =
+            ready && settled && !need_distance && self.holders.peek_executor_event().is_none();
+        if ready {
+            session.synchronize_holder_ticking(&mut self.holders)?;
+        }
+        Ok(ready)
     }
 
     fn service_stream(

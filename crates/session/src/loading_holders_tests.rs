@@ -61,6 +61,12 @@ fn player_loading_waits_for_actual_full_completions() -> Result<()> {
     assert!(!updates.run(&mut player, &mut holders)?);
     assert_eq!(holders.block_state(center)?, TickingFutureState::Waiting);
     assert_eq!(holders.entity_state(center)?, TickingFutureState::Waiting);
+    let (initial_blocks, initial_entities) = holders.ticking_ready_positions()?;
+    assert!(!initial_blocks.contains(&center));
+    assert!(!initial_entities.contains(&center));
+    let (same_blocks, same_entities) = holders.ticking_ready_positions()?;
+    assert!(Arc::ptr_eq(&initial_blocks, &same_blocks));
+    assert!(Arc::ptr_eq(&initial_entities, &same_entities));
 
     let mut requested = BTreeMap::new();
     while let Some(request) = holders.next_generation_request() {
@@ -90,8 +96,16 @@ fn player_loading_waits_for_actual_full_completions() -> Result<()> {
     assert_eq!(holders.entity_state(center)?, TickingFutureState::Available);
     // FULL completion only queues the block callback; it does not execute it.
     assert_eq!(holders.block_state(center)?, TickingFutureState::Waiting);
+    let (blocks, entities) = holders.ticking_ready_positions()?;
+    assert!(!blocks.contains(&center));
+    assert!(entities.contains(&center));
+    assert!(Arc::ptr_eq(&blocks, &initial_blocks));
+    assert!(!Arc::ptr_eq(&entities, &initial_entities));
     dispatch_events(&mut holders, &mut player)?;
     assert_eq!(holders.block_state(center)?, TickingFutureState::Available);
+    let (blocks, entities_again) = holders.ticking_ready_positions()?;
+    assert!(blocks.contains(&center));
+    assert!(Arc::ptr_eq(&entities, &entities_again));
     pump_player(&mut player, &mut changes);
     assert!(changes.len() > 4);
     Ok(())

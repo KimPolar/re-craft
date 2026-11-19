@@ -189,6 +189,30 @@ fn captured_save_proves_deferred_holder_data_is_unchanged() -> anyhow::Result<()
     assert!(session.validate_saved_chunk_preparation().is_err());
     assert!(session.partial_save_source_positions()?.contains(&saved));
 
+    // The clean, unstarted source can leave memory without rewriting the
+    // region. Reading it again must recreate the same pending-work guard.
+    session.queue_chunk_window(home, 0);
+    session.apply_streaming();
+    assert!(!session.world.chunks.contains_key(&target));
+    assert!(!session.parked_chunks.contains_key(&target));
+    assert!(session.deferred_saved_postprocessing.is_empty());
+    assert!(session.validate_saved_chunk_preparation().is_ok());
+    assert_eq!(std::fs::read(&path)?, region);
+    let source = reader.read_area(saved, 0)?.materialize(&dimension)?;
+    session.queue_chunk_window(home, 1);
+    session.queue_streamed_chunk(
+        target,
+        Some(source),
+        Some(SavedEntityData::Empty),
+        Some(SavedPoiData::Missing),
+        None,
+        Some(guard.read_stamp()?),
+    );
+    session.apply_streaming();
+    assert_eq!(session.deferred_saved_postprocessing.len(), 1);
+    assert!(session.validate_saved_chunk_preparation().is_err());
+    assert_eq!(std::fs::read(&path)?, region);
+
     let captured = reader.capture_generation_sources([saved])?;
     let proof = session.prove_deferred_saved_postprocessing(&captured)?;
     session.validate_saved_chunk_preparation_with(Some(&proof))?;
@@ -455,6 +479,324 @@ fn parked_holder_defers_only_supported_unregistered_postprocessing() {
             assert!(session.unresolved_chunk_preparation.is_empty());
         }
     }
+}
+
+fn deferred_saved_streaming_fixture(
+    initially_parked: bool,
+    with_saved_tick: bool,
+) -> (LoadedSession, ChunkPos, ChunkPos, World) {
+    let mut session = super::tests::session();
+    let home = session.player_chunk().unwrap();
+    let target = ChunkPos {
+        x: home.x + 1,
+        z: home.z,
+    };
+    let world = Arc::make_mut(&mut session.world);
+    world.remember_saved_chunk_source_with_activation(home, [1; 32], SavedChunkActivation::Empty);
+    world
+        .saved_block_entities
+        .insert(home, SavedBlockEntities::Empty);
+    session.require_saved_chunk_sources_inner(true).unwrap();
+    let mut player = crate::simulation_player::PlayerSimulation::new(
+        crate::simulation_tickets::SimulationTickets::default(),
+        5,
+    );
+    player.observe_player(session.player_section().unwrap(), false, true);
+    player.run_updates();
+    session.player_simulation = Some(PlayerSimulationState {
+        player,
+        spectators_generate_chunks: true,
+        view_distance: 12,
+    });
+    session.holder_ticking_owner = Some(
+        crate::loading_holders::LoadingHolders::new()
+            .unwrap()
+            .owner(),
+    );
+    session.holder_dependencies = Arc::new(BTreeSet::from([target]));
+    session.queue_chunk_window(home, u8::from(!initially_parked).into());
+    let post = Tag::List {
+        element_type: TagType::List,
+        values: vec![
+            Tag::List {
+                element_type: TagType::Short,
+                values: vec![Tag::Short(0)],
+            },
+            Tag::List {
+                element_type: TagType::End,
+                values: vec![],
+            },
+        ],
+    };
+    let ticks = if with_saved_tick {
+        vec![(
+            "block_ticks".into(),
+            Tag::List {
+                element_type: TagType::Compound,
+                values: vec![Tag::Compound(vec![
+                    ("i".into(), Tag::String("minecraft:sand".into())),
+                    ("x".into(), Tag::Int(target.x * 16)),
+                    ("y".into(), Tag::Int(1)),
+                    ("z".into(), Tag::Int(target.z * 16)),
+                    ("t".into(), Tag::Int(17)),
+                    ("p".into(), Tag::Int(0)),
+                ])],
+            },
+        )]
+    } else {
+        vec![]
+    };
+    let source = streamed_chunk_with_ticks(target, post, ticks);
+    session.queue_streamed_chunk(
+        target,
+        Some(source.clone()),
+        Some(SavedEntityData::Empty),
+        Some(SavedPoiData::Missing),
+        None,
+        None,
+    );
+    session.apply_streaming();
+    assert_eq!(
+        session.parked_chunks.contains_key(&target),
+        initially_parked
+    );
+    assert_eq!(
+        session.fluid_chunks_seen.contains(&target),
+        !initially_parked
+    );
+    assert_eq!(session.deferred_saved_postprocessing.len(), 1);
+    assert!(session.validate_saved_chunk_preparation().is_err());
+    (session, home, target, source)
+}
+
+#[test]
+fn unchanged_deferred_chunks_release_and_recreate_their_saved_work() {
+    for (initially_parked, indexed_ticks) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let (mut session, home, target, source) =
+            deferred_saved_streaming_fixture(initially_parked, false);
+        if indexed_ticks {
+            session.set_initial_game_time(0).unwrap();
+            let registration: Vec<_> = session.world.chunks.keys().copied().collect();
+            assert_eq!(
+                session.install_saved_tick_orders(&registration).unwrap(),
+                (true, true)
+            );
+        }
+        let fingerprint = source.saved_chunk_source(target).unwrap();
+        session.holder_dependencies = Arc::new(BTreeSet::new());
+        session.queue_chunk_window(home, 0);
+        session.apply_streaming();
+        assert!(!session.world.chunks.contains_key(&target));
+        assert!(!session.parked_chunks.contains_key(&target));
+        assert!(session.world.saved_chunk_source(target).is_none());
+        assert!(session.deferred_saved_postprocessing.is_empty());
+        assert!(session.validate_saved_chunk_preparation().is_ok());
+        assert!(!session.partial_save_source_positions().unwrap().contains(
+            &native_persistence::world::ChunkPos {
+                x: target.x,
+                z: target.z
+            }
+        ));
+
+        session.holder_dependencies = Arc::new(BTreeSet::from([target]));
+        session.queue_streamed_chunk(
+            target,
+            Some(source),
+            Some(SavedEntityData::Empty),
+            Some(SavedPoiData::Missing),
+            None,
+            None,
+        );
+        session.apply_streaming();
+        assert_eq!(session.world.saved_chunk_source(target), Some(fingerprint));
+        assert!(session.parked_chunks.contains_key(&target));
+        assert_eq!(session.deferred_saved_postprocessing.len(), 1);
+        assert!(session.validate_saved_chunk_preparation().is_err());
+    }
+}
+
+#[test]
+fn changed_deferred_chunks_remain_parked_and_guarded() {
+    for initially_parked in [false, true] {
+        for condition in 0..12 {
+            let (mut session, home, target, _) =
+                deferred_saved_streaming_fixture(initially_parked, false);
+            match condition {
+                0 => {
+                    let chunk = if initially_parked {
+                        session.parked_chunks.get_mut(&target).unwrap()
+                    } else {
+                        Arc::make_mut(&mut session.world)
+                            .chunks
+                            .get_mut(&target)
+                            .unwrap()
+                    };
+                    let chunk = Arc::make_mut(chunk);
+                    chunk.block_light_correct = !chunk.block_light_correct;
+                }
+                1 => session.holder_block_ticking = Arc::new(BTreeSet::from([target])),
+                2 => session.holder_entity_ticking = Arc::new(BTreeSet::from([target])),
+                3 => {
+                    session.sand_ticks.insert(
+                        (1, 0, 0, 0),
+                        SandTickKey {
+                            x: target.x * 16,
+                            y: 0,
+                            z: target.z * 16,
+                            kind: FallingKind::Sand,
+                        },
+                    );
+                }
+                4 => {
+                    session.fluid_ticks.insert(
+                        (1, 0, 0, 0),
+                        ScheduledFluid {
+                            key: FluidTickKey {
+                                x: target.x * 16,
+                                y: 0,
+                                z: target.z * 16,
+                                kind: FluidKind::Water,
+                                source: true,
+                            },
+                        },
+                    );
+                }
+                5 => Arc::make_mut(&mut session.world).remember_saved_chunk_source_with_activation(
+                    target,
+                    [7; 32],
+                    SavedChunkActivation::Empty,
+                ),
+                6 => {
+                    session.tick_dirty_chunks.insert(target);
+                }
+                7 => session.holder_ticking_owner = None,
+                8 => {
+                    let missing = BlockPosition {
+                        x: (target.x + 10) * 16,
+                        y: 1,
+                        z: target.z * 16,
+                    };
+                    session
+                        .pending_stair_updates
+                        .insert(target, BTreeSet::from([missing]));
+                }
+                9 => {
+                    Arc::make_mut(&mut session.world)
+                        .saved_block_ticks
+                        .entry(target)
+                        .or_default()
+                        .push(native_world::loaded::SavedBlockTick {
+                            block: "minecraft:sand".into(),
+                            position: [target.x * 16, 0, target.z * 16],
+                            delay: 1,
+                            priority: 0,
+                        });
+                }
+                10 => {
+                    session
+                        .entity_chunks
+                        .insert(target, SavedEntityData::Unavailable);
+                }
+                11 => {
+                    session.poi_chunks.insert(target, SavedPoiData::Unavailable);
+                }
+                _ => unreachable!(),
+            }
+            session.holder_dependencies = Arc::new(BTreeSet::new());
+            session.queue_chunk_window(home, 0);
+            session.apply_streaming();
+            assert!(
+                session.parked_chunks.contains_key(&target),
+                "condition {condition}, initially parked {initially_parked}"
+            );
+            assert!(!session.deferred_saved_postprocessing.is_empty());
+            assert!(session.validate_saved_chunk_preparation().is_err());
+        }
+    }
+}
+
+#[test]
+fn deferred_source_ticks_survive_eviction_or_remain_parked() {
+    for initially_parked in [false, true] {
+        let (mut session, home, target, source) =
+            deferred_saved_streaming_fixture(initially_parked, true);
+        let original = source.saved_block_ticks[&target].clone();
+        assert_eq!(original.len(), 1);
+        assert_eq!(original[0].delay, 17);
+        session.holder_dependencies = Arc::new(BTreeSet::new());
+        session.queue_chunk_window(home, 0);
+        session.apply_streaming();
+        if initially_parked {
+            assert!(!session.parked_chunks.contains_key(&target));
+            assert!(session.deferred_saved_postprocessing.is_empty());
+            session.holder_dependencies = Arc::new(BTreeSet::from([target]));
+            session.queue_streamed_chunk(
+                target,
+                Some(source),
+                Some(SavedEntityData::Empty),
+                Some(SavedPoiData::Missing),
+                None,
+                None,
+            );
+            session.apply_streaming();
+            assert_eq!(session.world.saved_block_ticks[&target], original);
+            assert!(!session.fluid_chunks_seen.contains(&target));
+        } else {
+            assert!(session.parked_chunks.contains_key(&target));
+            assert_eq!(session.world.saved_block_ticks[&target], original);
+            assert_eq!(
+                session.pending_saved_tick_activation[&target].blocks,
+                original
+            );
+        }
+        assert_eq!(session.deferred_saved_postprocessing.len(), 1);
+        assert!(session.validate_saved_chunk_preparation().is_err());
+    }
+}
+
+#[test]
+fn deferred_work_does_not_accumulate_across_chunk_visits() {
+    let (mut session, home, _, _) = deferred_saved_streaming_fixture(true, false);
+    let post = Tag::List {
+        element_type: TagType::List,
+        values: vec![
+            Tag::List {
+                element_type: TagType::Short,
+                values: vec![Tag::Short(0)],
+            },
+            Tag::List {
+                element_type: TagType::End,
+                values: vec![],
+            },
+        ],
+    };
+    session.holder_dependencies = Arc::new(BTreeSet::new());
+    session.apply_streaming();
+    assert!(session.deferred_saved_postprocessing.is_empty());
+    for offset in 1..=96 {
+        let target = ChunkPos {
+            x: home.x + offset,
+            z: home.z,
+        };
+        session.holder_dependencies = Arc::new(BTreeSet::from([target]));
+        session.queue_streamed_chunk(
+            target,
+            Some(streamed_chunk(target, post.clone())),
+            Some(SavedEntityData::Empty),
+            Some(SavedPoiData::Missing),
+            None,
+            None,
+        );
+        session.apply_streaming();
+        assert_eq!(session.deferred_saved_postprocessing.len(), 1);
+        session.holder_dependencies = Arc::new(BTreeSet::new());
+        session.apply_streaming();
+        assert!(session.deferred_saved_postprocessing.is_empty());
+        assert!(!session.parked_chunks.contains_key(&target));
+    }
+    assert!(session.validate_saved_chunk_preparation().is_ok());
 }
 
 #[test]

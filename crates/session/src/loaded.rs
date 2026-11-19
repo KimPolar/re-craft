@@ -251,6 +251,8 @@ struct DeferredSavedPostprocessing {
     chunk: Weak<native_world::loaded::Chunk>,
     activation: native_world::loaded::SavedChunkActivation,
     block_entities: native_world::loaded::SavedBlockEntities,
+    entity_source: Option<SavedEntityData>,
+    poi_source: Option<SavedPoiData>,
 }
 
 /// The deferred sources were checked against a locked save capture and the
@@ -7767,6 +7769,8 @@ impl LoadedSession {
                                             .clone(),
                                         block_entities: self.world.saved_block_entities[&pos]
                                             .clone(),
+                                        entity_source: self.entity_chunks.get(&pos).cloned(),
+                                        poi_source: self.poi_chunks.get(&pos).cloned(),
                                     },
                                 ));
                                 continue;
@@ -7846,51 +7850,12 @@ impl LoadedSession {
         Ok(())
     }
 
-    /// Carry an unstarted callback through a captured partial save only if
-    /// its complete original data is untouched. The source snapshot is also
-    /// added to the eventual transaction, so commit rechecks it on disk.
-    fn prove_deferred_saved_postprocessing(
+    /// Count all supported typed queues once for the selected chunks. This
+    /// includes deferred and sensor queues even when they cannot be saved.
+    fn queued_tick_counts(
         &self,
-        sources: &native_persistence::world::GenerationSourceSnapshot,
-    ) -> anyhow::Result<DeferredSavedPostprocessingProof> {
-        use anyhow::{Context, ensure};
-
-        let mut proven = BTreeSet::new();
-        let dirty = self.dirty_chunk_positions();
-        // Validate the global queue registrations once for this frozen save,
-        // then reuse the captured indexes for every pending dirty chunk.
-        let pending_tick_queues = if self.holder_managed_saved_ticks
-            && dirty
-                .iter()
-                .any(|pos| self.pending_saved_tick_activation.contains_key(pos))
-        {
-            Some(self.capture_saved_tick_queues()?)
-        } else {
-            None
-        };
-        if self.deferred_saved_postprocessing.is_empty() {
-            return Ok(DeferredSavedPostprocessingProof {
-                session: Arc::clone(&self.generation_identity),
-                sources: proven,
-                pending_tick_queues,
-            });
-        }
-        ensure!(
-            self.holder_managed_saved_ticks
-                && self.holder_ticking_owner.is_some()
-                && self.player_simulation.is_some(),
-            "saved postprocessing is not governed by a live holder"
-        );
-        let world_edits = self.world.dirty_chunk_positions();
-        let poi = self.dirty_poi_chunk_positions();
-        let entities = self.tracked_entity_chunk_positions()?;
-        // Count each typed queue once, rather than rescanning every queue for
-        // every deferred chunk. This also catches untracked or missing ticks.
-        let targets: BTreeSet<_> = self
-            .deferred_saved_postprocessing
-            .keys()
-            .map(|(position, _)| *position)
-            .collect();
+        targets: &BTreeSet<ChunkPos>,
+    ) -> BTreeMap<ChunkPos, (usize, usize)> {
         let mut queued: BTreeMap<ChunkPos, (usize, usize)> = BTreeMap::new();
         macro_rules! count_blocks {
             ($active:expr, $deferred:expr, $make:expr) => {
@@ -7956,6 +7921,196 @@ impl LoadedSession {
                 queued.entry(position).or_default().1 += 1;
             }
         }
+        queued
+    }
+
+    fn has_deferred_saved_postprocessing(&self, pos: ChunkPos) -> bool {
+        self.deferred_saved_postprocessing
+            .range((pos, [0; 32])..=(pos, [u8::MAX; 32]))
+            .next()
+            .is_some()
+    }
+
+    /// A never-ticked, unchanged source may be forgotten when its terrain is
+    /// evicted: the original postprocessing and ticks remain on disk. Unknown
+    /// or changed state stays parked and continues to block unsafe saves.
+    fn retirable_deferred_saved_work(
+        &self,
+        positions: &[ChunkPos],
+    ) -> BTreeMap<ChunkPos, [u8; 32]> {
+        if self.deferred_saved_postprocessing.is_empty()
+            || !self.holder_managed_saved_ticks
+            || self.holder_ticking_owner.is_none()
+            || self.player_simulation.is_none()
+            || !self.pending_light.is_empty()
+            || !self.sky_lighting.settled()
+        {
+            return BTreeMap::new();
+        }
+        let targets: BTreeSet<_> = positions
+            .iter()
+            .copied()
+            .filter(|&pos| self.has_deferred_saved_postprocessing(pos))
+            .collect();
+        if targets.is_empty() {
+            return BTreeMap::new();
+        }
+        let Ok(entities) = self.tracked_entity_chunk_positions() else {
+            return BTreeMap::new();
+        };
+        let dirty = self.dirty_chunk_positions();
+        let world_edits = self.world.dirty_chunk_positions();
+        let poi = self.dirty_poi_chunk_positions();
+        let queued = self.queued_tick_counts(&targets);
+        let mut retirable = BTreeMap::new();
+        for position in targets {
+            let mut entries = self
+                .deferred_saved_postprocessing
+                .range((position, [0; 32])..=(position, [u8::MAX; 32]));
+            let Some((&(_, fingerprint), deferred)) = entries.next() else {
+                continue;
+            };
+            if entries.next().is_some() {
+                continue;
+            }
+            let Some(current) = self
+                .world
+                .chunks
+                .get(&position)
+                .or_else(|| self.parked_chunks.get(&position))
+            else {
+                continue;
+            };
+            let entities_unchanged = match (
+                deferred.entity_source.as_ref(),
+                self.entity_chunks.get(&position),
+            ) {
+                (Some(SavedEntityData::Empty), Some(SavedEntityData::Empty)) => true,
+                (Some(SavedEntityData::Present(before)), Some(SavedEntityData::Present(now))) => {
+                    Arc::ptr_eq(before, now)
+                }
+                _ => false,
+            };
+            let poi_unchanged = match (deferred.poi_source.as_ref(), self.poi_chunks.get(&position))
+            {
+                (Some(SavedPoiData::Missing), Some(SavedPoiData::Missing)) => true,
+                (Some(SavedPoiData::Present(before)), Some(SavedPoiData::Present(now))) => {
+                    Arc::ptr_eq(before, now)
+                }
+                _ => false,
+            };
+            if self.holder_block_ticking.contains(&position)
+                || self.holder_entity_ticking.contains(&position)
+                || !entities_unchanged
+                || !poi_unchanged
+                || !deferred
+                    .chunk
+                    .upgrade()
+                    .is_some_and(|before| Arc::ptr_eq(current, &before))
+                || self.world.saved_chunk_source(position) != Some(fingerprint)
+                || self.world.saved_chunk_activation(position) != Some(&deferred.activation)
+                || self.world.saved_block_entities.get(&position) != Some(&deferred.block_entities)
+                || self.world.live_block_entities.contains_key(&position)
+                || dirty.contains(&position)
+                || world_edits.contains(&position)
+                || poi.contains(&position)
+                || entities.contains(&position)
+                || self.block_edits.contains_key(&position)
+                || self.original_light_chunks.contains_key(&position)
+                || self.tick_chunks_needing_dirty.contains(&position)
+                || self.retain_entity_chunk(position)
+                || self
+                    .incoming
+                    .iter()
+                    .any(|incoming| incoming.pos == position)
+                || queued.get(&position).copied().unwrap_or_default() != (0, 0)
+            {
+                continue;
+            }
+            // The activation captures the original serialized tick lists.
+            // Revalidate them even before a holder registers the typed queues.
+            if self.read_saved_chunk_preparation(position, true).is_err() {
+                continue;
+            }
+            let ticks_unchanged =
+                if let Some(pending) = self.pending_saved_tick_activation.get(&position) {
+                    self.fluid_chunks_seen.contains(&position)
+                        && pending.blocks.is_empty()
+                        && pending.fluids.is_empty()
+                        && self
+                            .world
+                            .saved_block_ticks
+                            .get(&position)
+                            .is_none_or(Vec::is_empty)
+                        && self
+                            .world
+                            .saved_fluid_ticks
+                            .get(&position)
+                            .is_none_or(Vec::is_empty)
+                        && self.validate_unstarted_saved_ticks(position).is_ok()
+                } else {
+                    !self.fluid_chunks_seen.contains(&position)
+                        && [&self.generated_block_order, &self.generated_fluid_order]
+                            .into_iter()
+                            .flatten()
+                            .all(|order| {
+                                order.queue.container(position).is_none()
+                                    && !order.parked.contains_key(&position)
+                            })
+                };
+            if ticks_unchanged {
+                retirable.insert(position, fingerprint);
+            }
+        }
+        retirable
+    }
+
+    /// Carry an unstarted callback through a captured partial save only if
+    /// its complete original data is untouched. The source snapshot is also
+    /// added to the eventual transaction, so commit rechecks it on disk.
+    fn prove_deferred_saved_postprocessing(
+        &self,
+        sources: &native_persistence::world::GenerationSourceSnapshot,
+    ) -> anyhow::Result<DeferredSavedPostprocessingProof> {
+        use anyhow::{Context, ensure};
+
+        let mut proven = BTreeSet::new();
+        let dirty = self.dirty_chunk_positions();
+        // Validate the global queue registrations once for this frozen save,
+        // then reuse the captured indexes for every pending dirty chunk.
+        let pending_tick_queues = if self.holder_managed_saved_ticks
+            && dirty
+                .iter()
+                .any(|pos| self.pending_saved_tick_activation.contains_key(pos))
+        {
+            Some(self.capture_saved_tick_queues()?)
+        } else {
+            None
+        };
+        if self.deferred_saved_postprocessing.is_empty() {
+            return Ok(DeferredSavedPostprocessingProof {
+                session: Arc::clone(&self.generation_identity),
+                sources: proven,
+                pending_tick_queues,
+            });
+        }
+        ensure!(
+            self.holder_managed_saved_ticks
+                && self.holder_ticking_owner.is_some()
+                && self.player_simulation.is_some(),
+            "saved postprocessing is not governed by a live holder"
+        );
+        let world_edits = self.world.dirty_chunk_positions();
+        let poi = self.dirty_poi_chunk_positions();
+        let entities = self.tracked_entity_chunk_positions()?;
+        // Count each typed queue once, rather than rescanning every queue for
+        // every deferred chunk. This also catches untracked or missing ticks.
+        let targets: BTreeSet<_> = self
+            .deferred_saved_postprocessing
+            .keys()
+            .map(|(position, _)| *position)
+            .collect();
+        let queued = self.queued_tick_counts(&targets);
         for (&(position, fingerprint), deferred) in &self.deferred_saved_postprocessing {
             let current = self
                 .world
@@ -15527,6 +15682,14 @@ impl LoadedSession {
                 .any(|pos| !within_window(*pos, window));
             if !outside.is_empty() || !restore.is_empty() || old_missing {
                 let world_block_edits = self.world.dirty_chunk_positions();
+                let retirable = self.retirable_deferred_saved_work(&outside);
+                let protected: BTreeSet<_> = outside
+                    .iter()
+                    .copied()
+                    .filter(|pos| {
+                        self.has_deferred_saved_postprocessing(*pos) && !retirable.contains_key(pos)
+                    })
+                    .collect();
                 let releasable: BTreeMap<_, _> = outside
                     .iter()
                     .copied()
@@ -15535,6 +15698,7 @@ impl LoadedSession {
                             && !required_sky.contains(pos)
                             && !required_simulation.contains(pos)
                             && !required_holders.contains(pos)
+                            && !self.has_deferred_saved_postprocessing(*pos)
                             && !self
                                 .respawn_window
                                 .is_some_and(|extra| within_window(*pos, extra))
@@ -15600,6 +15764,8 @@ impl LoadedSession {
                         release_budget -= 1;
                         respawn_changed = true;
                     } else if unsaved.contains(&pos)
+                        || protected.contains(&pos)
+                        || required_shapes.contains(&pos)
                         || required_sky.contains(&pos)
                         || required_simulation.contains(&pos)
                         || required_holders.contains(&pos)
@@ -15610,6 +15776,10 @@ impl LoadedSession {
                         self.parked_chunks.insert(pos, chunk);
                         respawn_changed = true;
                     } else {
+                        if let Some(fingerprint) = retirable.get(&pos) {
+                            self.deferred_saved_postprocessing
+                                .remove(&(pos, *fingerprint));
+                        }
                         forgotten_ticks.push(pos);
                         world.forget_saved_chunk_source(pos);
                         self.registered_sculk_chunks.remove(&pos);
@@ -15692,6 +15862,7 @@ impl LoadedSession {
                         && !required_sky.contains(pos)
                         && !required_simulation.contains(pos)
                         && !required_holders.contains(pos)
+                        && !self.has_deferred_saved_postprocessing(*pos)
                         && !self
                             .respawn_window
                             .is_some_and(|window| within_window(*pos, window))
@@ -15730,7 +15901,15 @@ impl LoadedSession {
                         .is_some_and(|window| within_window(*pos, window))
             })
             .collect();
+        let retirable = self.retirable_deferred_saved_work(&unused);
         for pos in unused {
+            if self.has_deferred_saved_postprocessing(pos) {
+                let Some(fingerprint) = retirable.get(&pos) else {
+                    continue;
+                };
+                self.deferred_saved_postprocessing
+                    .remove(&(pos, *fingerprint));
+            }
             self.parked_chunks.remove(&pos);
             self.forget_clean_streamed_ticks(pos);
             Arc::make_mut(&mut self.world).forget_saved_chunk_source(pos);

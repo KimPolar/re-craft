@@ -19,7 +19,7 @@ use crate::worldgen::chunk_ticks::{
     CapturedTickAttempt, ChunkTicks, IndexedRegionQueue, RegionTicks, SavedTick, ScheduleOutcome,
     ScheduledTick, TickRegistry,
 };
-use native_world::loaded::{BlockState, ChunkPos};
+use native_world::loaded::{BlockState, ChunkPos, SavedBlockTick, SavedFluidTick};
 
 type Order = (i128, i32, i64, u64);
 
@@ -1230,7 +1230,156 @@ fn validate_index(
     Ok(time)
 }
 
+fn validate_pending_tick_schedule(
+    mut loaded_view: ChunkTicks,
+    mut typed: Vec<ScheduledTick>,
+    pos: ChunkPos,
+) -> Result<()> {
+    let mut indexed = Vec::new();
+    while let Some(tick) = loaded_view.poll() {
+        indexed.push(tick);
+    }
+    let compare = |a: &ScheduledTick, b: &ScheduledTick| {
+        (&a.kind, a.position, a.trigger, a.priority, a.sub_tick)
+            .cmp(&(&b.kind, b.position, b.trigger, b.priority, b.sub_tick))
+    };
+    typed.sort_unstable_by(compare);
+    indexed.sort_unstable_by(compare);
+    ensure!(
+        typed == indexed,
+        "pending tick schedule differs from the indexed queue at {pos:?}"
+    );
+    Ok(())
+}
+
 impl LoadedSession {
+    /// Read a still-pending container at a tick boundary. The captured indexes
+    /// must agree on their clock and registrations, and every original typed
+    /// entry must still be present. A parked container is valid for saving.
+    fn pending_save_container(
+        &self,
+        pos: ChunkPos,
+        registry: TickRegistry,
+        captured: &SavedTickQueueCapture,
+    ) -> Result<(&ChunkTicks, i64)> {
+        let pending = self
+            .pending_saved_tick_activation
+            .get(&pos)
+            .context("saved chunk ticks are not pending")?;
+        self.verify_saved_tick_queues(captured)?;
+        self.plan_pending_saved_tick_activation_inner(pos, pending, self.scheduled_tick(), true)?;
+        let order = match registry {
+            TickRegistry::Block => self.generated_block_order.as_ref(),
+            TickRegistry::Fluid => self.generated_fluid_order.as_ref(),
+        }
+        .context("pending saved tick index is unavailable")?;
+        let resident = order.queue.container(pos);
+        let parked = order.parked.get(&pos);
+        ensure!(
+            resident.is_some() != parked.is_some(),
+            "pending saved tick container is missing or duplicated at {pos:?}"
+        );
+        let registered_time = i64::try_from(i128::from(order.base_time) + pending.registered_at)
+            .context("pending saved tick registration time is outside the indexed clock")?;
+        Ok((
+            resident.or(parked).expect("validated container"),
+            registered_time,
+        ))
+    }
+
+    /// The typed queues represent original ticks as if unpacked on load. Check
+    /// them against that view first, then write Java's actual pending-first
+    /// representation, whose original delays have not elapsed.
+    pub(super) fn pack_pending_saved_block_ticks(
+        &self,
+        pos: ChunkPos,
+        typed: Vec<SavedBlockTick>,
+        subticks: Vec<i64>,
+        captured: &SavedTickQueueCapture,
+    ) -> Result<Vec<SavedBlockTick>> {
+        let (container, registered_time) =
+            self.pending_save_container(pos, TickRegistry::Block, captured)?;
+        ensure!(
+            typed.len() == subticks.len(),
+            "block tick order is incomplete"
+        );
+        let scheduled = typed
+            .iter()
+            .zip(subticks)
+            .map(|(tick, sub_tick)| ScheduledTick {
+                kind: tick.block.clone(),
+                position: tick.position,
+                trigger: self.game_time.wrapping_add(i64::from(tick.delay)),
+                priority: tick.priority,
+                sub_tick,
+            })
+            .collect();
+        let convert = |ticks: Vec<SavedTick>| {
+            ticks
+                .into_iter()
+                .map(|tick| SavedBlockTick {
+                    block: tick.kind,
+                    position: tick.position,
+                    delay: tick.delay,
+                    priority: tick.priority,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut loaded_view = container.clone();
+        loaded_view.unpack(registered_time);
+        ensure!(
+            convert(loaded_view.pack(self.game_time)) == typed,
+            "pending block tick index differs from the typed queue at {pos:?}"
+        );
+        validate_pending_tick_schedule(loaded_view, scheduled, pos)?;
+        Ok(convert(container.pack(self.game_time)))
+    }
+
+    pub(super) fn pack_pending_saved_fluid_ticks(
+        &self,
+        pos: ChunkPos,
+        typed: Vec<SavedFluidTick>,
+        subticks: Vec<i64>,
+        captured: &SavedTickQueueCapture,
+    ) -> Result<Vec<SavedFluidTick>> {
+        let (container, registered_time) =
+            self.pending_save_container(pos, TickRegistry::Fluid, captured)?;
+        ensure!(
+            typed.len() == subticks.len(),
+            "fluid tick order is incomplete"
+        );
+        let scheduled = typed
+            .iter()
+            .zip(subticks)
+            .map(|(tick, sub_tick)| ScheduledTick {
+                kind: tick.fluid.clone(),
+                position: tick.position,
+                trigger: self.game_time.wrapping_add(i64::from(tick.delay)),
+                priority: tick.priority,
+                sub_tick,
+            })
+            .collect();
+        let convert = |ticks: Vec<SavedTick>| {
+            ticks
+                .into_iter()
+                .map(|tick| SavedFluidTick {
+                    fluid: tick.kind,
+                    position: tick.position,
+                    delay: tick.delay,
+                    priority: tick.priority,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut loaded_view = container.clone();
+        loaded_view.unpack(registered_time);
+        ensure!(
+            convert(loaded_view.pack(self.game_time)) == typed,
+            "pending fluid tick index differs from the typed queue at {pos:?}"
+        );
+        validate_pending_tick_schedule(loaded_view, scheduled, pos)?;
+        Ok(convert(container.pack(self.game_time)))
+    }
+
     /// Confirm that an unstarted holder has exactly its original tick data.
     /// Unlike activation, preservation also permits a parked container.
     pub(super) fn validate_unstarted_saved_ticks(&self, pos: ChunkPos) -> Result<()> {

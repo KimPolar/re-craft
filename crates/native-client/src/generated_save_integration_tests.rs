@@ -32,13 +32,13 @@ fn generated_portal_world_saves_after_forty_ticks_without_random_ticks() -> Resu
 /// save path without regenerating distant chunks. Only its private copy is
 /// opened for the session and written by the test.
 #[test]
-#[ignore = "requires a private generated 26.3 test world"]
+#[ignore = "requires a private generated 26.3 test world and Java 25"]
 fn existing_generated_portal_world_saves_after_forty_ticks() -> Result<()> {
     let (_copy, path) = private_play_save_copy()?;
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
-    let reader = WorldReader::open_for_session(&path, DimensionId::parse("overworld")?)?;
+    let mut reader = WorldReader::open_for_session(&path, DimensionId::parse("overworld")?)?;
     ensure!(reader.saved_world_seed()? == Some(-1), "wrong test seed");
     ensure!(
         reader.fluid_game_rules()?.random_tick_speed == 0,
@@ -47,8 +47,201 @@ fn existing_generated_portal_world_saves_after_forty_ticks() -> Result<()> {
     let lock = reader
         .session_guard()
         .context("test world session lock is missing")?;
+    let pending = ChunkPos { x: 28, z: 24 };
+    let saved = native_persistence::world::ChunkPos {
+        x: pending.x,
+        z: pending.z,
+    };
+    let dimension = DimensionId::parse("overworld")?;
+    let before = reader.read_area(saved, 0)?.materialize(&dimension)?;
+    let before_region =
+        std::fs::read(path.join("dimensions/minecraft/overworld/region/r.0.0.mca"))?;
+    let before_blocks = before
+        .saved_block_ticks
+        .get(&pending)
+        .cloned()
+        .unwrap_or_default();
+    let before_fluids = before
+        .saved_fluid_ticks
+        .get(&pending)
+        .cloned()
+        .unwrap_or_default();
     drop(reader);
-    verify_portal_play_save(&path, &game, lock, 40)
+    verify_portal_play_save(&path, &game, lock.clone(), 40)?;
+    let mut reader = WorldReader::open_with_session(&path, dimension.clone(), lock)?;
+    let after = reader.read_area(saved, 0)?.materialize(&dimension)?;
+    let after_blocks = after
+        .saved_block_ticks
+        .get(&pending)
+        .map_or(&[][..], Vec::as_slice);
+    let after_fluids = after
+        .saved_fluid_ticks
+        .get(&pending)
+        .map_or(&[][..], Vec::as_slice);
+    ensure!(
+        after_blocks.starts_with(&before_blocks),
+        "pending saved block ticks changed"
+    );
+    ensure!(
+        after_fluids.starts_with(&before_fluids),
+        "pending saved fluid ticks changed"
+    );
+    ensure!(
+        after_blocks.len() + after_fluids.len() > before_blocks.len() + before_fluids.len(),
+        "pending chunk has no newly saved ticks"
+    );
+    let mut original_region_backed_up = false;
+    for transaction in std::fs::read_dir(path.join(".minecraft-native-backups"))? {
+        let transaction = transaction?;
+        if !transaction.file_type()?.is_dir() {
+            continue;
+        }
+        for group in std::fs::read_dir(transaction.path())? {
+            let region = group?.path().join("r.0.0.mca");
+            if region.is_file() && std::fs::read(region)? == before_region {
+                original_region_backed_up = true;
+            }
+        }
+    }
+    ensure!(
+        original_region_backed_up,
+        "original terrain region was not backed up"
+    );
+    let chunk = reader
+        .read_chunk(saved.x, saved.z)?
+        .context("pending tick chunk is missing after save")?;
+    verify_pending_tick_nbt_with_java(&game, &chunk, after_blocks, after_fluids)?;
+    eprintln!(
+        "pending chunk saved {} block and {} fluid ticks (previously {} and {})",
+        after_blocks.len(),
+        after_fluids.len(),
+        before_blocks.len(),
+        before_fluids.len()
+    );
+    Ok(())
+}
+
+/// The Java oracle only writes temporary NBT, never the user's world.
+fn verify_pending_tick_nbt_with_java(
+    game: &std::path::Path,
+    chunk: &native_persistence::world::LoadedChunk,
+    expected_blocks: &[native_world::loaded::SavedBlockTick],
+    expected_fluids: &[native_world::loaded::SavedFluidTick],
+) -> Result<()> {
+    use native_persistence::{
+        nbt,
+        world::{ChunkArea, LoadedChunk},
+    };
+    use std::{collections::BTreeMap, process::Command, sync::Arc};
+
+    let temp = tempfile::tempdir()?;
+    let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+        .or_else(|| std::env::var_os("JAVA_HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
+                "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon",
+            )
+        })
+        .join("bin");
+    let version = game.join("versions/26.3");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(version.join("26.3.json"))?)?;
+    ensure!(manifest["id"] == "26.3", "wrong Minecraft version");
+    let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+    for library in manifest["libraries"]
+        .as_array()
+        .context("libraries missing")?
+    {
+        if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+            let path = game.join("libraries").join(path);
+            if path.is_file() {
+                paths.push(path);
+            }
+        }
+    }
+    let classpath = std::env::join_paths(paths)?;
+    let source = temp.path().join("PendingSavedTickNbtOracle.java");
+    std::fs::write(
+        &source,
+        include_str!("../tests/java/PendingSavedTickNbtOracle.java"),
+    )?;
+    let compiled = Command::new(java.join("javac.exe"))
+        .arg("-cp")
+        .arg(&classpath)
+        .arg(source)
+        .output()?;
+    ensure!(
+        compiled.status.success(),
+        "Java tick oracle failed to compile: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let input = temp.path().join("saved.nbt");
+    let output = temp.path().join("java-roundtrip.nbt");
+    std::fs::write(&input, nbt::write(&chunk.document)?)?;
+    let result = Command::new(java.join("java.exe"))
+        .arg("-cp")
+        .arg(classpath)
+        .arg("PendingSavedTickNbtOracle")
+        .arg(input)
+        .arg(&output)
+        .output()?;
+    ensure!(
+        result.status.success(),
+        "Java tick oracle failed: {} {}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = format!("TICKS {} {}", expected_blocks.len(), expected_fluids.len());
+    ensure!(
+        String::from_utf8_lossy(&result.stdout)
+            .lines()
+            .any(|line| line == report),
+        "Java tick count differs (expected {report}): {}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    let document = nbt::read(&std::fs::read(output)?)?;
+    for field in ["xPos", "zPos", "Status", "PostProcessing"] {
+        ensure!(
+            document.value.get(field) == chunk.document.value.get(field),
+            "Java round trip changed {field}"
+        );
+    }
+    let pos = chunk.position;
+    let area = ChunkArea {
+        center: pos,
+        radius: 0,
+        chunks: BTreeMap::from([(
+            pos,
+            Arc::new(LoadedChunk {
+                position: pos,
+                data_version: chunk.data_version,
+                status: chunk.status.clone(),
+                document: Arc::new(document),
+                sections: Vec::new(),
+            }),
+        )]),
+        missing: vec![],
+    };
+    let roundtrip = area.materialize(&DimensionId::parse("overworld")?)?;
+    let pos = ChunkPos { x: pos.x, z: pos.z };
+    ensure!(
+        roundtrip
+            .saved_block_ticks
+            .get(&pos)
+            .map_or(&[][..], Vec::as_slice)
+            == expected_blocks,
+        "Java round trip changed block ticks"
+    );
+    ensure!(
+        roundtrip
+            .saved_fluid_ticks
+            .get(&pos)
+            .map_or(&[][..], Vec::as_slice)
+            == expected_fluids,
+        "Java round trip changed fluid ticks"
+    );
+    Ok(())
 }
 
 fn private_play_save_copy() -> Result<(tempfile::TempDir, PathBuf)> {
@@ -156,7 +349,7 @@ fn private_world_files(
 
 #[test]
 #[ignore = "requires a private generated 26.3 test world"]
-fn saved_play_rejection_preserves_the_fixture_and_untouched_copy() -> Result<()> {
+fn saved_play_preserves_fixture_on_success_or_rejection() -> Result<()> {
     let fixture = private_play_save_world()?;
     let fixture_before = private_world_files(&fixture)?;
     let (_copy, path) = private_play_save_copy()?;

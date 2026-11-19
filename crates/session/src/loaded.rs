@@ -258,6 +258,7 @@ struct DeferredSavedPostprocessing {
 struct DeferredSavedPostprocessingProof {
     session: Arc<()>,
     sources: BTreeSet<(ChunkPos, [u8; 32])>,
+    pending_tick_queues: Option<SavedTickQueueCapture>,
 }
 
 /// Block and biome inputs for intermediate generation while live edits and
@@ -5871,7 +5872,7 @@ impl LoadedSession {
                 .context("completed postprocessing chunk is absent from the save")?;
             draft.confirm_completed_postprocessing(
                 &self.draft_block_ticks_with_preparation(position, Some(&preparation))?,
-                &self.draft_fluid_ticks(position)?,
+                &self.draft_fluid_ticks_with_preparation(position, Some(&preparation))?,
             )?;
         }
         for (&position, draft) in &partial.poi {
@@ -6771,7 +6772,7 @@ impl LoadedSession {
             "chest inventory is still open"
         );
         let block_ticks = self.draft_block_ticks_with_preparation(position, preparation)?;
-        let fluid_ticks = self.draft_fluid_ticks(position)?;
+        let fluid_ticks = self.draft_fluid_ticks_with_preparation(position, preparation)?;
         let has_block_edits = self
             .block_edits
             .get(&position)
@@ -7855,10 +7856,23 @@ impl LoadedSession {
         use anyhow::{Context, ensure};
 
         let mut proven = BTreeSet::new();
+        let dirty = self.dirty_chunk_positions();
+        // Validate the global queue registrations once for this frozen save,
+        // then reuse the captured indexes for every pending dirty chunk.
+        let pending_tick_queues = if self.holder_managed_saved_ticks
+            && dirty
+                .iter()
+                .any(|pos| self.pending_saved_tick_activation.contains_key(pos))
+        {
+            Some(self.capture_saved_tick_queues()?)
+        } else {
+            None
+        };
         if self.deferred_saved_postprocessing.is_empty() {
             return Ok(DeferredSavedPostprocessingProof {
                 session: Arc::clone(&self.generation_identity),
                 sources: proven,
+                pending_tick_queues,
             });
         }
         ensure!(
@@ -7867,7 +7881,6 @@ impl LoadedSession {
                 && self.player_simulation.is_some(),
             "saved postprocessing is not governed by a live holder"
         );
-        let dirty = self.dirty_chunk_positions();
         let world_edits = self.world.dirty_chunk_positions();
         let poi = self.dirty_poi_chunk_positions();
         let entities = self.tracked_entity_chunk_positions()?;
@@ -8025,6 +8038,7 @@ impl LoadedSession {
         Ok(DeferredSavedPostprocessingProof {
             session: Arc::clone(&self.generation_identity),
             sources: proven,
+            pending_tick_queues,
         })
     }
 
@@ -13689,6 +13703,38 @@ impl LoadedSession {
         self.draft_block_ticks_with_preparation(pos, None)
     }
 
+    /// Only a captured partial save may preserve ticks before the holder's
+    /// callback. Independent drafts still require completed activation.
+    fn pending_captured_tick_save<'a>(
+        &self,
+        pos: ChunkPos,
+        preparation: Option<&'a DeferredSavedPostprocessingProof>,
+    ) -> anyhow::Result<Option<&'a SavedTickQueueCapture>> {
+        if !self.holder_managed_saved_ticks
+            || !self.pending_saved_tick_activation.contains_key(&pos)
+        {
+            return Ok(None);
+        }
+        let proof = preparation
+            .filter(|proof| Arc::ptr_eq(&proof.session, &self.generation_identity))
+            .ok_or_else(|| {
+                anyhow::anyhow!("saved chunk ticking callback has not completed at {pos:?}")
+            })?;
+        self.validate_saved_chunk_preparation_with(preparation)?;
+        self.validate_simulation_ticket_progress()?;
+        self.check_saved_chunk_preparation(pos)?;
+        anyhow::ensure!(
+            self.holder_ticking_owner.is_some()
+                && self.player_simulation.is_some()
+                && !self.holder_block_ticking.contains(&pos)
+                && !self.holder_entity_ticking.contains(&pos),
+            "pending saved tick holder changed at {pos:?}"
+        );
+        Ok(Some(proof.pending_tick_queues.as_ref().ok_or_else(
+            || anyhow::anyhow!("pending tick queues were not captured for saving at {pos:?}"),
+        )?))
+    }
+
     fn draft_block_ticks_with_preparation(
         &self,
         pos: ChunkPos,
@@ -13697,11 +13743,7 @@ impl LoadedSession {
         use anyhow::{Context, ensure};
         self.validate_saved_chunk_preparation_with(preparation)?;
         self.validate_simulation_ticket_progress()?;
-        ensure!(
-            !self.holder_managed_saved_ticks
-                || !self.pending_saved_tick_activation.contains_key(&pos),
-            "saved chunk ticking callback has not completed at {pos:?}"
-        );
+        let pending_save = self.pending_captured_tick_save(pos, preparation)?;
         ensure!(
             !self.unresolved_bubble_tick,
             "bubble column effects are not yet fully tracked for saving"
@@ -14046,7 +14088,15 @@ impl LoadedSession {
         // Java packs saved ticks by sub-tick order, independently of target
         // time and priority. The shared sequence breaks new-tick ties.
         scheduled.sort_unstable_by_key(|(subtick, sequence, _)| (*subtick, *sequence));
-        Ok(scheduled.into_iter().map(|(_, _, tick)| tick).collect())
+        if let Some(captured) = pending_save {
+            let (subticks, typed) = scheduled
+                .into_iter()
+                .map(|(subtick, _, tick)| (subtick, tick))
+                .unzip();
+            self.pack_pending_saved_block_ticks(pos, typed, subticks, captured)
+        } else {
+            Ok(scheduled.into_iter().map(|(_, _, tick)| tick).collect())
+        }
     }
 
     /// Collect only falling-block ticks for callers that need that subset.
@@ -14062,12 +14112,16 @@ impl LoadedSession {
     /// Collect pending ordinary water and lava ticks in Java's saved ordering.
     /// The returned data is only one part of a safe world save.
     pub fn draft_fluid_ticks(&self, pos: ChunkPos) -> anyhow::Result<Vec<SavedFluidTick>> {
+        self.draft_fluid_ticks_with_preparation(pos, None)
+    }
+
+    fn draft_fluid_ticks_with_preparation(
+        &self,
+        pos: ChunkPos,
+        preparation: Option<&DeferredSavedPostprocessingProof>,
+    ) -> anyhow::Result<Vec<SavedFluidTick>> {
         use anyhow::{Context, ensure};
-        ensure!(
-            !self.holder_managed_saved_ticks
-                || !self.pending_saved_tick_activation.contains_key(&pos),
-            "saved chunk ticking callback has not completed at {pos:?}"
-        );
+        let pending_save = self.pending_captured_tick_save(pos, preparation)?;
         self.validate_stair_updates()?;
         self.validate_speleothem_updates()?;
         self.validate_lichen_updates()?;
@@ -14103,7 +14157,12 @@ impl LoadedSession {
             })
             .collect();
         scheduled.sort_unstable_by_key(|(order, _)| (order.2, order.3));
-        scheduled
+        let subticks = if pending_save.is_some() {
+            scheduled.iter().map(|(order, _)| order.2).collect()
+        } else {
+            Vec::new()
+        };
+        let typed: Vec<_> = scheduled
             .into_iter()
             .map(|(order, scheduled)| {
                 let key = scheduled.key;
@@ -14121,7 +14180,12 @@ impl LoadedSession {
                     priority: order.1,
                 })
             })
-            .collect()
+            .collect::<anyhow::Result<_>>()?;
+        if let Some(captured) = pending_save {
+            self.pack_pending_saved_fluid_ticks(pos, typed, subticks, captured)
+        } else {
+            Ok(typed)
+        }
     }
 
     /// Read supported item documents from a resident or parked entity chunk.

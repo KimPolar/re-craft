@@ -20,6 +20,16 @@ public class SavedPendingTickOracle {
         blocks.schedule(new ScheduledTick<>("minecraft:sand", fresh, 54, TickPriority.NORMAL, 1));
         fluids.schedule(new ScheduledTick<>("minecraft:water", saved, 55, TickPriority.NORMAL, 2));
         fluids.schedule(new ScheduledTick<>("minecraft:water", fresh, 55, TickPriority.NORMAL, 3));
+        for (var tick : blocks.pack(62)) {
+            var pos = tick.pos();
+            System.out.println("SB " + tick.type() + " " + (pos.getX() & 15) + " " + pos.getY() + " "
+                + (pos.getZ() & 15) + " " + tick.delay() + " " + tick.priority().getValue());
+        }
+        for (var tick : fluids.pack(62)) {
+            var pos = tick.pos();
+            System.out.println("SF " + tick.type() + " " + (pos.getX() & 15) + " " + pos.getY() + " "
+                + (pos.getZ() & 15) + " " + tick.delay() + " " + tick.priority().getValue());
+        }
         blocks.unpack(62);
         fluids.unpack(62);
         while (blocks.peek() != null) {

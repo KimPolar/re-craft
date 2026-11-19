@@ -1170,6 +1170,338 @@ fn expected_pending_tick_trace() -> Vec<String> {
         .collect()
 }
 
+fn pending_save_trace() -> anyhow::Result<Vec<String>> {
+    let template = super::tests::session();
+    let target = template.player_chunk().unwrap();
+    let mut world = template.world.as_ref().clone();
+    let saved = [target.x * 16 + 3, 2, target.z * 16 + 4];
+    let fresh = [target.x * 16 + 4, 2, target.z * 16 + 4];
+    world.saved_block_ticks.insert(
+        target,
+        [4, 6]
+            .into_iter()
+            .map(|delay| SavedBlockTick {
+                block: "minecraft:sand".into(),
+                position: saved,
+                delay,
+                priority: 0,
+            })
+            .collect(),
+    );
+    world.saved_fluid_ticks.insert(
+        target,
+        vec![SavedFluidTick {
+            fluid: "minecraft:water".into(),
+            position: saved,
+            delay: 4,
+            priority: 0,
+        }],
+    );
+    world
+        .saved_block_entities
+        .insert(target, SavedBlockEntities::Empty);
+    let activation = captured_ticks(&world, target);
+    world.remember_saved_chunk_source_with_activation(target, [1; 32], activation.clone());
+    let mut session = LoadedSession::new(world, template.origin, template.bounds, template.player)
+        .map_err(anyhow::Error::msg)?;
+    session.set_initial_game_time(42).unwrap();
+    session.require_saved_chunk_sources_inner(true)?;
+    assert_eq!(session.install_saved_tick_orders(&[target])?, (true, true));
+    session.inspect_saved_chunk_preparation();
+    let mut player = crate::simulation_player::PlayerSimulation::new(
+        crate::simulation_tickets::SimulationTickets::default(),
+        5,
+    );
+    player.observe_player(session.player_section().unwrap(), false, true);
+    player.run_updates();
+    session.player_simulation = Some(PlayerSimulationState {
+        player,
+        spectators_generate_chunks: true,
+        view_distance: 12,
+    });
+    session.holder_ticking_owner = Some(crate::loading_holders::LoadingHolders::new()?.owner());
+
+    session.tick = 10;
+    session.game_time = 52;
+    let saved_relative = IVec3::from_array(saved) - session.origin;
+    let fresh_relative = IVec3::from_array(fresh) - session.origin;
+    session.schedule_sand(saved_relative, FallingKind::Sand);
+    session.schedule_sand(fresh_relative, FallingKind::Sand);
+    let water = FluidState {
+        kind: FluidKind::Water,
+        amount: 8,
+        source: true,
+        falling: false,
+    };
+    session.schedule_fluid(saved_relative, water, 3);
+    session.schedule_fluid(fresh_relative, water, 3);
+    session.tick = 20;
+    session.game_time = 62;
+    let proof = DeferredSavedPostprocessingProof {
+        session: Arc::clone(&session.generation_identity),
+        sources: BTreeSet::new(),
+        pending_tick_queues: Some(session.capture_saved_tick_queues()?),
+    };
+    assert!(session.draft_block_ticks(target).is_err());
+    assert!(session.draft_fluid_ticks(target).is_err());
+    let unrelated = DeferredSavedPostprocessingProof {
+        session: Arc::new(()),
+        sources: BTreeSet::new(),
+        pending_tick_queues: None,
+    };
+    assert!(
+        session
+            .draft_block_ticks_with_preparation(target, Some(&unrelated))
+            .is_err()
+    );
+    let blocks = session.draft_block_ticks_with_preparation(target, Some(&proof))?;
+    let fluids = session.draft_fluid_ticks_with_preparation(target, Some(&proof))?;
+
+    let block_order = session
+        .sand_ticks
+        .iter()
+        .find_map(|(order, tick)| (tick.x == fresh[0]).then_some(*order))
+        .unwrap();
+    let block = session.sand_ticks.remove(&block_order).unwrap();
+    assert!(
+        session
+            .draft_block_ticks_with_preparation(target, Some(&proof))
+            .is_err()
+    );
+    session.sand_ticks.insert(block_order, block);
+    let fluid_order = session
+        .fluid_ticks
+        .iter()
+        .find_map(|(order, tick)| (tick.key.x == fresh[0]).then_some(*order))
+        .unwrap();
+    let fluid = session.fluid_ticks.remove(&fluid_order).unwrap();
+    assert!(
+        session
+            .draft_fluid_ticks_with_preparation(target, Some(&proof))
+            .is_err()
+    );
+    session.fluid_ticks.insert(fluid_order, fluid);
+
+    let block_index = Arc::clone(&session.generated_block_order.as_ref().unwrap().queue);
+    Arc::make_mut(&mut session.generated_block_order.as_mut().unwrap().queue).schedule(
+        crate::worldgen::chunk_ticks::ScheduledTick {
+            kind: "minecraft:sand".into(),
+            position: [fresh[0] + 1, fresh[1], fresh[2]],
+            trigger: 55,
+            priority: 0,
+            sub_tick: 4,
+        },
+    )?;
+    assert!(
+        session
+            .draft_block_ticks_with_preparation(target, Some(&proof))
+            .is_err()
+    );
+    let mismatched_proof = DeferredSavedPostprocessingProof {
+        session: Arc::clone(&session.generation_identity),
+        sources: BTreeSet::new(),
+        pending_tick_queues: Some(session.capture_saved_tick_queues()?),
+    };
+    assert!(
+        session
+            .draft_block_ticks_with_preparation(target, Some(&mismatched_proof))
+            .is_err()
+    );
+    session.generated_block_order.as_mut().unwrap().queue = block_index;
+
+    // NBT narrows the delay to i32, so an index differing by 2^32 ticks
+    // produces the same saved delay. It must still be rejected.
+    let block_index = Arc::clone(&session.generated_block_order.as_ref().unwrap().queue);
+    let mut wrapped = crate::worldgen::chunk_ticks::ChunkTicks::from_saved(
+        target,
+        session.world.saved_block_ticks[&target]
+            .iter()
+            .map(|tick| crate::worldgen::chunk_ticks::SavedTick {
+                kind: tick.block.clone(),
+                position: tick.position,
+                delay: tick.delay,
+                priority: tick.priority,
+            })
+            .collect(),
+    )?;
+    assert!(
+        wrapped.schedule(crate::worldgen::chunk_ticks::ScheduledTick {
+            kind: "minecraft:sand".into(),
+            position: fresh,
+            trigger: 54 + (1_i64 << 32),
+            priority: 0,
+            sub_tick: 1,
+        })?
+    );
+    assert_eq!(wrapped.pack(session.game_time)[2].delay, -8);
+    Arc::make_mut(&mut session.generated_block_order.as_mut().unwrap().queue)
+        .add_container(target, wrapped)?;
+    let wrapped_proof = DeferredSavedPostprocessingProof {
+        session: Arc::clone(&session.generation_identity),
+        sources: BTreeSet::new(),
+        pending_tick_queues: Some(session.capture_saved_tick_queues()?),
+    };
+    let error = session
+        .draft_block_ticks_with_preparation(target, Some(&wrapped_proof))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("pending tick schedule differs"));
+    session.generated_block_order.as_mut().unwrap().queue = block_index;
+
+    let fluid_index = Arc::clone(&session.generated_fluid_order.as_ref().unwrap().queue);
+    let mut wrapped = crate::worldgen::chunk_ticks::ChunkTicks::from_saved(
+        target,
+        session.world.saved_fluid_ticks[&target]
+            .iter()
+            .map(|tick| crate::worldgen::chunk_ticks::SavedTick {
+                kind: tick.fluid.clone(),
+                position: tick.position,
+                delay: tick.delay,
+                priority: tick.priority,
+            })
+            .collect(),
+    )?;
+    assert!(
+        wrapped.schedule(crate::worldgen::chunk_ticks::ScheduledTick {
+            kind: "minecraft:water".into(),
+            position: fresh,
+            trigger: 55 + (1_i64 << 32),
+            priority: 0,
+            sub_tick: 3,
+        })?
+    );
+    assert_eq!(wrapped.pack(session.game_time)[1].delay, -7);
+    Arc::make_mut(&mut session.generated_fluid_order.as_mut().unwrap().queue)
+        .add_container(target, wrapped)?;
+    let wrapped_proof = DeferredSavedPostprocessingProof {
+        session: Arc::clone(&session.generation_identity),
+        sources: BTreeSet::new(),
+        pending_tick_queues: Some(session.capture_saved_tick_queues()?),
+    };
+    let error = session
+        .draft_fluid_ticks_with_preparation(target, Some(&wrapped_proof))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("pending tick schedule differs"));
+    session.generated_fluid_order.as_mut().unwrap().queue = fluid_index;
+
+    session.game_time += 1;
+    assert!(
+        session
+            .draft_fluid_ticks_with_preparation(target, Some(&proof))
+            .is_err()
+    );
+    session.game_time -= 1;
+    session.holder_block_ticking = Arc::new(BTreeSet::from([target]));
+    assert!(
+        session
+            .draft_block_ticks_with_preparation(target, Some(&proof))
+            .is_err()
+    );
+    session.holder_block_ticking = Arc::new(BTreeSet::new());
+
+    assert!(session.generated_block_order.as_mut().unwrap().park(target));
+    assert!(session.generated_fluid_order.as_mut().unwrap().park(target));
+    assert!(
+        session
+            .draft_block_ticks_with_preparation(target, Some(&proof))
+            .is_err()
+    );
+    let parked_proof = DeferredSavedPostprocessingProof {
+        session: Arc::clone(&session.generation_identity),
+        sources: BTreeSet::new(),
+        pending_tick_queues: Some(session.capture_saved_tick_queues()?),
+    };
+    assert_eq!(
+        session.draft_block_ticks_with_preparation(target, Some(&parked_proof))?,
+        blocks
+    );
+    assert_eq!(
+        session.draft_fluid_ticks_with_preparation(target, Some(&parked_proof))?,
+        fluids
+    );
+    assert!(
+        session
+            .generated_block_order
+            .as_mut()
+            .unwrap()
+            .restore(target)
+    );
+    assert!(
+        session
+            .generated_fluid_order
+            .as_mut()
+            .unwrap()
+            .restore(target)
+    );
+    let proof = DeferredSavedPostprocessingProof {
+        session: Arc::clone(&session.generation_identity),
+        sources: BTreeSet::new(),
+        pending_tick_queues: Some(session.capture_saved_tick_queues()?),
+    };
+
+    session.checked_chunk_preparation.remove(&target);
+    let mut marks = native_core::postprocessing::PostProcessing::new(0, 32).unwrap();
+    marks.mark(saved[0], saved[1], saved[2]);
+    let bad = NamedTag {
+        name: "".into(),
+        value: Tag::Compound(vec![(
+            "PostProcessing".into(),
+            native_persistence::postprocessing::encode(&marks),
+        )]),
+    };
+    Arc::make_mut(&mut session.world).remember_saved_chunk_source_with_activation(
+        target,
+        [1; 32],
+        SavedChunkActivation::Encoded(native_persistence::nbt::write(&bad)?.into()),
+    );
+    assert!(
+        session
+            .draft_block_ticks_with_preparation(target, Some(&proof))
+            .is_err()
+    );
+    Arc::make_mut(&mut session.world)
+        .remember_saved_chunk_source_with_activation(target, [1; 32], activation);
+
+    Ok(blocks
+        .into_iter()
+        .map(|tick| {
+            format!(
+                "SB {} {} {} {} {} {}",
+                tick.block,
+                tick.position[0].rem_euclid(16),
+                tick.position[1],
+                tick.position[2].rem_euclid(16),
+                tick.delay,
+                tick.priority,
+            )
+        })
+        .chain(fluids.into_iter().map(|tick| {
+            format!(
+                "SF {} {} {} {} {} {}",
+                tick.fluid,
+                tick.position[0].rem_euclid(16),
+                tick.position[1],
+                tick.position[2].rem_euclid(16),
+                tick.delay,
+                tick.priority,
+            )
+        }))
+        .collect())
+}
+
+#[test]
+fn captured_pending_save_keeps_saved_and_new_tick_times() {
+    assert_eq!(
+        pending_save_trace().unwrap(),
+        [
+            "SB minecraft:sand 3 2 4 4 0",
+            "SB minecraft:sand 3 2 4 6 0",
+            "SB minecraft:sand 4 2 4 -8 0",
+            "SF minecraft:water 3 2 4 4 0",
+            "SF minecraft:water 4 2 4 -7 0",
+        ]
+    );
+}
+
 #[test]
 fn pending_activation_retimes_each_supported_block_tick_queue() {
     let kinds = [
@@ -1367,6 +1699,12 @@ fn saved_pending_tick_timing_matches_java_26_3() {
         String::from_utf8_lossy(&output.stderr)
     );
     let actual = String::from_utf8(output.stdout).unwrap();
+    let saved: Vec<_> = actual
+        .lines()
+        .filter(|line| line.starts_with("SB ") || line.starts_with("SF "))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(saved, pending_save_trace().unwrap());
     let actual: Vec<_> = actual
         .lines()
         .filter(|line| line.starts_with("B ") || line.starts_with("F "))

@@ -29,11 +29,12 @@ fn generated_portal_world_saves_after_forty_ticks_without_random_ticks() -> Resu
 }
 
 /// Reuse an already generated private fixture to diagnose the gameplay and
-/// save path without regenerating distant chunks on every attempt.
+/// save path without regenerating distant chunks. Only its private copy is
+/// opened for the session and written by the test.
 #[test]
 #[ignore = "requires a private generated 26.3 test world"]
 fn existing_generated_portal_world_saves_after_forty_ticks() -> Result<()> {
-    let path = private_play_save_world()?;
+    let (_copy, path) = private_play_save_copy()?;
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
@@ -48,6 +49,19 @@ fn existing_generated_portal_world_saves_after_forty_ticks() -> Result<()> {
         .context("test world session lock is missing")?;
     drop(reader);
     verify_portal_play_save(&path, &game, lock, 40)
+}
+
+fn private_play_save_copy() -> Result<(tempfile::TempDir, PathBuf)> {
+    let fixture = private_play_save_world()?;
+    let root = std::fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/region-test-temp"),
+    )?;
+    let copy = tempfile::Builder::new()
+        .prefix("played-save-copy-")
+        .tempdir_in(root)?;
+    let path = copy.path().join("world");
+    copy_private_world(&fixture, &path)?;
+    Ok((copy, path))
 }
 
 fn private_play_save_world() -> Result<PathBuf> {
@@ -81,6 +95,94 @@ pub(crate) fn copy_private_world(
             anyhow::bail!("private test world contains an unsupported entry");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn private_world_copy_can_be_modified_without_changing_its_source() -> Result<()> {
+    let parent = tempfile::tempdir()?;
+    let source = parent.path().join("source");
+    let data = source.join("data").join("minecraft");
+    std::fs::create_dir_all(&data)?;
+    std::fs::write(source.join("level.dat"), b"original level")?;
+    std::fs::write(data.join("game_rules.dat"), b"original rules")?;
+
+    let destination = parent.path().join("copy");
+    copy_private_world(&source, &destination)?;
+    std::fs::write(destination.join("level.dat"), b"changed copy")?;
+    std::fs::write(
+        destination.join("data/minecraft/game_rules.dat"),
+        b"changed rules",
+    )?;
+
+    assert_eq!(std::fs::read(source.join("level.dat"))?, b"original level");
+    assert_eq!(
+        std::fs::read(data.join("game_rules.dat"))?,
+        b"original rules"
+    );
+    Ok(())
+}
+
+/// Capture persisted bytes, excluding the session lock that the reader owns.
+fn private_world_files(
+    root: &std::path::Path,
+) -> Result<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
+    fn collect(
+        root: &std::path::Path,
+        directory: &std::path::Path,
+        files: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    ) -> Result<()> {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                collect(root, &path, files)?;
+            } else if kind.is_file() {
+                let relative = path.strip_prefix(root)?;
+                if relative != std::path::Path::new("session.lock") {
+                    files.insert(relative.to_path_buf(), std::fs::read(&path)?);
+                }
+            } else {
+                anyhow::bail!("private test world contains an unsupported entry");
+            }
+        }
+        Ok(())
+    }
+    let mut files = std::collections::BTreeMap::new();
+    collect(root, root, &mut files)?;
+    Ok(files)
+}
+
+#[test]
+#[ignore = "requires a private generated 26.3 test world"]
+fn saved_play_rejection_preserves_the_fixture_and_untouched_copy() -> Result<()> {
+    let fixture = private_play_save_world()?;
+    let fixture_before = private_world_files(&fixture)?;
+    let (_copy, path) = private_play_save_copy()?;
+    let copy_before = private_world_files(&path)?;
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let reader = WorldReader::open_for_session(&path, DimensionId::parse("overworld")?)?;
+    ensure!(reader.saved_world_seed()? == Some(-1), "wrong test seed");
+    ensure!(
+        reader.fluid_game_rules()?.random_tick_speed == 0,
+        "test world must have random ticks disabled"
+    );
+    let lock = reader
+        .session_guard()
+        .context("test world session lock is missing")?;
+    drop(reader);
+
+    if let Err(error) = verify_portal_play_save(&path, &game, lock, 40) {
+        ensure!(
+            format!("{error:#}").contains("saved chunk preparation could not be preserved"),
+            "unexpected save rejection: {error:#}"
+        );
+        assert_eq!(private_world_files(&path)?, copy_before);
+    }
+    assert_eq!(private_world_files(&fixture)?, fixture_before);
     Ok(())
 }
 
@@ -2575,8 +2677,10 @@ fn verify_portal_play_save(
         mut session,
         mut resources,
         mut streamer,
+        holder_runtime,
         ..
     } = *prepared;
+    let mut holder_runtime = holder_runtime.context("saved holder runtime was not installed")?;
     let mut reader =
         WorldReader::open_with_session(&path, DimensionId::parse("overworld")?, lock.clone())?;
     let portal = reader
@@ -2621,7 +2725,8 @@ fn verify_portal_play_save(
         remote_entities_before.len()
     );
 
-    // Normal ticks exercise the same world rules as the eventual GUI.
+    // Drive the same holder executor as the playable window. Advancing the
+    // session directly would skip saved postprocessing and tick activation.
     let before = session.snapshot();
     session.submit_command(PlayerCommand::Look {
         yaw: 0.25,
@@ -2632,26 +2737,26 @@ fn verify_portal_play_save(
         strafe: 0.0,
         jump: false,
     });
-    session.update(Duration::from_millis(50));
+    advance_saved_play_tick(&mut holder_runtime, &mut session, &mut streamer)?;
     session.submit_command(PlayerCommand::Move {
         forward: 0.0,
         strafe: 0.0,
         jump: false,
     });
-    session.update(Duration::from_millis(50));
+    advance_saved_play_tick(&mut holder_runtime, &mut session, &mut streamer)?;
     for _ in 0..additional_ticks {
         // Keep disk streaming responsive without advancing simulation faster
         // than the game's 20 TPS while waiting for its next tick.
         let next_tick = Instant::now() + Duration::from_millis(50);
         loop {
-            streamer.service(&mut session)?;
+            holder_runtime.update(&mut session, &mut streamer, Duration::ZERO)?;
             let now = Instant::now();
             if now >= next_tick {
                 break;
             }
             std::thread::sleep((next_tick - now).min(Duration::from_millis(5)));
         }
-        session.update(Duration::from_millis(50));
+        advance_saved_play_tick(&mut holder_runtime, &mut session, &mut streamer)?;
     }
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut next_tick = Instant::now() + Duration::from_millis(50);
@@ -2672,13 +2777,32 @@ fn verify_portal_play_save(
             Instant::now() < deadline,
             "shape updates did not settle: {required:?}"
         );
-        streamer.service(&mut session)?;
+        holder_runtime.update(&mut session, &mut streamer, Duration::ZERO)?;
         if Instant::now() >= next_tick {
-            session.update(Duration::from_millis(50));
+            advance_saved_play_tick(&mut holder_runtime, &mut session, &mut streamer)?;
             next_tick += Duration::from_millis(50);
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !holder_runtime.service_with_limit(&mut session, &mut streamer, 64)? {
+        ensure!(
+            Instant::now() < deadline,
+            "saved holder executor did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut holder_states = std::collections::BTreeMap::new();
+    for saved in reader.saved_chunk_positions(RegionStore::Terrain)? {
+        let position = ChunkPos {
+            x: saved.x,
+            z: saved.z,
+        };
+        if session.has_resident_or_parked_chunk(position) {
+            holder_states.insert(position, holder_runtime.block_state(position)?);
+        }
+    }
+    drop(holder_runtime);
     drop(streamer);
     let expected = session.snapshot();
     ensure!(
@@ -2760,7 +2884,9 @@ fn verify_portal_play_save(
     let plan = match plan {
         Ok(plan) => plan,
         Err(error) => {
-            if let Err(diagnostic) = report_pending_postprocessing(&mut reader, frozen.session()) {
+            if let Err(diagnostic) =
+                report_pending_postprocessing(&mut reader, frozen.session(), &holder_states)
+            {
                 eprintln!("could not inspect saved postprocessing: {diagnostic:#}");
             }
             return Err(error.context("cannot draft the played generated world"));
@@ -2854,11 +2980,38 @@ fn verify_portal_play_save(
     Ok(())
 }
 
+/// Supply exactly one simulation tick even when saved-holder work yields to a
+/// later frame. The elapsed time is submitted once and remains queued in the
+/// runtime until its executor can safely advance the session.
+fn advance_saved_play_tick(
+    runtime: &mut crate::saved_holder_runtime::SavedHolderRuntime,
+    session: &mut native_session::loaded::LoadedSession,
+    streamer: &mut crate::chunk_stream::ChunkStreamer,
+) -> Result<()> {
+    let target = session.snapshot().tick + 1;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut elapsed = Duration::from_millis(50);
+    loop {
+        runtime.update(session, streamer, std::mem::take(&mut elapsed))?;
+        let actual = session.snapshot().tick;
+        ensure!(actual <= target, "saved play advanced more than one tick");
+        if actual == target {
+            return Ok(());
+        }
+        ensure!(Instant::now() < deadline, "saved play tick did not advance");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Report actual saved marks and nearby chunk coverage when an end-to-end
 /// save fails. This inspects only the private world created by the test.
 fn report_pending_postprocessing(
     reader: &mut WorldReader,
     session: &native_session::loaded::LoadedSession,
+    holders: &std::collections::BTreeMap<
+        ChunkPos,
+        native_session::ticking_preparation::TickingFutureState,
+    >,
 ) -> Result<()> {
     for position in reader.saved_chunk_positions(RegionStore::Terrain)? {
         let position = ChunkPos {
@@ -2891,17 +3044,18 @@ fn report_pending_postprocessing(
         }
         let mut disk_full = 0;
         let mut session_full = 0;
+        let mut missing = Vec::new();
+        let mut incomplete = Vec::new();
         for dz in -1..=1 {
             for dx in -1..=1 {
                 let neighbor = ChunkPos {
                     x: position.x + dx,
                     z: position.z + dz,
                 };
-                if reader
-                    .read_chunk(neighbor.x, neighbor.z)?
-                    .is_some_and(|chunk| chunk.is_full())
-                {
-                    disk_full += 1;
+                match reader.read_chunk(neighbor.x, neighbor.z)? {
+                    Some(chunk) if chunk.is_full() => disk_full += 1,
+                    Some(_) => incomplete.push(neighbor),
+                    None => missing.push(neighbor),
                 }
                 session_full += usize::from(session.has_resident_or_parked_chunk(neighbor));
             }
@@ -2926,7 +3080,8 @@ fn report_pending_postprocessing(
             })
             .collect();
         eprintln!(
-            "pending postprocessing {position:?}: {count} marks, 3x3 disk FULL={disk_full}, session loaded={session_full}, samples={samples:?}"
+            "pending postprocessing {position:?}: {count} marks, holder={:?}, 3x3 disk FULL={disk_full}, session loaded={session_full}, missing={missing:?}, incomplete={incomplete:?}, samples={samples:?}",
+            holders.get(&position)
         );
     }
     Ok(())

@@ -385,6 +385,83 @@ fn captured_save_proves_deferred_holder_data_is_unchanged() -> anyhow::Result<()
             .restore(target)
     );
 
+    // A neighboring change can schedule ticks here before the holder has
+    // processed the saved marks. Preserve both queues and the original marks.
+    session.tick = 4;
+    session.game_time = 4;
+    let sand = IVec3::new(target.x * 16 + 1, 0, target.z * 16 + 1);
+    let water = IVec3::new(target.x * 16 + 2, 0, target.z * 16 + 1);
+    session.schedule_sand(sand - session.origin, FallingKind::Sand);
+    session.schedule_fluid(
+        water - session.origin,
+        FluidState {
+            kind: FluidKind::Water,
+            amount: 8,
+            source: true,
+            falling: false,
+        },
+        3,
+    );
+    assert!(session.draft_block_ticks(target).is_err());
+    let proof = session.prove_deferred_saved_postprocessing(&captured)?;
+    let block_ticks = session.draft_block_ticks_with_preparation(target, Some(&proof))?;
+    let fluid_ticks = session.draft_fluid_ticks_with_preparation(target, Some(&proof))?;
+    assert_eq!(block_ticks.len(), 1);
+    assert_eq!(block_ticks[0].position, sand.to_array());
+    assert_eq!(block_ticks[0].delay, 2);
+    assert_eq!(fluid_ticks.len(), 1);
+    assert_eq!(fluid_ticks[0].position, water.to_array());
+    assert_eq!(fluid_ticks[0].delay, 3);
+    let tags = super::tests::test_heightmap_tags();
+    let draft = session.draft_dirty_chunk_with_heightmaps_and_preparation(
+        target,
+        &document,
+        &tags,
+        |_| unreachable!("tick-only saving must not rebuild terrain"),
+        Some(&proof),
+    )?;
+    assert_eq!(
+        draft.document().value.get("PostProcessing"),
+        document.value.get("PostProcessing")
+    );
+    assert_eq!(
+        draft.document().value.get("block_ticks"),
+        Some(
+            &native_persistence::generated_ticks::encode_level_block_ticks(
+                target,
+                &block_ticks,
+                |_| true
+            )?
+        )
+    );
+    assert_eq!(
+        draft.document().value.get("fluid_ticks"),
+        Some(&native_persistence::generated_ticks::encode_level_fluid_ticks(target, &fluid_ticks)?)
+    );
+    let (&order, _) = session.sand_ticks.iter().next().unwrap();
+    let missing_tick = session.sand_ticks.remove(&order).unwrap();
+    assert!(
+        session
+            .prove_deferred_saved_postprocessing(&captured)
+            .is_err()
+    );
+    session.sand_ticks.insert(order, missing_tick);
+    let chest = (sand.x, sand.y, sand.z);
+    session.placed_chests.insert(chest);
+    assert!(
+        session
+            .prove_deferred_saved_postprocessing(&captured)
+            .is_err()
+    );
+    session.placed_chests.remove(&chest);
+    session.dirty_chunks.insert(target);
+    assert!(
+        session
+            .prove_deferred_saved_postprocessing(&captured)
+            .is_err()
+    );
+    session.dirty_chunks.remove(&target);
+
     // An external source change must be rejected even if the session's
     // in-memory terrain and holder state still appear unchanged.
     let mut changed = region.clone();
@@ -1512,6 +1589,323 @@ fn expected_pending_tick_trace() -> Vec<String> {
         .collect()
 }
 
+#[cfg(windows)]
+fn deferred_pending_save_trace() -> anyhow::Result<Vec<String>> {
+    use flate2::{Compression, write::GzEncoder};
+    use native_persistence::{nbt, world::WorldReader};
+    use std::io::Write;
+
+    let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/session-save-test-temp");
+    std::fs::create_dir_all(&parent)?;
+    let directory = tempfile::Builder::new()
+        .prefix("deferred-tick-proof-")
+        .tempdir_in(parent)?;
+    let uuid = [0, 0, 0, 1];
+    let level = Arc::new(NamedTag {
+        name: "".into(),
+        value: Tag::Compound(vec![(
+            "Data".into(),
+            Tag::Compound(vec![
+                ("DataVersion".into(), Tag::Int(TARGET_DATA_VERSION)),
+                ("Time".into(), Tag::Long(42)),
+                ("singleplayer_uuid".into(), Tag::IntArray(uuid.to_vec())),
+            ]),
+        )]),
+    });
+    let player_data = NamedTag {
+        name: "".into(),
+        value: Tag::Compound(vec![
+            ("DataVersion".into(), Tag::Int(TARGET_DATA_VERSION)),
+            ("UUID".into(), Tag::IntArray(uuid.to_vec())),
+        ]),
+    };
+    let clock = NamedTag {
+        name: "".into(),
+        value: Tag::Compound(vec![
+            ("DataVersion".into(), Tag::Int(TARGET_DATA_VERSION)),
+            ("data".into(), Tag::Compound(vec![])),
+        ]),
+    };
+    let write_gzip = |path: &std::path::Path, tag: &NamedTag| -> anyhow::Result<()> {
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let mut compressed = GzEncoder::new(Vec::new(), Compression::default());
+        compressed.write_all(&nbt::write(tag)?)?;
+        std::fs::write(path, compressed.finish()?)?;
+        Ok(())
+    };
+    write_gzip(&directory.path().join("level.dat"), &level)?;
+    write_gzip(
+        &directory
+            .path()
+            .join("players/data/00000000-0000-0000-0000-000000000001.dat"),
+        &player_data,
+    )?;
+    write_gzip(
+        &directory.path().join("data/minecraft/world_clocks.dat"),
+        &clock,
+    )?;
+
+    let mut session = super::tests::session();
+    let home = session.player_chunk().unwrap();
+    let target = ChunkPos {
+        x: home.x + 1,
+        z: home.z,
+    };
+    let saved_pos = native_persistence::world::ChunkPos {
+        x: target.x,
+        z: target.z,
+    };
+    let saved = [target.x * 16 + 3, 2, target.z * 16 + 4];
+    let fresh = [target.x * 16 + 4, 2, target.z * 16 + 4];
+    let saved_blocks: Vec<_> = [4, 6]
+        .into_iter()
+        .map(|delay| SavedBlockTick {
+            block: "minecraft:sand".into(),
+            position: saved,
+            delay,
+            priority: 0,
+        })
+        .collect();
+    let saved_fluids = vec![SavedFluidTick {
+        fluid: "minecraft:water".into(),
+        position: saved,
+        delay: 4,
+        priority: 0,
+    }];
+    let mut marks = native_core::postprocessing::PostProcessing::new(
+        session.bounds.min_y,
+        session.bounds.max_y - session.bounds.min_y,
+    )
+    .ok_or_else(|| anyhow::anyhow!("invalid test postprocessing bounds"))?;
+    marks.mark(saved[0], saved[1], saved[2]);
+    let document = streamed_document(
+        target,
+        native_persistence::postprocessing::encode(&marks),
+        vec![
+            (
+                "block_ticks".into(),
+                native_persistence::generated_ticks::encode_level_block_ticks(
+                    target,
+                    &saved_blocks,
+                    |_| true,
+                )?,
+            ),
+            (
+                "fluid_ticks".into(),
+                native_persistence::generated_ticks::encode_level_fluid_ticks(
+                    target,
+                    &saved_fluids,
+                )?,
+            ),
+            ("example:unknown".into(), Tag::Int(73)),
+        ],
+    );
+    let encoded = nbt::write(&document)?;
+    anyhow::ensure!(encoded.len() + 5 <= 4096, "test chunk is too large");
+    let mut region = vec![0_u8; 3 * 4096];
+    let index = (target.x.rem_euclid(32) + target.z.rem_euclid(32) * 32) as usize;
+    region[index * 4..index * 4 + 4].copy_from_slice(&((2_u32 << 8) | 1).to_be_bytes());
+    region[8192..8196].copy_from_slice(&((encoded.len() + 1) as u32).to_be_bytes());
+    region[8196] = 3;
+    region[8197..8197 + encoded.len()].copy_from_slice(&encoded);
+    let region_dir = directory
+        .path()
+        .join("dimensions/minecraft/overworld/region");
+    std::fs::create_dir_all(&region_dir)?;
+    let region_path = region_dir.join(format!(
+        "r.{}.{}.mca",
+        target.x.div_euclid(32),
+        target.z.div_euclid(32)
+    ));
+    std::fs::write(&region_path, &region)?;
+
+    let dimension = DimensionId::parse("overworld")?;
+    let mut reader = WorldReader::open_for_session(directory.path(), dimension.clone())?;
+    let guard = reader.session_guard().unwrap();
+    let source = reader.read_area(saved_pos, 0)?.materialize(&dimension)?;
+    let home_world = Arc::make_mut(&mut session.world);
+    home_world.remember_saved_chunk_source_with_activation(
+        home,
+        [1; 32],
+        SavedChunkActivation::Empty,
+    );
+    home_world
+        .saved_block_entities
+        .insert(home, SavedBlockEntities::Empty);
+    session.set_initial_game_time(42).unwrap();
+    session.bind_saved_world_session_with_loading(guard.clone())?;
+    session.set_player_uuid(Some(uuid));
+    session.restore_saved_player_inventory(&player_data)?;
+    session.capture_level_time_source(Arc::clone(&level))?;
+    session.restore_saved_world_clocks(&clock, BTreeMap::new(), true)?;
+    let mut player = crate::simulation_player::PlayerSimulation::new(
+        crate::simulation_tickets::SimulationTickets::default(),
+        5,
+    );
+    player.observe_player(session.player_section().unwrap(), false, true);
+    player.run_updates();
+    session.player_simulation = Some(PlayerSimulationState {
+        player,
+        spectators_generate_chunks: true,
+        view_distance: 12,
+    });
+    session.holder_ticking_owner = Some(crate::loading_holders::LoadingHolders::new()?.owner());
+    session.queue_chunk_window(home, 1);
+    session.queue_streamed_chunk(
+        target,
+        Some(source),
+        Some(SavedEntityData::Empty),
+        Some(SavedPoiData::Missing),
+        None,
+        Some(guard.read_stamp()?),
+    );
+    session.apply_streaming();
+    assert_eq!(session.deferred_saved_postprocessing.len(), 1);
+    let registration: Vec<_> = session.world.chunks.keys().copied().collect();
+    assert_eq!(
+        session.install_saved_tick_orders(&registration)?,
+        (true, true)
+    );
+    session.tick = 10;
+    session.game_time = 52;
+    let saved_relative = IVec3::from_array(saved) - session.origin;
+    let fresh_relative = IVec3::from_array(fresh) - session.origin;
+    session.schedule_sand(saved_relative, FallingKind::Sand);
+    session.schedule_sand(fresh_relative, FallingKind::Sand);
+    let water = FluidState {
+        kind: FluidKind::Water,
+        amount: 8,
+        source: true,
+        falling: false,
+    };
+    session.schedule_fluid(saved_relative, water, 3);
+    session.schedule_fluid(fresh_relative, water, 3);
+    session.tick = 20;
+    session.game_time = 62;
+
+    let captured = reader.capture_generation_sources([saved_pos])?;
+    let proof = session.prove_deferred_saved_postprocessing(&captured)?;
+    let blocks = session.draft_block_ticks_with_preparation(target, Some(&proof))?;
+    let fluids = session.draft_fluid_ticks_with_preparation(target, Some(&proof))?;
+    let tags = super::tests::test_heightmap_tags();
+    let draft = session.draft_dirty_chunk_with_heightmaps_and_preparation(
+        target,
+        &document,
+        &tags,
+        |_| unreachable!("tick-only saving must not rebuild terrain"),
+        Some(&proof),
+    )?;
+    assert_eq!(
+        draft.document().value.get("PostProcessing"),
+        document.value.get("PostProcessing")
+    );
+    assert_eq!(
+        draft.document().value.get("example:unknown"),
+        Some(&Tag::Int(73))
+    );
+    assert_eq!(
+        draft.document().value.get("block_ticks"),
+        Some(
+            &native_persistence::generated_ticks::encode_level_block_ticks(
+                target,
+                &blocks,
+                |_| true
+            )?
+        )
+    );
+    assert_eq!(
+        draft.document().value.get("fluid_ticks"),
+        Some(&native_persistence::generated_ticks::encode_level_fluid_ticks(target, &fluids)?)
+    );
+    // Exercise the complete captured partial-save boundary in this synthetic
+    // world, including the player and clock sources under the same lock.
+    let sources = reader.capture_session_save_sources(session.partial_save_source_positions()?)?;
+    let plan = session.draft_captured_partial_save(
+        &sources,
+        &tags,
+        |_| unreachable!("tick-only saving must not rebuild terrain"),
+        |_| unreachable!("tick-only saving must not decode block states"),
+        |_| Ok(()),
+        |_| Ok(()),
+        1,
+    )?;
+    drop(reader);
+    let mut writer = guard.acquire_write()?;
+    let result = writer.write_plan(plan, |_, _| {
+        unreachable!("tick-only saving must not change blocks")
+    })?;
+    let mut original_backed_up = false;
+    for group in std::fs::read_dir(&result.backup_directory)? {
+        let backup = group?.path().join(region_path.file_name().unwrap());
+        if backup.is_file() && std::fs::read(backup)? == region {
+            original_backed_up = true;
+        }
+    }
+    assert!(original_backed_up, "original region backup is missing");
+    drop(writer);
+    let mut reopened = WorldReader::open_with_session(directory.path(), dimension, guard)?;
+    let saved_chunk = reopened
+        .read_chunk(target.x, target.z)?
+        .ok_or_else(|| anyhow::anyhow!("saved test chunk is missing"))?;
+    assert_eq!(
+        saved_chunk.document.value.get("PostProcessing"),
+        document.value.get("PostProcessing")
+    );
+    assert_eq!(
+        saved_chunk.document.value.get("example:unknown"),
+        Some(&Tag::Int(73))
+    );
+    assert_eq!(
+        saved_chunk.document.value.get("block_ticks"),
+        Some(
+            &native_persistence::generated_ticks::encode_level_block_ticks(
+                target,
+                &blocks,
+                |_| true
+            )?
+        )
+    );
+    assert_eq!(
+        saved_chunk.document.value.get("fluid_ticks"),
+        Some(&native_persistence::generated_ticks::encode_level_fluid_ticks(target, &fluids)?)
+    );
+    Ok(blocks
+        .into_iter()
+        .map(|tick| {
+            format!(
+                "SB {} {} {} {} {} {}",
+                tick.block,
+                tick.position[0].rem_euclid(16),
+                tick.position[1],
+                tick.position[2].rem_euclid(16),
+                tick.delay,
+                tick.priority,
+            )
+        })
+        .chain(fluids.into_iter().map(|tick| {
+            format!(
+                "SF {} {} {} {} {} {}",
+                tick.fluid,
+                tick.position[0].rem_euclid(16),
+                tick.position[1],
+                tick.position[2].rem_euclid(16),
+                tick.delay,
+                tick.priority,
+            )
+        }))
+        .collect())
+}
+
+#[cfg(windows)]
+#[test]
+fn deferred_postprocessing_keeps_original_and_new_ticks() {
+    assert_eq!(
+        deferred_pending_save_trace().unwrap(),
+        pending_save_trace().unwrap()
+    );
+}
+
 fn pending_save_trace() -> anyhow::Result<Vec<String>> {
     let template = super::tests::session();
     let target = template.player_chunk().unwrap();
@@ -2047,6 +2441,8 @@ fn saved_pending_tick_timing_matches_java_26_3() {
         .map(str::to_owned)
         .collect();
     assert_eq!(saved, pending_save_trace().unwrap());
+    #[cfg(windows)]
+    assert_eq!(saved, deferred_pending_save_trace().unwrap());
     let actual: Vec<_> = actual
         .lines()
         .filter(|line| line.starts_with("B ") || line.starts_with("F "))

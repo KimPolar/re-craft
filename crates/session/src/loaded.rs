@@ -8111,6 +8111,7 @@ impl LoadedSession {
             .map(|(position, _)| *position)
             .collect();
         let queued = self.queued_tick_counts(&targets);
+        let mut pending_tick_changes = Vec::new();
         for (&(position, fingerprint), deferred) in &self.deferred_saved_postprocessing {
             let current = self
                 .world
@@ -8130,7 +8131,8 @@ impl LoadedSession {
                     && self.world.saved_block_entities.get(&position)
                         == Some(&deferred.block_entities)
                     && !self.world.live_block_entities.contains_key(&position)
-                    && !dirty.contains(&position)
+                    && !self.dirty_chunks.contains(&position)
+                    && !self.chest_dirty_chunks.contains(&position)
                     && !world_edits.contains(&position)
                     && !poi.contains(&position)
                     && !entities.contains(&position)
@@ -8152,15 +8154,26 @@ impl LoadedSession {
                                 .world
                                 .saved_fluid_ticks
                                 .get(&position)
-                                .map_or(&[][..], Vec::as_slice)
-                        && block_count == pending.blocks.len()
-                        && fluid_count == pending.fluids.len(),
+                                .map_or(&[][..], Vec::as_slice),
                     "deferred saved ticks changed at {position:?}"
                 );
-                self.validate_unstarted_saved_ticks(position)?;
+                if self.tick_dirty_chunks.contains(&position) {
+                    ensure!(
+                        pending_tick_queues.is_some(),
+                        "deferred saved tick queues were not captured at {position:?}"
+                    );
+                    pending_tick_changes.push(position);
+                } else {
+                    ensure!(
+                        block_count == pending.blocks.len() && fluid_count == pending.fluids.len(),
+                        "deferred saved ticks changed at {position:?}"
+                    );
+                    self.validate_unstarted_saved_ticks(position)?;
+                }
             } else {
                 ensure!(
-                    !self.fluid_chunks_seen.contains(&position)
+                    !self.tick_dirty_chunks.contains(&position)
+                        && !self.fluid_chunks_seen.contains(&position)
                         && !self.tick_chunks_needing_dirty.contains(&position)
                         && block_count == 0
                         && fluid_count == 0
@@ -8190,11 +8203,37 @@ impl LoadedSession {
             );
             proven.insert((position, fingerprint));
         }
-        Ok(DeferredSavedPostprocessingProof {
+        let proof = DeferredSavedPostprocessingProof {
             session: Arc::clone(&self.generation_identity),
             sources: proven,
             pending_tick_queues,
-        })
+        };
+        // Check both typed queues against their indexed pending containers only
+        // after all deferred sources have been proven. This preserves original
+        // delays and new schedules without running the holder callback.
+        for position in pending_tick_changes {
+            let key = native_persistence::world::ChunkPos {
+                x: position.x,
+                z: position.z,
+            };
+            let source = sources
+                .chunks()
+                .get(&key)
+                .and_then(|chunk| chunk.terrain.as_ref())
+                .context("deferred saved terrain source was not captured")?;
+            let original = source.document.as_ref();
+            let mut unchanged = self.draft_unchanged_chunk(position, original)?;
+            self.stage_chest_lifecycle(position, original, &mut unchanged)?;
+            self.stage_banner_lifecycle(position, original, &mut unchanged)?;
+            self.stage_sculk_listeners(position, original, &mut unchanged)?;
+            ensure!(
+                unchanged.document() == original,
+                "deferred saved chunk has non-tick changes at {position:?}"
+            );
+            self.draft_block_ticks_with_preparation(position, Some(&proof))?;
+            self.draft_fluid_ticks_with_preparation(position, Some(&proof))?;
+        }
+        Ok(proof)
     }
 
     fn validate_simulation_ticket_progress(&self) -> anyhow::Result<()> {
@@ -13877,7 +13916,19 @@ impl LoadedSession {
             })?;
         self.validate_saved_chunk_preparation_with(preparation)?;
         self.validate_simulation_ticket_progress()?;
-        self.check_saved_chunk_preparation(pos)?;
+        if self.has_deferred_saved_postprocessing(pos) {
+            let fingerprint = self
+                .world
+                .saved_chunk_source(pos)
+                .ok_or_else(|| anyhow::anyhow!("deferred saved terrain source is missing"))?;
+            anyhow::ensure!(
+                proof.sources.contains(&(pos, fingerprint)),
+                "deferred saved postprocessing was not proven at {pos:?}"
+            );
+            self.read_saved_chunk_preparation(pos, true)?;
+        } else {
+            self.check_saved_chunk_preparation(pos)?;
+        }
         anyhow::ensure!(
             self.holder_ticking_owner.is_some()
                 && self.player_simulation.is_some()

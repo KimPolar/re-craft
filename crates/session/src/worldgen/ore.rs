@@ -1710,6 +1710,29 @@ impl<'p, 's> PreparedDecoration<'p, 's> {
         )
     }
 
+    /// Prepare the active block and fluid tags used when structure placement
+    /// updates surrounding blocks, even if the biome has no tree features.
+    pub fn load_with_structure_edges(
+        provider: &mut impl ResourceProvider,
+        plan: &'p DecorationPlan<'s>,
+        block_registry: &BTreeSet<String>,
+        registry: &'p native_resources::block_registry::GeneratedBlockRegistry,
+        resolve: &mut impl FnMut(&Value) -> Result<BlockState>,
+        needs_mineshaft: bool,
+        needs_structure_edges: bool,
+    ) -> Result<Self> {
+        Self::load_with_jigsaw_features(
+            provider,
+            plan,
+            block_registry,
+            resolve,
+            needs_mineshaft,
+            needs_structure_edges,
+            &[],
+            Some(registry),
+        )
+    }
+
     pub(super) fn load_with_jigsaw_features(
         provider: &mut impl ResourceProvider,
         plan: &'p DecorationPlan<'s>,
@@ -1804,6 +1827,18 @@ impl<'p, 's> PreparedDecoration<'p, 's> {
         if needs_structure_edges {
             required.insert(seagrass_forbidden_tag().clone());
             required.insert(kelp_forbidden_tag().clone());
+            for id in [
+                "minecraft:prevents_nearby_leaf_decay",
+                "minecraft:snow",
+                "minecraft:supports_vegetation",
+                "minecraft:supports_azalea",
+                "minecraft:supports_dry_vegetation",
+                "minecraft:overrides_mushroom_light_requirement",
+                "minecraft:enables_bubble_column_drag_down",
+                "minecraft:enables_bubble_column_push_up",
+            ] {
+                required.insert(ResourceId::parse(id)?);
+            }
         }
         let tags = OreBlockTags::load(provider, block_registry, &required)?;
         let mineshaft_biomes = needs_mineshaft
@@ -1833,7 +1868,7 @@ impl<'p, 's> PreparedDecoration<'p, 's> {
             || jigsaw_features
                 .iter()
                 .any(|feature| feature.feature.needs_snow_support());
-        let bubble_column_fluids = needs_tree_edges
+        let bubble_column_fluids = (needs_tree_edges || needs_structure_edges)
             .then(|| native_resources::fluid_tags::load_bubble_column_occupiable(provider))
             .transpose()?;
         let freeze = if needs_freeze {

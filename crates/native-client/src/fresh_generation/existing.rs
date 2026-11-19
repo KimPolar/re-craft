@@ -207,6 +207,67 @@ fn validate_saved_decoration_references(
 
 type SavedStructureKey = (ResourceId, native_world::loaded::ChunkPos);
 
+/// Complete piece bounds for the captured references of one feature center.
+/// This is an intermediate lookup, not proof that the world can be saved.
+struct CapturedRuinStructureLookup {
+    target: native_world::loaded::ChunkPos,
+    references: native_session::worldgen::structure_references::OrderedStructureReferences,
+    starts: BTreeMap<SavedStructureKey, Vec<native_core::beardifier::BoundingBox>>,
+}
+
+impl CapturedRuinStructureLookup {
+    fn resolve(
+        &self,
+        position: [i32; 3],
+        current: &SavedStructureKey,
+        revisions: &[native_session::worldgen::structure_batch::StructurePieceRevision],
+        current_pieces: &[native_core::beardifier::BoundingBox],
+    ) -> Result<BTreeSet<ResourceId>> {
+        let target = native_world::loaded::ChunkPos {
+            x: position[0].div_euclid(16),
+            z: position[2].div_euclid(16),
+        };
+        ensure!(target == self.target, "ruin spawn reference chunk differs");
+        let contains = |bounds: &native_core::beardifier::BoundingBox| {
+            (0..3).all(|axis| (bounds.min[axis]..=bounds.max[axis]).contains(&position[axis]))
+        };
+        let mut matching = BTreeSet::new();
+        for (id, sources) in self.references.membership() {
+            for &packed in sources {
+                let bits = packed as u64;
+                let source = native_world::loaded::ChunkPos {
+                    x: bits as u32 as i32,
+                    z: (bits >> 32) as u32 as i32,
+                };
+                let key = (id.clone(), source);
+                let saved = self
+                    .starts
+                    .get(&key)
+                    .context("ruin spawn structure start is missing")?;
+                let mut revised = revisions
+                    .iter()
+                    .filter(|(candidate, _)| candidate == &key)
+                    .peekable();
+                let inside = if &key == current {
+                    ensure!(
+                        !current_pieces.is_empty(),
+                        "current ruin pieces are missing"
+                    );
+                    current_pieces.iter().any(contains)
+                } else if revised.peek().is_some() {
+                    revised.any(|(_, bounds)| contains(bounds))
+                } else {
+                    saved.iter().any(contains)
+                };
+                if inside {
+                    matching.insert(id.clone());
+                }
+            }
+        }
+        Ok(matching)
+    }
+}
+
 /// A structure with no after-place effect can be omitted only if none of its
 /// pieces intersects the chunk horizontally. Ignoring Y is conservative.
 fn saved_pieces_may_touch_chunk(
@@ -6117,6 +6178,143 @@ impl PreparedExistingGenerator {
         }
     }
 
+    /// Capture all referenced piece bounds needed by ruin-spawn variant
+    /// conditions. Live mutations and publication still need separate checks.
+    fn capture_ruin_structure_lookup(
+        &mut self,
+        batch: &CapturedTerrainBatch,
+        mineshafts: &BTreeMap<SavedStructureKey, ResumedMineshaftStart>,
+        oceans: &BTreeMap<SavedStructureKey, ResumedOceanStart>,
+        target: native_world::loaded::ChunkPos,
+    ) -> Result<CapturedRuinStructureLookup> {
+        use native_session::worldgen::saved_structure_starts::RestoredStructureStart;
+
+        ensure!(
+            Arc::ptr_eq(&self.identity, &batch.identity),
+            "structure capture differs"
+        );
+        let saved_target = native_persistence::world::ChunkPos {
+            x: target.x,
+            z: target.z,
+        };
+        let references = if let Some(generated) = batch.generated_references.get(&target) {
+            generated.references.clone()
+        } else {
+            ensure!(
+                matches!(batch.sources.get(&saved_target), Some(Some(_))),
+                "structure references missing"
+            );
+            let saved = self.restore_saved_structure_references(saved_target)?;
+            validate_saved_decoration_references(&saved)?;
+            saved.references
+        };
+        let mut starts = BTreeMap::new();
+        let mut loaded = BTreeMap::new();
+        for (id, sources) in references.membership() {
+            for &packed in sources {
+                let bits = packed as u64;
+                let source = native_world::loaded::ChunkPos {
+                    x: bits as u32 as i32,
+                    z: (bits >> 32) as u32 as i32,
+                };
+                let position = native_persistence::world::ChunkPos {
+                    x: source.x,
+                    z: source.z,
+                };
+                let key = (id.clone(), source);
+                let captured = self
+                    .context
+                    .inputs()
+                    .sources()
+                    .chunks()
+                    .get(&position)
+                    .context("ruin spawn structure source was not captured")?;
+                let treasure = batch.treasure_starts.get(&key);
+                let mine = mineshafts.get(&key);
+                let ocean = oceans.get(&key);
+                let generated = batch
+                    .generated_starts
+                    .get(&source)
+                    .filter(|starts| starts.starts().contains_key(id));
+                ensure!(
+                    usize::from(treasure.is_some())
+                        + usize::from(mine.is_some())
+                        + usize::from(ocean.is_some())
+                        + usize::from(generated.is_some())
+                        <= 1,
+                    "ruin spawn structure source is ambiguous"
+                );
+                let saved_source = captured.terrain.as_ref().map(|entry| &entry.document);
+                let bounds = if let Some(value) = treasure {
+                    ensure!(
+                        saved_source.is_some_and(|source| Arc::ptr_eq(source, &value.source)),
+                        "ruin spawn treasure source differs"
+                    );
+                    vec![value.placement.bounds]
+                } else if let Some(value) = mine {
+                    ensure!(
+                        saved_source.is_some_and(|source| Arc::ptr_eq(source, &value.source)),
+                        "ruin spawn mineshaft source differs"
+                    );
+                    value
+                        .placement
+                        .pieces
+                        .iter()
+                        .map(|piece| piece.piece.bounds)
+                        .collect()
+                } else if let Some(value) = ocean {
+                    ensure!(
+                        saved_source.is_some_and(|source| Arc::ptr_eq(source, &value.source)),
+                        "ruin spawn ocean source differs"
+                    );
+                    value
+                        .placement
+                        .pieces
+                        .iter()
+                        .map(|piece| piece.bounds)
+                        .collect()
+                } else if let Some(value) = generated {
+                    ensure!(
+                        saved_source.is_none() && value.position() == source,
+                        "generated ruin spawn source differs"
+                    );
+                    value
+                        .terrain_pieces(id)?
+                        .into_iter()
+                        .map(|piece| piece.bounds)
+                        .collect()
+                } else {
+                    ensure!(
+                        saved_source.is_some(),
+                        "ruin spawn structure source missing"
+                    );
+                    if !loaded.contains_key(&source) {
+                        loaded.insert(source, self.restore_saved_structure_starts(position)?);
+                    }
+                    let start = loaded[&source]
+                        .get(id)
+                        .context("ruin spawn structure start is missing")?;
+                    match start {
+                        RestoredStructureStart::Invalid { .. } => Vec::new(),
+                        RestoredStructureStart::Present { chunk, pieces, .. } => {
+                            ensure!(*chunk == source, "ruin spawn structure chunk differs");
+                            pieces.iter().map(|piece| piece.bounds()).collect()
+                        }
+                    }
+                };
+                ensure!(
+                    starts.insert(key, bounds).is_none(),
+                    "duplicate ruin spawn structure source"
+                );
+            }
+        }
+        Ok(CapturedRuinStructureLookup {
+            target,
+            references,
+            starts,
+        })
+    }
+
     fn creature_structures_at(
         &mut self,
         references: &native_session::worldgen::structure_references::OrderedStructureReferences,
@@ -6732,13 +6930,16 @@ impl PreparedExistingGenerator {
         context: &SavedDecorationContext,
         action: impl FnOnce(&native_session::worldgen::PreparedDecoration<'_, '_>) -> Result<T>,
     ) -> Result<T> {
-        self.with_saved_prepared_decoration_inner(context, false, |prepared, _| action(prepared))
+        self.with_saved_prepared_decoration_inner(context, false, false, |prepared, _| {
+            action(prepared)
+        })
     }
 
     fn with_saved_prepared_decoration_inner<T>(
         &mut self,
         context: &SavedDecorationContext,
         needs_mineshaft: bool,
+        needs_structure_edges: bool,
         action: impl FnOnce(
             &native_session::worldgen::PreparedDecoration<'_, '_>,
             &native_resources::block_registry::GeneratedBlockRegistry,
@@ -6751,13 +6952,14 @@ impl PreparedExistingGenerator {
             .as_ref()
             .expect("terrain assets initialized");
         let mut resolve = |value: &Value| resolve_generated_terrain_state(value, &assets.blocks);
-        let prepared = native_session::worldgen::PreparedDecoration::load_with_registry(
+        let prepared = native_session::worldgen::PreparedDecoration::load_with_structure_edges(
             &mut self.resources,
             &plan,
             &assets.block_ids,
             &assets.blocks,
             &mut resolve,
             needs_mineshaft,
+            needs_structure_edges,
         )?;
         action(&prepared, &assets.blocks)
     }
@@ -7653,6 +7855,7 @@ impl PreparedExistingGenerator {
             &mut batch.batch,
             &context,
             None,
+            None,
             Some(&mut batch.mineshaft_starts),
             Some(&mut batch.ocean_starts),
             None,
@@ -7691,6 +7894,7 @@ impl PreparedExistingGenerator {
             &mut batch.batch,
             &context,
             None,
+            None,
             Some(&mut batch.mineshaft_starts),
             Some(&mut batch.ocean_starts),
             Some(&mut engine),
@@ -7698,6 +7902,138 @@ impl PreparedExistingGenerator {
         )?;
         light.engine = engine;
         light.revision = Arc::clone(&batch.batch.revision);
+        batch.feature_order.push(position);
+        Ok(result)
+    }
+
+    /// Use the actual drowned and ocean-template placement path with the
+    /// captured structure references, biomes and caller-provided world clocks.
+    /// The caller must revalidate live inputs before publishing this result.
+    pub fn run_staged_live_features_with_drowned<C, E, D, H>(
+        &mut self,
+        batch: &mut StagedLiveTerrainBatch,
+        position: native_world::loaded::ChunkPos,
+        light: Option<&mut CapturedQueuedLight>,
+        inputs: &mut native_session::worldgen::ocean_ruin::DrownedPlacementInputs<'_, C, E, D, H>,
+        moon_phase_at: &dyn Fn(
+            [i32; 3],
+            &native_session::worldgen::BiomeNeighborhood,
+        ) -> Result<u8>,
+    ) -> Result<Vec<bool>>
+    where
+        C: Clone + FnMut() -> Result<Option<native_session::worldgen::FreshCreatureRandom>>,
+        E: native_session::worldgen::ocean_ruin::DrownedSpawnEffects,
+        D: Clone
+            + FnMut(
+                [i32; 3],
+                &native_world::loaded::World,
+                &native_session::worldgen::BiomeNeighborhood,
+            )
+                -> Result<native_session::worldgen::ocean_ruin::GenerationDifficultyInputs>,
+        H: Clone + FnMut() -> Result<bool>,
+    {
+        use native_session::worldgen::{
+            ocean_ruin::DrownedGenerationContext, schedule::ContextualDrowned,
+        };
+
+        batch.require_ready_features(position)?;
+        if let Some(light) = light.as_deref() {
+            ensure!(
+                light.matches_batch(&batch.batch),
+                "feature light belongs to another terrain revision"
+            );
+        }
+        let context = self.prepare_captured_decoration(
+            &batch.batch,
+            native_persistence::world::ChunkPos {
+                x: position.x,
+                z: position.z,
+            },
+        )?;
+        let structures = if self.generate_structures {
+            let references =
+                if let Some(generated) = batch.batch.generated_references.get(&position) {
+                    generated.references.clone()
+                } else {
+                    let saved = self.restore_saved_structure_references(context.position)?;
+                    validate_saved_decoration_references(&saved)?;
+                    saved.references
+                };
+            Some(self.prepare_captured_structure_plan(
+                &batch.batch.treasure_starts,
+                Some(&batch.mineshaft_starts),
+                Some(&batch.ocean_starts),
+                &references,
+                context.position,
+            )?)
+        } else {
+            None
+        };
+        let structure_lookup = if structures
+            .as_ref()
+            .is_some_and(|plan| !plan.ocean_ruins.is_empty())
+            && inputs.effects.needs_structure_variants()
+        {
+            Some(self.capture_ruin_structure_lookup(
+                &batch.batch,
+                &batch.mineshaft_starts,
+                &batch.ocean_starts,
+                position,
+            )?)
+        } else {
+            None
+        };
+        let resolve_structures =
+            |point,
+             key: &native_session::worldgen::structure_batch::TerrainStartKey,
+             revisions: &[native_session::worldgen::structure_batch::StructurePieceRevision],
+             pieces: &[native_core::beardifier::BoundingBox]| {
+                structure_lookup
+                    .as_ref()
+                    .context("ruin spawn structures were not captured")?
+                    .resolve(point, key, revisions, pieces)
+            };
+        let mut placement = native_session::worldgen::OceanRuinPlacementContext {
+            ice_tags: inputs.ice_tags,
+            water_fluids: inputs.water_fluids,
+            bubble_fluids: inputs.bubble_fluids,
+            registry: inputs.registry,
+            sea_level: inputs.sea_level,
+            region_random: self.generator.region_random(position),
+            construct: inputs.construct.clone(),
+            context: ContextualDrowned::new(
+                DrownedGenerationContext {
+                    biomes: &context.biomes,
+                    biome_tags: inputs.biome_tags,
+                    difficulty_at: inputs.difficulty_at.clone(),
+                    halloween_at: inputs.halloween_at.clone(),
+                    effects: inputs.effects.clone(),
+                },
+                &resolve_structures,
+                moon_phase_at,
+            ),
+        };
+        let mut engine = light.as_deref().map(|light| light.engine.clone());
+        let result = self.run_captured_features_with_ocean_inner(
+            &mut batch.batch,
+            &context,
+            structures,
+            None,
+            Some(&mut batch.mineshaft_starts),
+            Some(&mut batch.ocean_starts),
+            engine.as_mut(),
+            &mut placement,
+        )?;
+        inputs.construct = placement.construct;
+        inputs.last_region_random = Some(placement.region_random);
+        let updated = placement.context.into_base();
+        inputs.effects = updated.effects;
+        inputs.difficulty_at = updated.difficulty_at;
+        inputs.halloween_at = updated.halloween_at;
+        if let (Some(light), Some(engine)) = (light, engine) {
+            light.engine = engine;
+            light.revision = Arc::clone(&batch.batch.revision);
+        }
         batch.feature_order.push(position);
         Ok(result)
     }
@@ -7713,6 +8049,7 @@ impl PreparedExistingGenerator {
         self.run_captured_features_with_ocean_inner(
             batch,
             context,
+            None,
             light,
             previous_mineshafts,
             None,
@@ -7726,6 +8063,7 @@ impl PreparedExistingGenerator {
         &mut self,
         batch: &mut CapturedTerrainBatch,
         context: &SavedDecorationContext,
+        prepared_structures: Option<SavedStructurePlan>,
         light: Option<&CapturedFeatureLight>,
         mut previous_mineshafts: Option<&mut BTreeMap<SavedStructureKey, ResumedMineshaftStart>>,
         mut previous_oceans: Option<&mut BTreeMap<SavedStructureKey, ResumedOceanStart>>,
@@ -7759,7 +8097,10 @@ impl PreparedExistingGenerator {
             "features dependencies are incomplete"
         );
         let structures_enabled = self.generate_structures;
-        let mut structures = if structures_enabled {
+        let mut structures = if let Some(prepared) = prepared_structures {
+            ensure!(structures_enabled, "prepared structures are disabled");
+            Some(prepared)
+        } else if structures_enabled {
             let references = if let Some(generated) = batch.generated_references.get(&center) {
                 generated.references.clone()
             } else {
@@ -7890,6 +8231,7 @@ impl PreparedExistingGenerator {
             self.with_saved_prepared_decoration_inner(
                 context,
                 needs_mineshaft,
+                needs_ocean,
                 |prepared, registry| {
                     if let Some(structures) = &structures {
                         if needs_mineshaft || needs_ocean {
@@ -11400,6 +11742,77 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn captured_ruin_variants_use_current_and_revised_structure_pieces() -> Result<()> {
+        use native_core::beardifier::{BoundingBox, TerrainAdjustment};
+        use native_session::worldgen::structure_references::{
+            StructureStartBounds, collect_ordered_structure_references,
+        };
+        use native_world::loaded::ChunkPos;
+
+        let target = ChunkPos { x: -1, z: 2 };
+        let current = (ResourceId::parse("example:ruin")?, target);
+        let other = (ResourceId::parse("example:other")?, target);
+        let old_ruin = BoundingBox::new([-12, 50, 33], [-10, 52, 35]).unwrap();
+        let old_other = BoundingBox::new([-7, 50, 39], [-5, 52, 41]).unwrap();
+        let bounds = [
+            StructureStartBounds::from_pieces(
+                current.0.clone(),
+                &[old_ruin],
+                TerrainAdjustment::None,
+            )?,
+            StructureStartBounds::from_pieces(
+                other.0.clone(),
+                &[old_other],
+                TerrainAdjustment::None,
+            )?,
+        ];
+        let references = collect_ordered_structure_references(target, |position| {
+            Ok(if position == target {
+                bounds.to_vec()
+            } else {
+                Vec::new()
+            })
+        })?;
+        let mut lookup = CapturedRuinStructureLookup {
+            target,
+            references,
+            starts: BTreeMap::from([
+                (current.clone(), vec![old_ruin]),
+                (other.clone(), vec![old_other]),
+            ]),
+        };
+        let point = [-8, 51, 40];
+        let current_piece = BoundingBox::new([-9, 50, 39], [-7, 52, 41]).unwrap();
+        let other_revision = BoundingBox::new([-8, 51, 40], [-8, 51, 40]).unwrap();
+        assert_eq!(
+            lookup.resolve(
+                point,
+                &current,
+                &[(other.clone(), other_revision)],
+                &[current_piece]
+            )?,
+            BTreeSet::from([current.0.clone(), other.0.clone()])
+        );
+        assert_eq!(
+            lookup.resolve(point, &current, &[], &[current_piece])?,
+            BTreeSet::from([current.0.clone()])
+        );
+        assert!(lookup.resolve(point, &current, &[], &[]).is_err());
+        assert!(
+            lookup
+                .resolve([0, 51, 40], &current, &[], &[current_piece])
+                .is_err()
+        );
+        lookup.starts.remove(&other);
+        assert!(
+            lookup
+                .resolve(point, &current, &[], &[current_piece])
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "requires the private seed -1 world and Minecraft Java Edition 26.3"]
@@ -14135,6 +14548,7 @@ mod tests {
                     &mine_context,
                     None,
                     None,
+                    None,
                     Some(starts),
                     None,
                     probe,
@@ -14193,6 +14607,186 @@ mod tests {
             );
             assert_eq!(oceans[&ocean_key].original, original);
             assert!(!ocean_batch.has_entity_free_feature_coverage(target));
+
+            // Run a real marker through the captured drowned adapter. The
+            // caller supplies fixed clock and difficulty inputs for this test.
+            let mut drowned_piece = oceans[&ocean_key].placement.clone();
+            drowned_piece.pieces[0].selection.position = position;
+            let mut end = position;
+            end[0] += 1;
+            drowned_piece.pieces[0].bounds = BoundingBox::new(position, end).unwrap();
+            drowned_piece.pieces[0].template =
+                Arc::new(native_persistence::structure_template::StructureTemplate {
+                    document: NamedTag {
+                        name: "".into(),
+                        value: Tag::Compound(vec![]),
+                    },
+                    data_version: Some(5023),
+                    size: [2, 1, 1],
+                    palettes: vec![vec![
+                        Tag::Compound(vec![(
+                            "id".into(),
+                            Tag::String("minecraft:stone_bricks".into()),
+                        )]),
+                        Tag::Compound(vec![(
+                            "id".into(),
+                            Tag::String("minecraft:structure_block".into()),
+                        )]),
+                    ]],
+                    blocks: vec![
+                        native_persistence::structure_template::TemplateBlock {
+                            position: [0, 0, 0],
+                            state: 0,
+                            nbt: None,
+                        },
+                        native_persistence::structure_template::TemplateBlock {
+                            position: [1, 0, 0],
+                            state: 1,
+                            nbt: Some(Tag::Compound(vec![
+                                ("mode".into(), Tag::String("DATA".into())),
+                                ("metadata".into(), Tag::String("drowned".into())),
+                            ])),
+                        },
+                    ],
+                    entities: vec![],
+                });
+            let mut drowned_biomes = actual.generator.biome_neighborhood()?;
+            for (pos, _) in batch.schedule.requirements() {
+                if let Some(biome) = batch.biomes.chunk([pos.x, pos.z]) {
+                    drowned_biomes.insert(Arc::clone(biome))?;
+                }
+            }
+            let mut staged = StagedLiveTerrainBatch {
+                batch: CapturedTerrainBatch {
+                    identity: Arc::clone(&batch.identity),
+                    schedule: batch.schedule.clone(),
+                    biomes: drowned_biomes,
+                    terrain: batch.terrain.clone(),
+                    sources: batch.sources.clone(),
+                    saved_stages: batch.saved_stages.clone(),
+                    generated_references: BTreeMap::from([(
+                        target,
+                        CapturedGeneratedReferences {
+                            original: None,
+                            references: ocean_batch.generated_references[&target]
+                                .references
+                                .clone(),
+                        },
+                    )]),
+                    generated_starts: batch.generated_starts.clone(),
+                    treasure_starts: batch.treasure_starts.clone(),
+                    feature_entity_sources: ResumedFeatureEntitySources::default(),
+                    revision: Arc::clone(&batch.revision),
+                },
+                feature_order: Vec::new(),
+                mineshaft_starts: BTreeMap::new(),
+                ocean_starts: BTreeMap::from([(
+                    ocean_key.clone(),
+                    ResumedOceanStart {
+                        source: Arc::clone(&source),
+                        original: original.clone(),
+                        references: 2,
+                        placement: drowned_piece,
+                    },
+                )]),
+            };
+            let tracker = native_world::generation_light::QueuedSectionLightTracker::fresh(
+                true,
+                lighting.has_skylight,
+                [],
+            )
+            .context("test light tracker unavailable")?;
+            let mut light =
+                actual.bind_staged_live_queued_light(&staged, tracker, [], BTreeMap::new())?;
+            let ocean_assets = super::super::InitialOceanGeneration::load(
+                &mut resources,
+                &block_ids,
+                Arc::new(registry.clone()),
+            )?;
+            let drowned = ResourceId::parse("minecraft:drowned")?;
+            let make_difficulty = |fail: bool| {
+                move |_: [i32; 3],
+                      _: &native_world::loaded::World,
+                      _: &native_session::worldgen::BiomeNeighborhood| {
+                    ensure!(!fail, "injected drowned difficulty failure");
+                    Ok(
+                        native_session::worldgen::ocean_ruin::GenerationDifficultyInputs {
+                            difficulty: native_persistence::world::Difficulty::Normal,
+                            overworld_clock_time: 12000,
+                            moon_brightness: 1.0,
+                        },
+                    )
+                }
+            };
+            let mut inputs = native_session::worldgen::ocean_ruin::DrownedPlacementInputs {
+                ice_tags: &ocean_assets.ice_tags,
+                water_fluids: &ocean_assets.water_fluids,
+                bubble_fluids: &ocean_assets.bubble_fluids,
+                registry: &ocean_assets.registry,
+                biome_tags: &ocean_assets.biome_tags,
+                sea_level: 63,
+                construct: || {
+                    Ok(Some(
+                        native_session::worldgen::FreshCreatureRandom::from_seed(&drowned, 31)?,
+                    ))
+                },
+                effects: ocean_assets.effects.clone(),
+                difficulty_at: make_difficulty(true),
+                halloween_at: || Ok(false),
+                last_region_random: None,
+            };
+            let previous_schedule = actual
+                .feature_schedule
+                .replace(Arc::clone(&mine_context.schedule));
+            let previous_evidence = actual.feature_entity_evidence.replace(BTreeMap::new());
+            let before = staged.snapshot();
+            let error = actual
+                .run_staged_live_features_with_drowned(
+                    &mut staged,
+                    target,
+                    Some(&mut light),
+                    &mut inputs,
+                    &|_, _| Ok(0),
+                )
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("injected drowned difficulty failure"),
+                "unexpected drowned failure: {error:#}"
+            );
+            assert!(Arc::ptr_eq(&before, &staged.snapshot()));
+            assert!(light.matches_batch(&staged.batch));
+            assert!(staged.feature_order.is_empty());
+            assert!(inputs.last_region_random.is_none());
+            inputs.difficulty_at = make_difficulty(false);
+            assert!(
+                actual
+                    .run_staged_live_features_with_drowned(
+                        &mut staged,
+                        target,
+                        Some(&mut light),
+                        &mut inputs,
+                        &|_, _| Ok(0),
+                    )?
+                    .is_empty()
+            );
+            let origin = staged.ocean_starts[&ocean_key].placement.pieces[0]
+                .selection
+                .position;
+            assert_eq!(
+                staged
+                    .snapshot()
+                    .block(origin[0], origin[1], origin[2])
+                    .unwrap()
+                    .name,
+                "minecraft:stone_bricks"
+            );
+            assert_eq!(staged.recorded_generated_entities(target)?.len(), 1);
+            assert!(light.matches_batch(&staged.batch));
+            assert_eq!(staged.feature_order, vec![target]);
+            assert!(inputs.last_region_random.is_some());
+            assert!(!staged.batch.has_entity_free_feature_coverage(target));
+            actual.feature_schedule = previous_schedule;
+            actual.feature_entity_evidence = previous_evidence;
             actual.generate_structures = false;
         }
         {

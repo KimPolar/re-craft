@@ -485,10 +485,22 @@ where
     }
 }
 
+/// Resolve active structures containing one position using the piece states
+/// visible during the current decoration pass.
+pub type RuinStructureResolver<'a> = dyn Fn(
+        [i32; 3],
+        &super::structure_batch::TerrainStartKey,
+        &[super::structure_batch::StructurePieceRevision],
+        &[native_core::beardifier::BoundingBox],
+    ) -> Result<BTreeSet<native_resources::packs::ResourceId>>
+    + 'a;
+
+/// World-backed drowned effects with caller-supplied structure and moon data.
+/// Resolver inputs must describe the same generation capture as the biomes.
 #[derive(Clone)]
-struct ContextualDrowned<'a, E, D, H> {
+pub struct ContextualDrowned<'a, E, D, H> {
     base: super::ocean_ruin::DrownedGenerationContext<'a, E, D, H>,
-    structures: &'a super::structure_batch::PreparedStructureStages,
+    resolve_structures: &'a RuinStructureResolver<'a>,
     moon: &'a dyn Fn([i32; 3], &super::BiomeNeighborhood) -> Result<u8>,
     key: Option<super::structure_batch::TerrainStartKey>,
     revisions: Vec<super::structure_batch::StructurePieceRevision>,
@@ -496,11 +508,34 @@ struct ContextualDrowned<'a, E, D, H> {
     pieces: Vec<native_core::beardifier::BoundingBox>,
 }
 
+impl<'a, E, D, H> ContextualDrowned<'a, E, D, H> {
+    pub fn new(
+        base: super::ocean_ruin::DrownedGenerationContext<'a, E, D, H>,
+        resolve_structures: &'a RuinStructureResolver<'a>,
+        moon: &'a dyn Fn([i32; 3], &super::BiomeNeighborhood) -> Result<u8>,
+    ) -> Self {
+        Self {
+            base,
+            resolve_structures,
+            moon,
+            key: None,
+            revisions: Vec::new(),
+            piece_index: None,
+            pieces: Vec::new(),
+        }
+    }
+
+    /// Recover the staged callbacks after a successful placement.
+    pub fn into_base(self) -> super::ocean_ruin::DrownedGenerationContext<'a, E, D, H> {
+        self.base
+    }
+}
+
 struct RuinSpawnEnvironment<'a> {
     biomes: &'a super::BiomeNeighborhood,
     position: [i32; 3],
     moon: &'a dyn Fn([i32; 3], &super::BiomeNeighborhood) -> Result<u8>,
-    structures: &'a super::structure_batch::PreparedStructureStages,
+    resolve_structures: &'a RuinStructureResolver<'a>,
     key: &'a super::structure_batch::TerrainStartKey,
     revisions: &'a [super::structure_batch::StructurePieceRevision],
     pieces: &'a [native_core::beardifier::BoundingBox],
@@ -517,8 +552,7 @@ impl native_resources::animal_variants::SpawnVariantEnvironment for RuinSpawnEnv
     }
     fn structures_with_piece(&mut self) -> Result<&BTreeSet<native_resources::packs::ResourceId>> {
         if self.matching.is_none() {
-            self.matching = Some(ruin_structures_with_piece(
-                self.structures,
+            self.matching = Some((self.resolve_structures)(
                 self.position,
                 self.key,
                 self.revisions,
@@ -718,7 +752,7 @@ where
             biomes: self.base.biomes,
             position: pos,
             moon: self.moon,
-            structures: self.structures,
+            resolve_structures: self.resolve_structures,
             key: self.key.as_ref().context("ruin start unavailable")?,
             revisions: &self.revisions,
             pieces: &self.pieces,
@@ -767,7 +801,7 @@ where
             biomes: self.base.biomes,
             position: pos,
             moon: self.moon,
-            structures: self.structures,
+            resolve_structures: self.resolve_structures,
             key: self.key.as_ref().context("ruin start unavailable")?,
             revisions: &self.revisions,
             pieces: &self.pieces,
@@ -829,6 +863,13 @@ where
         all_structures: &super::structure_batch::PreparedStructureStages,
         biomes: &super::BiomeNeighborhood,
     ) -> Result<Vec<Vec<super::PreparedStructureStart>>> {
+        let resolve_structures =
+            |position,
+             key: &super::structure_batch::TerrainStartKey,
+             revisions: &[super::structure_batch::StructurePieceRevision],
+             pieces: &[native_core::beardifier::BoundingBox]| {
+                ruin_structures_with_piece(all_structures, position, key, revisions, pieces)
+            };
         let mut ocean = super::OceanRuinPlacementContext {
             ice_tags: self.inputs.ice_tags,
             water_fluids: self.inputs.water_fluids,
@@ -837,21 +878,17 @@ where
             sea_level: self.inputs.sea_level,
             region_random: region_random.clone(),
             construct: self.inputs.construct.clone(),
-            context: ContextualDrowned {
-                base: super::ocean_ruin::DrownedGenerationContext {
+            context: ContextualDrowned::new(
+                super::ocean_ruin::DrownedGenerationContext {
                     biomes,
                     biome_tags: self.inputs.biome_tags,
                     difficulty_at: self.inputs.difficulty_at.clone(),
                     halloween_at: self.inputs.halloween_at.clone(),
                     effects: self.inputs.effects.clone(),
                 },
-                structures: all_structures,
-                moon: self.moon_phase_at,
-                key: None,
-                revisions: Vec::new(),
-                piece_index: None,
-                pieces: Vec::new(),
-            },
+                &resolve_structures,
+                self.moon_phase_at,
+            ),
         };
         let updated = NativeMixedFeatureRunner {
             ocean: &mut ocean,
@@ -2502,8 +2539,15 @@ mod tests {
                     )?))?;
                 }
             }
-            let mut context = ContextualDrowned {
-                base: DrownedGenerationContext {
+            let resolve_structures =
+                |position,
+                 key: &super::super::structure_batch::TerrainStartKey,
+                 revisions: &[super::super::structure_batch::StructurePieceRevision],
+                 pieces: &[BoundingBox]| {
+                    ruin_structures_with_piece(&stages, position, key, revisions, pieces)
+                };
+            let mut context = ContextualDrowned::new(
+                DrownedGenerationContext {
                     biomes: &biomes,
                     biome_tags: &tags,
                     difficulty_at: |_, _: &World, _: &super::super::BiomeNeighborhood| {
@@ -2516,13 +2560,9 @@ mod tests {
                     halloween_at: || Ok(false),
                     effects: Effects::default(),
                 },
-                structures: &stages,
-                moon: &|_, _| Ok(3),
-                key: None,
-                revisions: vec![],
-                piece_index: None,
-                pieces: vec![],
-            };
+                &resolve_structures,
+                &|_, _| Ok(3),
+            );
             context.begin_ruin_start(&key, &revised)?;
             let mut before_alignment = current;
             before_alignment[1] = BoundingBox::new([-8, 64, -9], [-6, 66, -7]).unwrap();

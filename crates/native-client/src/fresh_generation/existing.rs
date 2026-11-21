@@ -11660,7 +11660,10 @@ impl PreparedExistingGenerator {
             .keys()
             .map(|pos| native_world::loaded::ChunkPos { x: pos.x, z: pos.z });
         if deferred_shapes {
-            session.capture_generation_terrain_with_deferred_shapes(&restored.world, positions)
+            session.capture_generation_terrain_with_deferred_shapes_and_unstarted_ticks(
+                &restored.world,
+                positions,
+            )
         } else {
             session.capture_generation_terrain(&restored.world, positions)
         }
@@ -11695,7 +11698,7 @@ impl PreparedExistingGenerator {
             })
             .collect();
         if deferred_shapes {
-            session.capture_generation_poi_with_deferred_shapes(&source)
+            session.capture_generation_poi_with_deferred_shapes_and_unstarted_ticks(&source)
         } else {
             session.capture_generation_poi(&source)
         }
@@ -11716,9 +11719,9 @@ impl PreparedExistingGenerator {
         })
     }
 
-    /// Allow blocked shape callbacks to remain queued while their missing
-    /// chunks are prepared. The caller must replay them after publication and
-    /// still validate every other live and persistence dependency.
+    /// Allow blocked shape callbacks and unchanged pending saved ticks while
+    /// missing chunks are prepared. The caller must replay callbacks and
+    /// validate every other live and persistence dependency before publishing.
     pub fn capture_live_inputs_with_deferred_shapes(
         &self,
         session: &native_session::loaded::LoadedSession,
@@ -14850,6 +14853,89 @@ mod tests {
                 native_persistence::nbt::write(&runtime.data.chunks[&key].terrain.document)?
             );
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    fn exercise_incomplete_generated_terrain_transfer_in_private_session(
+        source_session: &native_session::loaded::LoadedSession,
+        completed: &CapturedMixedPostprocessedRegion,
+        candidate: &CapturedMixedSaveCandidate,
+        runtime: &crate::chunk_stream::MaterializedMissingGeneration,
+        targets: &[native_world::loaded::ChunkPos],
+        bounds: native_session::loaded::BuildBounds,
+    ) -> Result<()> {
+        use native_session::GameSession;
+        ensure!(
+            candidate.matches_pass(completed),
+            "private terrain has a different generation pass"
+        );
+        let snapshot = source_session.snapshot();
+        let original = snapshot
+            .world
+            .loaded()
+            .context("source session has no loaded world")?;
+        let mut private = native_session::loaded::LoadedSession::new(
+            original.as_ref().clone(),
+            snapshot.origin,
+            bounds,
+            snapshot.player,
+        )
+        .map_err(anyhow::Error::msg)?;
+        private
+            .set_initial_game_time(completed.region().ticks().game_time())
+            .map_err(anyhow::Error::msg)?;
+        private.set_random_tick_speed(0);
+        private.require_saved_chunk_sources()?;
+        let registration: Vec<_> = original.chunks.keys().copied().collect();
+        ensure!(
+            private.install_saved_tick_orders(&registration)? == (true, true),
+            "private tick indexes are unavailable"
+        );
+        let guard = private.capture_generation_terrain_with_deferred_shapes_and_unstarted_ticks(
+            original,
+            targets.iter().copied(),
+        )?;
+        let capture = private.capture_saved_tick_queues()?;
+        let replay = capture.replay_generated_ticks(completed.region().ticks())?;
+        let transfer = replay.prepare_transfer_for_targets(targets)?;
+        let unavailable: Vec<_> = transfer
+            .changes()
+            .iter()
+            .map(|change| change.position())
+            .filter(|position| {
+                !targets.contains(position)
+                    && !private.has_resident_or_parked_chunk(*position)
+                    && !runtime.data.world.chunks.contains_key(position)
+            })
+            .collect();
+        ensure!(
+            !unavailable.is_empty(),
+            "fixture no longer exercises unavailable neighboring tick terrain"
+        );
+        let before = private.snapshot();
+        let error = private
+            .apply_generated_tick_transfer_with_terrain(
+                &runtime.data.world,
+                targets,
+                &guard,
+                &BTreeMap::new(),
+                &replay,
+                &transfer,
+            )
+            .expect_err("unavailable neighboring tick terrain was accepted");
+        ensure!(
+            unavailable.iter().any(|position| error
+                .to_string()
+                .contains(&format!("generated tick terrain is not resident at {position:?}"))),
+            "unexpected generated terrain transfer error: {error:#}"
+        );
+        let after = private.snapshot();
+        assert!(Arc::ptr_eq(
+            before.world.loaded().context("original world is missing")?,
+            after.world.loaded().context("current world is missing")?,
+        ));
+        private.verify_saved_tick_queues(&capture)?;
         Ok(())
     }
 
@@ -18164,6 +18250,19 @@ mod tests {
                         &runtime,
                         &[target, second],
                     )?;
+                    if spawn_mobs {
+                        exercise_incomplete_generated_terrain_transfer_in_private_session(
+                            &worker_session,
+                            &completed,
+                            &candidate,
+                            &runtime,
+                            &[target, second],
+                            native_session::loaded::BuildBounds {
+                                min_y: lighting.min_y,
+                                max_y: lighting.min_y + lighting.height,
+                            },
+                        )?;
+                    }
                     let before = completed.region().ticks().activated_snapshot();
                     let identity = Arc::clone(&completed.identity);
                     let prepared = completed.prepare_tick_rebase(

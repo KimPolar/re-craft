@@ -12,8 +12,8 @@ use anyhow::{Context, Result, ensure};
 
 use super::{
     BlockSetCheck, CollectedBlockTick, CompletedSavedPostprocessing, FluidTickKey,
-    GeneratedTickOrder, GenerationTerrainStage, LoadedSession, PendingSavedTickActivation,
-    ScheduledFluid, generated_block_key, generated_fluid_key,
+    GeneratedTickOrder, GenerationTerrainGuard, GenerationTerrainStage, LoadedSession,
+    PendingSavedTickActivation, ScheduledFluid, generated_block_key, generated_fluid_key,
 };
 use crate::worldgen::chunk_ticks::{
     CapturedTickAttempt, ChunkTicks, ConvertedChunkTicks, IndexedRegionQueue, RegionTicks,
@@ -177,7 +177,35 @@ impl ReplayedGeneratedTicks {
     /// worker. Unsupported typed ticks reject the complete transfer without
     /// changing the live session or the replay.
     pub fn prepare_transfer(&self) -> Result<PreparedGeneratedTickTransfer> {
+        self.prepare_transfer_for_targets(&[])
+    }
+
+    /// Also retain unchanged generated containers for the specified targets.
+    /// A protochunk may become FULL without changing its tick queue, but its
+    /// live typed queue still has to be verified before installing terrain.
+    pub fn prepare_transfer_for_targets(
+        &self,
+        targets: &[ChunkPos],
+    ) -> Result<PreparedGeneratedTickTransfer> {
         self.verify_history()?;
+        let generated: BTreeSet<_> = self
+            .history
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                ReplayedGeneratedTickStep::InitialRegistration { position, .. }
+                | ReplayedGeneratedTickStep::Registration { position, .. } => Some(*position),
+                _ => None,
+            })
+            .collect();
+        let mut required = BTreeSet::new();
+        for &position in targets {
+            ensure!(required.insert(position), "duplicate generated tick target");
+            ensure!(
+                generated.contains(&position),
+                "tick target was not registered by generation"
+            );
+        }
         ensure!(
             self.ticks.game_time() == self.capture.game_time,
             "replayed tick time differs from its live capture"
@@ -208,6 +236,7 @@ impl ReplayedGeneratedTicks {
             "replayed tick registrations lost their live order"
         );
         let mut changes = Vec::new();
+        let mut missing = required.clone();
         for &position in registration {
             let before_blocks = self.capture.blocks.container(position);
             let before_fluids = self.capture.fluids.container(position);
@@ -219,7 +248,10 @@ impl ReplayedGeneratedTicks {
                 .ticks
                 .chunk(position)
                 .context("replayed tick container missing")?;
-            if before_blocks == Some(&after.blocks) && before_fluids == Some(&after.fluids) {
+            if before_blocks == Some(&after.blocks)
+                && before_fluids == Some(&after.fluids)
+                && !required.contains(&position)
+            {
                 continue;
             }
             let before =
@@ -241,7 +273,9 @@ impl ReplayedGeneratedTicks {
                 before_typed,
                 after_typed,
             });
+            missing.remove(&position);
         }
+        ensure!(missing.is_empty(), "generated tick target is missing");
         Ok(PreparedGeneratedTickTransfer {
             capture: self.capture.clone(),
             replay: Arc::clone(&self.identity),
@@ -1324,7 +1358,7 @@ impl LoadedSession {
 
     fn has_scheduled_block(&self, entry: CollectedBlockTick) -> bool {
         match entry {
-            CollectedBlockTick::Air(key) => self.air_pending.contains(&key),
+            CollectedBlockTick::Inert(key) => self.inert_block_pending.contains(&key),
             CollectedBlockTick::Sand(key) => self.sand_pending.contains(&key),
             CollectedBlockTick::Button(key) => self.button_pending.contains(&key),
             CollectedBlockTick::Soil(pos, kind) => {
@@ -1341,7 +1375,7 @@ impl LoadedSession {
 
     fn has_block_order(&self, entry: CollectedBlockTick, order: Order) -> bool {
         match entry {
-            CollectedBlockTick::Air(_) => self.air_ticks.contains_key(&order),
+            CollectedBlockTick::Inert(_) => self.inert_block_ticks.contains_key(&order),
             CollectedBlockTick::Sand(_) => self.sand_ticks.contains_key(&order),
             CollectedBlockTick::Button(_) => self.button_ticks.contains_key(&order),
             CollectedBlockTick::Soil(..) => self.soil_ticks.contains_key(&order),
@@ -1359,9 +1393,9 @@ impl LoadedSession {
             let (_, [x, _, z]) = entry.identity();
             self.mark_tick_chunk_dirty(x, z);
             match entry {
-                CollectedBlockTick::Air(key) => {
-                    self.air_pending.insert(key);
-                    self.air_ticks.insert(order, key);
+                CollectedBlockTick::Inert(key) => {
+                    self.inert_block_pending.insert(key);
+                    self.inert_block_ticks.insert(order, key);
                 }
                 CollectedBlockTick::Sand(key) => {
                     self.sand_pending.insert(key);
@@ -1764,12 +1798,148 @@ mod tests {
         generated.unpack_for_transfer_test(home)?;
         let replay = capture.replay_generated_ticks(&generated)?;
         let transfer = replay.prepare_transfer()?;
+        let terrain_guard = session.capture_generation_terrain(&session.world, [neighbor])?;
+        let heightmaps = BTreeMap::new();
         let mut neighbor_chunk = (**session.world.chunks.get(&home).unwrap()).clone();
         neighbor_chunk.position = neighbor;
-        Arc::make_mut(&mut session.world)
-            .chunks
-            .insert(neighbor, Arc::new(neighbor_chunk));
-        session.apply_generated_tick_transfer(&replay, &transfer)?;
+        let mut source = session.world.as_ref().clone();
+        source.chunks.insert(neighbor, Arc::new(neighbor_chunk));
+        let new_state = source.intern_state(BlockState {
+            name: "minecraft:diamond_block".into(),
+            properties: BTreeMap::new(),
+        });
+        let target_chunk = Arc::make_mut(source.chunks.get_mut(&neighbor).unwrap());
+        let (&section_y, section) = target_chunk
+            .sections
+            .iter_mut()
+            .find(|(_, section)| section.blocks.is_some())
+            .context("fixture has no blocks")?;
+        Arc::make_mut(section).blocks.as_mut().unwrap()[0] = new_state;
+        let old_state_count = session.world.state_count();
+        let previous_world = Arc::clone(&session.world);
+        let previous_ticks = session.capture_saved_tick_queues()?;
+        assert!(
+            session
+                .apply_generated_tick_transfer(&replay, &transfer)
+                .is_err()
+        );
+        assert!(
+            session
+                .apply_generated_tick_transfer_with_terrain(
+                    &source,
+                    &[neighbor, neighbor],
+                    &terrain_guard,
+                    &heightmaps,
+                    &replay,
+                    &transfer,
+                )
+                .is_err()
+        );
+        assert!(
+            session
+                .apply_generated_tick_transfer_with_terrain(
+                    &source,
+                    &[neighbor, home],
+                    &terrain_guard,
+                    &heightmaps,
+                    &replay,
+                    &transfer,
+                )
+                .is_err()
+        );
+        let mut wrong_dimension = source.clone();
+        wrong_dimension.dimension = "minecraft:the_nether".into();
+        assert!(
+            session
+                .apply_generated_tick_transfer_with_terrain(
+                    &wrong_dimension,
+                    &[neighbor],
+                    &terrain_guard,
+                    &heightmaps,
+                    &replay,
+                    &transfer,
+                )
+                .is_err()
+        );
+        let mut wrong_source = source.clone();
+        wrong_source.saved_block_ticks.insert(
+            neighbor,
+            vec![SavedBlockTick {
+                block: "minecraft:sand".into(),
+                position: at(neighbor, 3),
+                delay: 11,
+                priority: 0,
+            }],
+        );
+        assert!(
+            session
+                .apply_generated_tick_transfer_with_terrain(
+                    &wrong_source,
+                    &[neighbor],
+                    &terrain_guard,
+                    &heightmaps,
+                    &replay,
+                    &transfer,
+                )
+                .is_err()
+        );
+        let mut bad_states = source.clone();
+        let broken = Arc::make_mut(bad_states.chunks.get_mut(&neighbor).unwrap());
+        let section = broken
+            .sections
+            .values_mut()
+            .find(|section| section.blocks.is_some())
+            .unwrap();
+        Arc::make_mut(section).blocks.as_mut().unwrap()[0] =
+            native_world::loaded::BlockStateId(u32::MAX);
+        assert!(
+            session
+                .apply_generated_tick_transfer_with_terrain(
+                    &bad_states,
+                    &[neighbor],
+                    &terrain_guard,
+                    &heightmaps,
+                    &replay,
+                    &transfer,
+                )
+                .is_err()
+        );
+        let mut missing_source = source.clone();
+        missing_source.chunks.remove(&neighbor);
+        assert!(
+            session
+                .apply_generated_tick_transfer_with_terrain(
+                    &missing_source,
+                    &[neighbor],
+                    &terrain_guard,
+                    &heightmaps,
+                    &replay,
+                    &transfer,
+                )
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(&session.world, &previous_world));
+        session.verify_saved_tick_queues(&previous_ticks)?;
+        session.apply_generated_tick_transfer_with_terrain(
+            &source,
+            &[neighbor],
+            &terrain_guard,
+            &heightmaps,
+            &replay,
+            &transfer,
+        )?;
+        assert!(!previous_world.chunks.contains_key(&neighbor));
+        assert!(session.world.chunks.contains_key(&neighbor));
+        assert_eq!(
+            session
+                .world
+                .block(neighbor.x * 16, i32::from(section_y) * 16, neighbor.z * 16)
+                .unwrap()
+                .name,
+            "minecraft:diamond_block"
+        );
+        assert!(session.world.state_count() > old_state_count);
+        assert_eq!(session.shapes.len(), session.world.state_count());
 
         assert!(!replay.is_current(&session));
         let current = session.capture_saved_tick_queues()?;
@@ -1810,6 +1980,259 @@ mod tests {
             indexed.fluids.container(neighbor).unwrap().activated(105),
             expected.fluids.activated(105)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn generated_terrain_and_ticks_replace_guarded_protochunk_atomically() -> Result<()> {
+        use native_world::loaded::SavedBlockEntities;
+
+        let template = super::super::tests::session();
+        let home = template.player_chunk().context("missing player chunk")?;
+        let proto = ChunkPos {
+            x: home.x + 1,
+            z: home.z,
+        };
+        let missing = ChunkPos {
+            x: home.x + 2,
+            z: home.z,
+        };
+        let at = |pos: ChunkPos, x| [pos.x * 16 + x, 4, pos.z * 16 + 1];
+        let mut world = template.world.as_ref().clone();
+        let mut chunk = (**world.chunks.get(&home).unwrap()).clone();
+        chunk.position = proto;
+        chunk.status = Some("minecraft:spawn".into());
+        world.chunks.insert(proto, Arc::new(chunk));
+        world.remember_saved_chunk_source(proto, [42; 32]);
+        world
+            .saved_block_entities
+            .insert(proto, SavedBlockEntities::Empty);
+        world.saved_block_ticks.insert(
+            proto,
+            vec![
+                SavedBlockTick {
+                    block: "minecraft:sand".into(),
+                    position: at(proto, 1),
+                    delay: 7,
+                    priority: 0,
+                },
+                SavedBlockTick {
+                    block: "minecraft:sand".into(),
+                    position: at(proto, 1),
+                    delay: 7,
+                    priority: 0,
+                },
+            ],
+        );
+        world.saved_fluid_ticks.insert(
+            proto,
+            vec![SavedFluidTick {
+                fluid: "minecraft:water".into(),
+                position: at(proto, 1),
+                delay: 8,
+                priority: 0,
+            }],
+        );
+        let mut session =
+            LoadedSession::new(world, template.origin, template.bounds, template.player)
+                .map_err(anyhow::Error::msg)?;
+        session.set_random_tick_speed(0);
+        session
+            .set_initial_game_time(100)
+            .map_err(anyhow::Error::msg)?;
+        session.set_spawn_heightmap_tags(super::super::tests::test_heightmap_tags())?;
+        let bounds = native_persistence::heightmap::HeightBounds {
+            min_y: 0,
+            max_y: 32,
+        };
+        let original_maps = native_persistence::heightmap::SpawnHeightmaps::from_first_available(
+            bounds, &[1; 256], &[1; 256], &[1; 256],
+        )?;
+        let updated_maps = native_persistence::heightmap::SpawnHeightmaps::from_first_available(
+            bounds, &[2; 256], &[2; 256], &[2; 256],
+        )?;
+        session.set_initial_spawn_heightmaps(proto, original_maps.clone())?;
+        session.set_initial_poi_chunk(proto, super::super::SavedPoiData::Missing)?;
+        session.require_saved_chunk_sources()?;
+        ensure!(
+            session.install_saved_tick_orders(&[home, proto])? == (true, true),
+            "fixture tick indexes were not installed"
+        );
+        let capture = session.capture_saved_tick_queues()?;
+        assert!(
+            session
+                .capture_generation_terrain(&session.world, [proto, missing])
+                .is_err()
+        );
+        let terrain_guard = session
+            .capture_generation_terrain_with_deferred_shapes_and_unstarted_ticks(
+                &session.world,
+                [proto, missing],
+            )?;
+        let poi_source = BTreeMap::from([(proto, None), (missing, None)]);
+        let poi_guard =
+            session.capture_generation_poi_with_deferred_shapes_and_unstarted_ticks(&poi_source)?;
+        let original_sand = session.sand_ticks.clone();
+        session.sand_ticks.clear();
+        assert!(session.verify_generation_terrain(&terrain_guard).is_err());
+        assert!(session.verify_generation_poi(&poi_guard).is_err());
+        session.sand_ticks = original_sand;
+        let mut phantom = *session
+            .sand_pending
+            .iter()
+            .next()
+            .context("missing pending sand")?;
+        phantom.x += 3;
+        session.sand_pending.insert(phantom);
+        assert!(session.verify_generation_terrain(&terrain_guard).is_err());
+        session.sand_pending.remove(&phantom);
+        session.verify_generation_terrain(&terrain_guard)?;
+        session.verify_generation_poi(&poi_guard)?;
+        let old_maps = Arc::clone(&session.spawn_heightmaps[&proto]);
+        Arc::make_mut(&mut session.spawn_heightmaps).insert(proto, Arc::new(updated_maps.clone()));
+        assert!(session.verify_generation_terrain(&terrain_guard).is_err());
+        Arc::make_mut(&mut session.spawn_heightmaps).insert(proto, old_maps);
+        session
+            .pending_saved_tick_activation
+            .get_mut(&proto)
+            .unwrap()
+            .registered_at += 1;
+        assert!(session.verify_generation_terrain(&terrain_guard).is_err());
+        session
+            .pending_saved_tick_activation
+            .get_mut(&proto)
+            .unwrap()
+            .registered_at -= 1;
+        session.tick += 1;
+        session.game_time += 1;
+        session.verify_generation_terrain(&terrain_guard)?;
+        session.verify_generation_poi(&poi_guard)?;
+        session.tick -= 1;
+        session.game_time -= 1;
+
+        let mut generated = RegionTicks::new_ordered(
+            BTreeMap::from([
+                (home, converted_ticks(home, vec![], vec![])?),
+                (
+                    proto,
+                    converted_ticks(
+                        proto,
+                        vec![
+                            saved_tick("minecraft:sand", at(proto, 1), 7),
+                            saved_tick("minecraft:sand", at(proto, 1), 7),
+                        ],
+                        vec![saved_tick("minecraft:water", at(proto, 1), 8)],
+                    )?,
+                ),
+            ]),
+            100,
+            0,
+            &[home, proto],
+        )?;
+        generated.begin_generated_replay()?;
+        generated.register_chunk(missing, converted_ticks(missing, vec![], vec![])?)?;
+        let replay = capture.replay_generated_ticks(&generated)?;
+        let ordinary = replay.prepare_transfer()?;
+        assert!(
+            !ordinary
+                .changes()
+                .iter()
+                .any(|change| change.position() == proto)
+        );
+        assert!(
+            replay
+                .prepare_transfer_for_targets(&[proto, proto])
+                .is_err()
+        );
+        assert!(
+            replay
+                .prepare_transfer_for_targets(&[ChunkPos { x: 0, z: 0 }])
+                .is_err()
+        );
+        let transfer = replay.prepare_transfer_for_targets(&[proto, missing])?;
+
+        let previous_world = Arc::clone(&session.world);
+        let previous_ticks = session.capture_saved_tick_queues()?;
+        let mut source = session.world.as_ref().clone();
+        Arc::make_mut(source.chunks.get_mut(&proto).unwrap()).status =
+            Some("minecraft:full".into());
+        source
+            .live_block_entities
+            .insert(proto, SavedBlockEntities::Empty);
+        let mut new_chunk = (**source.chunks.get(&proto).unwrap()).clone();
+        new_chunk.position = missing;
+        source.chunks.insert(missing, Arc::new(new_chunk));
+        source
+            .live_block_entities
+            .insert(missing, SavedBlockEntities::Empty);
+        let maps = BTreeMap::from([
+            (proto, updated_maps.clone()),
+            (missing, updated_maps.clone()),
+        ]);
+
+        assert!(
+            session
+                .apply_generated_tick_transfer_with_terrain(
+                    &source,
+                    &[missing, proto],
+                    &terrain_guard,
+                    &BTreeMap::new(),
+                    &replay,
+                    &transfer,
+                )
+                .is_err()
+        );
+
+        let mut bad_source = source.clone();
+        bad_source.remember_saved_chunk_source(proto, [43; 32]);
+        assert!(
+            session
+                .apply_generated_tick_transfer_with_terrain(
+                    &bad_source,
+                    &[missing, proto],
+                    &terrain_guard,
+                    &maps,
+                    &replay,
+                    &transfer,
+                )
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(&session.world, &previous_world));
+        session.verify_saved_tick_queues(&previous_ticks)?;
+        session.apply_generated_tick_transfer_with_terrain(
+            &source,
+            &[missing, proto],
+            &terrain_guard,
+            &maps,
+            &replay,
+            &transfer,
+        )?;
+        assert_eq!(
+            previous_world.chunks[&proto].status.as_deref(),
+            Some("minecraft:spawn")
+        );
+        assert!(!previous_world.chunks.contains_key(&missing));
+        assert_eq!(
+            session.world.chunks[&proto].status.as_deref(),
+            Some("minecraft:full")
+        );
+        assert!(session.world.chunks.contains_key(&missing));
+        assert_eq!(session.world.saved_chunk_source(proto), Some([42; 32]));
+        assert_eq!(session.world.saved_block_ticks[&proto].len(), 2);
+        assert_eq!(session.world.saved_block_ticks[&proto][0].delay, 7);
+        assert_eq!(session.world.saved_fluid_ticks[&proto][0].delay, 8);
+        assert_eq!(
+            session.world.visible_block_entities(&proto),
+            Some(&SavedBlockEntities::Empty)
+        );
+        assert_eq!(session.spawn_heightmaps[&proto].as_ref(), &updated_maps);
+        assert_eq!(session.spawn_heightmaps[&missing].as_ref(), &updated_maps);
+        let current = session.capture_saved_tick_queues()?;
+        for position in [home, proto, missing] {
+            let expected = replay.ticks().chunk(position).unwrap();
+            assert!(current.blocks.container(position) == Some(&expected.blocks));
+            assert!(current.fluids.container(position) == Some(&expected.fluids));
+        }
         Ok(())
     }
 
@@ -2127,7 +2550,7 @@ mod tests {
             }
             let replay = capture.replay_generated_ticks(&generated)?;
             session.apply_generated_tick_transfer(&replay, &replay.prepare_transfer()?)?;
-            assert_eq!(session.air_ticks.len(), 1);
+            assert_eq!(session.inert_block_ticks.len(), 1);
             assert_eq!(session.sand_ticks.len(), 1);
             assert_eq!(session.button_ticks.len(), 1);
             assert_eq!(session.soil_ticks.len(), 1);
@@ -2499,7 +2922,7 @@ mod tests {
         for pending in [true, false] {
             let position = [home.x * 16 + 1, 4, home.z * 16 + 1];
             let saved = if pending {
-                vec![saved_tick("minecraft:melon", position, 1)]
+                vec![saved_tick("minecraft:oak_sapling", position, 1)]
             } else {
                 vec![]
             };
@@ -2511,7 +2934,7 @@ mod tests {
             generated.begin_generated_replay()?;
             if !pending {
                 assert_eq!(
-                    generated.schedule(TickRegistry::Block, "melon", position, 1, 0)?,
+                    generated.schedule(TickRegistry::Block, "oak_sapling", position, 1, 0)?,
                     ScheduleOutcome::Added
                 );
             }
@@ -2988,7 +3411,9 @@ impl LoadedSession {
                 };
             }
             let old = match entry {
-                CollectedBlockTick::Air(_) => find!(self.air_ticks, CollectedBlockTick::Air),
+                CollectedBlockTick::Inert(_) => {
+                    find!(self.inert_block_ticks, CollectedBlockTick::Inert)
+                }
                 CollectedBlockTick::Sand(_) => find!(self.sand_ticks, CollectedBlockTick::Sand),
                 CollectedBlockTick::Button(_) => {
                     find!(self.button_ticks, CollectedBlockTick::Button)
@@ -3020,7 +3445,7 @@ impl LoadedSession {
             }
             ensure!(
                 match entry {
-                    CollectedBlockTick::Air(_) => vacant!(self.air_ticks),
+                    CollectedBlockTick::Inert(_) => vacant!(self.inert_block_ticks),
                     CollectedBlockTick::Sand(_) => vacant!(self.sand_ticks),
                     CollectedBlockTick::Button(_) => vacant!(self.button_ticks),
                     CollectedBlockTick::Soil(..) => vacant!(self.soil_ticks),
@@ -3096,7 +3521,7 @@ impl LoadedSession {
                 }};
             }
             match change.tick {
-                CollectedBlockTick::Air(_) => move_tick!(self.air_ticks),
+                CollectedBlockTick::Inert(_) => move_tick!(self.inert_block_ticks),
                 CollectedBlockTick::Sand(_) => move_tick!(self.sand_ticks),
                 CollectedBlockTick::Button(_) => move_tick!(self.button_ticks),
                 CollectedBlockTick::Soil(..) => move_tick!(self.soil_ticks),

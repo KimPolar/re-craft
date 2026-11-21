@@ -69,7 +69,7 @@ use std::{
 
 use glam::{DVec3, IVec3, Vec3};
 use native_core::{
-    block_tick::{AirKind, SpeleothemKind},
+    block_tick::{InertBlockKind, SpeleothemKind},
     leaf::LeafKind,
 };
 use native_persistence::heightmap::{
@@ -220,6 +220,7 @@ pub enum SavedPoiData {
 
 struct GuardedTerrainChunk {
     chunk: Option<Arc<native_world::loaded::Chunk>>,
+    heightmaps: Option<Arc<SpawnHeightmaps>>,
     block_entities: Option<native_world::loaded::SavedBlockEntities>,
     block_ticks: Option<Vec<native_world::loaded::SavedBlockTick>>,
     fluid_ticks: Option<Vec<native_world::loaded::SavedFluidTick>>,
@@ -232,6 +233,7 @@ pub struct GenerationTerrainGuard {
     session: Arc<()>,
     chunks: BTreeMap<ChunkPos, GuardedTerrainChunk>,
     deferred_shapes: Option<GenerationDeferredShapes>,
+    unstarted_ticks: Option<BTreeMap<ChunkPos, Option<PendingSavedTickActivation>>>,
 }
 
 struct StagedTerrainChunk {
@@ -810,6 +812,7 @@ pub struct GenerationPoiGuard {
     session: Arc<()>,
     chunks: BTreeMap<ChunkPos, Option<SavedPoiData>>,
     deferred_shapes: Option<GenerationDeferredShapes>,
+    unstarted_ticks: Option<BTreeMap<ChunkPos, Option<PendingSavedTickActivation>>>,
 }
 
 /// Shape callbacks may be waiting for an absent chunk. Preserve their exact
@@ -2069,10 +2072,10 @@ pub struct LoadedSession {
     fluid_sequence: u64,
     generated_fluid_order: Option<GeneratedTickOrder>,
     generated_block_order: Option<GeneratedTickOrder>,
-    air_ticks: BTreeMap<(i128, i32, i64, u64), AirTickKey>,
-    air_deferred: BTreeMap<(i128, i32, i64, u64), AirTickKey>,
-    air_deferred_revision: Option<u64>,
-    air_pending: BTreeSet<AirTickKey>,
+    inert_block_ticks: BTreeMap<(i128, i32, i64, u64), InertBlockTickKey>,
+    inert_block_deferred: BTreeMap<(i128, i32, i64, u64), InertBlockTickKey>,
+    inert_block_deferred_revision: Option<u64>,
+    inert_block_pending: BTreeSet<InertBlockTickKey>,
     leaf_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     fence_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     speleothem_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
@@ -2278,7 +2281,7 @@ enum BubbleTickKind {
 
 #[derive(Clone, Copy)]
 enum GeneratedBlockTickKind {
-    Air(AirKind),
+    Inert(InertBlockKind),
     Falling(FallingKind),
     Button(native_core::button::Button),
     Lamp,
@@ -2292,6 +2295,9 @@ enum GeneratedBlockTickKind {
 
 impl GeneratedBlockTickKind {
     fn from_id(id: &str) -> Option<Self> {
+        if let Some(kind) = InertBlockKind::from_id(id) {
+            return Some(Self::Inert(kind));
+        }
         if let Some(kind) = FallingKind::from_id(id) {
             return Some(Self::Falling(kind));
         }
@@ -2305,9 +2311,6 @@ impl GeneratedBlockTickKind {
             return Some(Self::Speleothem(kind));
         }
         match id {
-            "minecraft:air" | "air" => Some(Self::Air(AirKind::Air)),
-            "minecraft:cave_air" | "cave_air" => Some(Self::Air(AirKind::Cave)),
-            "minecraft:void_air" | "void_air" => Some(Self::Air(AirKind::Void)),
             "minecraft:redstone_lamp" => Some(Self::Lamp),
             "minecraft:frosted_ice" => Some(Self::Ice),
             "minecraft:sculk_sensor" => Some(Self::Sensor(false)),
@@ -2328,11 +2331,11 @@ struct SpeleothemTickKey {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct AirTickKey {
+struct InertBlockTickKey {
     x: i32,
     y: i32,
     z: i32,
-    kind: AirKind,
+    kind: InertBlockKind,
 }
 
 impl BubbleTickKind {
@@ -2362,7 +2365,7 @@ struct BubbleTickKey {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CollectedBlockTick {
-    Air(AirTickKey),
+    Inert(InertBlockTickKey),
     Sand(SandTickKey),
     Button(ButtonTickKey),
     Soil(IVec3, SoilKind),
@@ -2377,7 +2380,7 @@ enum CollectedBlockTick {
 impl CollectedBlockTick {
     fn identity(self) -> (&'static str, [i32; 3]) {
         match self {
-            Self::Air(k) => (k.kind.id(), [k.x, k.y, k.z]),
+            Self::Inert(k) => (k.kind.id(), [k.x, k.y, k.z]),
             Self::Sand(k) => (k.kind.id(), [k.x, k.y, k.z]),
             Self::Button(k) => (k.kind.id(), [k.x, k.y, k.z]),
             Self::Soil(p, k) => (k.id(), p.to_array()),
@@ -2403,7 +2406,9 @@ fn generated_block_key(
 ) -> Option<CollectedBlockTick> {
     let [x, y, z] = tick.position;
     Some(match GeneratedBlockTickKind::from_id(&tick.kind)? {
-        GeneratedBlockTickKind::Air(kind) => CollectedBlockTick::Air(AirTickKey { x, y, z, kind }),
+        GeneratedBlockTickKind::Inert(kind) => {
+            CollectedBlockTick::Inert(InertBlockTickKey { x, y, z, kind })
+        }
         GeneratedBlockTickKind::Falling(kind) => {
             CollectedBlockTick::Sand(SandTickKey { x, y, z, kind })
         }
@@ -2881,6 +2886,7 @@ struct GeneratedTickOrder {
     saved_registration: Option<Vec<ChunkPos>>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 struct PendingSavedTickActivation {
     registered_at: i128,
     blocks: Vec<SavedBlockTick>,
@@ -7994,7 +8000,11 @@ impl LoadedSession {
                 }
             };
         }
-        count_blocks!(self.air_ticks, self.air_deferred, CollectedBlockTick::Air);
+        count_blocks!(
+            self.inert_block_ticks,
+            self.inert_block_deferred,
+            CollectedBlockTick::Inert
+        );
         count_blocks!(
             self.sand_ticks,
             self.sand_deferred,
@@ -8454,12 +8464,62 @@ impl LoadedSession {
         });
     }
 
-    fn has_unsaved_chunk_changes(&self, position: ChunkPos) -> bool {
+    fn has_non_pending_tick_chunk_changes(&self, position: ChunkPos) -> bool {
         self.dirty_chunks.contains(&position)
             || self.tick_dirty_chunks.contains(&position)
-            || self.tick_chunks_needing_dirty.contains(&position)
             || self.chest_dirty_chunks.contains(&position)
             || matches!(self.inventory.menu(), Some(InventoryMenu::Chest { position: p, other }) if [Some(p), other].into_iter().flatten().any(|p| p.x.div_euclid(16) == position.x && p.z.div_euclid(16) == position.z))
+    }
+
+    fn has_unsaved_chunk_changes(&self, position: ChunkPos) -> bool {
+        self.has_non_pending_tick_chunk_changes(position)
+            || self.tick_chunks_needing_dirty.contains(&position)
+    }
+
+    /// Capture untouched saved tick containers, including their registration
+    /// times. This only relaxes the generic tick-dirty marker; any actual
+    /// tick, terrain, chest, or other pending change still blocks generation.
+    fn capture_generation_unstarted_ticks(
+        &self,
+        positions: &BTreeSet<ChunkPos>,
+        allow: bool,
+    ) -> anyhow::Result<Option<BTreeMap<ChunkPos, Option<PendingSavedTickActivation>>>> {
+        if !allow {
+            return Ok(None);
+        }
+        let mut pending_positions = BTreeSet::new();
+        let mut captured = BTreeMap::new();
+        for &position in positions {
+            anyhow::ensure!(
+                !self.has_non_pending_tick_chunk_changes(position),
+                "generation chunk has unsaved non-pending changes at {position:?}"
+            );
+            let pending = self.pending_saved_tick_activation.get(&position).cloned();
+            anyhow::ensure!(
+                !self.tick_chunks_needing_dirty.contains(&position) || pending.is_some(),
+                "generation tick source is not pending at {position:?}"
+            );
+            if self.tick_chunks_needing_dirty.contains(&position)
+                || pending.as_ref().is_some_and(|ticks| {
+                    !ticks.blocks.is_empty() || !ticks.fluids.is_empty() || ticks.source.is_some()
+                })
+            {
+                pending_positions.insert(position);
+            }
+            captured.insert(position, pending);
+        }
+        if !pending_positions.is_empty() {
+            self.verify_unchanged_generation_pending_ticks(&pending_positions)?;
+        }
+        Ok(Some(captured))
+    }
+
+    fn generation_guard_has_unsaved_changes(&self, position: ChunkPos, allow: bool) -> bool {
+        if allow && self.pending_saved_tick_activation.contains_key(&position) {
+            self.has_non_pending_tick_chunk_changes(position)
+        } else {
+            self.has_unsaved_chunk_changes(position)
+        }
     }
 
     fn empty_streamed_tick_containers(&self, position: ChunkPos) -> bool {
@@ -8723,6 +8783,7 @@ impl LoadedSession {
                 .get(&position)
                 .or_else(|| self.parked_chunks.get(&position))
                 .cloned(),
+            heightmaps: self.spawn_heightmaps.get(&position).cloned(),
             block_entities: self.world.visible_block_entities(&position).cloned(),
             block_ticks: self.world.saved_block_ticks.get(&position).cloned(),
             fluid_ticks: self.world.saved_fluid_ticks.get(&position).cloned(),
@@ -8993,7 +9054,7 @@ impl LoadedSession {
         source: &World,
         positions: impl IntoIterator<Item = ChunkPos>,
     ) -> anyhow::Result<GenerationTerrainGuard> {
-        self.capture_generation_terrain_inner(source, positions, None)
+        self.capture_generation_terrain_inner(source, positions, None, false)
     }
 
     /// Also allow shape updates that cannot yet run because chunks are
@@ -9005,7 +9066,20 @@ impl LoadedSession {
         positions: impl IntoIterator<Item = ChunkPos>,
     ) -> anyhow::Result<GenerationTerrainGuard> {
         let shapes = self.capture_deferred_generation_shapes()?;
-        self.capture_generation_terrain_inner(source, positions, shapes)
+        self.capture_generation_terrain_inner(source, positions, shapes, false)
+    }
+
+    /// Allow untouched pending saved ticks alongside blocked shape callbacks.
+    /// The typed queues, uniqueness sets, indexes, and source lists are
+    /// rechecked on every verification; generated or changed ticks are not
+    /// accepted. All other live and disk effects remain separate.
+    pub fn capture_generation_terrain_with_deferred_shapes_and_unstarted_ticks(
+        &self,
+        source: &World,
+        positions: impl IntoIterator<Item = ChunkPos>,
+    ) -> anyhow::Result<GenerationTerrainGuard> {
+        let shapes = self.capture_deferred_generation_shapes()?;
+        self.capture_generation_terrain_inner(source, positions, shapes, true)
     }
 
     fn capture_generation_terrain_inner(
@@ -9013,6 +9087,7 @@ impl LoadedSession {
         source: &World,
         positions: impl IntoIterator<Item = ChunkPos>,
         deferred_shapes: Option<GenerationDeferredShapes>,
+        allow_unstarted_ticks: bool,
     ) -> anyhow::Result<GenerationTerrainGuard> {
         self.validate_generation_terrain_readiness()?;
         anyhow::ensure!(
@@ -9024,14 +9099,21 @@ impl LoadedSession {
             "generation terrain source contains live edits"
         );
         let pending = self.generation_guard_pending(deferred_shapes.as_ref())?;
-        let mut chunks = BTreeMap::new();
+        let mut selected = BTreeSet::new();
         for position in positions {
             anyhow::ensure!(
-                !chunks.contains_key(&position),
+                selected.insert(position),
                 "duplicate generation terrain input"
             );
+        }
+        anyhow::ensure!(!selected.is_empty(), "no generation terrain inputs");
+        let unstarted_ticks =
+            self.capture_generation_unstarted_ticks(&selected, allow_unstarted_ticks)?;
+        let mut chunks = BTreeMap::new();
+        for position in selected {
             anyhow::ensure!(
-                !self.has_unsaved_chunk_changes(position) && !pending.contains(&position),
+                !self.generation_guard_has_unsaved_changes(position, allow_unstarted_ticks)
+                    && !pending.contains(&position),
                 "generation terrain has unsaved or pending changes at {position:?}"
             );
             let live = self.generation_terrain_chunk(position);
@@ -9065,11 +9147,11 @@ impl LoadedSession {
             }
             chunks.insert(position, live);
         }
-        anyhow::ensure!(!chunks.is_empty(), "no generation terrain inputs");
         Ok(GenerationTerrainGuard {
             session: Arc::clone(&self.generation_identity),
             chunks,
             deferred_shapes,
+            unstarted_ticks,
         })
     }
 
@@ -9082,9 +9164,18 @@ impl LoadedSession {
             "generation terrain belongs to another session"
         );
         let pending = self.generation_guard_pending(guard.deferred_shapes.as_ref())?;
+        let positions = guard.chunks.keys().copied().collect();
+        anyhow::ensure!(
+            self.capture_generation_unstarted_ticks(&positions, guard.unstarted_ticks.is_some())?
+                == guard.unstarted_ticks,
+            "generation pending tick inputs changed"
+        );
         for (&position, expected) in &guard.chunks {
             anyhow::ensure!(
-                !self.has_unsaved_chunk_changes(position) && !pending.contains(&position),
+                !self.generation_guard_has_unsaved_changes(
+                    position,
+                    guard.unstarted_ticks.is_some()
+                ) && !pending.contains(&position),
                 "generation terrain acquired unsaved or pending changes at {position:?}"
             );
             let current = self.generation_terrain_chunk(position);
@@ -9093,8 +9184,14 @@ impl LoadedSession {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 _ => false,
             };
+            let same_heightmaps = match (&expected.heightmaps, &current.heightmaps) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
             anyhow::ensure!(
                 same_chunk
+                    && same_heightmaps
                     && expected.block_entities == current.block_entities
                     && expected.block_ticks == current.block_ticks
                     && expected.fluid_ticks == current.fluid_ticks,
@@ -9110,7 +9207,7 @@ impl LoadedSession {
         &self,
         source: &BTreeMap<ChunkPos, Option<Arc<native_persistence::nbt::NamedTag>>>,
     ) -> anyhow::Result<GenerationPoiGuard> {
-        self.capture_generation_poi_inner(source, None)
+        self.capture_generation_poi_inner(source, None, false)
     }
 
     /// Bind POI inputs while retaining blocked shape callbacks for later
@@ -9120,20 +9217,34 @@ impl LoadedSession {
         source: &BTreeMap<ChunkPos, Option<Arc<native_persistence::nbt::NamedTag>>>,
     ) -> anyhow::Result<GenerationPoiGuard> {
         let shapes = self.capture_deferred_generation_shapes()?;
-        self.capture_generation_poi_inner(source, shapes)
+        self.capture_generation_poi_inner(source, shapes, false)
+    }
+
+    /// Capture POIs while preserving verified, unstarted saved tick sources.
+    /// POI changes, shape queues and other effects still need reconciliation.
+    pub fn capture_generation_poi_with_deferred_shapes_and_unstarted_ticks(
+        &self,
+        source: &BTreeMap<ChunkPos, Option<Arc<native_persistence::nbt::NamedTag>>>,
+    ) -> anyhow::Result<GenerationPoiGuard> {
+        let shapes = self.capture_deferred_generation_shapes()?;
+        self.capture_generation_poi_inner(source, shapes, true)
     }
 
     fn capture_generation_poi_inner(
         &self,
         source: &BTreeMap<ChunkPos, Option<Arc<native_persistence::nbt::NamedTag>>>,
         deferred_shapes: Option<GenerationDeferredShapes>,
+        allow_unstarted_ticks: bool,
     ) -> anyhow::Result<GenerationPoiGuard> {
         anyhow::ensure!(!source.is_empty(), "no generation POI inputs");
         let pending = self.generation_guard_pending(deferred_shapes.as_ref())?;
+        let positions = source.keys().copied().collect();
+        let unstarted_ticks =
+            self.capture_generation_unstarted_ticks(&positions, allow_unstarted_ticks)?;
         let mut chunks = BTreeMap::new();
         for (&position, expected) in source {
             anyhow::ensure!(
-                !self.has_unsaved_chunk_changes(position)
+                !self.generation_guard_has_unsaved_changes(position, allow_unstarted_ticks)
                     && !self.poi_edits.contains_key(&position)
                     && !pending.contains(&position),
                 "generation POI has unsaved or pending changes at {position:?}"
@@ -9160,6 +9271,7 @@ impl LoadedSession {
             session: Arc::clone(&self.generation_identity),
             chunks,
             deferred_shapes,
+            unstarted_ticks,
         })
     }
 
@@ -9171,10 +9283,18 @@ impl LoadedSession {
             "generation POI belongs to another session"
         );
         let pending = self.generation_guard_pending(guard.deferred_shapes.as_ref())?;
+        let positions = guard.chunks.keys().copied().collect();
+        anyhow::ensure!(
+            self.capture_generation_unstarted_ticks(&positions, guard.unstarted_ticks.is_some())?
+                == guard.unstarted_ticks,
+            "generation POI pending tick inputs changed"
+        );
         for (&position, expected) in &guard.chunks {
             anyhow::ensure!(
-                !self.has_unsaved_chunk_changes(position)
-                    && !self.poi_edits.contains_key(&position)
+                !self.generation_guard_has_unsaved_changes(
+                    position,
+                    guard.unstarted_ticks.is_some()
+                ) && !self.poi_edits.contains_key(&position)
                     && !pending.contains(&position),
                 "generation POI acquired unsaved or pending changes at {position:?}"
             );
@@ -10080,10 +10200,10 @@ impl LoadedSession {
             );
             self.tick_chunks_needing_dirty.insert(chunk);
             match kind {
-                GeneratedBlockTickKind::Air(kind) => {
-                    let key = AirTickKey { x, y, z, kind };
-                    self.air_pending.insert(key);
-                    self.air_ticks.insert(order, key);
+                GeneratedBlockTickKind::Inert(kind) => {
+                    let key = InertBlockTickKey { x, y, z, kind };
+                    self.inert_block_pending.insert(key);
+                    self.inert_block_ticks.insert(order, key);
                 }
                 GeneratedBlockTickKind::Falling(kind) => {
                     let key = SandTickKey { x, y, z, kind };
@@ -10229,7 +10349,7 @@ impl LoadedSession {
         count_ticks!(self.sensor_ticks, CollectedBlockTick::Sensor);
         count_ticks!(self.leaf_ticks, CollectedBlockTick::Leaf);
         count_ticks!(self.speleothem_ticks, CollectedBlockTick::Speleothem);
-        count_ticks!(self.air_ticks, CollectedBlockTick::Air);
+        count_ticks!(self.inert_block_ticks, CollectedBlockTick::Inert);
         ensure!(
             actual == expected,
             "session block ticks changed before ordering was installed"
@@ -10938,10 +11058,10 @@ impl LoadedSession {
             fluid_sequence: 0,
             generated_fluid_order: None,
             generated_block_order: None,
-            air_ticks: BTreeMap::new(),
-            air_deferred: BTreeMap::new(),
-            air_deferred_revision: None,
-            air_pending: BTreeSet::new(),
+            inert_block_ticks: BTreeMap::new(),
+            inert_block_deferred: BTreeMap::new(),
+            inert_block_deferred_revision: None,
+            inert_block_pending: BTreeSet::new(),
             leaf_tags: None,
             fence_tags: None,
             speleothem_tags: None,
@@ -11073,7 +11193,7 @@ impl LoadedSession {
             session.enqueue_saved_soil(&ticks);
             session.enqueue_saved_leaves(&ticks);
             session.enqueue_saved_speleothems(&ticks);
-            session.enqueue_saved_air(&ticks);
+            session.enqueue_saved_inert_block_ticks(&ticks);
         }
         let resident: Vec<_> = session.world.chunks.keys().copied().collect();
         for chunk in resident {
@@ -14157,7 +14277,7 @@ impl LoadedSession {
                         || SoilKind::from_name(&tick.block).is_some()
                         || LeafKind::from_id(&tick.block).is_some()
                         || SpeleothemKind::from_id(&tick.block).is_some()
-                        || AirKind::from_id(&tick.block).is_some()
+                        || InertBlockKind::from_id(&tick.block).is_some()
                         || native_core::button::Button::from_id(&tick.block).is_some()
                         || BubbleTickKind::from_id(&tick.block).is_some()
                         || matches!(
@@ -14396,16 +14516,16 @@ impl LoadedSession {
                 .any(|key| { key.x.div_euclid(16) == pos.x && key.z.div_euclid(16) == pos.z }),
             "a speleothem tick could not be simulated for saving"
         );
-        let mut queued_air = BTreeSet::new();
+        let mut queued_inert_blocks = BTreeSet::new();
         for (order, &key) in self
-            .air_ticks
+            .inert_block_ticks
             .iter()
-            .chain(&self.air_deferred)
+            .chain(&self.inert_block_deferred)
             .filter(|(_, key)| key.x.div_euclid(16) == pos.x && key.z.div_euclid(16) == pos.z)
         {
-            queued_air.insert(key);
+            queued_inert_blocks.insert(key);
             let delay = i32::try_from(order.0 - self.scheduled_tick())
-                .context("air tick delay cannot be represented in NBT")?;
+                .context("inert block tick delay cannot be represented in NBT")?;
             scheduled.push((
                 order.2,
                 order.3,
@@ -14418,11 +14538,11 @@ impl LoadedSession {
             ));
         }
         ensure!(
-            self.air_pending
+            self.inert_block_pending
                 .iter()
                 .filter(|key| key.x.div_euclid(16) == pos.x && key.z.div_euclid(16) == pos.z)
-                .all(|key| queued_air.contains(key)),
-            "air tick is missing its scheduled order"
+                .all(|key| queued_inert_blocks.contains(key)),
+            "inert block tick is missing its scheduled order"
         );
         // Java packs saved ticks by sub-tick order, independently of target
         // time and priority. The shared sequence breaks new-tick ties.
@@ -21904,7 +22024,7 @@ impl LoadedSession {
         self.enqueue_saved_soil(blocks);
         self.enqueue_saved_leaves(blocks);
         self.enqueue_saved_speleothems(blocks);
-        self.enqueue_saved_air(blocks);
+        self.enqueue_saved_inert_block_ticks(blocks);
         if let Some(order) = &mut fluid_order {
             let supported = fluids.iter().all(|tick| {
                 matches!(
@@ -22630,24 +22750,24 @@ impl LoadedSession {
         );
     }
 
-    fn enqueue_saved_air(&mut self, ticks: &[SavedBlockTick]) {
+    fn enqueue_saved_inert_block_ticks(&mut self, ticks: &[SavedBlockTick]) {
         self.generated_block_order = None;
         for (index, tick) in ticks.iter().enumerate() {
-            let Some(kind) = AirKind::from_id(&tick.block) else {
+            let Some(kind) = InertBlockKind::from_id(&tick.block) else {
                 continue;
             };
             let [x, y, z] = tick.position;
-            let key = AirTickKey { x, y, z, kind };
+            let key = InertBlockTickKey { x, y, z, kind };
             let subtick = i64::try_from(index).unwrap_or(i64::MAX)
                 - i64::try_from(ticks.len()).unwrap_or(i64::MAX);
             self.tick_chunks_needing_dirty.insert(ChunkPos {
                 x: x.div_euclid(16),
                 z: z.div_euclid(16),
             });
-            self.air_pending.insert(key);
+            self.inert_block_pending.insert(key);
             let sequence = self.block_tick_sequence;
             self.block_tick_sequence = self.block_tick_sequence.wrapping_add(1);
-            self.air_ticks.insert(
+            self.inert_block_ticks.insert(
                 (
                     self.scheduled_tick() + i128::from(tick.delay),
                     tick.priority.clamp(-3, 3),
@@ -22944,7 +23064,7 @@ impl LoadedSession {
             self.speleothem_ticks
                 .first_key_value()
                 .map(|(order, _)| order.0),
-            self.air_ticks.first_key_value().map(|(order, _)| order.0),
+            self.inert_block_ticks.first_key_value().map(|(order, _)| order.0),
         ];
         if next
             .into_iter()
@@ -23013,8 +23133,8 @@ impl LoadedSession {
                 CollectedBlockTick::Speleothem(_) => {
                     find_order!(self.speleothem_ticks, CollectedBlockTick::Speleothem, 9)
                 }
-                CollectedBlockTick::Air(_) => {
-                    find_order!(self.air_ticks, CollectedBlockTick::Air, 8)
+                CollectedBlockTick::Inert(_) => {
+                    find_order!(self.inert_block_ticks, CollectedBlockTick::Inert, 8)
                 }
             };
             let (_, position) = entry.identity();
@@ -23071,9 +23191,9 @@ impl LoadedSession {
                     self.speleothem_ticks.remove(order);
                     self.speleothem_pending.remove(&key);
                 }
-                CollectedBlockTick::Air(key) => {
-                    self.air_ticks.remove(order);
-                    self.air_pending.remove(&key);
+                CollectedBlockTick::Inert(key) => {
+                    self.inert_block_ticks.remove(order);
+                    self.inert_block_pending.remove(&key);
                 }
             }
         }
@@ -23131,8 +23251,8 @@ impl LoadedSession {
         if process_leaves && self.speleothem_deferred_revision != Some(revision) {
             self.speleothem_ticks.append(&mut self.speleothem_deferred);
         }
-        if process_leaves && self.air_deferred_revision != Some(revision) {
-            self.air_ticks.append(&mut self.air_deferred);
+        if process_leaves && self.inert_block_deferred_revision != Some(revision) {
+            self.inert_block_ticks.append(&mut self.inert_block_deferred);
         }
         let mut deferred_sand = Vec::new();
         let mut deferred_buttons = Vec::new();
@@ -23143,7 +23263,7 @@ impl LoadedSession {
         let mut deferred_sensors = Vec::new();
         let mut deferred_leaves = Vec::new();
         let mut deferred_speleothems = Vec::new();
-        let mut deferred_air = Vec::new();
+        let mut deferred_inert_blocks = Vec::new();
         let indexed = if process_sand
             && process_buttons
             && process_soil
@@ -23193,8 +23313,8 @@ impl LoadedSession {
                         .map(|(order, _)| *order)
                 })
                 .flatten();
-            let air_order = process_leaves
-                .then(|| self.air_ticks.first_key_value().map(|(order, _)| *order))
+            let inert_block_order = process_leaves
+                .then(|| self.inert_block_ticks.first_key_value().map(|(order, _)| *order))
                 .flatten();
             let Some((order, kind)) = [
                 (sand_order, 0),
@@ -23205,7 +23325,7 @@ impl LoadedSession {
                 (bubble_order, 5),
                 (sensor_order, 6),
                 (leaf_order, 7),
-                (air_order, 8),
+                (inert_block_order, 8),
                 (speleothem_order, 9),
             ]
             .into_iter()
@@ -23247,7 +23367,7 @@ impl LoadedSession {
                     IVec3::new(key.x, key.y, key.z)
                 }
                 8 => {
-                    let key = self.air_ticks[&order];
+                    let key = self.inert_block_ticks[&order];
                     IVec3::new(key.x, key.y, key.z)
                 }
                 9 => {
@@ -23335,11 +23455,11 @@ impl LoadedSession {
                     CollectedBlockTick::Leaf(key)
                 }
                 8 => {
-                    let key = self.air_ticks.pop_first().unwrap().1;
+                    let key = self.inert_block_ticks.pop_first().unwrap().1;
                     if available {
-                        self.air_pending.remove(&key);
+                        self.inert_block_pending.remove(&key);
                     }
-                    CollectedBlockTick::Air(key)
+                    CollectedBlockTick::Inert(key)
                 }
                 9 => {
                     let key = self.speleothem_ticks.pop_first().unwrap().1;
@@ -23387,8 +23507,8 @@ impl LoadedSession {
                 CollectedBlockTick::Speleothem(key) => {
                     self.speleothem_ticks.insert(order, key);
                 }
-                CollectedBlockTick::Air(key) => {
-                    self.air_ticks.insert(order, key);
+                CollectedBlockTick::Inert(key) => {
+                    self.inert_block_ticks.insert(order, key);
                 }
             }
         }
@@ -23947,7 +24067,7 @@ impl LoadedSession {
                         }
                     }
                 }
-            } else if let CollectedBlockTick::Air(key) = entry {
+            } else if let CollectedBlockTick::Inert(key) = entry {
                 let available = subtract(IVec3::new(key.x, key.y, key.z), self.origin).is_some_and(
                     |relative| {
                         matches!(
@@ -23963,11 +24083,11 @@ impl LoadedSession {
                     },
                 );
                 if !available {
-                    self.air_pending.insert(key);
-                    deferred_air.push((order, key));
+                    self.inert_block_pending.insert(key);
+                    deferred_inert_blocks.push((order, key));
                     continue;
                 }
-                // All three AirBlock types inherit the empty scheduled tick.
+                // These blocks inherit the empty scheduled tick.
                 // Java consumes the scheduled identity even if the block changed.
                 self.mark_tick_chunk_dirty(key.x, key.z);
             } else if let CollectedBlockTick::Leaf(key) = entry {
@@ -24132,8 +24252,8 @@ impl LoadedSession {
             self.leaf_deferred_revision = Some(revision);
             self.speleothem_deferred.extend(deferred_speleothems);
             self.speleothem_deferred_revision = Some(revision);
-            self.air_deferred.extend(deferred_air);
-            self.air_deferred_revision = Some(revision);
+            self.inert_block_deferred.extend(deferred_inert_blocks);
+            self.inert_block_deferred_revision = Some(revision);
         }
     }
 
@@ -40506,7 +40626,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn generated_air_ticks_keep_order_until_consumed() {
+    fn generated_inert_block_ticks_keep_order_until_consumed() {
         use crate::worldgen::chunk_ticks::{
             ChunkTicks, ConvertedChunkTicks, RegionTicks, SavedTick, TickRegistry,
         };
@@ -40514,10 +40634,11 @@ pub(crate) mod tests {
             let mut session = session();
             let home = *session.world.chunks.keys().next().unwrap();
             let p = |x| (session.origin + IVec3::new(x, 2, 2)).to_array();
-            let positions = [p(1), p(2), p(3)];
+            let positions = [p(1), p(2), p(3), p(4), p(5)];
             let cave = session.intern_block(state("minecraft:cave_air", &[]));
             let void = session.intern_block(state("minecraft:void_air", &[]));
             let stone = session.intern_block(state("minecraft:stone", &[]));
+            let melon = session.intern_block(state("minecraft:melon", &[]));
             let world = Arc::make_mut(&mut session.world);
             world
                 .set_block_id(positions[0][0], positions[0][1], positions[0][2], cave)
@@ -40527,6 +40648,12 @@ pub(crate) mod tests {
                 .unwrap();
             world
                 .set_block_id(positions[2][0], positions[2][1], positions[2][2], void)
+                .unwrap();
+            world
+                .set_block_id(positions[3][0], positions[3][1], positions[3][2], melon)
+                .unwrap();
+            world
+                .set_block_id(positions[4][0], positions[4][1], positions[4][2], stone)
                 .unwrap();
             let saved = [
                 SavedTick {
@@ -40546,6 +40673,18 @@ pub(crate) mod tests {
                     position: positions[2],
                     delay: 3,
                     priority: 1,
+                },
+                SavedTick {
+                    kind: "minecraft:melon".into(),
+                    position: positions[3],
+                    delay: 4,
+                    priority: 0,
+                },
+                SavedTick {
+                    kind: "minecraft:stone".into(),
+                    position: positions[4],
+                    delay: 5,
+                    priority: 0,
                 },
             ];
             let region = RegionTicks::new(
@@ -40585,24 +40724,24 @@ pub(crate) mod tests {
             );
             let random = session.level_random.state();
             let before = Arc::clone(&session.world);
-            for tick in 1..=3 {
+            for tick in 1..=5 {
                 session.tick = tick;
                 session.advance_block_ticks();
-                assert_eq!(session.air_ticks.len(), 3 - tick as usize);
+                assert_eq!(session.inert_block_ticks.len(), 5 - tick as usize);
                 assert_eq!(
                     session.draft_block_ticks(home).unwrap().len(),
-                    3 - tick as usize
+                    5 - tick as usize
                 );
                 assert_eq!(session.level_random.state(), random);
             }
             assert!(Arc::ptr_eq(&before, &session.world));
-            assert!(session.air_pending.is_empty());
+            assert!(session.inert_block_pending.is_empty());
             assert_eq!(session.generated_block_order.is_some(), indexed);
         }
     }
 
     #[test]
-    fn saved_air_ticks_are_restored_and_redrafted() {
+    fn saved_inert_block_ticks_are_restored_and_redrafted() {
         let (mut world, origin, player) = fixture();
         let home = *world.chunks.keys().next().unwrap();
         let saved = vec![SavedBlockTick {
@@ -40629,7 +40768,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn air_ticks_wait_for_parked_chunks() {
+    fn inert_block_ticks_wait_for_parked_chunks() {
         use crate::worldgen::chunk_ticks::{
             ChunkTicks, ConvertedChunkTicks, RegionTicks, SavedTick, TickRegistry,
         };
@@ -40692,10 +40831,10 @@ pub(crate) mod tests {
             assert!(session.parked_chunks.contains_key(&neighbor));
             session.tick = 1;
             session.advance_block_ticks();
-            assert_eq!(session.air_pending.len(), 1);
+            assert_eq!(session.inert_block_pending.len(), 1);
             assert!(
                 session
-                    .air_pending
+                    .inert_block_pending
                     .iter()
                     .any(|key| [key.x, key.y, key.z] == b)
             );
@@ -40703,15 +40842,17 @@ pub(crate) mod tests {
             session.apply_streaming();
             session.tick = 2;
             session.advance_block_ticks();
-            assert!(session.air_pending.is_empty());
-            assert!(session.air_ticks.is_empty() && session.air_deferred.is_empty());
+            assert!(session.inert_block_pending.is_empty());
+            assert!(
+                session.inert_block_ticks.is_empty() && session.inert_block_deferred.is_empty()
+            );
             assert_eq!(session.generated_block_order.is_some(), indexed);
         }
     }
 
     #[test]
     #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
-    fn air_scheduled_ticks_match_java() {
+    fn inert_scheduled_ticks_match_java() {
         use std::{path::PathBuf, process::Command};
         let game = std::env::var_os("MINECRAFT_DIR")
             .map(PathBuf::from)
@@ -40769,15 +40910,21 @@ pub(crate) mod tests {
             .filter(|line| line.starts_with("A "))
             .map(str::to_owned)
             .collect();
-        let expected: Vec<_> = ["minecraft:air", "minecraft:cave_air", "minecraft:void_air"]
-            .into_iter()
-            .map(|name| {
-                format!(
-                    "A {name} {}",
-                    native_core::random::LegacyRandom::new(42).next_long()
-                )
-            })
-            .collect();
+        let expected: Vec<_> = [
+            "minecraft:air",
+            "minecraft:cave_air",
+            "minecraft:void_air",
+            "minecraft:stone",
+            "minecraft:melon",
+        ]
+        .into_iter()
+        .map(|name| {
+            format!(
+                "A {name} {}",
+                native_core::random::LegacyRandom::new(42).next_long()
+            )
+        })
+        .collect();
         assert_eq!(actual, expected);
     }
 

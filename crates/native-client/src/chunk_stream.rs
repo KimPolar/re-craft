@@ -3662,7 +3662,7 @@ impl MissingGenerationTickReplayWorker {
                     check_replayed_generated_ticks(prepared.ticks(), replayed.ticks())?;
                     // Keep the replay usable even when an unsupported tick
                     // prevents a later transfer to the live typed queues.
-                    let transfer = replayed.prepare_transfer();
+                    let transfer = replayed.prepare_transfer_for_targets(postprocessed.targets());
                     anyhow::ensure!(
                         !worker_cancelled.load(Ordering::Acquire) && stamp.is_current(),
                         "tick replay was cancelled or became stale"
@@ -4600,7 +4600,7 @@ impl MissingGenerationSaveTickReplayWorker {
                         &ticks,
                         check,
                     )?;
-                    let transfer = replayed.prepare_transfer();
+                    let transfer = replayed.prepare_transfer_for_targets(prepared.targets());
                     check()?;
                     Ok((replayed, ticks, timing, transfer))
                 })();

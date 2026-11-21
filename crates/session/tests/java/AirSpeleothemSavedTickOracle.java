@@ -30,9 +30,9 @@ public class AirSpeleothemSavedTickOracle {
             ticks.add(codec.parse(NbtOps.INSTANCE, tag).getOrThrow());
         }
         var types = new Block[] {Blocks.POINTED_DRIPSTONE, Blocks.SAND, Blocks.VOID_AIR,
-                                 Blocks.SULFUR_SPIKE, Blocks.AIR};
-        var delays = new int[] {30, 3, 5, 40, 10};
-        var priorities = new int[] {1, 0, -2, 2, 0};
+                                 Blocks.SULFUR_SPIKE, Blocks.AIR, Blocks.STONE, Blocks.MELON};
+        var delays = new int[] {30, 3, 5, 40, 10, 11, 12};
+        var priorities = new int[] {1, 0, -2, 2, 0, -1, 1};
         var position = new BlockPos(Integer.parseInt(args[1]), Integer.parseInt(args[2]),
                                     Integer.parseInt(args[3]));
         if (ticks.size() != types.length) throw new AssertionError(ticks);

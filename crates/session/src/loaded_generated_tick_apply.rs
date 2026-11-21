@@ -53,7 +53,7 @@ fn identity(kind: &str, position: [i32; 3]) -> ScheduledTick {
 
 fn block_tag(tick: CollectedBlockTick) -> u8 {
     match tick {
-        CollectedBlockTick::Air(_) => 0,
+        CollectedBlockTick::Inert(_) => 0,
         CollectedBlockTick::Sand(_) => 1,
         CollectedBlockTick::Button(_) => 2,
         CollectedBlockTick::Soil(..) => 3,
@@ -92,8 +92,192 @@ impl LoadedSession {
             .map(|stamp| stamp.lock_current())
             .transpose()?;
         transfer.verify_live_sources(replay, self)?;
-        let plan = self.plan_generated_tick_install(transfer)?;
+        let plan = self.plan_generated_tick_install(transfer, &self.world)?;
         self.install_generated_tick_plan(plan, transfer);
+        Ok(())
+    }
+
+    /// Install generated terrain, provided heightmaps and replayed ticks in a
+    /// private session. This does not reconcile entity or POI sidecars,
+    /// block-entity listeners, light-engine history, holder callbacks or disk
+    /// state; the caller must finish those effects before publishing or saving
+    /// the session. Run with exclusive session ownership on a worker.
+    ///
+    /// A failed import, stale queue, or conflicting source leaves both the
+    /// terrain and every tick queue unchanged. Targets must be covered by the
+    /// original live terrain guard and the generated tick replay. The caller
+    /// must also verify that `source` and `heightmaps` were produced by that
+    /// same completed generation pass; this method cannot establish that link.
+    pub fn apply_generated_tick_transfer_with_terrain(
+        &mut self,
+        source: &native_world::loaded::World,
+        positions: &[ChunkPos],
+        terrain: &GenerationTerrainGuard,
+        heightmaps: &BTreeMap<ChunkPos, native_persistence::heightmap::SpawnHeightmaps>,
+        replay: &ReplayedGeneratedTicks,
+        transfer: &PreparedGeneratedTickTransfer,
+    ) -> Result<()> {
+        let stamp = transfer
+            .capture
+            .data_packs()
+            .map(|packs| packs.stamp().clone());
+        ensure!(
+            self.saved_world_session.is_none() || stamp.is_some(),
+            "world data-pack snapshot is required to apply generated terrain"
+        );
+        let _lease = stamp
+            .as_ref()
+            .map(|stamp| stamp.lock_current())
+            .transpose()?;
+        transfer.verify_live_sources(replay, self)?;
+        self.verify_generation_terrain(terrain)?;
+        ensure!(!positions.is_empty(), "no generated terrain targets");
+        let mut seen = BTreeSet::new();
+        let mut next = self.world.as_ref().clone();
+        let old_count = next.state_count();
+        ensure!(
+            self.shapes.len() == old_count
+                && self.stair_octants.len() == old_count
+                && self.outlines.len() == old_count
+                && self.fluids.len() == old_count
+                && (self.heightmap_tags.is_none() || self.heightmap_flags.len() == old_count),
+            "live block registry caches differ"
+        );
+        for &position in positions {
+            ensure!(seen.insert(position), "duplicate generated terrain target");
+            ensure!(
+                terrain.chunks.contains_key(&position),
+                "generated terrain target was not captured"
+            );
+            ensure!(
+                !self.parked_chunks.contains_key(&position)
+                    && !self
+                        .incoming
+                        .iter()
+                        .any(|incoming| incoming.pos == position),
+                "generated terrain target is parked or pending"
+            );
+            let change = transfer
+                .changes
+                .iter()
+                .find(|change| change.position == position)
+                .context("generated terrain has no corresponding tick transfer")?;
+            let in_chunk = |at: &[i32; 3]| {
+                at[0].div_euclid(16) == position.x && at[2].div_euclid(16) == position.z
+            };
+            ensure!(
+                !self.sculk_listeners.keys().any(in_chunk)
+                    && !self.removed_sculk_listeners.keys().any(in_chunk)
+                    && !self.active_sculk_listeners.iter().any(in_chunk),
+                "generated terrain has existing listener state"
+            );
+            if let Some(maps) = heightmaps.get(&position) {
+                self.validate_spawn_heightmaps(maps)?;
+            } else {
+                ensure!(
+                    !self.spawn_heightmaps.contains_key(&position),
+                    "generated terrain requires replacement heightmaps"
+                );
+            }
+            if let Some(current) = self.world.chunks.get(&position) {
+                ensure!(
+                    current.status.as_deref() != Some("minecraft:full"),
+                    "generated terrain is already FULL"
+                );
+                let fingerprint = self
+                    .world
+                    .saved_chunk_source(position)
+                    .context("resident protochunk has no saved source")?;
+                ensure!(
+                    source.saved_chunk_source(position) == Some(fingerprint),
+                    "resident protochunk source differs"
+                );
+                next.chunks.remove(&position);
+            } else {
+                ensure!(
+                    change.before.is_none(),
+                    "missing terrain already has a live tick container"
+                );
+            }
+            let current_blocks = self.world.saved_block_ticks.get(&position);
+            ensure!(
+                current_blocks.is_none()
+                    || current_blocks == source.saved_block_ticks.get(&position),
+                "generated block tick source differs"
+            );
+            ensure!(
+                self.world.saved_fluid_ticks.get(&position).is_none()
+                    || self.world.saved_fluid_ticks.get(&position)
+                        == source.saved_fluid_ticks.get(&position),
+                "generated fluid tick source differs"
+            );
+            let current_entities = self.world.saved_block_entities.get(&position);
+            ensure!(
+                current_entities.is_none()
+                    || current_entities == source.saved_block_entities.get(&position),
+                "generated block entity source differs"
+            );
+            ensure!(
+                !self.world.live_block_entities.contains_key(&position),
+                "generated terrain has live block entity changes"
+            );
+            let chunk = source
+                .chunks
+                .get(&position)
+                .context("generated terrain is missing")?;
+            ensure!(
+                chunk.status.as_deref() == Some("minecraft:full"),
+                "generated terrain is not FULL"
+            );
+            ensure!(
+                next.import_chunk(source, position)
+                    .map_err(|error| anyhow::anyhow!(
+                        "cannot import generated terrain at {position:?}: {error}"
+                    ))?,
+                "generated terrain is already loaded"
+            );
+        }
+        ensure!(
+            heightmaps.keys().all(|position| seen.contains(position)),
+            "unexpected generated heightmaps"
+        );
+        let plan = self.plan_generated_tick_install(transfer, &next)?;
+        let mut states = Vec::new();
+        for (_, state) in next.states().skip(old_count) {
+            let shape = super::super::loaded_block_shape(state);
+            let unsupported = shape.is_none()
+                && native_world::collision::positioned_speleothem_shape(state, glam::IVec3::ZERO)
+                    .is_none();
+            let stairs = super::super::stair_octants(state, shape.as_deref());
+            let outline = super::super::block_outline(state);
+            let fluid = super::super::FluidState::from_block(state).ok().flatten();
+            let heightmap = self
+                .heightmap_tags
+                .as_ref()
+                .map(|tags| crate::spawn_heightmaps::classify(state, tags).ok());
+            states.push((shape, stairs, outline, fluid, heightmap, unsupported));
+        }
+        self.world = Arc::new(next);
+        for (shape, stairs, outline, fluid, heightmap, unsupported) in states {
+            self.shapes.push(shape);
+            self.stair_octants.push(stairs);
+            self.outlines.push(outline);
+            self.fluids.push(fluid);
+            if let Some(heightmap) = heightmap {
+                self.heightmap_flags.push(heightmap);
+            }
+            self.unsupported_states += usize::from(unsupported);
+        }
+        self.install_generated_tick_plan(plan, transfer);
+        for position in positions {
+            self.registered_sculk_chunks.remove(position);
+        }
+        for (&position, maps) in heightmaps {
+            Arc::make_mut(&mut self.spawn_heightmaps).insert(position, Arc::new(maps.clone()));
+        }
+        self.sky_lighting.streaming_changed();
+        self.revision += 1;
+        self.respawn_revision += 1;
         Ok(())
     }
 
@@ -118,7 +302,11 @@ impl LoadedSession {
                 }
             };
         }
-        collect!(self.air_ticks, self.air_deferred, CollectedBlockTick::Air);
+        collect!(
+            self.inert_block_ticks,
+            self.inert_block_deferred,
+            CollectedBlockTick::Inert
+        );
         collect!(
             self.sand_ticks,
             self.sand_deferred,
@@ -184,7 +372,7 @@ impl LoadedSession {
             };
         }
         match entry.tick {
-            CollectedBlockTick::Air(_) => has!(self.air_ticks, self.air_deferred),
+            CollectedBlockTick::Inert(_) => has!(self.inert_block_ticks, self.inert_block_deferred),
             CollectedBlockTick::Sand(_) => has!(self.sand_ticks, self.sand_deferred),
             CollectedBlockTick::Button(_) => has!(self.button_ticks, self.button_deferred),
             CollectedBlockTick::Soil(..) => has!(self.soil_ticks, self.soil_deferred),
@@ -202,6 +390,7 @@ impl LoadedSession {
     fn plan_generated_tick_install(
         &self,
         transfer: &PreparedGeneratedTickTransfer,
+        world: &native_world::loaded::World,
     ) -> Result<GeneratedTickInstall> {
         let targets: BTreeSet<_> = transfer.changes.iter().map(|c| c.position).collect();
         if targets.is_empty() {
@@ -220,12 +409,13 @@ impl LoadedSession {
             });
         }
         for position in &targets {
-            let terrain = self
-                .world
+            let terrain = world
                 .chunks
                 .get(position)
                 .or_else(|| self.parked_chunks.get(position))
-                .context("generated tick terrain is not resident")?;
+                .with_context(|| {
+                    format!("generated tick terrain is not resident at {position:?}")
+                })?;
             ensure!(
                 terrain.status.as_deref() == Some("minecraft:full"),
                 "generated tick terrain is not FULL"
@@ -311,8 +501,7 @@ impl LoadedSession {
                 let registered_ticks = registrations
                     .get(&change.position)
                     .context("new generated container has no registration")?;
-                let blocks = self
-                    .world
+                let blocks = world
                     .saved_block_ticks
                     .get(&change.position)
                     .map_or(&[][..], Vec::as_slice)
@@ -324,8 +513,7 @@ impl LoadedSession {
                         priority: tick.priority,
                     })
                     .collect();
-                let fluids = self
-                    .world
+                let fluids = world
                     .saved_fluid_ticks
                     .get(&change.position)
                     .map_or(&[][..], Vec::as_slice)
@@ -382,7 +570,7 @@ impl LoadedSession {
                 (Some(blocks), Some(fluids)) => {
                     let source_blocks = old_pending.map_or_else(
                         || {
-                            self.world
+                            world
                                 .saved_block_ticks
                                 .get(&change.position)
                                 .cloned()
@@ -392,7 +580,7 @@ impl LoadedSession {
                     );
                     let source_fluids = old_pending.map_or_else(
                         || {
-                            self.world
+                            world
                                 .saved_fluid_ticks
                                 .get(&change.position)
                                 .cloned()
@@ -650,7 +838,9 @@ impl LoadedSession {
             };
         }
         match entry.tick {
-            CollectedBlockTick::Air(_) => remove!(self.air_ticks, self.air_deferred),
+            CollectedBlockTick::Inert(_) => {
+                remove!(self.inert_block_ticks, self.inert_block_deferred)
+            }
             CollectedBlockTick::Sand(_) => remove!(self.sand_ticks, self.sand_deferred),
             CollectedBlockTick::Button(_) => remove!(self.button_ticks, self.button_deferred),
             CollectedBlockTick::Soil(..) => remove!(self.soil_ticks, self.soil_deferred),
@@ -676,7 +866,9 @@ impl LoadedSession {
             };
         }
         match entry.tick {
-            CollectedBlockTick::Air(key) => insert!(self.air_ticks, self.air_deferred, key),
+            CollectedBlockTick::Inert(key) => {
+                insert!(self.inert_block_ticks, self.inert_block_deferred, key)
+            }
             CollectedBlockTick::Sand(key) => insert!(self.sand_ticks, self.sand_deferred, key),
             CollectedBlockTick::Button(key) => {
                 insert!(self.button_ticks, self.button_deferred, key)
@@ -710,7 +902,7 @@ impl LoadedSession {
             };
         }
         match tick {
-            CollectedBlockTick::Air(key) => set!(self.air_pending, key),
+            CollectedBlockTick::Inert(key) => set!(self.inert_block_pending, key),
             CollectedBlockTick::Sand(key) => set!(self.sand_pending, key),
             CollectedBlockTick::Button(key) => set!(self.button_pending, key),
             CollectedBlockTick::Soil(pos, kind) => {

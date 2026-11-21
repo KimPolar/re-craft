@@ -19,6 +19,8 @@ fn fixture() -> (
         ("minecraft:void_air", 5, -2),
         ("minecraft:sulfur_spike", 40, 2),
         ("minecraft:air", 10, 0),
+        ("minecraft:stone", 11, -1),
+        ("minecraft:melon", 12, 1),
     ]
     .map(|(block, delay, priority)| SavedBlockTick {
         block: block.into(),
@@ -41,14 +43,14 @@ fn fixture() -> (
     Arc::make_mut(&mut session.world)
         .saved_block_ticks
         .insert(home, ticks.clone());
-    session.enqueue_saved_air(&ticks);
+    session.enqueue_saved_inert_block_ticks(&ticks);
     session.enqueue_saved_speleothems(&ticks);
     session.enqueue_saved_sand(&ticks);
     (session, home, ticks, source)
 }
 
 #[test]
-fn mixed_air_and_speleothem_ticks_survive_session_chunk_drafting() {
+fn mixed_inert_and_speleothem_ticks_survive_session_chunk_drafting() {
     let (mut session, home, ticks, source) = fixture();
     assert_eq!(session.draft_block_ticks(home).unwrap(), ticks);
     session.advance_block_ticks();
@@ -81,7 +83,7 @@ fn mixed_air_and_speleothem_ticks_survive_session_chunk_drafting() {
 #[cfg(target_os = "windows")]
 #[test]
 #[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
-fn mixed_air_and_speleothem_ticks_round_trip_in_java() -> anyhow::Result<()> {
+fn mixed_inert_and_speleothem_ticks_round_trip_in_java() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use std::{path::PathBuf, process::Command};
 

@@ -2289,7 +2289,7 @@ fn pending_activation_retimes_each_supported_block_tick_queue() {
         session.activate_pending_saved_ticks(home).unwrap();
         assert!(!session.pending_saved_tick_activation.contains_key(&home));
         let times = [
-            session.air_ticks.first_key_value().unwrap().0.0,
+            session.inert_block_ticks.first_key_value().unwrap().0.0,
             session.sand_ticks.first_key_value().unwrap().0.0,
             session.button_ticks.first_key_value().unwrap().0.0,
             session.soil_ticks.first_key_value().unwrap().0.0,

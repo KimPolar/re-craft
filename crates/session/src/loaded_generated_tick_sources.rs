@@ -25,6 +25,56 @@ fn identity_tick(kind: &str, position: [i32; 3]) -> ScheduledTick {
 }
 
 impl LoadedSession {
+    /// Prove that pending saved ticks still contain only the captured source.
+    /// This covers typed queues, uniqueness sets and both LevelTicks indexes.
+    pub(in crate::loaded) fn verify_unchanged_generation_pending_ticks(
+        &self,
+        targets: &BTreeSet<ChunkPos>,
+    ) -> Result<()> {
+        ensure!(
+            self.generated_block_order.is_some() && self.generated_fluid_order.is_some(),
+            "pending generation tick indexes are unavailable"
+        );
+        let queued = self.queued_tick_counts(targets);
+        let mut blocks = BTreeSet::new();
+        let mut fluids = BTreeSet::new();
+        for &position in targets {
+            let pending = self
+                .pending_saved_tick_activation
+                .get(&position)
+                .context("generation saved ticks are not pending")?;
+            ensure!(
+                pending.source.is_none(),
+                "generation has previously modified pending saved ticks"
+            );
+            ensure!(
+                queued.get(&position).copied().unwrap_or_default()
+                    == (pending.blocks.len(), pending.fluids.len()),
+                "pending generation typed tick count differs"
+            );
+            self.validate_unstarted_saved_ticks(position)?;
+            for tick in &pending.blocks {
+                let key = generated_block_key(&identity_tick(&tick.block, tick.position))
+                    .context("unsupported pending generation block tick")?;
+                ensure!(
+                    self.has_scheduled_block(key),
+                    "pending generation block identity is missing"
+                );
+                blocks.insert(key.identity());
+            }
+            for tick in &pending.fluids {
+                let key = generated_fluid_key(&identity_tick(&tick.fluid, tick.position))
+                    .context("unsupported pending generation fluid tick")?;
+                ensure!(
+                    self.fluid_pending.contains(&key),
+                    "pending generation fluid identity is missing"
+                );
+                fluids.insert(key);
+            }
+        }
+        self.verify_generated_pending_identities(targets, &blocks, &fluids)
+    }
+
     pub(super) fn verify_generated_tick_sources(
         &self,
         transfer: &PreparedGeneratedTickTransfer,
@@ -264,10 +314,10 @@ impl LoadedSession {
             }};
         }
         match key {
-            CollectedBlockTick::Air(_) => find!(
-                self.air_ticks,
-                self.air_deferred,
-                CollectedBlockTick::Air,
+            CollectedBlockTick::Inert(_) => find!(
+                self.inert_block_ticks,
+                self.inert_block_deferred,
+                CollectedBlockTick::Inert,
                 0
             ),
             CollectedBlockTick::Sand(_) => find!(
@@ -373,7 +423,7 @@ impl LoadedSession {
                 }
             };
         }
-        check!(self.air_pending, CollectedBlockTick::Air);
+        check!(self.inert_block_pending, CollectedBlockTick::Inert);
         check!(self.sand_pending, CollectedBlockTick::Sand);
         check!(self.button_pending, CollectedBlockTick::Button);
         check!(self.soil_pending, |(x, y, z, kind)| {

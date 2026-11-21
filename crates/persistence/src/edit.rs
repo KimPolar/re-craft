@@ -657,7 +657,7 @@ impl ChunkDraft {
             ) || (include_simulated
                 && (native_core::button::Button::from_id(name).is_some()
                     || native_core::leaf::LeafKind::from_id(name).is_some()
-                    || native_core::block_tick::AirKind::from_id(name).is_some()
+                    || native_core::block_tick::InertBlockKind::from_id(name).is_some()
                     || native_core::block_tick::SpeleothemKind::from_id(name).is_some()
                     || matches!(
                         name,
@@ -1725,11 +1725,11 @@ mod tests {
     }
 
     #[test]
-    fn air_and_speleothem_ticks_preserve_order_without_accepting_unknown_types() {
-        use native_core::block_tick::{AirKind, SpeleothemKind};
+    fn inert_and_speleothem_ticks_preserve_order_without_accepting_unknown_types() {
+        use native_core::block_tick::{InertBlockKind, SpeleothemKind};
 
         let pos = ChunkPos { x: -1, z: 2 };
-        let ids = AirKind::ALL
+        let ids = InertBlockKind::ALL
             .into_iter()
             .flat_map(|kind| [kind.id(), kind.id().strip_prefix("minecraft:").unwrap()])
             .chain(SpeleothemKind::ALL.into_iter().map(SpeleothemKind::id));

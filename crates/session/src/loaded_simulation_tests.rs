@@ -644,7 +644,7 @@ fn all_supported_block_tick_kinds_survive_an_inactive_chunk() {
         });
         let sizes = |session: &LoadedSession| {
             [
-                session.air_ticks.len() + session.air_deferred.len(),
+                session.inert_block_ticks.len() + session.inert_block_deferred.len(),
                 session.sand_ticks.len() + session.sand_deferred.len(),
                 session.button_ticks.len() + session.button_deferred.len(),
                 session.soil_ticks.len() + session.soil_deferred.len(),

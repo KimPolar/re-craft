@@ -960,12 +960,41 @@ impl CapturedLitChunkDraft {
     }
 }
 
+/// Clock inputs actually needed by a world-generation creature pass. The
+/// static proof is valid only for the explicitly audited animal types and
+/// static worldgen environment used when constructing the plan. Clock
+/// registration must still match because Java queries local difficulty.
+#[derive(Clone, Debug)]
+enum CreatureSpawnClockProof {
+    StaticWorldgen(BTreeSet<ResourceId>),
+    Exact(BTreeMap<ResourceId, i64>),
+}
+
+impl CreatureSpawnClockProof {
+    fn static_worldgen(clocks: &BTreeMap<ResourceId, i64>) -> Self {
+        Self::StaticWorldgen(clocks.keys().cloned().collect())
+    }
+
+    fn observe(&mut self, creature: &ResourceId, clocks: &BTreeMap<ResourceId, i64>) {
+        if matches!(self, Self::StaticWorldgen(_)) && !static_worldgen_animal(creature) {
+            *self = Self::Exact(clocks.clone());
+        }
+    }
+
+    fn matches(&self, clocks: &BTreeMap<ResourceId, i64>) -> bool {
+        match self {
+            Self::StaticWorldgen(registered) => registered.iter().eq(clocks.keys()),
+            Self::Exact(original) => original == clocks,
+        }
+    }
+}
+
 /// Spawn draft containing planned creature records. It does not authorize a
 /// save or prove that live and uncaptured entity identities are unchanged.
 pub(crate) struct CapturedPlannedSpawn {
     lit: CapturedLitChunkDraft,
     position: native_world::loaded::ChunkPos,
-    clocks: BTreeMap<ResourceId, i64>,
+    clock_proof: CreatureSpawnClockProof,
     border: Option<native_session::respawn::RespawnBorder>,
     completion: Arc<()>,
 }
@@ -1014,7 +1043,7 @@ impl CapturedPlannedSpawn {
         };
         lit_matches
             && spawn_mobs
-            && self.clocks == *clocks
+            && self.clock_proof.matches(clocks)
             && self.border == border
             && light
                 .completed_creature_spawns
@@ -1161,7 +1190,7 @@ impl CapturedConvertedHeightmaps {
 pub(crate) struct CapturedPlannedConvertedHeightmaps {
     proof: CapturedConvertedHeightmaps,
     completion: Arc<()>,
-    clocks: BTreeMap<ResourceId, i64>,
+    clock_proof: CreatureSpawnClockProof,
     border: Option<native_session::respawn::RespawnBorder>,
 }
 
@@ -1187,7 +1216,7 @@ impl CapturedPlannedConvertedHeightmaps {
         border: Option<native_session::respawn::RespawnBorder>,
     ) -> bool {
         spawn_mobs
-            && self.clocks == *clocks
+            && self.clock_proof.matches(clocks)
             && self.border == border
             && self.proof.matches_terrain_state(batch, light, spawn_mobs)
             && light
@@ -1328,7 +1357,7 @@ impl CapturedCompletedSpawn {
             Self::Planned(spawn) => {
                 ensure!(
                     inputs.spawn_mobs
-                        && spawn.clocks == *inputs.clocks
+                        && spawn.clock_proof.matches(inputs.clocks)
                         && spawn.border.is_none_or(|border| border == inputs.border)
                         && light
                             .completed_creature_spawns
@@ -2891,6 +2920,7 @@ pub(crate) struct ResumedCreaturePlan {
     light_revision: Arc<()>,
     position: native_world::loaded::ChunkPos,
     clocks: BTreeMap<ResourceId, i64>,
+    clock_proof: CreatureSpawnClockProof,
     planner: native_resources::worldgen_mob_spawner::ChunkCreatureSpawner,
     finished: bool,
     probe: Option<native_session::worldgen::GeneratedCreatureProbe>,
@@ -2925,6 +2955,16 @@ pub(crate) enum ResumedCreatureInstance {
 }
 
 fn supports_generated_creature(id: &ResourceId) -> bool {
+    id.namespace == "minecraft"
+        && matches!(
+            id.path.as_str(),
+            "sheep" | "horse" | "donkey" | "pig" | "cow" | "chicken" | "turtle"
+        )
+}
+
+// Keep this independent of supports_generated_creature: adding another
+// supported species must not silently extend the clock-independence proof.
+fn static_worldgen_animal(id: &ResourceId) -> bool {
     id.namespace == "minecraft"
         && matches!(
             id.path.as_str(),
@@ -3025,10 +3065,10 @@ impl ResumedCreaturePlan {
         &mut self,
     ) -> Result<native_resources::worldgen_mob_spawner::CreatureSpawnProgress> {
         let progress = self.planner.next(1)?;
-        if matches!(
-            progress,
-            native_resources::worldgen_mob_spawner::CreatureSpawnProgress::Attempt(_)
-        ) {
+        if let native_resources::worldgen_mob_spawner::CreatureSpawnProgress::Attempt(attempt) =
+            &progress
+        {
+            self.clock_proof.observe(&attempt.entity, &self.clocks);
             let id = self
                 .planner
                 .group_id()
@@ -4031,7 +4071,7 @@ impl PreparedExistingGenerator {
         Ok(CapturedPlannedConvertedHeightmaps {
             proof: self.convert_spawn_heightmaps(batch, light, spawn.position, true)?,
             completion: Arc::clone(&spawn.completion),
-            clocks: spawn.clocks.clone(),
+            clock_proof: spawn.clock_proof.clone(),
             border: spawn.border,
         })
     }
@@ -6051,6 +6091,9 @@ impl PreparedExistingGenerator {
             light_revision: Arc::clone(light_revision),
             position,
             clocks: clocks.clone(),
+            // Both creature attributes and farm-animal moon conditions use
+            // WorldGenRegion's static dimension and biome layers.
+            clock_proof: CreatureSpawnClockProof::static_worldgen(clocks),
             planner,
             finished: false,
             probe: None,
@@ -6178,7 +6221,7 @@ impl PreparedExistingGenerator {
             Ok(CapturedPlannedSpawn {
                 lit,
                 position: plan.inner.position,
-                clocks: plan.inner.clocks.clone(),
+                clock_proof: plan.inner.clock_proof.clone(),
                 border: plan.inner.border,
                 completion,
             })
@@ -13081,7 +13124,7 @@ mod tests {
         session.update(std::time::Duration::from_millis(50));
         *inputs = MissingGenerationPostprocessingInputs::capture(session)?;
         assert_eq!(inputs.game_time, old_time + 1);
-        assert_eq!(inputs.spawn.clocks, old_clocks);
+        assert_ne!(inputs.spawn.clocks, old_clocks);
         let paused = match wait_for_paused_tick_replay(&mut worker, streamer, session, inputs)? {
             Outcome::Retry { paused } => paused,
             _ => bail!("advanced paused replay did not preserve its pass for retry"),
@@ -13573,6 +13616,30 @@ mod tests {
     }
 
     #[test]
+    fn creature_clock_proof_falls_back_for_unverified_species() -> Result<()> {
+        let clock = ResourceId::parse("minecraft:overworld")?;
+        let original = BTreeMap::from([(clock.clone(), 10)]);
+        let changed = BTreeMap::from([(clock, 11)]);
+        let mut proof = CreatureSpawnClockProof::static_worldgen(&original);
+        assert!(!proof.matches(&BTreeMap::new()));
+        let mut added = original.clone();
+        added.insert(ResourceId::parse("example:new_clock")?, 10);
+        assert!(!proof.matches(&added));
+        for species in [
+            "sheep", "horse", "donkey", "pig", "cow", "chicken", "turtle",
+        ] {
+            proof.observe(&ResourceId::parse(species)?, &original);
+            assert!(proof.matches(&changed));
+        }
+        proof.observe(&ResourceId::parse("example:sheep")?, &original);
+        assert!(proof.matches(&original));
+        assert!(!proof.matches(&changed));
+        proof.observe(&ResourceId::parse("pig")?, &original);
+        assert!(!proof.matches(&changed));
+        Ok(())
+    }
+
+    #[test]
     fn every_supported_creature_can_pass_the_construction_gate() -> Result<()> {
         use native_resources::{
             density::WorldgenRandom,
@@ -13618,6 +13685,7 @@ mod tests {
                 light_revision: Arc::new(()),
                 position: native_world::loaded::ChunkPos { x: 0, z: 0 },
                 clocks: BTreeMap::new(),
+                clock_proof: CreatureSpawnClockProof::static_worldgen(&BTreeMap::new()),
                 planner,
                 finished: false,
                 probe: None,
@@ -16834,6 +16902,7 @@ mod tests {
         let spawn_schedule = batch.schedule.clone();
         let mut worker_spawn_document = None;
         for spawn_mobs in [true, false] {
+            let clocks_at_loop_start = worker_session.world_clocks();
             worker_session.set_generation_spawn_mobs(spawn_mobs)?;
             let before_spawn = batch.terrain.snapshot();
             let mut inputs =
@@ -16897,16 +16966,14 @@ mod tests {
                 inputs.clone(),
             )
             .map_err(|failure| failure.error)?;
-            if !spawn_mobs {
-                // The empty spawn result is independent of the clock, so a
-                // simulation tick while the worker runs must not discard it.
-                worker_session.update(std::time::Duration::from_millis(50));
-                let current =
-                    crate::chunk_stream::MissingGenerationSpawnInputs::capture(&worker_session)?;
-                assert_eq!(current.last_update, inputs.last_update + 1);
-                assert_ne!(current.clocks, inputs.clocks);
-                inputs = current;
-            }
+            // The supported worldgen animal and empty spawn passes both use
+            // static attributes, so a live clock tick must not discard them.
+            worker_session.update(std::time::Duration::from_millis(50));
+            let current =
+                crate::chunk_stream::MissingGenerationSpawnInputs::capture(&worker_session)?;
+            assert_eq!(current.last_update, inputs.last_update + 1);
+            assert_ne!(current.clocks, inputs.clocks);
+            inputs = current;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
             let mut spawned = loop {
                 if let Some(result) = worker.try_result(&streamer, &worker_session, &inputs)? {
@@ -16963,25 +17030,21 @@ mod tests {
                 worker_session.set_world_clocks(changed_clocks, true);
                 let changed =
                     crate::chunk_stream::MissingGenerationSpawnInputs::capture(&worker_session)?;
-                assert!(
-                    spawned
-                        .rebase_inputs(&streamer, &worker_session, &changed)
-                        .is_err()
-                );
+                spawned.rebase_inputs(&streamer, &worker_session, &changed)?;
                 assert_eq!(
                     native_persistence::nbt::write(spawned.spawns()[0].document())?,
                     before
                 );
                 worker_session.set_world_clocks(original_clocks, true);
+                spawned.rebase_inputs(&streamer, &worker_session, &inputs)?;
                 assert!(spawned.is_current(&streamer, &worker_session, &inputs));
                 let original_saved =
                     native_persistence::nbt::write(spawned.spawns()[1].document())?;
-                worker_session.set_world_clocks(worker_session.world_clocks(), false);
                 worker_session.update(std::time::Duration::from_millis(50));
                 let current =
                     crate::chunk_stream::MissingGenerationSpawnInputs::capture(&worker_session)?;
                 assert_eq!(current.last_update, inputs.last_update + 1);
-                assert_eq!(current.clocks, inputs.clocks);
+                assert_ne!(current.clocks, inputs.clocks);
                 spawned.rebase_inputs(&streamer, &worker_session, &current)?;
                 assert_eq!(
                     spawned.spawns()[0].document().value.get("LastUpdate"),
@@ -16991,7 +17054,6 @@ mod tests {
                     native_persistence::nbt::write(spawned.spawns()[1].document())?,
                     original_saved
                 );
-                worker_session.set_world_clocks(worker_session.world_clocks(), true);
                 inputs = current;
                 assert!(spawned.is_current(&streamer, &worker_session, &inputs));
                 assert!(matches!(
@@ -17089,11 +17151,6 @@ mod tests {
             };
             let saved_proto_before =
                 native_persistence::nbt::write(spawned.spawns()[1].document())?;
-            if spawn_mobs {
-                // Creature proofs still depend on world clocks. Freeze them
-                // while advancing the separate game tick for this test.
-                worker_session.set_world_clocks(worker_session.world_clocks(), false);
-            }
             let mut post_worker =
                 crate::chunk_stream::MissingGenerationPostprocessingWorker::start(
                     spawned,
@@ -17527,7 +17584,7 @@ mod tests {
             drop(worker);
             drop(streamer);
             if spawn_mobs {
-                worker_session.set_world_clocks(worker_session.world_clocks(), true);
+                worker_session.set_world_clocks(clocks_at_loop_start, true);
             }
         }
         let mut captured_plan =
@@ -17566,7 +17623,10 @@ mod tests {
         assert!(captured_plan.matches_state(&batch, &staged, true, &clocks));
         assert!(!captured_plan.matches_state(&batch, &staged, false, &clocks));
         let mut wrong_clocks = clocks.clone();
-        wrong_clocks.insert(ResourceId::parse("example:changed_clock")?, 1);
+        *wrong_clocks
+            .values_mut()
+            .next()
+            .context("no registered clock")? += 1;
         assert!(
             captured_plan
                 .advance(&batch, &staged, true, &wrong_clocks)
@@ -17960,7 +18020,10 @@ mod tests {
         )?;
         assert!(spawn.matches_state(&batch, &staged, true, &clocks, Some(changed_border)));
         assert!(!spawn.matches_state(&batch, &staged, false, &clocks, Some(changed_border)));
-        assert!(!spawn.matches_state(&batch, &staged, true, &wrong_clocks, Some(changed_border)));
+        assert!(spawn.matches_state(&batch, &staged, true, &wrong_clocks, Some(changed_border)));
+        let mut added_clock = clocks.clone();
+        added_clock.insert(ResourceId::parse("example:new_clock")?, 1);
+        assert!(!spawn.matches_state(&batch, &staged, true, &added_clock, Some(changed_border)));
         assert!(spawn.matches_source(None)?);
         assert!(!spawn.matches_source(Some(&saved))?);
         assert!(spawn.entity_sidecar_source().is_none());
@@ -17974,7 +18037,7 @@ mod tests {
                     &wrong_clocks,
                     Some(changed_border),
                 )
-                .is_err()
+                .is_ok()
         );
         let proof = actual.convert_captured_planned_heightmaps(
             &batch,
@@ -17984,7 +18047,17 @@ mod tests {
             Some(changed_border),
         )?;
         assert!(proof.matches_state(&batch, &staged, true, &clocks, Some(changed_border)));
-        assert!(!proof.matches_state(&batch, &staged, true, &wrong_clocks, Some(changed_border)));
+        assert!(proof.matches_state(&batch, &staged, true, &wrong_clocks, Some(changed_border)));
+        assert!(!proof.matches_state(&batch, &staged, true, &added_clock, Some(changed_border)));
+        let mut strict_clock_proof = proof.clone();
+        strict_clock_proof.clock_proof = CreatureSpawnClockProof::Exact(clocks.clone());
+        assert!(!strict_clock_proof.matches_state(
+            &batch,
+            &staged,
+            true,
+            &wrong_clocks,
+            Some(changed_border)
+        ));
         assert!(!proof.matches_state(&batch, &staged, true, &clocks, None));
         assert!(!proof.matches_state(&batch, &staged, false, &clocks, Some(changed_border)));
         assert!(proof.matches_source(None)?);
@@ -18012,7 +18085,7 @@ mod tests {
             Some(changed_border),
         )?;
         assert!(converted.matches_state(&batch, &staged, true, &clocks, Some(changed_border)));
-        assert!(!converted.matches_state(
+        assert!(converted.matches_state(
             &batch,
             &staged,
             true,
@@ -18150,7 +18223,7 @@ mod tests {
             next_sub_tick: 9,
             water_source_conversion: true,
         };
-        let wrong_inputs = CapturedPostprocessingInputs {
+        let advanced_inputs = CapturedPostprocessingInputs {
             clocks: &wrong_clocks,
             ..inputs
         };
@@ -18160,10 +18233,14 @@ mod tests {
                     &batch,
                     &staged,
                     [CapturedPostprocessingSpawn::Planned(&spawn)],
-                    wrong_inputs,
+                    advanced_inputs,
                 )
-                .is_err()
+                .is_ok()
         );
+        let wrong_inputs = CapturedPostprocessingInputs {
+            clocks: &added_clock,
+            ..inputs
+        };
         assert!(
             actual
                 .begin_captured_mixed_postprocessing_region(

@@ -1886,10 +1886,17 @@ pub(crate) struct CapturedMixedExistingPoi {
 /// An isolated storage candidate. It intentionally exposes no write plan
 /// until the remaining live-state and generation effects are reconciled.
 pub(crate) struct CapturedMixedSaveCandidate {
+    result_identity: Arc<()>,
+    generator_identity: Arc<()>,
     _plan: native_persistence::save::WorldSavePlan,
 }
 
 impl CapturedMixedSaveCandidate {
+    /// A candidate belongs only to the postprocessing pass that encoded it.
+    pub fn matches_pass(&self, completed: &CapturedMixedPostprocessedRegion) -> bool {
+        Arc::ptr_eq(&self.result_identity, &completed.identity)
+    }
+
     /// Inspect the exact encoded replacements in this candidate on a worker.
     /// This does not reconcile the preview with the live session.
     pub fn decode_outputs(
@@ -1902,7 +1909,7 @@ impl CapturedMixedSaveCandidate {
     /// Prepare the captured FULL terrain and sidecars for runtime use without
     /// treating generated documents as saved originals. Run on a worker; this
     /// still requires live-state and generation-effect reconciliation.
-    pub fn materialize_outputs(
+    fn materialize_outputs(
         &self,
         dimension: &native_persistence::world::DimensionId,
         defaults: &BTreeMap<String, BTreeMap<String, String>>,
@@ -4998,7 +5005,42 @@ impl PreparedExistingGenerator {
             &mut plan,
             region_timestamp_seconds,
         )?;
-        Ok(CapturedMixedSaveCandidate { _plan: plan })
+        Ok(CapturedMixedSaveCandidate {
+            result_identity: Arc::clone(&completed.identity),
+            generator_identity: Arc::clone(&self.identity),
+            _plan: plan,
+        })
+    }
+
+    /// Materialize the candidate with the registry and dimension from the
+    /// same captured generation pass. This runs on the generation worker;
+    /// other live effects and storage still require reconciliation.
+    pub fn materialize_captured_mixed_save_candidate(
+        &self,
+        completed: &CapturedMixedPostprocessedRegion,
+        candidate: &CapturedMixedSaveCandidate,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<native_persistence::save::MaterializedCapturedGeneration> {
+        check()?;
+        ensure!(
+            candidate.matches_pass(completed),
+            "captured save pass changed"
+        );
+        ensure!(
+            Arc::ptr_eq(&candidate.generator_identity, &self.identity),
+            "captured save generator differs"
+        );
+        let assets = self
+            .terrain_assets
+            .as_ref()
+            .context("terrain registry is missing")?;
+        let defaults = assets.blocks.default_states();
+        check()?;
+        candidate.materialize_outputs(
+            self.context.inputs().sources().dimension(),
+            &defaults,
+            check,
+        )
     }
 
     /// Bind external saved treasure starts to the same generation capture as
@@ -14521,9 +14563,217 @@ mod tests {
     }
 
     #[cfg(target_os = "windows")]
+    fn wait_for_generated_save(
+        worker: &mut crate::chunk_stream::MissingGenerationSaveWorker,
+        streamer: &crate::chunk_stream::ChunkStreamer,
+        session: &native_session::loaded::LoadedSession,
+        inputs: &crate::chunk_stream::MissingGenerationPostprocessingInputs,
+    ) -> Result<crate::chunk_stream::MissingGenerationSaveResult> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            if let Some(result) = worker.try_result(streamer, session, inputs)? {
+                return Ok(result);
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "save preparation timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn exercise_save_clock_replay(
+        postprocessed: crate::chunk_stream::PostprocessedMissingGeneration,
+        streamer: &crate::chunk_stream::ChunkStreamer,
+        session: &mut native_session::loaded::LoadedSession,
+        inputs: &mut crate::chunk_stream::MissingGenerationPostprocessingInputs,
+    ) -> Result<crate::chunk_stream::PostprocessedMissingGeneration> {
+        use crate::chunk_stream::{
+            MissingGenerationPostprocessingInputs, MissingGenerationSaveResult,
+            MissingGenerationSaveWorker, MissingGenerationTickReplayResult,
+            MissingGenerationTickReplayWorker,
+        };
+        use native_session::GameSession;
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+        let mut entered = Some(entered_tx);
+        let mut worker = MissingGenerationSaveWorker::start(
+            postprocessed,
+            streamer,
+            session,
+            inputs.clone(),
+            10,
+            move |id| {
+                ensure!(id.matches("minecraft:home"), "unexpected POI type");
+                if let Some(entered) = entered.take() {
+                    entered.send(())?;
+                    resume_rx.recv()?;
+                }
+                Ok(())
+            },
+        )
+        .map_err(|failure| failure.error)?;
+        entered_rx.recv_timeout(std::time::Duration::from_secs(120))?;
+        session.update(std::time::Duration::from_millis(50));
+        *inputs = MissingGenerationPostprocessingInputs::capture(session)?;
+        resume_tx.send(())?;
+        let postprocessed = match wait_for_generated_save(&mut worker, streamer, session, inputs)? {
+            MissingGenerationSaveResult::NeedsTickReplay { postprocessed } => postprocessed,
+            _ => bail!("advanced save preparation did not retain its pass"),
+        };
+        let mut replay = MissingGenerationTickReplayWorker::start(
+            postprocessed,
+            streamer,
+            session,
+            inputs.clone(),
+        )
+        .map_err(|failure| failure.error)?;
+        let replayed = match wait_for_generated_tick_replay(&mut replay, streamer, session, inputs)?
+        {
+            MissingGenerationTickReplayResult::Completed(replayed) => replayed,
+            MissingGenerationTickReplayResult::Failed { error, .. } => return Err(error),
+            _ => bail!("save preparation tick replay failed"),
+        };
+        let (postprocessed, replayed, transfer) = replayed
+            .into_rebased(streamer, session, inputs)
+            .map_err(|failure| failure.error)?;
+        assert!(postprocessed.is_current(streamer, session, inputs));
+        assert!(replayed.is_current(session));
+        if let Ok(transfer) = transfer {
+            assert!(transfer.is_current(&replayed, session));
+        }
+        Ok(postprocessed)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn exercise_save_rule_retry(
+        postprocessed: crate::chunk_stream::PostprocessedMissingGeneration,
+        streamer: &crate::chunk_stream::ChunkStreamer,
+        session: &mut native_session::loaded::LoadedSession,
+        inputs: &crate::chunk_stream::MissingGenerationPostprocessingInputs,
+    ) -> Result<crate::chunk_stream::PostprocessedMissingGeneration> {
+        let mut worker = crate::chunk_stream::MissingGenerationSaveWorker::start(
+            postprocessed,
+            streamer,
+            session,
+            inputs.clone(),
+            10,
+            |_| Ok(()),
+        )
+        .map_err(|failure| failure.error)?;
+        session.set_source_conversion(false, false);
+        let changed = crate::chunk_stream::MissingGenerationPostprocessingInputs::capture(session)?;
+        let postprocessed = match wait_for_generated_save(&mut worker, streamer, session, &changed)?
+        {
+            crate::chunk_stream::MissingGenerationSaveResult::Stale { postprocessed } => {
+                postprocessed
+            }
+            _ => bail!("changed generation rule did not retain a stale pass"),
+        };
+        session.set_source_conversion(true, false);
+        assert!(postprocessed.is_current(streamer, session, inputs));
+        Ok(postprocessed)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn exercise_prepared_save_retry(
+        prepared: crate::chunk_stream::PreparedMissingGenerationSave,
+        streamer: &crate::chunk_stream::ChunkStreamer,
+        session: &mut native_session::loaded::LoadedSession,
+        inputs: &crate::chunk_stream::MissingGenerationPostprocessingInputs,
+    ) -> Result<crate::chunk_stream::PreparedMissingGenerationSave> {
+        session.set_source_conversion(false, false);
+        let changed = crate::chunk_stream::MissingGenerationPostprocessingInputs::capture(session)?;
+        let failure = match prepared.into_checked_parts(streamer, session, &changed) {
+            Ok(_) => bail!("stale prepared save was accepted"),
+            Err(failure) => failure,
+        };
+        assert!(failure.error.to_string().contains("stale"));
+        session.set_source_conversion(true, false);
+        assert!(failure.prepared.is_current(streamer, session, inputs));
+        Ok(*failure.prepared)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn exercise_prepared_save_tick_retry(
+        prepared: crate::chunk_stream::PreparedMissingGenerationSave,
+        streamer: &crate::chunk_stream::ChunkStreamer,
+        session: &mut native_session::loaded::LoadedSession,
+        inputs: &mut crate::chunk_stream::MissingGenerationPostprocessingInputs,
+    ) -> Result<crate::chunk_stream::PreparedMissingGenerationSave> {
+        use crate::chunk_stream::{
+            MissingGenerationPostprocessingInputs, MissingGenerationSaveResult,
+            MissingGenerationSaveWorker, MissingGenerationTickReplayResult,
+            MissingGenerationTickReplayWorker,
+        };
+        use native_session::GameSession;
+
+        session.update(std::time::Duration::from_millis(50));
+        *inputs = MissingGenerationPostprocessingInputs::capture(session)?;
+        let failure = match prepared.into_checked_parts(streamer, session, inputs) {
+            Ok(_) => bail!("time-stale prepared save was accepted"),
+            Err(failure) => failure,
+        };
+        assert!(failure.error.to_string().contains("stale"));
+        let postprocessed = (*failure.prepared).into_postprocessed_for_replay();
+        let mut replay = MissingGenerationTickReplayWorker::start(
+            postprocessed,
+            streamer,
+            session,
+            inputs.clone(),
+        )
+        .map_err(|failure| failure.error)?;
+        let replayed = match wait_for_generated_tick_replay(&mut replay, streamer, session, inputs)?
+        {
+            MissingGenerationTickReplayResult::Completed(replayed) => replayed,
+            MissingGenerationTickReplayResult::Failed { error, .. } => return Err(error),
+            _ => bail!("time-stale prepared save replay failed"),
+        };
+        let (postprocessed, replayed, transfer) = replayed
+            .into_rebased(streamer, session, inputs)
+            .map_err(|failure| failure.error)?;
+        assert!(replayed.is_current(session));
+        if let Ok(transfer) = transfer {
+            assert!(transfer.is_current(&replayed, session));
+        }
+        let mut worker = MissingGenerationSaveWorker::start(
+            postprocessed,
+            streamer,
+            session,
+            inputs.clone(),
+            10,
+            |id| {
+                ensure!(id.matches("minecraft:home"), "unexpected POI type");
+                Ok(())
+            },
+        )
+        .map_err(|failure| failure.error)?;
+        match wait_for_generated_save(&mut worker, streamer, session, inputs)? {
+            MissingGenerationSaveResult::Completed(prepared) => Ok(prepared),
+            MissingGenerationSaveResult::Failed { error, .. } => Err(error),
+            _ => bail!("replayed save preparation did not complete"),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "requires installed Minecraft Java Edition 26.3"]
     fn captured_empty_chunk_generates_scheduled_terrain_without_structures() -> Result<()> {
+        // This integration fixture retains several complete generation
+        // pipelines at once. Keep its large test frame separate from the
+        // default-sized generation workers it exercises.
+        std::thread::Builder::new()
+            .name("captured-generation-integration".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(run_captured_empty_chunk_generation_test)?
+            .join()
+            .map_err(|_| anyhow::anyhow!("captured generation integration panicked"))?
+    }
+
+    #[cfg(target_os = "windows")]
+    fn run_captured_empty_chunk_generation_test() -> Result<()> {
         use flate2::{Compression, write::GzEncoder};
         use native_persistence::worldgen_settings::{
             NewWorldOptions, draft_baked_worldgen_settings,
@@ -17325,16 +17575,26 @@ mod tests {
                         Err(failure) => failure,
                     };
                     assert!(rejected.error.to_string().contains("stale"));
-                    let wait_for_save = |worker: &mut crate::chunk_stream::MissingGenerationSaveWorker| -> Result<_> {
-                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-                        loop {
-                            if let Some(result) = worker.try_result(&streamer, &worker_session, &post_worker_inputs)? {
-                                break Ok(result);
+                    let wait_for_save =
+                        |worker: &mut crate::chunk_stream::MissingGenerationSaveWorker,
+                         session: &native_session::loaded::LoadedSession,
+                         inputs: &crate::chunk_stream::MissingGenerationPostprocessingInputs|
+                         -> Result<_> {
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(120);
+                            loop {
+                                if let Some(result) =
+                                    worker.try_result(&streamer, session, inputs)?
+                                {
+                                    break Ok(result);
+                                }
+                                ensure!(
+                                    std::time::Instant::now() < deadline,
+                                    "save candidate preparation timed out"
+                                );
+                                std::thread::sleep(std::time::Duration::from_millis(2));
                             }
-                            ensure!(std::time::Instant::now() < deadline, "save candidate preparation timed out");
-                            std::thread::sleep(std::time::Duration::from_millis(2));
-                        }
-                    };
+                        };
                     let mut cancelled = crate::chunk_stream::MissingGenerationSaveWorker::start(
                         rejected.postprocessed,
                         &streamer,
@@ -17345,7 +17605,11 @@ mod tests {
                     )
                     .map_err(|failure| failure.error)?;
                     cancelled.cancel();
-                    let postprocessed = match wait_for_save(&mut cancelled)? {
+                    let postprocessed = match wait_for_save(
+                        &mut cancelled,
+                        &worker_session,
+                        &post_worker_inputs,
+                    )? {
                         crate::chunk_stream::MissingGenerationSaveResult::Cancelled {
                             postprocessed,
                         } => postprocessed,
@@ -17356,6 +17620,24 @@ mod tests {
                             .try_result(&streamer, &worker_session, &post_worker_inputs)?
                             .is_none()
                     );
+                    let postprocessed = if !spawn_mobs {
+                        let postprocessed = exercise_save_clock_replay(
+                            postprocessed,
+                            &streamer,
+                            &mut worker_session,
+                            &mut post_worker_inputs,
+                        )?;
+                        inputs = post_worker_inputs.spawn.clone();
+                        postprocessed
+                    } else {
+                        postprocessed
+                    };
+                    let postprocessed = exercise_save_rule_retry(
+                        postprocessed,
+                        &streamer,
+                        &mut worker_session,
+                        &post_worker_inputs,
+                    )?;
                     let mut rejected_poi = crate::chunk_stream::MissingGenerationSaveWorker::start(
                         postprocessed,
                         &streamer,
@@ -17365,7 +17647,11 @@ mod tests {
                         |_| bail!("unsupported test POI type"),
                     )
                     .map_err(|failure| failure.error)?;
-                    let postprocessed = match wait_for_save(&mut rejected_poi)? {
+                    let postprocessed = match wait_for_save(
+                        &mut rejected_poi,
+                        &worker_session,
+                        &post_worker_inputs,
+                    )? {
                         crate::chunk_stream::MissingGenerationSaveResult::Failed {
                             postprocessed,
                             error,
@@ -17390,7 +17676,11 @@ mod tests {
                         },
                     )
                     .map_err(|failure| failure.error)?;
-                    let prepared = match wait_for_save(&mut save_worker)? {
+                    let prepared = match wait_for_save(
+                        &mut save_worker,
+                        &worker_session,
+                        &post_worker_inputs,
+                    )? {
                         crate::chunk_stream::MissingGenerationSaveResult::Completed(prepared) => {
                             prepared
                         }
@@ -17402,12 +17692,48 @@ mod tests {
                     assert_eq!(prepared.targets(), &[target, second]);
                     assert!(prepared.is_current(&streamer, &worker_session, &post_worker_inputs));
                     assert!(!prepared.is_current(&streamer, &worker_session, &stale));
-                    let (completed, candidate) = prepared.into_checked_parts(
+                    let prepared = exercise_prepared_save_retry(
+                        prepared,
                         &streamer,
-                        &worker_session,
+                        &mut worker_session,
                         &post_worker_inputs,
                     )?;
+                    let prepared = if !spawn_mobs {
+                        let prepared = exercise_prepared_save_tick_retry(
+                            prepared,
+                            &streamer,
+                            &mut worker_session,
+                            &mut post_worker_inputs,
+                        )?;
+                        inputs = post_worker_inputs.spawn.clone();
+                        prepared
+                    } else {
+                        prepared
+                    };
+                    let (completed, candidate, runtime) = prepared
+                        .into_checked_parts(&streamer, &worker_session, &post_worker_inputs)
+                        .map_err(|failure| failure.discard())?;
                     assert_eq!(candidate.chunk_count(), 2);
+                    assert_eq!(runtime.data.chunks.len(), 2);
+                    assert_eq!(runtime.heightmaps.len(), 2);
+                    for position in [target, second] {
+                        let key = native_persistence::world::ChunkPos {
+                            x: position.x,
+                            z: position.z,
+                        };
+                        assert!(runtime.data.chunks[&key].terrain.is_full());
+                        assert_eq!(
+                            runtime.heightmaps[&position],
+                            native_persistence::heightmap::SpawnHeightmaps::read(
+                                &runtime.data.chunks[&key].terrain.document,
+                                runtime.heightmaps[&position].bounds(),
+                            )?
+                        );
+                        assert_eq!(
+                            runtime.data.world.chunks[&position].status.as_deref(),
+                            Some("minecraft:full")
+                        );
+                    }
                     let outputs = candidate.decode_outputs(|| Ok(()))?;
                     assert_eq!(outputs.len(), 2);
                     for position in [target, second] {
@@ -18549,7 +18875,7 @@ mod tests {
                 )
                 .is_err()
         );
-        let save_candidate = actual.stage_captured_mixed_full_save_plan(
+        let mut save_candidate = actual.stage_captured_mixed_full_save_plan(
             &batch,
             &staged,
             &completed,
@@ -18560,14 +18886,20 @@ mod tests {
             10,
         )?;
         assert_eq!(save_candidate.chunk_count(), 2);
+        assert!(save_candidate.matches_pass(&completed));
+        let generator_identity = Arc::clone(&save_candidate.generator_identity);
+        save_candidate.generator_identity = Arc::new(());
+        assert!(
+            actual
+                .materialize_captured_mixed_save_candidate(&completed, &save_candidate, || Ok(()))
+                .is_err()
+        );
+        save_candidate.generator_identity = generator_identity;
         let full_new = &full_drafts.chunks()[&target];
         let full_saved = &full_drafts.chunks()[&second];
-        let materialized = save_candidate.materialize_outputs(
-            &DimensionId::parse("minecraft:overworld")?,
-            &actual
-                .resources
-                .vanilla_generated_block_registry()?
-                .default_states(),
+        let materialized = actual.materialize_captured_mixed_save_candidate(
+            &completed,
+            &save_candidate,
             || Ok(()),
         )?;
         assert_eq!(materialized.chunks.len(), 2);

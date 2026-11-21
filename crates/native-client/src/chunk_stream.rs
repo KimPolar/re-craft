@@ -4021,6 +4021,74 @@ impl Drop for MissingGenerationPausedTickReplayWorker {
 pub(crate) struct PreparedMissingGenerationSave {
     postprocessed: PostprocessedMissingGeneration,
     candidate: crate::fresh_generation::existing::CapturedMixedSaveCandidate,
+    runtime: Box<MaterializedMissingGeneration>,
+}
+
+/// Runtime terrain and the heightmaps encoded by the same completed pass.
+/// Source and replacement entity/POI documents remain in `data`.
+pub(crate) struct MaterializedMissingGeneration {
+    pub data: native_persistence::save::MaterializedCapturedGeneration,
+    pub heightmaps: BTreeMap<ChunkPos, native_persistence::heightmap::SpawnHeightmaps>,
+}
+
+pub(crate) struct MissingGenerationSavePartsError {
+    pub prepared: Box<PreparedMissingGenerationSave>,
+    pub error: anyhow::Error,
+}
+
+impl MissingGenerationSavePartsError {
+    /// Discard the retained candidate away from the event loop when a retry
+    /// is not possible or desired.
+    pub fn discard(self) -> anyhow::Error {
+        crate::generation_staging::discard_async(self.prepared);
+        self.error
+    }
+}
+
+fn materialized_generation_heightmaps(
+    completed: &crate::fresh_generation::existing::CapturedMixedPostprocessedRegion,
+    targets: &[ChunkPos],
+    data: &native_persistence::save::MaterializedCapturedGeneration,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<BTreeMap<ChunkPos, native_persistence::heightmap::SpawnHeightmaps>> {
+    use native_persistence::heightmap::SpawnHeightmaps;
+
+    anyhow::ensure!(
+        data.chunks.len() == targets.len(),
+        "materialized generation coverage differs"
+    );
+    let mut heightmaps = BTreeMap::new();
+    for &pos in targets {
+        check()?;
+        let key = native_persistence::world::ChunkPos { x: pos.x, z: pos.z };
+        let chunk = data
+            .chunks
+            .get(&key)
+            .context("materialized chunk is missing")?;
+        anyhow::ensure!(
+            data.world.chunks.get(&pos).is_some_and(|chunk| {
+                chunk.position == pos && chunk.status.as_deref() == Some("minecraft:full")
+            }),
+            "materialized runtime terrain is not FULL"
+        );
+        let expected = completed
+            .region()
+            .heightmaps()
+            .get(&pos)
+            .context("completed heightmaps are missing")?
+            .spawn_heightmaps();
+        let actual = SpawnHeightmaps::read(&chunk.terrain.document, expected.bounds())?;
+        anyhow::ensure!(
+            actual.is_complete() && actual == expected,
+            "materialized heightmaps differ from postprocessing"
+        );
+        anyhow::ensure!(
+            heightmaps.insert(pos, actual).is_none(),
+            "duplicate materialized generation target"
+        );
+    }
+    check()?;
+    Ok(heightmaps)
 }
 
 impl PreparedMissingGenerationSave {
@@ -4030,28 +4098,48 @@ impl PreparedMissingGenerationSave {
         session: &LoadedSession,
         inputs: &MissingGenerationPostprocessingInputs,
     ) -> bool {
-        self.postprocessed.is_current(streamer, session, inputs)
+        self.candidate.matches_pass(&self.postprocessed.completed)
+            && self.postprocessed.is_current(streamer, session, inputs)
     }
 
     pub fn targets(&self) -> &[ChunkPos] {
         self.postprocessed.targets()
     }
 
-    /// Neither returned part authorizes publication or a save by itself.
+    /// Recover the completed pass for tick replay. Encoded and materialized
+    /// outputs still carry the old clock, so discard them off the event loop.
+    pub fn into_postprocessed_for_replay(self) -> PostprocessedMissingGeneration {
+        let Self {
+            postprocessed,
+            candidate,
+            runtime,
+        } = self;
+        crate::generation_staging::discard_async((candidate, runtime));
+        postprocessed
+    }
+
+    /// No returned part authorizes publication or a save by itself. A stale
+    /// result retains the complete candidate for a checked retry.
     pub fn into_checked_parts(
         self,
         streamer: &ChunkStreamer,
         session: &LoadedSession,
         inputs: &MissingGenerationPostprocessingInputs,
-    ) -> Result<(
-        PostprocessedMissingGeneration,
-        crate::fresh_generation::existing::CapturedMixedSaveCandidate,
-    )> {
+    ) -> std::result::Result<
+        (
+            PostprocessedMissingGeneration,
+            crate::fresh_generation::existing::CapturedMixedSaveCandidate,
+            Box<MaterializedMissingGeneration>,
+        ),
+        MissingGenerationSavePartsError,
+    > {
         if !self.is_current(streamer, session, inputs) {
-            crate::generation_staging::discard_async(self);
-            anyhow::bail!("captured save candidate is stale");
+            return Err(MissingGenerationSavePartsError {
+                prepared: Box::new(self),
+                error: anyhow::anyhow!("captured save candidate is stale"),
+            });
         }
-        Ok((self.postprocessed, self.candidate))
+        Ok((self.postprocessed, self.candidate, self.runtime))
     }
 }
 
@@ -4064,6 +4152,15 @@ pub(crate) struct MissingGenerationSaveStartError {
 /// so its caller can retry with an appropriate validator.
 pub(crate) enum MissingGenerationSaveResult {
     Completed(PreparedMissingGenerationSave),
+    /// Only timing changed; replay the retained pass before preparing again.
+    NeedsTickReplay {
+        postprocessed: PostprocessedMissingGeneration,
+    },
+    /// Non-timing inputs changed; keep the pass so its caller can decide how
+    /// to recover without publishing the obsolete candidate.
+    Stale {
+        postprocessed: PostprocessedMissingGeneration,
+    },
     Cancelled {
         postprocessed: PostprocessedMissingGeneration,
     },
@@ -4082,8 +4179,8 @@ pub(crate) struct MissingGenerationSaveWorker {
 }
 
 impl MissingGenerationSaveWorker {
-    /// Encode postprocessed terrain, entities and POIs on a worker. The POI
-    /// validator must use the same registry as the captured generation inputs.
+    /// Encode and materialize postprocessed terrain, entities and POIs on a
+    /// worker. The POI validator must use the captured generation registry.
     /// The result remains private and cannot be written or attached yet.
     pub fn start(
         postprocessed: PostprocessedMissingGeneration,
@@ -4167,13 +4264,29 @@ impl MissingGenerationSaveWorker {
                         region_timestamp_seconds,
                     )?;
                     check()?;
-                    Ok(candidate)
+                    let data = state.generator.materialize_captured_mixed_save_candidate(
+                        &postprocessed.completed,
+                        &candidate,
+                        &check,
+                    )?;
+                    let heightmaps = materialized_generation_heightmaps(
+                        &postprocessed.completed,
+                        &postprocessed.targets,
+                        &data,
+                        &check,
+                    )?;
+                    check()?;
+                    Ok((
+                        candidate,
+                        Box::new(MaterializedMissingGeneration { data, heightmaps }),
+                    ))
                 })();
                 let outcome = match work {
-                    Ok(candidate) => {
+                    Ok((candidate, runtime)) => {
                         MissingGenerationSaveResult::Completed(PreparedMissingGenerationSave {
                             postprocessed,
                             candidate,
+                            runtime,
                         })
                     }
                     Err(error) => MissingGenerationSaveResult::Failed {
@@ -4225,37 +4338,56 @@ impl MissingGenerationSaveWorker {
             }
         };
         self.finished = true;
+        if self.cancelled.load(Ordering::Acquire) {
+            return Ok(Some(MissingGenerationSaveResult::Cancelled {
+                postprocessed: discard_save_candidate(result),
+            }));
+        }
+        let postprocessed = match &result {
+            MissingGenerationSaveResult::Completed(prepared) => &prepared.postprocessed,
+            MissingGenerationSaveResult::NeedsTickReplay { postprocessed }
+            | MissingGenerationSaveResult::Stale { postprocessed }
+            | MissingGenerationSaveResult::Cancelled { postprocessed }
+            | MissingGenerationSaveResult::Failed { postprocessed, .. } => postprocessed,
+        };
         let current = match &result {
             MissingGenerationSaveResult::Completed(prepared) => {
                 prepared.is_current(streamer, session, inputs)
             }
-            MissingGenerationSaveResult::Cancelled { postprocessed }
-            | MissingGenerationSaveResult::Failed { postprocessed, .. } => {
-                postprocessed.is_current(streamer, session, inputs)
-            }
+            _ => postprocessed.is_current(streamer, session, inputs),
         };
-        if self.inputs != *inputs || !self.observed.is_current(streamer, session) || !current {
-            crate::generation_staging::discard_async(result);
-            anyhow::bail!("save candidate preparation became stale");
+        if self.inputs == *inputs && current {
+            return Ok(Some(result));
         }
-        if self.cancelled.load(Ordering::Acquire) {
-            let postprocessed = match result {
-                MissingGenerationSaveResult::Completed(prepared) => {
-                    let PreparedMissingGenerationSave {
-                        postprocessed,
-                        candidate,
-                    } = prepared;
-                    crate::generation_staging::discard_async(candidate);
-                    postprocessed
-                }
-                MissingGenerationSaveResult::Cancelled { postprocessed }
-                | MissingGenerationSaveResult::Failed { postprocessed, .. } => postprocessed,
-            };
-            return Ok(Some(MissingGenerationSaveResult::Cancelled {
-                postprocessed,
+        if !self.observed.is_current(streamer, session)
+            || !postprocessed.can_replay_ticks(streamer, session, inputs)
+        {
+            return Ok(Some(MissingGenerationSaveResult::Stale {
+                postprocessed: discard_save_candidate(result),
             }));
         }
-        Ok(Some(result))
+        Ok(Some(match result {
+            MissingGenerationSaveResult::Completed(prepared) => {
+                MissingGenerationSaveResult::NeedsTickReplay {
+                    postprocessed: discard_save_candidate(MissingGenerationSaveResult::Completed(
+                        prepared,
+                    )),
+                }
+            }
+            other => other,
+        }))
+    }
+}
+
+fn discard_save_candidate(result: MissingGenerationSaveResult) -> PostprocessedMissingGeneration {
+    match result {
+        MissingGenerationSaveResult::Completed(prepared) => {
+            prepared.into_postprocessed_for_replay()
+        }
+        MissingGenerationSaveResult::NeedsTickReplay { postprocessed }
+        | MissingGenerationSaveResult::Stale { postprocessed }
+        | MissingGenerationSaveResult::Cancelled { postprocessed }
+        | MissingGenerationSaveResult::Failed { postprocessed, .. } => postprocessed,
     }
 }
 

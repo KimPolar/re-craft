@@ -17,7 +17,8 @@ use super::{
 };
 use crate::worldgen::chunk_ticks::{
     CapturedTickAttempt, ChunkTicks, ConvertedChunkTicks, IndexedRegionQueue, RegionTicks,
-    SavedTick, ScheduleOutcome, ScheduledTick, TickRegistry,
+    ReplayedGeneratedTickHistory, ReplayedGeneratedTickStep, SavedTick, ScheduleOutcome,
+    ScheduledTick, TickRegistry,
 };
 use native_world::loaded::{BlockState, ChunkPos, SavedBlockTick, SavedFluidTick};
 
@@ -71,6 +72,7 @@ pub struct SavedTickQueueCapture {
 pub struct ReplayedGeneratedTicks {
     capture: SavedTickQueueCapture,
     ticks: RegionTicks,
+    history: Arc<ReplayedGeneratedTickHistory>,
     identity: Arc<()>,
 }
 
@@ -105,6 +107,7 @@ pub struct PreparedGeneratedTickTransfer {
     replay: Arc<()>,
     blocks: Arc<IndexedRegionQueue>,
     fluids: Arc<IndexedRegionQueue>,
+    history: Arc<ReplayedGeneratedTickHistory>,
     changes: Vec<GeneratedTickContainerTransfer>,
     next_sub_tick: i64,
 }
@@ -134,6 +137,7 @@ impl PreparedGeneratedTickTransfer {
 
     pub fn is_current(&self, replay: &ReplayedGeneratedTicks, session: &LoadedSession) -> bool {
         Arc::ptr_eq(&self.replay, &replay.identity)
+            && Arc::ptr_eq(&self.history, &replay.history)
             && session.verify_saved_tick_queues(&self.capture).is_ok()
     }
 }
@@ -151,6 +155,7 @@ impl ReplayedGeneratedTicks {
     /// worker. Unsupported typed ticks reject the complete transfer without
     /// changing the live session or the replay.
     pub fn prepare_transfer(&self) -> Result<PreparedGeneratedTickTransfer> {
+        self.verify_history()?;
         ensure!(
             self.ticks.game_time() == self.capture.game_time,
             "replayed tick time differs from its live capture"
@@ -220,9 +225,173 @@ impl ReplayedGeneratedTicks {
             replay: Arc::clone(&self.identity),
             blocks,
             fluids,
+            history: Arc::clone(&self.history),
             changes,
             next_sub_tick: self.ticks.next_sub_tick(),
         })
+    }
+
+    /// Check that the retained history accounts for every replayed scheduling
+    /// attempt and activation in order. Run with the rest of transfer
+    /// preparation on the worker, not on the simulation thread.
+    fn verify_history(&self) -> Result<()> {
+        let history = &self.history;
+        ensure!(
+            history.first_attempt == 0,
+            "generated replay has earlier live attempts"
+        );
+        ensure!(
+            self.ticks.live_attempts() == Some(history.attempts.as_slice()),
+            "generated replay attempts changed"
+        );
+        let mut registered = BTreeMap::new();
+        let mut registration_order = self.capture.registration_order().to_vec();
+        for &position in self.capture.registration_order() {
+            let blocks = self
+                .capture
+                .blocks
+                .container(position)
+                .context("captured block container missing")?;
+            let fluids = self
+                .capture
+                .fluids
+                .container(position)
+                .context("captured fluid container missing")?;
+            ensure!(
+                registered
+                    .insert(
+                        position,
+                        (
+                            blocks.pending_saved().is_some(),
+                            fluids.pending_saved().is_some()
+                        )
+                    )
+                    .is_none(),
+                "duplicate captured registration"
+            );
+        }
+        let mut initial_seen = BTreeSet::new();
+        let mut initial_finished = false;
+        let mut next_attempt = history.first_attempt;
+        let mut next_sub_tick = self.capture.next_sub_tick;
+        for step in &history.steps {
+            let registration = match step {
+                ReplayedGeneratedTickStep::InitialRegistration {
+                    position,
+                    had_live_container,
+                } => {
+                    ensure!(
+                        !initial_finished
+                            && history.initial_order.get(initial_seen.len()) == Some(position),
+                        "initial generated registration order changed"
+                    );
+                    ensure!(
+                        initial_seen.insert(*position),
+                        "duplicate initial generated registration"
+                    );
+                    let ticks = history
+                        .initial
+                        .get(position)
+                        .context("initial generated container missing")?;
+                    Some((*position, *had_live_container, ticks))
+                }
+                ReplayedGeneratedTickStep::Registration {
+                    position,
+                    ticks,
+                    had_live_container,
+                } => {
+                    initial_finished = true;
+                    Some((*position, *had_live_container, ticks.as_ref()))
+                }
+                ReplayedGeneratedTickStep::Schedule { attempt } => {
+                    initial_finished = true;
+                    ensure!(
+                        *attempt == next_attempt,
+                        "generated replay schedule order changed"
+                    );
+                    let entry = history
+                        .attempts
+                        .get(*attempt)
+                        .context("generated replay schedule missing")?;
+                    ensure!(
+                        entry.tick.sub_tick == next_sub_tick,
+                        "generated replay sub-tick order changed"
+                    );
+                    let position = ChunkPos {
+                        x: entry.tick.position[0].div_euclid(16),
+                        z: entry.tick.position[2].div_euclid(16),
+                    };
+                    ensure!(
+                        registered.contains_key(&position)
+                            == (entry.outcome != ScheduleOutcome::MissingChunk),
+                        "generated replay schedule registration changed"
+                    );
+                    next_attempt += 1;
+                    next_sub_tick = next_sub_tick.wrapping_add(1);
+                    None
+                }
+                ReplayedGeneratedTickStep::Unpack { position, pending } => {
+                    initial_finished = true;
+                    let status = registered
+                        .get_mut(position)
+                        .context("generated replay unpacked an unregistered container")?;
+                    ensure!(
+                        *status == (*pending, *pending),
+                        "generated replay activation order changed"
+                    );
+                    *status = (false, false);
+                    None
+                }
+            };
+            if let Some((position, had_live_container, ticks)) = registration {
+                ensure!(
+                    ticks.blocks.pending_saved().is_some()
+                        && ticks.fluids.pending_saved().is_some(),
+                    "generated registration lacks pending ticks"
+                );
+                let previous = registered.insert(position, (true, true));
+                if previous.is_none() {
+                    registration_order.push(position);
+                }
+                ensure!(
+                    previous.is_some() == had_live_container,
+                    "generated registration history changed"
+                );
+                if let Some(previous) = previous {
+                    ensure!(
+                        previous == (true, true),
+                        "generated replay replaced activated ticks"
+                    );
+                }
+            }
+        }
+        ensure!(
+            initial_seen.len() == history.initial.len()
+                && initial_seen.len() == history.initial_order.len(),
+            "initial generated registrations are incomplete"
+        );
+        ensure!(
+            next_attempt == history.attempts.len() && next_sub_tick == self.ticks.next_sub_tick(),
+            "generated replay schedule history is incomplete"
+        );
+        ensure!(
+            registration_order.as_slice() == self.ticks.registration_order(),
+            "generated replay registration order differs"
+        );
+        for (position, status) in registered {
+            let ticks = self
+                .ticks
+                .chunk(position)
+                .context("replayed container missing")?;
+            ensure!(
+                (
+                    ticks.blocks.pending_saved().is_some(),
+                    ticks.fluids.pending_saved().is_some()
+                ) == status,
+                "replayed activation history differs"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -301,10 +470,11 @@ impl SavedTickQueueCapture {
         &self,
         generated: &RegionTicks,
     ) -> Result<ReplayedGeneratedTicks> {
-        let ticks = generated.replay_generated_on(self.isolated_region_ticks()?)?;
+        let (ticks, history) = generated.replay_generated_on(self.isolated_region_ticks()?)?;
         Ok(ReplayedGeneratedTicks {
             capture: self.clone(),
             ticks,
+            history,
             identity: Arc::new(()),
         })
     }
@@ -1442,6 +1612,7 @@ mod tests {
 
         let replayed = capture.replay_generated_ticks(&generated)?;
         let transfer = replayed.prepare_transfer()?;
+        assert!(Arc::ptr_eq(&transfer.history, &replayed.history));
         assert!(transfer.is_current(&replayed, &session));
         assert_eq!(transfer.next_sub_tick(), 4);
         assert_eq!(
@@ -1579,6 +1750,56 @@ mod tests {
         let pos = ChunkPos { x: 0, z: 0 };
         let ticks = ChunkTicks::from_saved(pos, vec![saved_tick("minecraft:sand", [1, 2, 1], 1)])?;
         assert!(typed_generated_entries(&ticks, i64::MAX, generated_block_key).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn generated_transfer_rejects_changed_replay_history_without_mutating_session() -> Result<()> {
+        let (session, home, capture) = session_with_captured_ticks()?;
+        let mut generated = RegionTicks::new(
+            BTreeMap::from([(home, converted_ticks(home, vec![], vec![])?)]),
+            100,
+            0,
+        )?;
+        generated.begin_generated_replay()?;
+        let at = [home.x * 16 + 1, 4, home.z * 16 + 1];
+        assert_eq!(
+            generated.schedule(TickRegistry::Block, "sand", at, 1, 0)?,
+            ScheduleOutcome::Added
+        );
+        assert_eq!(
+            generated.schedule(TickRegistry::Fluid, "water", at, 2, 0)?,
+            ScheduleOutcome::Added
+        );
+        generated.unpack_for_transfer_test(home)?;
+        let original = capture.replay_generated_ticks(&generated)?;
+        assert!(original.prepare_transfer().is_ok());
+
+        let mut reordered = capture.replay_generated_ticks(&generated)?;
+        Arc::make_mut(&mut reordered.history).steps.swap(1, 2);
+        assert!(reordered.prepare_transfer().is_err());
+
+        let mut late_initial = capture.replay_generated_ticks(&generated)?;
+        Arc::make_mut(&mut late_initial.history).steps.swap(0, 1);
+        assert!(late_initial.prepare_transfer().is_err());
+
+        let mut omitted = capture.replay_generated_ticks(&generated)?;
+        Arc::make_mut(&mut omitted.history).steps.pop();
+        assert!(omitted.prepare_transfer().is_err());
+
+        let mut incorrect_registration = capture.replay_generated_ticks(&generated)?;
+        let step = &mut Arc::make_mut(&mut incorrect_registration.history).steps[0];
+        let ReplayedGeneratedTickStep::InitialRegistration {
+            had_live_container, ..
+        } = step
+        else {
+            anyhow::bail!("initial registration missing");
+        };
+        *had_live_container = false;
+        assert!(incorrect_registration.prepare_transfer().is_err());
+
+        assert!(original.prepare_transfer().is_ok());
+        assert!(session.verify_saved_tick_queues(&capture).is_ok());
         Ok(())
     }
 

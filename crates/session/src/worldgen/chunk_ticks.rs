@@ -269,7 +269,7 @@ pub struct RegionTicks {
     next_sub_tick: i64,
     registration: Vec<ChunkPos>,
     indexes: Option<RegionTickIndexes>,
-    live_attempts: Option<Vec<CapturedTickAttempt>>,
+    live_attempts: Option<Arc<Vec<CapturedTickAttempt>>>,
     generated_replay: Option<GeneratedTickJournal>,
 }
 
@@ -303,6 +303,38 @@ enum GeneratedTickOperation {
         delay: i32,
         priority: i32,
         outcome: ScheduleOutcome,
+    },
+    Unpack {
+        position: ChunkPos,
+        pending: bool,
+    },
+}
+
+/// The original interleaving needed to reconcile a generated replay with the
+/// session's typed queues. Initial containers share the immutable journal;
+/// dynamic containers and attempts are also shared instead of copied per step.
+#[derive(Clone)]
+pub(crate) struct ReplayedGeneratedTickHistory {
+    pub initial: Arc<BTreeMap<ChunkPos, ConvertedChunkTicks>>,
+    pub initial_order: Arc<[ChunkPos]>,
+    pub steps: Vec<ReplayedGeneratedTickStep>,
+    pub attempts: Arc<Vec<CapturedTickAttempt>>,
+    pub first_attempt: usize,
+}
+
+#[derive(Clone)]
+pub(crate) enum ReplayedGeneratedTickStep {
+    InitialRegistration {
+        position: ChunkPos,
+        had_live_container: bool,
+    },
+    Registration {
+        position: ChunkPos,
+        ticks: Arc<ConvertedChunkTicks>,
+        had_live_container: bool,
+    },
+    Schedule {
+        attempt: usize,
     },
     Unpack {
         position: ChunkPos,
@@ -737,7 +769,7 @@ impl RegionTicks {
                 blocks: blocks.index.clone(),
                 fluids: fluids.index.clone(),
             }),
-            live_attempts: Some(Vec::new()),
+            live_attempts: Some(Arc::new(Vec::new())),
             generated_replay: None,
         })
     }
@@ -777,11 +809,20 @@ impl RegionTicks {
     fn replay_generated_operations(
         journal: &GeneratedTickJournal,
         target: &mut Self,
+        mut steps: Option<&mut Vec<ReplayedGeneratedTickStep>>,
     ) -> Result<()> {
         for operation in journal.operations() {
             match operation {
                 GeneratedTickOperation::Register(position, ticks) => {
+                    let had_live_container = target.chunks.contains_key(position);
                     target.register_generated_replay_chunk(*position, ticks.as_ref())?;
+                    if let Some(steps) = &mut steps {
+                        steps.push(ReplayedGeneratedTickStep::Registration {
+                            position: *position,
+                            ticks: Arc::clone(ticks),
+                            had_live_container,
+                        });
+                    }
                 }
                 GeneratedTickOperation::Schedule {
                     registry,
@@ -791,10 +832,22 @@ impl RegionTicks {
                     priority,
                     outcome,
                 } => {
+                    let attempt = target.live_attempts.as_ref().map(|attempts| attempts.len());
                     ensure!(
                         target.schedule(*registry, kind, *position, *delay, *priority)? == *outcome,
                         "generated tick schedule outcome changed"
                     );
+                    if let Some(steps) = &mut steps {
+                        let attempt = attempt.context("live replay attempts are unavailable")?;
+                        ensure!(
+                            target
+                                .live_attempts
+                                .as_ref()
+                                .is_some_and(|attempts| attempts.len() == attempt + 1),
+                            "live replay schedule was not recorded"
+                        );
+                        steps.push(ReplayedGeneratedTickStep::Schedule { attempt });
+                    }
                 }
                 GeneratedTickOperation::Unpack { position, pending } => {
                     let chunk = target
@@ -807,6 +860,12 @@ impl RegionTicks {
                         "generated tick activation changed"
                     );
                     target.unpack_chunk(*position)?;
+                    if let Some(steps) = &mut steps {
+                        steps.push(ReplayedGeneratedTickStep::Unpack {
+                            position: *position,
+                            pending: *pending,
+                        });
+                    }
                 }
             }
         }
@@ -824,7 +883,7 @@ impl RegionTicks {
             journal.start_sub_tick,
             &journal.registration,
         )?;
-        Self::replay_generated_operations(journal, &mut original)?;
+        Self::replay_generated_operations(journal, &mut original, None)?;
         ensure!(
             self.game_time == journal.start_time
                 && self.next_sub_tick == original.next_sub_tick
@@ -847,7 +906,7 @@ impl RegionTicks {
             next_sub_tick,
             &journal.registration,
         )?;
-        Self::replay_generated_operations(journal, &mut rebased)?;
+        Self::replay_generated_operations(journal, &mut rebased, None)?;
         let mut history = journal.clone();
         history.start_time = game_time;
         history.start_sub_tick = next_sub_tick;
@@ -861,21 +920,42 @@ impl RegionTicks {
     /// an unchanged prefix. Changed duplicate or missing-container outcomes
     /// fail the entire operation. The caller must still check all live effects
     /// and Java holder ordering before using the result.
-    pub(crate) fn replay_generated_on(&self, mut live: Self) -> Result<Self> {
+    pub(crate) fn replay_generated_on(
+        &self,
+        mut live: Self,
+    ) -> Result<(Self, Arc<ReplayedGeneratedTickHistory>)> {
         let journal = self.validate_generated_replay()?;
         ensure!(
             live.live_attempts.is_some() && live.generated_replay.is_none(),
             "live tick queue capture is required"
         );
+        let first_attempt = live
+            .live_attempts
+            .as_ref()
+            .expect("validated live capture")
+            .len();
+        let mut steps = Vec::new();
         for &position in journal.registration.iter() {
             let ticks = journal
                 .initial
                 .get(&position)
                 .ok_or_else(|| anyhow::anyhow!("initial generated ticks are missing"))?;
+            let had_live_container = live.chunks.contains_key(&position);
             live.register_generated_replay_chunk(position, ticks)?;
+            steps.push(ReplayedGeneratedTickStep::InitialRegistration {
+                position,
+                had_live_container,
+            });
         }
-        Self::replay_generated_operations(journal, &mut live)?;
-        Ok(live)
+        Self::replay_generated_operations(journal, &mut live, Some(&mut steps))?;
+        let history = Arc::new(ReplayedGeneratedTickHistory {
+            initial: Arc::clone(&journal.initial),
+            initial_order: Arc::clone(&journal.registration),
+            steps,
+            attempts: Arc::clone(live.live_attempts.as_ref().expect("validated live capture")),
+            first_attempt,
+        });
+        Ok((live, history))
     }
 
     fn register_generated_replay_chunk(
@@ -973,7 +1053,9 @@ impl RegionTicks {
 
     /// Attempts made since the live queue fork, in execution order.
     pub(crate) fn live_attempts(&self) -> Option<&[CapturedTickAttempt]> {
-        self.live_attempts.as_deref()
+        self.live_attempts
+            .as_ref()
+            .map(|attempts| attempts.as_slice())
     }
 
     /// World time shared by all schedules in this isolated pass.
@@ -1224,7 +1306,7 @@ impl RegionTicks {
             ScheduleOutcome::MissingChunk
         };
         if let (Some(attempts), Some(tick)) = (&mut self.live_attempts, recorded) {
-            attempts.push(CapturedTickAttempt {
+            Arc::make_mut(attempts).push(CapturedTickAttempt {
                 registry,
                 tick,
                 outcome,
@@ -1336,7 +1418,7 @@ mod live_capture_tests {
             queue.add_container(unrelated, ChunkTicks::from_saved(unrelated, vec![])?)?;
         }
         let live = RegionTicks::from_indexed_queues(&blocks, &fluids, 500, 250)?;
-        let replayed = original.replay_generated_on(live)?;
+        let (replayed, _) = original.replay_generated_on(live)?;
         assert_eq!(replayed.game_time(), 500);
         assert_eq!(replayed.next_sub_tick(), 250 + 144);
         assert_eq!(
@@ -1354,7 +1436,7 @@ mod live_capture_tests {
         blocks.add_container(first, saved.blocks.clone())?;
         fluids.add_container(first, saved.fluids.clone())?;
         let live = RegionTicks::from_indexed_queues(&blocks, &fluids, 500, 250)?;
-        let reused = original.replay_generated_on(live)?;
+        let (reused, _) = original.replay_generated_on(live)?;
         assert_eq!(reused.activated_snapshot(), replayed.activated_snapshot());
         assert!(reused.indexes == replayed.indexes);
         assert_eq!(reused.registration_order(), replayed.registration_order());
@@ -1386,6 +1468,96 @@ mod live_capture_tests {
     }
 
     #[test]
+    fn live_generated_replay_retains_the_interleaved_registration_and_unpack_history() -> Result<()>
+    {
+        let original = generated_replay_case(100, 10, true)?;
+        let first = ChunkPos { x: 0, z: 0 };
+        let second = ChunkPos { x: 1, z: 0 };
+        let journal = original.generated_replay.as_ref().unwrap();
+        let saved = &journal.initial[&first];
+        let mut blocks = IndexedRegionQueue::default();
+        let mut fluids = IndexedRegionQueue::default();
+        blocks.add_container(first, saved.blocks.clone())?;
+        fluids.add_container(first, saved.fluids.clone())?;
+        let mut live = RegionTicks::from_indexed_queues(&blocks, &fluids, 500, i64::MAX - 1)?;
+        assert_eq!(
+            live.schedule(TickRegistry::Block, "sand", [64, 4, 1], 2, 0)?,
+            ScheduleOutcome::MissingChunk
+        );
+        let (mut replayed, history) = original.replay_generated_on(live)?;
+        assert_eq!(history.first_attempt, 1);
+        assert!(Arc::ptr_eq(&history.initial, &journal.initial));
+        assert!(Arc::ptr_eq(
+            &history.attempts,
+            replayed.live_attempts.as_ref().unwrap()
+        ));
+        assert_eq!(history.steps.len(), 149);
+        assert!(
+            matches!(history.steps[0], ReplayedGeneratedTickStep::InitialRegistration {
+            position, had_live_container: true
+        } if position == first)
+        );
+        for (step, expected) in [(1, 1), (2, 2), (3, 3), (5, 4)] {
+            assert!(
+                matches!(history.steps[step], ReplayedGeneratedTickStep::Schedule { attempt } if attempt == expected)
+            );
+        }
+        match &history.steps[4] {
+            ReplayedGeneratedTickStep::Registration {
+                position,
+                ticks,
+                had_live_container,
+            } => {
+                assert_eq!(*position, second);
+                assert!(!had_live_container);
+                assert_eq!(
+                    ticks.blocks.pending_saved().unwrap()[0].kind,
+                    "minecraft:gravel"
+                );
+            }
+            _ => anyhow::bail!("missing dynamic registration"),
+        }
+        assert!(
+            matches!(history.steps[6], ReplayedGeneratedTickStep::Unpack {
+            position, pending: true
+        } if position == first)
+        );
+        assert!(
+            matches!(history.steps[7], ReplayedGeneratedTickStep::Unpack {
+            position, pending: false
+        } if position == first)
+        );
+        assert!(
+            matches!(history.steps[148], ReplayedGeneratedTickStep::Unpack {
+            position, pending: true
+        } if position == second)
+        );
+        assert_eq!(history.attempts[1].outcome, ScheduleOutcome::Duplicate);
+        assert_eq!(history.attempts[2].outcome, ScheduleOutcome::Added);
+        assert_eq!(history.attempts[3].outcome, ScheduleOutcome::MissingChunk);
+        assert_eq!(history.attempts[1].tick.sub_tick, i64::MAX);
+        assert_eq!(history.attempts[2].tick.sub_tick, i64::MIN);
+        assert_eq!(history.attempts[2].tick.trigger, 505);
+
+        // Continuing an isolated replay must not alter a history already
+        // shared with a transfer prepared on another worker.
+        let recorded_attempts = history.attempts.len();
+        replayed.schedule(TickRegistry::Block, "sand", [80, 4, 1], 2, 0)?;
+        assert_eq!(history.attempts.len(), recorded_attempts);
+        assert_eq!(
+            replayed.live_attempts().unwrap().len(),
+            recorded_attempts + 1
+        );
+        assert!(!Arc::ptr_eq(
+            &history.attempts,
+            replayed.live_attempts.as_ref().unwrap()
+        ));
+        assert!(blocks.container(first).unwrap() == &saved.blocks);
+        assert!(fluids.container(first).unwrap() == &saved.fluids);
+        Ok(())
+    }
+
+    #[test]
     fn generated_replay_keeps_existing_dynamic_registration_order() -> Result<()> {
         let first = ChunkPos { x: 0, z: 0 };
         let second = ChunkPos { x: 1, z: 0 };
@@ -1411,7 +1583,7 @@ mod live_capture_tests {
             fluids.add_container(pos, ChunkTicks::from_saved(pos, vec![])?)?;
         }
         let live = RegionTicks::from_indexed_queues(&blocks, &fluids, 200, 10)?;
-        let replayed = generated.replay_generated_on(live)?;
+        let (replayed, _) = generated.replay_generated_on(live)?;
         assert_eq!(replayed.registration_order(), &[second, first]);
         assert_eq!(replayed.next_sub_tick(), 11);
         let tick = replayed.chunk(second).unwrap().fluids.peek().unwrap();
@@ -1457,7 +1629,7 @@ mod live_capture_tests {
         blocks.add_container(pos, ChunkTicks::from_saved(pos, vec![old.clone()])?)?;
         fluids.add_container(pos, ChunkTicks::from_saved(pos, vec![])?)?;
         let live = RegionTicks::from_indexed_queues(&blocks, &fluids, 200, 20)?;
-        let replayed = generated.replay_generated_on(live)?;
+        let (replayed, _) = generated.replay_generated_on(live)?;
         let active = replayed.activated_snapshot();
         assert_eq!(active.chunks[&pos].blocks.len(), 2);
         assert_eq!(active.chunks[&pos].blocks[0].kind, "minecraft:gravel");
@@ -1525,7 +1697,7 @@ mod live_capture_tests {
             fluids.add_container(pos, ChunkTicks::from_saved(pos, vec![])?)?;
         }
         let live = RegionTicks::from_indexed_queues(&blocks, &fluids, 220, 700)?;
-        let replayed = generated.replay_generated_on(live)?;
+        let (replayed, _) = generated.replay_generated_on(live)?;
         let mut actual = vec![format!("counter {}", replayed.next_sub_tick())];
         for (label, registry, pos) in [
             ("B0", TickRegistry::Block, first),

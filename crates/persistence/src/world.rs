@@ -2829,7 +2829,7 @@ pub(crate) fn decode_entity_chunk(
     })
 }
 
-fn decode_chunk(document: NamedTag, expected: ChunkPos) -> Result<LoadedChunk> {
+pub(crate) fn decode_chunk(document: NamedTag, expected: ChunkPos) -> Result<LoadedChunk> {
     let int_field = |name| match document.value.get(name) {
         Some(Tag::Int(value)) => Ok(*value),
         _ => bail!("chunk is missing integer {name}"),

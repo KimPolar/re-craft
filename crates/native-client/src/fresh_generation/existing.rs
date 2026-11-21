@@ -1676,6 +1676,17 @@ pub(crate) struct CapturedMixedSaveCandidate {
     _plan: native_persistence::save::WorldSavePlan,
 }
 
+impl CapturedMixedSaveCandidate {
+    /// Inspect the exact encoded replacements in this candidate on a worker.
+    /// This does not reconcile the preview with the live session.
+    pub fn decode_outputs(
+        &self,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<native_persistence::save::CapturedGeneratedChunkOutput<'_>>> {
+        self._plan.decode_captured_generated_chunks(check)
+    }
+}
+
 #[cfg(test)]
 impl CapturedMixedSaveCandidate {
     pub(crate) fn chunk_count(&self) -> usize {
@@ -16705,6 +16716,21 @@ mod tests {
                         &post_worker_inputs,
                     )?;
                     assert_eq!(candidate.chunk_count(), 2);
+                    let outputs = candidate.decode_outputs(|| Ok(()))?;
+                    assert_eq!(outputs.len(), 2);
+                    for position in [target, second] {
+                        let output = outputs
+                            .iter()
+                            .find(|output| {
+                                output.position.x == position.x && output.position.z == position.z
+                            })
+                            .context("worker save candidate chunk missing")?;
+                        assert!(output.terrain.is_full());
+                        assert_eq!(
+                            output.dimension,
+                            &DimensionId::parse("minecraft:overworld")?
+                        );
+                    }
                     let (spawned, completed) = completed.into_checked_parts(
                         &streamer,
                         &worker_session,
@@ -17772,6 +17798,43 @@ mod tests {
         assert_eq!(save_candidate.chunk_count(), 2);
         let full_new = &full_drafts.chunks()[&target];
         let full_saved = &full_drafts.chunks()[&second];
+        let outputs = save_candidate.decode_outputs(|| Ok(()))?;
+        assert_eq!(outputs.len(), 2);
+        let new_output = outputs
+            .iter()
+            .find(|output| output.position.x == target.x && output.position.z == target.z)
+            .context("new candidate chunk missing")?;
+        assert!(new_output.source_terrain.is_none());
+        assert_eq!(new_output.terrain.document.as_ref(), full_new.chunk());
+        assert_eq!(
+            new_output.entities.as_ref().unwrap().document.as_ref(),
+            full_new.entity_chunk()
+        );
+        let saved_output = outputs
+            .iter()
+            .find(|output| output.position.x == second.x && output.position.z == second.z)
+            .context("saved candidate chunk missing")?;
+        assert_eq!(
+            saved_output.source_terrain,
+            Some(native_persistence::nbt::write(&saved)?.as_slice())
+        );
+        assert_eq!(
+            saved_output.source_entities,
+            Some(native_persistence::nbt::write(&existing_entity_source.document)?.as_slice())
+        );
+        assert_eq!(
+            saved_output.source_poi,
+            Some(native_persistence::nbt::write(&existing_poi_source.document)?.as_slice())
+        );
+        assert_eq!(saved_output.terrain.document.as_ref(), full_saved.chunk());
+        assert_eq!(
+            saved_output.entities.as_ref().unwrap().document.as_ref(),
+            full_saved.entity_chunk()
+        );
+        assert_eq!(
+            saved_output.poi.as_ref().unwrap().document.as_ref(),
+            &existing_poi.documents[&second]
+        );
         assert!(full_saved.matches_entity_source(Some(&existing_entity_source.document))?);
         assert_eq!(
             full_saved.entity_chunk().value.get("example:entity_root"),

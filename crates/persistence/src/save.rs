@@ -1292,6 +1292,20 @@ pub struct CapturedGeneratedChunk<'a> {
     pub region_timestamp_seconds: u32,
 }
 
+/// Decoded replacements from one captured plan entry. The borrowed sources
+/// are the exact original NBT bytes against which the plan was prepared.
+/// This preview does not establish live-state freshness or authorize a save.
+pub struct CapturedGeneratedChunkOutput<'a> {
+    pub dimension: &'a DimensionId,
+    pub position: crate::world::ChunkPos,
+    pub source_terrain: Option<&'a [u8]>,
+    pub source_entities: Option<&'a [u8]>,
+    pub source_poi: Option<&'a [u8]>,
+    pub terrain: crate::world::LoadedChunk,
+    pub entities: Option<crate::world::SavedEntityChunk>,
+    pub poi: Option<crate::world::SavedPoiChunk>,
+}
+
 struct PlannedTreasureSource {
     dimension: DimensionId,
     position: crate::world::ChunkPos,
@@ -1517,6 +1531,81 @@ impl WorldSavePlan {
 
     pub fn chunk_count(&self) -> usize {
         self.chunks.len() + self.generated_chunks.len() + self.treasure_sources.len()
+    }
+
+    /// Decode captured generated entries directly from the bytes in this
+    /// plan. Sidecar absence means the corresponding replacement is absent,
+    /// even if an original sidecar existed. Uncaptured generated entries and
+    /// external structure sources are not included in this preview.
+    ///
+    /// Run on a worker: decoding can be expensive. `check` is called before
+    /// each chunk and before returning, allowing cancellation or stale-input
+    /// checks. Any failure discards the whole preview and leaves the plan
+    /// unchanged. Live effects and storage dependencies still require their
+    /// own checks before the results can be attached or saved.
+    pub fn decode_captured_generated_chunks(
+        &self,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<CapturedGeneratedChunkOutput<'_>>> {
+        check()?;
+        let mut entities = BTreeMap::new();
+        for entry in &self.entity_chunks {
+            ensure!(
+                entities
+                    .insert((&entry.dimension, entry.position), entry)
+                    .is_none(),
+                "duplicate planned entity sidecar"
+            );
+        }
+        let mut poi = BTreeMap::new();
+        for entry in &self.poi_chunks {
+            ensure!(
+                poi.insert((&entry.dimension, entry.position), entry)
+                    .is_none(),
+                "duplicate planned POI sidecar"
+            );
+        }
+        let mut outputs = Vec::new();
+        let mut seen = BTreeSet::new();
+        for entry in self.generated_chunks.iter().filter(|entry| entry.captured) {
+            check()?;
+            let key = (&entry.dimension, entry.position);
+            ensure!(seen.insert(key), "duplicate captured generated chunk");
+            let entity = entities
+                .get(&key)
+                .context("generated entity sidecar missing")?;
+            let poi = poi.get(&key).context("generated POI sidecar missing")?;
+            ensure!(
+                entry.region_timestamp_seconds == entity.region_timestamp_seconds
+                    && entry.region_timestamp_seconds == poi.region_timestamp_seconds,
+                "generated sidecar timestamp differs from terrain"
+            );
+            let document = nbt::read(&entry.document).context("invalid generated terrain NBT")?;
+            validate_chunk(&document.value, entry.position.x, entry.position.z)?;
+            let terrain = crate::world::decode_chunk(document, entry.position)?;
+            let decode_entity = |bytes: &[u8]| -> Result<_> {
+                crate::world::decode_entity_chunk(nbt::read(bytes)?, entry.position)
+            };
+            let decode_poi = |bytes: &[u8]| -> Result<_> {
+                crate::world::decode_poi_chunk(nbt::read(bytes)?, entry.position)
+            };
+            outputs.push(CapturedGeneratedChunkOutput {
+                dimension: &entry.dimension,
+                position: entry.position,
+                source_terrain: entry.source_nbt.as_deref(),
+                source_entities: entity.source_nbt.as_deref(),
+                source_poi: poi.source_nbt.as_deref(),
+                terrain,
+                entities: entity
+                    .replacement
+                    .as_deref()
+                    .map(decode_entity)
+                    .transpose()?,
+                poi: poi.replacement.as_deref().map(decode_poi).transpose()?,
+            });
+        }
+        check()?;
+        Ok(outputs)
     }
 
     /// Stage saved treasure start moves without changing any other NBT fields.
@@ -9909,6 +9998,85 @@ mod tests {
     }
 
     #[test]
+    fn decoded_captured_generation_preserves_sidecars_and_rejects_bad_entries() -> Result<()> {
+        let dimension = DimensionId::parse("overworld")?;
+        let position = ChunkPos { x: 0, z: 0 };
+        let terrain = editable_chunk(0);
+        let source_entities = entity_chunk(0, vec![]);
+        let source_poi = poi_document();
+        let source_entities_bytes = nbt::write(&source_entities)?;
+        let source_poi_bytes = nbt::write(&source_poi)?;
+        let mut plan = WorldSavePlan::new();
+        plan.generated_chunks.push(PlannedGeneratedChunk {
+            dimension: dimension.clone(),
+            position,
+            source_nbt: None,
+            captured: true,
+            document: nbt::write(&terrain)?,
+            region_timestamp_seconds: 7,
+        });
+        // A non-captured entry is not part of the preview, even when it has
+        // no sidecars. External structure changes are also separate.
+        plan.generated_chunks.push(PlannedGeneratedChunk {
+            dimension: dimension.clone(),
+            position: ChunkPos { x: 2, z: 0 },
+            source_nbt: None,
+            captured: false,
+            document: nbt::write(&editable_chunk(2))?,
+            region_timestamp_seconds: 7,
+        });
+        plan.entity_chunks.push(PlannedEntityChunk {
+            dimension: dimension.clone(),
+            position,
+            source_nbt: Some(source_entities_bytes.clone()),
+            replacement: None,
+            region_timestamp_seconds: 7,
+        });
+        plan.poi_chunks.push(PlannedEntityChunk {
+            dimension: dimension.clone(),
+            position,
+            source_nbt: Some(source_poi_bytes.clone()),
+            replacement: Some(source_poi_bytes.clone()),
+            region_timestamp_seconds: 7,
+        });
+        let outputs = plan.decode_captured_generated_chunks(|| Ok(()))?;
+        assert_eq!(outputs.len(), 1);
+        let output = &outputs[0];
+        assert_eq!(output.terrain.document.as_ref(), &terrain);
+        assert_eq!(
+            output.source_entities,
+            Some(source_entities_bytes.as_slice())
+        );
+        assert!(output.entities.is_none());
+        assert_eq!(output.source_poi, Some(source_poi_bytes.as_slice()));
+        assert_eq!(output.poi.as_ref().unwrap().document.as_ref(), &source_poi);
+        assert_eq!(output.poi.as_ref().unwrap().sections[&0].records.len(), 1);
+        drop(outputs);
+
+        let mut invalid_poi = source_poi.clone();
+        let Tag::Compound(record) = &mut poi_records_mut(&mut invalid_poi)[0] else {
+            unreachable!()
+        };
+        record
+            .iter_mut()
+            .find(|(name, _)| name.matches("pos"))
+            .unwrap()
+            .1 = Tag::IntArray(vec![16, 0, 0]);
+        plan.poi_chunks[0].replacement = Some(nbt::write(&invalid_poi)?);
+        assert!(plan.decode_captured_generated_chunks(|| Ok(())).is_err());
+        plan.poi_chunks[0].replacement = Some(source_poi_bytes);
+        plan.entity_chunks.push(PlannedEntityChunk {
+            dimension,
+            position,
+            source_nbt: None,
+            replacement: None,
+            region_timestamp_seconds: 7,
+        });
+        assert!(plan.decode_captured_generated_chunks(|| Ok(())).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn captured_generated_batch_replaces_proto_and_rejects_stale_sources() -> Result<()> {
         let world = test_world();
         let (region_path, mut region, _) = fixture(world.path());
@@ -9990,6 +10158,53 @@ mod tests {
         assert_eq!(plan.chunk_count(), 0);
         plan.add_captured_generated_chunks(dimension.clone(), &entries())?;
         assert_eq!(plan.chunk_count(), 2);
+        let outputs = plan.decode_captured_generated_chunks(|| Ok(()))?;
+        assert_eq!(outputs.len(), 2);
+        let saved_output = outputs
+            .iter()
+            .find(|output| output.position == saved_pos)
+            .unwrap();
+        assert_eq!(saved_output.dimension, &dimension);
+        assert_eq!(
+            saved_output.source_terrain,
+            Some(nbt::write(&source)?.as_slice())
+        );
+        assert!(saved_output.source_entities.is_none());
+        assert!(saved_output.source_poi.is_none());
+        assert_eq!(saved_output.terrain.document.as_ref(), &saved_full);
+        assert_eq!(
+            saved_output.entities.as_ref().unwrap().document.as_ref(),
+            &saved_entities
+        );
+        assert!(saved_output.poi.is_none());
+        let new_output = outputs
+            .iter()
+            .find(|output| output.position == new_pos)
+            .unwrap();
+        assert!(new_output.source_terrain.is_none());
+        assert_eq!(new_output.terrain.document.as_ref(), &new_full);
+        assert!(new_output.entities.is_none());
+        assert!(new_output.poi.is_none());
+        drop(outputs);
+        let mut checks = 0;
+        assert!(
+            plan.decode_captured_generated_chunks(|| {
+                checks += 1;
+                ensure!(checks < 3, "cancelled");
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(plan.chunk_count(), 2);
+        let sidecar = plan.poi_chunks.pop().unwrap();
+        assert!(plan.decode_captured_generated_chunks(|| Ok(())).is_err());
+        plan.poi_chunks.push(sidecar);
+        plan.entity_chunks[0].region_timestamp_seconds += 1;
+        assert!(plan.decode_captured_generated_chunks(|| Ok(())).is_err());
+        plan.entity_chunks[0].region_timestamp_seconds -= 1;
+        let encoded = std::mem::take(&mut plan.generated_chunks[0].document);
+        assert!(plan.decode_captured_generated_chunks(|| Ok(())).is_err());
+        plan.generated_chunks[0].document = encoded;
         assert!(
             plan.add_captured_generated_chunks(dimension.clone(), &entries())
                 .is_err()

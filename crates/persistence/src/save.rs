@@ -1306,6 +1306,93 @@ pub struct CapturedGeneratedChunkOutput<'a> {
     pub poi: Option<crate::world::SavedPoiChunk>,
 }
 
+/// One generated replacement and the exact original documents from its
+/// capture. Absent sidecars remain distinct from present empty documents;
+/// unreadable input fails materialization.
+pub struct MaterializedGeneratedChunk {
+    pub terrain: Arc<crate::world::LoadedChunk>,
+    pub source_terrain: Option<Arc<nbt::NamedTag>>,
+    pub entities: Option<Arc<crate::world::SavedEntityChunk>>,
+    pub source_entities: Option<Arc<crate::world::SavedEntityChunk>>,
+    pub poi: Option<Arc<crate::world::SavedPoiChunk>>,
+    pub source_poi: Option<Arc<crate::world::SavedPoiChunk>>,
+}
+
+/// Runtime terrain and NBT sidecars from a captured generation candidate.
+/// Saved source fingerprints and tick lists refer to the captured input;
+/// generated block entities are kept separately as live replacements.
+/// This detached view does not authorize publication or saving.
+pub struct MaterializedCapturedGeneration {
+    pub world: native_world::loaded::World,
+    pub chunks: BTreeMap<crate::world::ChunkPos, MaterializedGeneratedChunk>,
+}
+
+/// The ordinary world reader deliberately ignores malformed scheduled ticks.
+/// A generation preview must not mistake such a filtered list for its source.
+fn validate_materialized_source_ticks(
+    document: &Tag,
+    name: &str,
+    position: native_world::loaded::ChunkPos,
+) -> Result<()> {
+    let Tag::Compound(fields) = document else {
+        anyhow::bail!("captured terrain is not a compound");
+    };
+    let mut lists = fields.iter().filter(|(key, _)| key.matches(name));
+    let Some((_, value)) = lists.next() else {
+        return Ok(());
+    };
+    ensure!(lists.next().is_none(), "duplicate captured {name}");
+    let Tag::List {
+        element_type,
+        values,
+    } = value
+    else {
+        anyhow::bail!("captured {name} is not a list");
+    };
+    ensure!(
+        values.is_empty() || *element_type == nbt::TagType::Compound,
+        "captured {name} has an unsupported list type"
+    );
+    for entry in values {
+        let Tag::Compound(fields) = entry else {
+            anyhow::bail!("captured tick is not a compound");
+        };
+        ensure!(fields.len() == 6, "captured tick has unsupported fields");
+        for key in ["i", "x", "y", "z", "t", "p"] {
+            ensure!(
+                fields
+                    .iter()
+                    .filter(|(field, _)| field.matches(key))
+                    .count()
+                    == 1,
+                "captured tick has missing or duplicate {key}"
+            );
+        }
+        let Some(Tag::String(id)) = entry.get("i") else {
+            anyhow::bail!("captured tick identifier is not a string");
+        };
+        String::from_utf16(&id.0).context("captured tick identifier contains invalid UTF-16")?;
+        let integer = |key| {
+            entry
+                .get(key)
+                .and_then(Tag::as_java_int)
+                .with_context(|| format!("captured tick {key} is not an integer"))
+        };
+        let (x, z, priority) = (integer("x")?, integer("z")?, integer("p")?);
+        integer("y")?;
+        integer("t")?;
+        ensure!(
+            x.div_euclid(16) == position.x && z.div_euclid(16) == position.z,
+            "captured tick is outside its chunk"
+        );
+        ensure!(
+            (-3..=3).contains(&priority),
+            "captured tick priority is invalid"
+        );
+    }
+    Ok(())
+}
+
 struct PlannedTreasureSource {
     dimension: DimensionId,
     position: crate::world::ChunkPos,
@@ -1606,6 +1693,135 @@ impl WorldSavePlan {
         }
         check()?;
         Ok(outputs)
+    }
+
+    /// Convert captured generated chunks into a detached runtime world on a
+    /// worker. The generated FULL documents are not saved sources: preserve
+    /// the captured protochunk's fingerprint, preparation data and tick lists,
+    /// or leave them absent for a newly generated chunk. The generated block
+    /// entities are retained as live data. Both old and new NBT sidecars stay
+    /// available for the later session and storage reconciliation.
+    ///
+    /// The preview excludes uncaptured entries and external structure
+    /// changes, just like `decode_captured_generated_chunks`. A caller must
+    /// still verify complete coverage, live state, tick and holder effects,
+    /// data packs and disk dependencies before publishing or saving it.
+    pub fn materialize_captured_generated_chunks(
+        &self,
+        dimension: &DimensionId,
+        defaults: &BTreeMap<String, BTreeMap<String, String>>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<MaterializedCapturedGeneration> {
+        use native_world::loaded::{ChunkPos, SavedBlockEntities};
+
+        let outputs = self.decode_captured_generated_chunks(&mut check)?;
+        ensure!(!outputs.is_empty(), "no captured generated chunks");
+        let mut chunks = BTreeMap::new();
+        let mut generated_terrain = BTreeMap::new();
+        for output in outputs {
+            check()?;
+            ensure!(output.dimension == dimension, "generated dimension differs");
+            ensure!(output.terrain.is_full(), "generated terrain is not FULL");
+            let pos = output.position;
+            let source = output
+                .source_terrain
+                .map(|bytes| -> Result<_> {
+                    let document = nbt::read(bytes)?;
+                    validate_generation_chunk(&document.value, pos.x, pos.z)?;
+                    ensure!(
+                        !matches!(document.value.get("Status"), Some(Tag::String(status)) if status.matches("minecraft:full")),
+                        "generated terrain source is already FULL"
+                    );
+                    Ok(Arc::new(document))
+                })
+                .transpose()
+                .context("cannot decode captured terrain source")?;
+            let source_entities = output
+                .source_entities
+                .map(|bytes| {
+                    crate::world::decode_entity_chunk(nbt::read(bytes)?, pos).map(Arc::new)
+                })
+                .transpose()
+                .context("cannot decode captured entity source")?;
+            let source_poi = output
+                .source_poi
+                .map(|bytes| crate::world::decode_poi_chunk(nbt::read(bytes)?, pos).map(Arc::new))
+                .transpose()
+                .context("cannot decode captured POI source")?;
+            let terrain = Arc::new(output.terrain);
+            generated_terrain.insert(pos, Arc::clone(&terrain));
+            ensure!(
+                chunks
+                    .insert(
+                        pos,
+                        MaterializedGeneratedChunk {
+                            terrain,
+                            source_terrain: source,
+                            entities: output.entities.map(Arc::new),
+                            source_entities,
+                            poi: output.poi.map(Arc::new),
+                            source_poi,
+                        },
+                    )
+                    .is_none(),
+                "duplicate materialized generated chunk"
+            );
+        }
+        let center = *chunks.keys().next().expect("checked nonempty outputs");
+        let area = |chunks| crate::world::ChunkArea {
+            center,
+            radius: 0,
+            chunks,
+            missing: Vec::new(),
+        };
+        let mut world = area(generated_terrain)
+            .materialize_with_defaults_checked(dimension, defaults, &mut check)?;
+        for (&pos, generated) in &chunks {
+            check()?;
+            let runtime_pos = ChunkPos { x: pos.x, z: pos.z };
+            let generated_entities = world
+                .saved_block_entities
+                .remove(&runtime_pos)
+                .context("generated block entities are missing")?;
+            ensure!(
+                !matches!(generated_entities, SavedBlockEntities::Unavailable),
+                "generated block entities are unavailable"
+            );
+            world
+                .live_block_entities
+                .insert(runtime_pos, generated_entities);
+            world.forget_saved_chunk_source(runtime_pos);
+            world.saved_block_ticks.remove(&runtime_pos);
+            world.saved_fluid_ticks.remove(&runtime_pos);
+            if let Some(source) = &generated.source_terrain {
+                validate_materialized_source_ticks(&source.value, "block_ticks", runtime_pos)?;
+                validate_materialized_source_ticks(&source.value, "fluid_ticks", runtime_pos)?;
+                let fingerprint = nbt::fingerprint(source)
+                    .context("cannot fingerprint captured terrain source")?;
+                let activation = crate::world::saved_chunk_activation_payload(&source.value);
+                world.remember_saved_chunk_source_with_activation(
+                    runtime_pos,
+                    fingerprint,
+                    activation,
+                );
+                let blocks = crate::world::saved_block_ticks(&source.value, runtime_pos);
+                if !blocks.is_empty() {
+                    world.saved_block_ticks.insert(runtime_pos, blocks);
+                }
+                let fluids = crate::world::saved_fluid_ticks(&source.value, runtime_pos);
+                if !fluids.is_empty() {
+                    world.saved_fluid_ticks.insert(runtime_pos, fluids);
+                }
+                let entities = crate::world::saved_block_entity_payload(&source.value);
+                ensure!(
+                    !matches!(entities, SavedBlockEntities::Unavailable),
+                    "captured block entities are unavailable"
+                );
+                world.saved_block_entities.insert(runtime_pos, entities);
+            }
+        }
+        check()?;
+        Ok(MaterializedCapturedGeneration { world, chunks })
     }
 
     /// Stage saved treasure start moves without changing any other NBT fields.
@@ -10073,6 +10289,283 @@ mod tests {
             region_timestamp_seconds: 7,
         });
         assert!(plan.decode_captured_generated_chunks(|| Ok(())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn materialized_generation_keeps_saved_and_generated_inputs_separate() -> Result<()> {
+        use native_world::loaded::{ChunkPos as RuntimePos, SavedBlockEntities};
+
+        let dimension = DimensionId::parse("overworld")?;
+        let old = ChunkPos { x: 0, z: 0 };
+        let new = ChunkPos { x: 1, z: 0 };
+        let tick = |id: &str, x: i32, delay: i32| {
+            Tag::Compound(vec![
+                ("i".into(), Tag::String(id.into())),
+                ("x".into(), Tag::Int(x)),
+                ("y".into(), Tag::Int(1)),
+                ("z".into(), Tag::Int(0)),
+                ("t".into(), Tag::Int(delay)),
+                ("p".into(), Tag::Int(0)),
+            ])
+        };
+        let entities = |id: &str| Tag::List {
+            element_type: TagType::Compound,
+            values: vec![Tag::Compound(vec![("id".into(), Tag::String(id.into()))])],
+        };
+        let add = |document: &mut NamedTag, key: &str, value| {
+            let Tag::Compound(fields) = &mut document.value else {
+                unreachable!()
+            };
+            fields.push((key.into(), value));
+        };
+        let mut source = editable_chunk(old.x);
+        *unique_treasure_field_mut(&mut source.value, "Status")? =
+            Tag::String("minecraft:spawn".into());
+        add(
+            &mut source,
+            "block_ticks",
+            Tag::List {
+                element_type: TagType::Compound,
+                values: vec![tick("minecraft:sand", 0, 7)],
+            },
+        );
+        add(
+            &mut source,
+            "fluid_ticks",
+            Tag::List {
+                element_type: TagType::Compound,
+                values: vec![tick("minecraft:water", 0, 8)],
+            },
+        );
+        add(&mut source, "block_entities", entities("minecraft:chest"));
+        let mut generated = editable_chunk(old.x);
+        add(
+            &mut generated,
+            "block_ticks",
+            Tag::List {
+                element_type: TagType::Compound,
+                values: vec![tick("minecraft:air", 0, 2)],
+            },
+        );
+        add(
+            &mut generated,
+            "block_entities",
+            entities("minecraft:furnace"),
+        );
+        let mut fresh = editable_chunk(new.x);
+        add(
+            &mut fresh,
+            "fluid_ticks",
+            Tag::List {
+                element_type: TagType::Compound,
+                values: vec![tick("minecraft:water", 16, 3)],
+            },
+        );
+        let original_entities = entity_chunk(old.x, vec![]);
+        let generated_entities = entity_chunk(
+            old.x,
+            vec![Tag::Compound(vec![(
+                "id".into(),
+                Tag::String("minecraft:pig".into()),
+            )])],
+        );
+        let original_poi = poi_document();
+        let mut plan = WorldSavePlan::new();
+        for (position, terrain, original) in [(old, &generated, Some(&source)), (new, &fresh, None)]
+        {
+            plan.generated_chunks.push(PlannedGeneratedChunk {
+                dimension: dimension.clone(),
+                position,
+                source_nbt: original.map(nbt::write).transpose()?,
+                captured: true,
+                document: nbt::write(terrain)?,
+                region_timestamp_seconds: 7,
+            });
+            plan.entity_chunks.push(PlannedEntityChunk {
+                dimension: dimension.clone(),
+                position,
+                source_nbt: (position == old)
+                    .then(|| nbt::write(&original_entities))
+                    .transpose()?,
+                replacement: (position == old)
+                    .then(|| nbt::write(&generated_entities))
+                    .transpose()?,
+                region_timestamp_seconds: 7,
+            });
+            plan.poi_chunks.push(PlannedEntityChunk {
+                dimension: dimension.clone(),
+                position,
+                source_nbt: (position == old)
+                    .then(|| nbt::write(&original_poi))
+                    .transpose()?,
+                replacement: (position == old)
+                    .then(|| nbt::write(&original_poi))
+                    .transpose()?,
+                region_timestamp_seconds: 7,
+            });
+        }
+        let defaults = BTreeMap::from([(
+            "minecraft:stone".to_owned(),
+            BTreeMap::from([("example".to_owned(), "default".to_owned())]),
+        )]);
+        let mut calls = 0;
+        let prepared = plan.materialize_captured_generated_chunks(&dimension, &defaults, || {
+            calls += 1;
+            Ok(())
+        })?;
+        let old_runtime = RuntimePos { x: 0, z: 0 };
+        let new_runtime = RuntimePos { x: 1, z: 0 };
+        assert_eq!(prepared.world.chunks.len(), 2);
+        assert_eq!(
+            prepared.world.block(0, 0, 0).unwrap().name,
+            "minecraft:stone"
+        );
+        assert_eq!(
+            prepared.world.block(16, 0, 0).unwrap().properties["example"],
+            "default"
+        );
+        assert_eq!(
+            prepared.world.saved_chunk_source(old_runtime),
+            Some(nbt::fingerprint(&source)?)
+        );
+        assert!(prepared.world.saved_chunk_activation(old_runtime).is_some());
+        assert_eq!(prepared.world.saved_chunk_source(new_runtime), None);
+        assert_eq!(prepared.world.saved_chunk_activation(new_runtime), None);
+        assert_eq!(prepared.world.saved_block_ticks[&old_runtime][0].delay, 7);
+        assert_eq!(prepared.world.saved_fluid_ticks[&old_runtime][0].delay, 8);
+        assert!(!prepared.world.saved_block_ticks.contains_key(&new_runtime));
+        assert!(!prepared.world.saved_fluid_ticks.contains_key(&new_runtime));
+        let decode = |data: &SavedBlockEntities| -> Result<Tag> {
+            let SavedBlockEntities::Encoded(bytes) = data else {
+                anyhow::bail!("expected encoded block entities")
+            };
+            Ok(nbt::read(bytes)?.value)
+        };
+        assert_eq!(
+            decode(&prepared.world.saved_block_entities[&old_runtime])?,
+            entities("minecraft:chest")
+        );
+        assert_eq!(
+            decode(&prepared.world.live_block_entities[&old_runtime])?,
+            entities("minecraft:furnace")
+        );
+        assert!(
+            !prepared
+                .world
+                .saved_block_entities
+                .contains_key(&new_runtime)
+        );
+        assert_eq!(
+            prepared.world.live_block_entities[&new_runtime],
+            SavedBlockEntities::Empty
+        );
+        let old_chunk = &prepared.chunks[&old];
+        assert_eq!(old_chunk.terrain.document.as_ref(), &generated);
+        assert_eq!(old_chunk.source_terrain.as_ref().unwrap().as_ref(), &source);
+        assert_eq!(
+            old_chunk
+                .source_entities
+                .as_ref()
+                .unwrap()
+                .document
+                .as_ref(),
+            &original_entities
+        );
+        assert_eq!(
+            old_chunk.entities.as_ref().unwrap().document.as_ref(),
+            &generated_entities
+        );
+        assert_eq!(
+            old_chunk.source_poi.as_ref().unwrap().document.as_ref(),
+            &original_poi
+        );
+        assert_eq!(
+            old_chunk.poi.as_ref().unwrap().document.as_ref(),
+            &original_poi
+        );
+        let new_chunk = &prepared.chunks[&new];
+        assert_eq!(new_chunk.terrain.document.as_ref(), &fresh);
+        assert!(new_chunk.source_terrain.is_none());
+        assert!(new_chunk.source_entities.is_none() && new_chunk.entities.is_none());
+        assert!(new_chunk.source_poi.is_none() && new_chunk.poi.is_none());
+
+        assert!(
+            plan.materialize_captured_generated_chunks(
+                &DimensionId::parse("the_nether")?,
+                &defaults,
+                || Ok(())
+            )
+            .is_err()
+        );
+        for fail_at in 1..=calls {
+            let mut attempt = 0;
+            assert!(
+                plan.materialize_captured_generated_chunks(&dimension, &defaults, || {
+                    attempt += 1;
+                    ensure!(attempt != fail_at, "cancelled");
+                    Ok(())
+                })
+                .is_err(),
+                "cancellation at check {fail_at} was ignored"
+            );
+        }
+        let old_source = plan.generated_chunks[0].source_nbt.take();
+        let mut wrong_position = source.clone();
+        *unique_treasure_field_mut(&mut wrong_position.value, "xPos")? = Tag::Int(9);
+        plan.generated_chunks[0].source_nbt = Some(nbt::write(&wrong_position)?);
+        assert!(
+            plan.materialize_captured_generated_chunks(&dimension, &defaults, || Ok(()))
+                .is_err()
+        );
+        let mut bad_block_entities = source.clone();
+        *unique_treasure_field_mut(&mut bad_block_entities.value, "block_entities")? =
+            Tag::String("invalid".into());
+        plan.generated_chunks[0].source_nbt = Some(nbt::write(&bad_block_entities)?);
+        assert!(
+            plan.materialize_captured_generated_chunks(&dimension, &defaults, || Ok(()))
+                .is_err()
+        );
+        let mut bad_tick = source.clone();
+        let Tag::List { values, .. } =
+            unique_treasure_field_mut(&mut bad_tick.value, "block_ticks")?
+        else {
+            unreachable!()
+        };
+        let Tag::Compound(fields) = &mut values[0] else {
+            unreachable!()
+        };
+        fields.push(("unknown".into(), Tag::Int(1)));
+        plan.generated_chunks[0].source_nbt = Some(nbt::write(&bad_tick)?);
+        assert!(
+            plan.materialize_captured_generated_chunks(&dimension, &defaults, || Ok(()))
+                .is_err()
+        );
+        let mut bad_tick = source.clone();
+        let Tag::List { values, .. } =
+            unique_treasure_field_mut(&mut bad_tick.value, "fluid_ticks")?
+        else {
+            unreachable!()
+        };
+        *unique_treasure_field_mut(&mut values[0], "p")? = Tag::Int(4);
+        plan.generated_chunks[0].source_nbt = Some(nbt::write(&bad_tick)?);
+        assert!(
+            plan.materialize_captured_generated_chunks(&dimension, &defaults, || Ok(()))
+                .is_err()
+        );
+        plan.generated_chunks[0].source_nbt = old_source;
+        let entity_source = plan.entity_chunks[0].source_nbt.take();
+        plan.entity_chunks[0].source_nbt = Some(nbt::write(&entity_chunk(9, vec![]))?);
+        assert!(
+            plan.materialize_captured_generated_chunks(&dimension, &defaults, || Ok(()))
+                .is_err()
+        );
+        plan.entity_chunks[0].source_nbt = entity_source;
+        assert_eq!(plan.chunk_count(), 2);
+        assert!(
+            plan.materialize_captured_generated_chunks(&dimension, &defaults, || Ok(()))
+                .is_ok()
+        );
         Ok(())
     }
 

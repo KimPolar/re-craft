@@ -1898,6 +1898,19 @@ impl CapturedMixedSaveCandidate {
     ) -> Result<Vec<native_persistence::save::CapturedGeneratedChunkOutput<'_>>> {
         self._plan.decode_captured_generated_chunks(check)
     }
+
+    /// Prepare the captured FULL terrain and sidecars for runtime use without
+    /// treating generated documents as saved originals. Run on a worker; this
+    /// still requires live-state and generation-effect reconciliation.
+    pub fn materialize_outputs(
+        &self,
+        dimension: &native_persistence::world::DimensionId,
+        defaults: &BTreeMap<String, BTreeMap<String, String>>,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<native_persistence::save::MaterializedCapturedGeneration> {
+        self._plan
+            .materialize_captured_generated_chunks(dimension, defaults, check)
+    }
 }
 
 #[cfg(test)]
@@ -18549,6 +18562,72 @@ mod tests {
         assert_eq!(save_candidate.chunk_count(), 2);
         let full_new = &full_drafts.chunks()[&target];
         let full_saved = &full_drafts.chunks()[&second];
+        let materialized = save_candidate.materialize_outputs(
+            &DimensionId::parse("minecraft:overworld")?,
+            &actual
+                .resources
+                .vanilla_generated_block_registry()?
+                .default_states(),
+            || Ok(()),
+        )?;
+        assert_eq!(materialized.chunks.len(), 2);
+        assert_eq!(materialized.world.saved_chunk_source(target), None);
+        assert_eq!(
+            materialized.world.saved_chunk_source(second),
+            Some(native_persistence::nbt::fingerprint(&saved)?)
+        );
+        for position in [target, second] {
+            let saved_position = native_persistence::world::ChunkPos {
+                x: position.x,
+                z: position.z,
+            };
+            let chunk = &materialized.chunks[&saved_position];
+            assert!(chunk.terrain.is_full());
+            assert_eq!(
+                materialized.world.chunks[&position].status.as_deref(),
+                Some("minecraft:full")
+            );
+            for x in position.x * 16..position.x * 16 + 16 {
+                for z in position.z * 16..position.z * 16 + 16 {
+                    for y in lighting.min_y..lighting.min_y + lighting.height {
+                        assert_eq!(
+                            materialized.world.block(x, y, z),
+                            completed.region().world.block(x, y, z),
+                            "materialized block differs at {x}, {y}, {z}"
+                        );
+                        if x.rem_euclid(4) == 0 && y.rem_euclid(4) == 0 && z.rem_euclid(4) == 0 {
+                            assert_eq!(
+                                materialized.world.biome(x, y, z),
+                                completed.region().world.biome(x, y, z),
+                                "materialized biome differs at {x}, {y}, {z}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let saved_position = native_persistence::world::ChunkPos {
+            x: second.x,
+            z: second.z,
+        };
+        assert_eq!(
+            materialized.chunks[&saved_position]
+                .source_entities
+                .as_ref()
+                .unwrap()
+                .document
+                .as_ref(),
+            existing_entity_source.document.as_ref()
+        );
+        assert_eq!(
+            materialized.chunks[&saved_position]
+                .source_poi
+                .as_ref()
+                .unwrap()
+                .document
+                .as_ref(),
+            existing_poi_source.document.as_ref()
+        );
         let outputs = save_candidate.decode_outputs(|| Ok(()))?;
         assert_eq!(outputs.len(), 2);
         let new_output = outputs

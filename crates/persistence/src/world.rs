@@ -605,8 +605,20 @@ impl ChunkArea {
         dimension: &DimensionId,
         defaults: &BTreeMap<String, BTreeMap<String, String>>,
     ) -> Result<native_world::loaded::World> {
+        self.materialize_with_defaults_checked(dimension, defaults, || Ok(()))
+    }
+
+    /// Materialize on a worker while allowing cancellation between chunks.
+    /// No partially constructed world is returned if `check` fails.
+    pub fn materialize_with_defaults_checked(
+        &self,
+        dimension: &DimensionId,
+        defaults: &BTreeMap<String, BTreeMap<String, String>>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<native_world::loaded::World> {
         use native_world::loaded::{self, BIOME_COUNT, BLOCK_COUNT, LIGHT_BYTES};
 
+        check()?;
         let mut world = loaded::World::new(format!("{}:{}", dimension.namespace, dimension.path));
         for pos in &self.missing {
             world
@@ -614,6 +626,7 @@ impl ChunkArea {
                 .insert(loaded::ChunkPos { x: pos.x, z: pos.z });
         }
         for (pos, chunk) in &self.chunks {
+            check()?;
             let mut sections = BTreeMap::new();
             for section in &chunk.sections {
                 let blocks = match &section.blocks {
@@ -735,11 +748,14 @@ impl ChunkArea {
                 .saved_block_entities
                 .insert(position, saved_block_entity_payload(&chunk.document.value));
         }
+        check()?;
         Ok(world)
     }
 }
 
-fn saved_chunk_activation_payload(chunk: &Tag) -> native_world::loaded::SavedChunkActivation {
+pub(crate) fn saved_chunk_activation_payload(
+    chunk: &Tag,
+) -> native_world::loaded::SavedChunkActivation {
     use native_world::loaded::SavedChunkActivation;
     let Tag::Compound(fields) = chunk else {
         return SavedChunkActivation::Unavailable;
@@ -778,7 +794,7 @@ fn saved_chunk_activation_payload(chunk: &Tag) -> native_world::loaded::SavedChu
     }
 }
 
-fn saved_block_entity_payload(chunk: &Tag) -> native_world::loaded::SavedBlockEntities {
+pub(crate) fn saved_block_entity_payload(chunk: &Tag) -> native_world::loaded::SavedBlockEntities {
     use native_world::loaded::SavedBlockEntities;
     let Tag::Compound(fields) = chunk else {
         return SavedBlockEntities::Unavailable;
@@ -817,7 +833,7 @@ fn saved_block_entity_payload(chunk: &Tag) -> native_world::loaded::SavedBlockEn
     }
 }
 
-fn saved_block_ticks(
+pub(crate) fn saved_block_ticks(
     document: &Tag,
     chunk: native_world::loaded::ChunkPos,
 ) -> Vec<native_world::loaded::SavedBlockTick> {
@@ -849,7 +865,7 @@ fn saved_block_ticks(
 
 /// Decode the subset of scheduled ticks with complete vanilla fields. The
 /// original NBT remains available even when an entry is unsupported.
-fn saved_fluid_ticks(
+pub(crate) fn saved_fluid_ticks(
     document: &Tag,
     chunk: native_world::loaded::ChunkPos,
 ) -> Vec<native_world::loaded::SavedFluidTick> {

@@ -15053,6 +15053,100 @@ mod tests {
         Ok(prepared)
     }
 
+    /// Optional real-asset probe; timings are diagnostics, not an FPS or
+    /// performance threshold. Only the test binary exposes this path.
+    #[cfg(target_os = "windows")]
+    fn sample_save_tick_replay_with_running_ticks(
+        mut prepared: crate::chunk_stream::PreparedMissingGenerationSave,
+        streamer: &crate::chunk_stream::ChunkStreamer,
+        session: &mut native_session::loaded::LoadedSession,
+        inputs: &mut crate::chunk_stream::MissingGenerationPostprocessingInputs,
+    ) -> Result<crate::chunk_stream::PreparedMissingGenerationSave> {
+        use crate::chunk_stream::{
+            MissingGenerationPostprocessingInputs, MissingGenerationSaveTickReplayResult,
+            MissingGenerationSaveTickReplayWorker,
+        };
+        use native_session::GameSession;
+        use std::time::{Duration, Instant};
+
+        let tick_interval = Duration::from_millis(50);
+        let mut accepted = 0;
+        for attempt in 1..=6 {
+            session.update(tick_interval);
+            *inputs = MissingGenerationPostprocessingInputs::capture(session)?;
+            let started = Instant::now();
+            let mut next_tick = started + tick_interval;
+            let mut ticks = 0;
+            let mut worker = MissingGenerationSaveTickReplayWorker::start(
+                prepared,
+                streamer,
+                session,
+                inputs.clone(),
+            )
+            .map_err(|failure| failure.error)?;
+            let result = loop {
+                let now = Instant::now();
+                while next_tick <= now {
+                    session.update(tick_interval);
+                    *inputs = MissingGenerationPostprocessingInputs::capture(session)?;
+                    next_tick += tick_interval;
+                    ticks += 1;
+                }
+                if let Some(result) = worker.try_result(streamer, session, inputs)? {
+                    break result;
+                }
+                ensure!(
+                    started.elapsed() < Duration::from_secs(120),
+                    "save timing probe timed out"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            let elapsed = started.elapsed();
+            prepared = match result {
+                MissingGenerationSaveTickReplayResult::Completed(result) => {
+                    let (prepared, _, _) = result
+                        .into_rebased(streamer, session, inputs)
+                        .map_err(|failure| failure.error)?;
+                    accepted += 1;
+                    println!(
+                        "save timing probe attempt={attempt} elapsed={elapsed:?} ticks={ticks} result=completed"
+                    );
+                    prepared
+                }
+                MissingGenerationSaveTickReplayResult::Retry { prepared } => {
+                    println!(
+                        "save timing probe attempt={attempt} elapsed={elapsed:?} ticks={ticks} result=retry"
+                    );
+                    prepared
+                }
+                MissingGenerationSaveTickReplayResult::Failed { error, .. } => {
+                    return Err(error.context("save timing probe failed"));
+                }
+                _ => bail!("save timing probe lost its live dependencies"),
+            };
+        }
+        println!("save timing probe accepted={accepted}/6");
+        if !prepared.is_current(streamer, session, inputs) {
+            let mut worker = MissingGenerationSaveTickReplayWorker::start(
+                prepared,
+                streamer,
+                session,
+                inputs.clone(),
+            )
+            .map_err(|failure| failure.error)?;
+            let replay = match wait_for_save_tick_replay(&mut worker, streamer, session, inputs)? {
+                MissingGenerationSaveTickReplayResult::Completed(replay) => replay,
+                MissingGenerationSaveTickReplayResult::Failed { error, .. } => return Err(error),
+                _ => bail!("save timing probe could not recover its candidate"),
+            };
+            prepared = replay
+                .into_rebased(streamer, session, inputs)
+                .map_err(|failure| failure.error)?
+                .0;
+        }
+        Ok(prepared)
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "requires installed Minecraft Java Edition 26.3"]
@@ -18001,6 +18095,16 @@ mod tests {
                             &mut worker_session,
                             &mut post_worker_inputs,
                         )?;
+                        let prepared = if std::env::var_os("RECRAFT_TEST_SAVE_TIMING").is_some() {
+                            sample_save_tick_replay_with_running_ticks(
+                                prepared,
+                                &streamer,
+                                &mut worker_session,
+                                &mut post_worker_inputs,
+                            )?
+                        } else {
+                            prepared
+                        };
                         inputs = post_worker_inputs.spawn.clone();
                         prepared
                     } else {

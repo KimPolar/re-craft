@@ -102,6 +102,13 @@ impl ChunkTicks {
         &self.heap
     }
 
+    /// Identity membership may differ from the remaining heap when saved
+    /// duplicate ticks have already been polled. Keep that distinction when
+    /// comparing this container with a live session.
+    pub(crate) fn identities(&self) -> &BTreeSet<([i32; 3], String)> {
+        &self.identities
+    }
+
     /// A duplicate is ignored even if the old tick is still pending.
     pub fn schedule(&mut self, mut tick: ScheduledTick) -> Result<bool> {
         Self::validate(self.chunk, tick.position, tick.priority)?;

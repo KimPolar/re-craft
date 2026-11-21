@@ -22,6 +22,9 @@ use crate::worldgen::chunk_ticks::{
 };
 use native_world::loaded::{BlockState, ChunkPos, SavedBlockTick, SavedFluidTick};
 
+#[path = "loaded_generated_tick_sources.rs"]
+mod generated_tick_sources;
+
 type Order = (i128, i32, i64, u64);
 
 struct NewTickSchedules {
@@ -139,6 +142,23 @@ impl PreparedGeneratedTickTransfer {
         Arc::ptr_eq(&self.replay, &replay.identity)
             && Arc::ptr_eq(&self.history, &replay.history)
             && session.verify_saved_tick_queues(&self.capture).is_ok()
+    }
+
+    /// Compare the changed source containers with the session's actual typed
+    /// queues and uniqueness sets. This scans the queues once, so run it on a
+    /// worker holding the session at a tick boundary. The caller must keep
+    /// exclusive ownership until applying any later combined terrain, entity,
+    /// holder and tick transaction; this check alone does not authorize one.
+    pub fn verify_live_sources(
+        &self,
+        replay: &ReplayedGeneratedTicks,
+        session: &LoadedSession,
+    ) -> Result<()> {
+        ensure!(
+            self.is_current(replay, session),
+            "generated tick transfer is stale"
+        );
+        session.verify_generated_tick_sources(self)
     }
 }
 
@@ -1614,6 +1634,7 @@ mod tests {
         let transfer = replayed.prepare_transfer()?;
         assert!(Arc::ptr_eq(&transfer.history, &replayed.history));
         assert!(transfer.is_current(&replayed, &session));
+        transfer.verify_live_sources(&replayed, &session)?;
         assert_eq!(transfer.next_sub_tick(), 4);
         assert_eq!(
             transfer
@@ -1676,10 +1697,146 @@ mod tests {
         }
         let other_replay = capture.replay_generated_ticks(&generated)?;
         assert!(!transfer.is_current(&other_replay, &session));
+        assert!(
+            transfer
+                .verify_live_sources(&other_replay, &session)
+                .is_err()
+        );
         let (other_session, _, _) = session_with_captured_ticks()?;
         assert!(!transfer.is_current(&replayed, &other_session));
+        assert!(
+            transfer
+                .verify_live_sources(&replayed, &other_session)
+                .is_err()
+        );
         session.update(crate::TICK);
         assert!(!transfer.is_current(&replayed, &session));
+        Ok(())
+    }
+
+    #[test]
+    fn generated_transfer_checks_live_saved_duplicates_and_unindexed_ticks() -> Result<()> {
+        let template = super::super::tests::session();
+        let home = template.player_chunk().context("missing player chunk")?;
+        let at = [home.x * 16 + 1, 4, home.z * 16 + 1];
+        let saved_block = SavedBlockTick {
+            block: "minecraft:sand".into(),
+            position: at,
+            delay: 5,
+            priority: 0,
+        };
+        let saved_fluid = SavedFluidTick {
+            fluid: "minecraft:water".into(),
+            position: at,
+            delay: 7,
+            priority: 0,
+        };
+        let mut world = template.world.as_ref().clone();
+        world
+            .saved_block_ticks
+            .insert(home, vec![saved_block.clone(), saved_block]);
+        world
+            .saved_fluid_ticks
+            .insert(home, vec![saved_fluid.clone(), saved_fluid]);
+        let mut session = LoadedSession::new(
+            world,
+            template.origin,
+            template.bounds,
+            template.player.clone(),
+        )
+        .map_err(anyhow::Error::msg)?;
+        session
+            .set_initial_game_time(100)
+            .map_err(anyhow::Error::msg)?;
+        session.require_saved_chunk_sources()?;
+        assert_eq!(session.install_saved_tick_orders(&[home])?, (true, true));
+        let capture = session.capture_saved_tick_queues()?;
+        let neighbor = ChunkPos {
+            x: home.x + 1,
+            z: home.z,
+        };
+        let mut generated = RegionTicks::new(
+            BTreeMap::from([(
+                home,
+                converted_ticks(
+                    home,
+                    vec![
+                        saved_tick("sand", at, 5),
+                        saved_tick("sand", at, 5),
+                        saved_tick("gravel", [at[0] + 1, at[1], at[2]], 3),
+                    ],
+                    vec![saved_tick("water", at, 7), saved_tick("water", at, 7)],
+                )?,
+            )]),
+            100,
+            0,
+        )?;
+        generated.begin_generated_replay()?;
+        generated.register_chunk(neighbor, converted_ticks(neighbor, vec![], vec![])?)?;
+        generated.unpack_for_transfer_test(home)?;
+        let replayed = capture.replay_generated_ticks(&generated)?;
+        let transfer = replayed.prepare_transfer()?;
+        transfer.verify_live_sources(&replayed, &session)?;
+        assert_eq!(session.sand_ticks.len(), 2);
+        assert_eq!(session.fluid_ticks.len(), 2);
+
+        let (&order, &sand) = session.sand_ticks.first_key_value().unwrap();
+        session.sand_ticks.remove(&order);
+        assert!(transfer.verify_live_sources(&replayed, &session).is_err());
+        assert!(session.verify_saved_tick_queues(&capture).is_ok());
+        session.sand_ticks.insert(order, sand);
+
+        let (&fluid_order, &fluid) = session.fluid_ticks.first_key_value().unwrap();
+        session.fluid_ticks.remove(&fluid_order);
+        assert!(transfer.verify_live_sources(&replayed, &session).is_err());
+        session.fluid_ticks.insert(fluid_order, fluid);
+        assert!(session.fluid_pending.remove(&fluid.key));
+        assert!(transfer.verify_live_sources(&replayed, &session).is_err());
+        session.fluid_pending.insert(fluid.key);
+
+        assert!(session.sand_pending.remove(&sand));
+        assert!(transfer.verify_live_sources(&replayed, &session).is_err());
+        session.sand_pending.insert(sand);
+
+        let orphan = super::super::SandTickKey {
+            x: neighbor.x * 16,
+            y: 4,
+            z: neighbor.z * 16,
+            kind: crate::falling_block::FallingKind::Sand,
+        };
+        session.sand_pending.insert(orphan);
+        assert!(transfer.verify_live_sources(&replayed, &session).is_err());
+        session.sand_pending.remove(&orphan);
+
+        let orphan_fluid = FluidTickKey {
+            x: neighbor.x * 16,
+            y: 4,
+            z: neighbor.z * 16,
+            kind: native_world::fluid::FluidKind::Water,
+            source: true,
+        };
+        session.fluid_pending.insert(orphan_fluid);
+        assert!(transfer.verify_live_sources(&replayed, &session).is_err());
+        session.fluid_pending.remove(&orphan_fluid);
+
+        let stray_order = (12, 0, 19, u64::MAX);
+        session.sand_ticks.insert(stray_order, sand);
+        assert!(transfer.verify_live_sources(&replayed, &session).is_err());
+        session.sand_ticks.remove(&stray_order);
+
+        let saved = Arc::make_mut(&mut session.world)
+            .saved_block_ticks
+            .get_mut(&home)
+            .unwrap();
+        saved[0].delay += 1;
+        assert!(session.verify_saved_tick_queues(&capture).is_ok());
+        assert!(transfer.verify_live_sources(&replayed, &session).is_err());
+        Arc::make_mut(&mut session.world)
+            .saved_block_ticks
+            .get_mut(&home)
+            .unwrap()[0]
+            .delay -= 1;
+        transfer.verify_live_sources(&replayed, &session)?;
         Ok(())
     }
 
@@ -1742,6 +1899,7 @@ mod tests {
         assert!(transfer.is_current(&replayed, &session));
         assert!(transfer.changes().is_empty());
         assert_eq!(transfer.next_sub_tick(), 1);
+        transfer.verify_live_sources(&replayed, &session)?;
         Ok(())
     }
 

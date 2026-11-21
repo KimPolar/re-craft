@@ -1501,6 +1501,10 @@ impl CapturedMixedPostprocessingStage {
         self.stage.generated_drop_uuids()
     }
 
+    pub fn ticks(&self) -> &native_session::worldgen::chunk_ticks::RegionTicks {
+        self.stage.ticks()
+    }
+
     pub fn matches_state(
         &self,
         batch: &CapturedTerrainBatch,
@@ -1515,6 +1519,52 @@ impl CapturedMixedPostprocessingStage {
                 .proofs
                 .values()
                 .all(|proof| proof.matches_state(batch, light, inputs))
+    }
+
+    /// The interrupted callbacks and their prior spawn proofs must still
+    /// match; only the scheduling clock may be changed by the replay.
+    pub fn can_replay_ticks(
+        &self,
+        batch: &CapturedTerrainBatch,
+        light: &CapturedStagedLight,
+        original: CapturedPostprocessingInputs<'_>,
+        current: CapturedPostprocessingInputs<'_>,
+    ) -> bool {
+        self.waiting_neighbor.is_some()
+            && self.retry_target.is_some()
+            && self.matches_state(batch, light, original)
+            && self.water_source_conversion == current.water_source_conversion
+            && self
+                .proofs
+                .values()
+                .all(|proof| proof.matches_state(batch, light, current))
+    }
+
+    /// Rebase only the tick history, retaining the exact interrupted callback.
+    /// The caller checks the live replay and supplies an atomic spawn update.
+    pub fn rebase_tick_clock(
+        &mut self,
+        batch: &CapturedTerrainBatch,
+        light: &CapturedStagedLight,
+        original: CapturedPostprocessingInputs<'_>,
+        current: CapturedPostprocessingInputs<'_>,
+        validate: impl FnOnce(&native_session::worldgen::chunk_ticks::RegionTicks) -> Result<()>,
+        update_spawns: impl FnOnce() -> Result<()>,
+    ) -> Result<native_session::worldgen::chunk_ticks::RegionTicks> {
+        ensure!(
+            self.can_replay_ticks(batch, light, original, current)
+                && self.stage.ticks().game_time() == self.game_time,
+            "interrupted postprocessing dependencies changed"
+        );
+        let previous = self.stage.rebase_tick_clock(
+            current.game_time,
+            current.next_sub_tick,
+            validate,
+            update_spawns,
+        )?;
+        self.game_time = current.game_time;
+        self.next_sub_tick = current.next_sub_tick;
+        Ok(previous)
     }
 
     pub fn request_converted_chunk(
@@ -12967,6 +13017,113 @@ mod tests {
     }
 
     #[cfg(target_os = "windows")]
+    fn wait_for_paused_tick_replay(
+        worker: &mut crate::chunk_stream::MissingGenerationPausedTickReplayWorker,
+        streamer: &crate::chunk_stream::ChunkStreamer,
+        session: &native_session::loaded::LoadedSession,
+        inputs: &crate::chunk_stream::MissingGenerationPostprocessingInputs,
+    ) -> Result<crate::chunk_stream::MissingGenerationPausedTickReplayResult> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            if let Some(result) = worker.try_result(streamer, session, inputs)? {
+                return Ok(result);
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "paused tick replay timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn exercise_paused_tick_replay(
+        paused: crate::chunk_stream::PausedMissingPostprocessing,
+        position: native_world::loaded::ChunkPos,
+        streamer: &crate::chunk_stream::ChunkStreamer,
+        session: &mut native_session::loaded::LoadedSession,
+        inputs: &mut crate::chunk_stream::MissingGenerationPostprocessingInputs,
+    ) -> Result<crate::chunk_stream::PausedMissingPostprocessing> {
+        use crate::chunk_stream::{
+            MissingGenerationPausedTickReplayResult as Outcome,
+            MissingGenerationPausedTickReplayWorker as Worker,
+            MissingGenerationPostprocessingInputs,
+        };
+        use native_session::GameSession;
+
+        assert_eq!(paused.waiting_neighbor(), Some(position));
+        assert!(!paused.is_current(streamer, session, inputs));
+        let mut worker = Worker::start(paused, streamer, session, inputs.clone())
+            .map_err(|failure| failure.error)?;
+        worker.cancel();
+        let paused = match wait_for_paused_tick_replay(&mut worker, streamer, session, inputs)? {
+            Outcome::Cancelled { paused } => paused,
+            _ => bail!("cancelled paused replay did not return its pass"),
+        };
+        assert_eq!(paused.waiting_neighbor(), Some(position));
+
+        let mut worker = Worker::start(paused, streamer, session, inputs.clone())
+            .map_err(|failure| failure.error)?;
+        session.set_source_conversion(false, false);
+        let changed = MissingGenerationPostprocessingInputs::capture(session)?;
+        let paused = match wait_for_paused_tick_replay(&mut worker, streamer, session, &changed)? {
+            Outcome::Stale { paused } => paused,
+            _ => bail!("changed water rule did not stale paused replay"),
+        };
+        session.set_source_conversion(true, false);
+        *inputs = MissingGenerationPostprocessingInputs::capture(session)?;
+        assert_eq!(paused.waiting_neighbor(), Some(position));
+
+        let mut worker = Worker::start(paused, streamer, session, inputs.clone())
+            .map_err(|failure| failure.error)?;
+        let old_clocks = inputs.spawn.clocks.clone();
+        let old_time = inputs.game_time;
+        session.update(std::time::Duration::from_millis(50));
+        *inputs = MissingGenerationPostprocessingInputs::capture(session)?;
+        assert_eq!(inputs.game_time, old_time + 1);
+        assert_eq!(inputs.spawn.clocks, old_clocks);
+        let paused = match wait_for_paused_tick_replay(&mut worker, streamer, session, inputs)? {
+            Outcome::Retry { paused } => paused,
+            _ => bail!("advanced paused replay did not preserve its pass for retry"),
+        };
+        let mut worker = Worker::start(paused, streamer, session, inputs.clone())
+            .map_err(|failure| failure.error)?;
+        let replayed = match wait_for_paused_tick_replay(&mut worker, streamer, session, inputs)? {
+            Outcome::Completed(replayed) => replayed,
+            Outcome::Failed { error, .. } => return Err(error.context("paused tick replay failed")),
+            _ => bail!("paused tick replay returned another outcome"),
+        };
+        assert!(replayed.is_current(streamer, session, inputs));
+
+        // A stale result must return the partial pass, including the rebased
+        // history, for another replay without repeating the interrupted work.
+        session.update(std::time::Duration::from_millis(50));
+        *inputs = MissingGenerationPostprocessingInputs::capture(session)?;
+        let failure = match replayed.into_checked_parts(streamer, session, inputs) {
+            Ok(_) => bail!("stale paused replay was accepted"),
+            Err(failure) => failure,
+        };
+        assert!(failure.error.to_string().contains("stale"));
+        let mut worker = Worker::start(failure.paused, streamer, session, inputs.clone())
+            .map_err(|failure| failure.error)?;
+        let replayed = match wait_for_paused_tick_replay(&mut worker, streamer, session, inputs)? {
+            Outcome::Completed(replayed) => replayed,
+            Outcome::Failed { error, .. } => {
+                return Err(error.context("second paused tick replay failed"));
+            }
+            _ => bail!("second paused tick replay returned another outcome"),
+        };
+        let (paused, ticks) = replayed
+            .into_checked_parts(streamer, session, inputs)
+            .map_err(|failure| failure.error)?;
+        assert!(ticks.is_current(session));
+        assert_eq!(ticks.ticks().game_time(), inputs.game_time);
+        assert!(paused.is_current(streamer, session, inputs));
+        assert_eq!(paused.waiting_neighbor(), Some(position));
+        Ok(paused)
+    }
+
+    #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "requires the private seed -1 world and Minecraft Java Edition 26.3"]
     fn captured_saved_ocean_plan_skips_only_nonintersecting_pieces() -> Result<()> {
@@ -16932,6 +17089,11 @@ mod tests {
             };
             let saved_proto_before =
                 native_persistence::nbt::write(spawned.spawns()[1].document())?;
+            if spawn_mobs {
+                // Creature proofs still depend on world clocks. Freeze them
+                // while advancing the separate game tick for this test.
+                worker_session.set_world_clocks(worker_session.world_clocks(), false);
+            }
             let mut post_worker =
                 crate::chunk_stream::MissingGenerationPostprocessingWorker::start(
                     spawned,
@@ -16941,13 +17103,11 @@ mod tests {
                     post_worker_inputs.clone(),
                 )
                 .map_err(|failure| failure.error)?;
-            if !spawn_mobs {
-                worker_session.update(std::time::Duration::from_millis(50));
-                post_worker_inputs =
-                    crate::chunk_stream::MissingGenerationPostprocessingInputs::capture(
-                        &worker_session,
-                    )?;
-            }
+            worker_session.update(std::time::Duration::from_millis(50));
+            post_worker_inputs =
+                crate::chunk_stream::MissingGenerationPostprocessingInputs::capture(
+                    &worker_session,
+                )?;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
             let result = loop {
                 if let Some(result) =
@@ -16981,11 +17141,21 @@ mod tests {
                 );
             }
             let mut resumed_count = 0;
-            while let crate::chunk_stream::MissingGenerationPostprocessingResult::NeedsChunk {
-                paused,
-                position,
-            } = result
-            {
+            loop {
+                let (mut paused, position, needs_replay) = match result {
+                    crate::chunk_stream::MissingGenerationPostprocessingResult::NeedsChunk {
+                        paused,
+                        position,
+                    } => (paused, position, false),
+                    crate::chunk_stream::MissingGenerationPostprocessingResult::NeedsPausedTickReplay {
+                        paused,
+                        position,
+                    } => (paused, position, true),
+                    other => {
+                        result = other;
+                        break;
+                    }
+                };
                 ensure!(
                     spawn_mobs,
                     "unexpected missing neighbor for complete inputs"
@@ -16994,6 +17164,16 @@ mod tests {
                     assert_eq!(position, neighbor);
                 }
                 assert_eq!(paused.waiting_neighbor(), Some(position));
+                if needs_replay {
+                    paused = exercise_paused_tick_replay(
+                        paused,
+                        position,
+                        &streamer,
+                        &mut worker_session,
+                        &mut post_worker_inputs,
+                    )?;
+                    inputs = post_worker_inputs.spawn.clone();
+                }
                 assert!(paused.is_current(&streamer, &worker_session, &post_worker_inputs));
                 let mut stale = post_worker_inputs.clone();
                 stale.next_sub_tick += 1;
@@ -17216,12 +17396,10 @@ mod tests {
                 spawns[0].document().value.get("LastUpdate"),
                 Some(&Tag::Long(inputs.last_update))
             );
-            if !spawn_mobs {
-                assert_eq!(
-                    native_persistence::nbt::write(spawns[1].document())?,
-                    saved_proto_before
-                );
-            }
+            assert_eq!(
+                native_persistence::nbt::write(spawns[1].document())?,
+                saved_proto_before
+            );
             let (assembled, next_staged) =
                 initialized.into_checked_parts(&streamer, &worker_session)?;
             let (next_batch, next_actual, next_restored, _, _, _) =
@@ -17348,6 +17526,9 @@ mod tests {
             }
             drop(worker);
             drop(streamer);
+            if spawn_mobs {
+                worker_session.set_world_clocks(worker_session.world_clocks(), true);
+            }
         }
         let mut captured_plan =
             actual.plan_captured_creatures(&batch, &staged, target, true, &clocks)?;

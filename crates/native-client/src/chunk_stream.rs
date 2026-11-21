@@ -2417,6 +2417,22 @@ pub(crate) struct SpawnedMissingGeneration {
 }
 
 impl SpawnedMissingGeneration {
+    fn dependencies_match(&self, inputs: &MissingGenerationSpawnInputs) -> bool {
+        !self.spawns.is_empty()
+            && self.inputs.spawn_mobs == inputs.spawn_mobs
+            && self.spawns.iter().all(|spawn| {
+                spawn.matches_state(
+                    &self.initialized.state.batch,
+                    &self.initialized.light,
+                    self.inputs.captured(),
+                ) && spawn.matches_state(
+                    &self.initialized.state.batch,
+                    &self.initialized.light,
+                    inputs.captured(),
+                )
+            })
+    }
+
     pub fn is_current(
         &self,
         streamer: &ChunkStreamer,
@@ -2458,18 +2474,7 @@ impl SpawnedMissingGeneration {
         );
         anyhow::ensure!(!self.spawns.is_empty(), "spawn results are missing");
         anyhow::ensure!(
-            self.inputs.spawn_mobs == inputs.spawn_mobs
-                && self.spawns.iter().all(|spawn| {
-                    spawn.matches_state(
-                        &self.initialized.state.batch,
-                        &self.initialized.light,
-                        self.inputs.captured(),
-                    ) && spawn.matches_state(
-                        &self.initialized.state.batch,
-                        &self.initialized.light,
-                        inputs.captured(),
-                    )
-                }),
+            self.dependencies_match(inputs),
             "spawn dependencies changed"
         );
         crate::fresh_generation::existing::CapturedCompletedSpawn::rebase_new_chunk_times(
@@ -2760,22 +2765,10 @@ impl PostprocessedMissingGeneration {
     ) -> bool {
         let initialized = &self.spawned.initialized;
         self.inputs.spawn == self.spawned.inputs
-            && self.inputs.spawn.spawn_mobs == inputs.spawn.spawn_mobs
             && MissingGenerationPostprocessingInputs::capture(session)
                 .is_ok_and(|current| current == *inputs)
             && initialized.is_current(streamer, session)
-            && !self.spawned.spawns.is_empty()
-            && self.spawned.spawns.iter().all(|spawn| {
-                spawn.matches_state(
-                    &initialized.state.batch,
-                    &initialized.light,
-                    self.inputs.spawn.captured(),
-                ) && spawn.matches_state(
-                    &initialized.state.batch,
-                    &initialized.light,
-                    inputs.spawn.captured(),
-                )
-            })
+            && self.spawned.dependencies_match(&inputs.spawn)
             && self.completed.can_replay_ticks(
                 &initialized.state.batch,
                 &initialized.light,
@@ -2868,6 +2861,27 @@ impl PausedMissingPostprocessing {
             )
     }
 
+    fn can_replay_ticks(
+        &self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> bool {
+        let initialized = &self.spawned.initialized;
+        self.inputs.spawn == self.spawned.inputs
+            && MissingGenerationPostprocessingInputs::capture(session)
+                .is_ok_and(|current| current == *inputs)
+            && initialized.is_current(streamer, session)
+            && self.spawned.dependencies_match(&inputs.spawn)
+            && self.next_target < self.targets.len()
+            && self.stage.can_replay_ticks(
+                &initialized.state.batch,
+                &initialized.light,
+                self.inputs.captured(),
+                inputs.captured(),
+            )
+    }
+
     /// Discard the partial callback pass while retaining its original spawns.
     pub fn into_spawned(
         self,
@@ -2901,6 +2915,10 @@ pub(crate) enum MissingGenerationPostprocessingResult {
         spawned: SpawnedMissingGeneration,
     },
     NeedsChunk {
+        paused: PausedMissingPostprocessing,
+        position: ChunkPos,
+    },
+    NeedsPausedTickReplay {
         paused: PausedMissingPostprocessing,
         position: ChunkPos,
     },
@@ -3364,13 +3382,23 @@ impl MissingGenerationPostprocessingWorker {
             {
                 MissingGenerationPostprocessingResult::NeedsTickReplay(completed)
             }
+            MissingGenerationPostprocessingResult::NeedsChunk { paused, position }
+                if paused.inputs == self.inputs
+                    && paused.waiting_neighbor() == Some(position)
+                    && paused.is_current(streamer, session, inputs) =>
+            {
+                MissingGenerationPostprocessingResult::NeedsChunk { paused, position }
+            }
+            MissingGenerationPostprocessingResult::NeedsChunk { paused, position }
+                if paused.inputs == self.inputs
+                    && paused.waiting_neighbor() == Some(position)
+                    && paused.can_replay_ticks(streamer, session, inputs) =>
+            {
+                MissingGenerationPostprocessingResult::NeedsPausedTickReplay { paused, position }
+            }
             result
                 if self.inputs == *inputs
                     && match &result {
-                        MissingGenerationPostprocessingResult::NeedsChunk { paused, position } => {
-                            paused.waiting_neighbor() == Some(*position)
-                                && paused.is_current(streamer, session, inputs)
-                        }
                         MissingGenerationPostprocessingResult::Cancelled { spawned }
                         | MissingGenerationPostprocessingResult::Failed { spawned, .. } => {
                             spawned.is_current(streamer, session, &inputs.spawn)
@@ -3397,7 +3425,8 @@ impl MissingGenerationPostprocessingWorker {
                     crate::generation_staging::discard_async(completed);
                     spawned
                 }
-                MissingGenerationPostprocessingResult::NeedsChunk { paused, .. } => {
+                MissingGenerationPostprocessingResult::NeedsChunk { paused, .. }
+                | MissingGenerationPostprocessingResult::NeedsPausedTickReplay { paused, .. } => {
                     let PausedMissingPostprocessing { spawned, stage, .. } = paused;
                     crate::generation_staging::discard_async(stage);
                     spawned
@@ -3430,6 +3459,22 @@ impl Drop for MissingGenerationPostprocessingWorker {
         self.cancel();
         crate::generation_staging::discard_receiver(&mut self.result);
     }
+}
+
+fn check_replayed_generated_ticks(
+    generated: &native_session::worldgen::chunk_ticks::RegionTicks,
+    live: &native_session::worldgen::chunk_ticks::RegionTicks,
+) -> Result<()> {
+    anyhow::ensure!(
+        generated.game_time() == live.game_time()
+            && generated.next_sub_tick() == live.next_sub_tick()
+            && generated
+                .registration_order()
+                .iter()
+                .all(|&pos| generated.chunk(pos) == live.chunk(pos)),
+        "replayed live and generated tick queues differ"
+    );
+    Ok(())
 }
 
 /// The postprocessing pass and its scheduling replay share one live queue
@@ -3606,17 +3651,7 @@ impl MissingGenerationTickReplayWorker {
                     let prepared = postprocessed
                         .completed
                         .prepare_tick_rebase(capture.game_time(), capture.next_sub_tick())?;
-                    let generated = prepared.ticks();
-                    let live = replayed.ticks();
-                    anyhow::ensure!(
-                        generated.game_time() == live.game_time()
-                            && generated.next_sub_tick() == live.next_sub_tick()
-                            && generated
-                                .registration_order()
-                                .iter()
-                                .all(|&pos| { generated.chunk(pos) == live.chunk(pos) }),
-                        "replayed live and generated tick queues differ"
-                    );
+                    check_replayed_generated_ticks(prepared.ticks(), replayed.ticks())?;
                     anyhow::ensure!(
                         !worker_cancelled.load(Ordering::Acquire) && stamp.is_current(),
                         "tick replay was cancelled or became stale"
@@ -3711,6 +3746,257 @@ impl MissingGenerationTickReplayWorker {
 }
 
 impl Drop for MissingGenerationTickReplayWorker {
+    fn drop(&mut self) {
+        self.cancel();
+        crate::generation_staging::discard_receiver(&mut self.result);
+    }
+}
+
+/// An interrupted pass and the live queue snapshot against which its tick
+/// history was rebased. Other live effects still need reconciliation.
+pub(crate) struct ReplayedPausedMissingGenerationTicks {
+    paused: PausedMissingPostprocessing,
+    inputs: MissingGenerationPostprocessingInputs,
+    replayed: native_session::loaded::ReplayedGeneratedTicks,
+}
+
+pub(crate) struct MissingGenerationPausedTickReplayError {
+    pub paused: PausedMissingPostprocessing,
+    pub error: anyhow::Error,
+}
+
+impl ReplayedPausedMissingGenerationTicks {
+    pub fn is_current(
+        &self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> bool {
+        self.inputs == *inputs
+            && self.paused.is_current(streamer, session, inputs)
+            && self.replayed.is_current(session)
+    }
+
+    /// The returned pass can resume the same callback, but neither part
+    /// authorizes publishing generated chunks or changing saved files.
+    pub fn into_checked_parts(
+        self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> std::result::Result<
+        (
+            PausedMissingPostprocessing,
+            native_session::loaded::ReplayedGeneratedTicks,
+        ),
+        MissingGenerationPausedTickReplayError,
+    > {
+        if !self.is_current(streamer, session, inputs) {
+            let Self {
+                paused, replayed, ..
+            } = self;
+            crate::generation_staging::discard_async(replayed);
+            return Err(MissingGenerationPausedTickReplayError {
+                paused,
+                error: anyhow::anyhow!("replayed paused generation ticks are stale"),
+            });
+        }
+        Ok((self.paused, self.replayed))
+    }
+}
+
+pub(crate) enum MissingGenerationPausedTickReplayResult {
+    Completed(ReplayedPausedMissingGenerationTicks),
+    Retry {
+        paused: PausedMissingPostprocessing,
+    },
+    Stale {
+        paused: PausedMissingPostprocessing,
+    },
+    Cancelled {
+        paused: PausedMissingPostprocessing,
+    },
+    Failed {
+        paused: PausedMissingPostprocessing,
+        error: anyhow::Error,
+    },
+}
+
+pub(crate) struct MissingGenerationPausedTickReplayWorker {
+    observed: MissingGenerationTargets,
+    inputs: MissingGenerationPostprocessingInputs,
+    cancelled: Arc<AtomicBool>,
+    result: Receiver<(
+        PausedMissingPostprocessing,
+        Result<native_session::loaded::ReplayedGeneratedTicks>,
+    )>,
+    finished: bool,
+}
+
+impl MissingGenerationPausedTickReplayWorker {
+    /// Rebase a paused pass against a live queue capture without blocking the
+    /// event loop or rerunning any already-completed callback.
+    pub fn start(
+        paused: PausedMissingPostprocessing,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: MissingGenerationPostprocessingInputs,
+    ) -> std::result::Result<Self, MissingGenerationPausedTickReplayError> {
+        if !paused.can_replay_ticks(streamer, session, &inputs) {
+            return Err(MissingGenerationPausedTickReplayError {
+                paused,
+                error: anyhow::anyhow!("paused postprocessing dependencies changed"),
+            });
+        }
+        let capture = match session.capture_saved_tick_queues() {
+            Ok(capture)
+                if capture.game_time() == inputs.game_time
+                    && capture.next_sub_tick() == inputs.next_sub_tick =>
+            {
+                capture
+            }
+            Ok(_) => {
+                return Err(MissingGenerationPausedTickReplayError {
+                    paused,
+                    error: anyhow::anyhow!("live tick timing differs from paused inputs"),
+                });
+            }
+            Err(error) => {
+                return Err(MissingGenerationPausedTickReplayError {
+                    paused,
+                    error: error.context("cannot capture live tick queues"),
+                });
+            }
+        };
+        let observed = paused.spawned.initialized.state.observed.clone();
+        let stamp = observed.stamp.clone();
+        let worker_inputs = inputs.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let (sender, result) = mpsc::channel();
+        crate::generation_staging::spawn_with_payload(
+            paused,
+            move |mut paused| {
+                let work = (|| -> Result<_> {
+                    let check = || -> Result<()> {
+                        anyhow::ensure!(
+                            !worker_cancelled.load(Ordering::Acquire) && stamp.is_current(),
+                            "paused tick replay was cancelled or became stale"
+                        );
+                        Ok(())
+                    };
+                    check()?;
+                    let replayed = capture.replay_generated_ticks(paused.stage.ticks())?;
+                    check()?;
+                    let previous_inputs = paused.inputs.clone();
+                    let SpawnedMissingGeneration { initialized, spawns, .. } = &mut paused.spawned;
+                    let previous = paused.stage.rebase_tick_clock(
+                        &initialized.state.batch,
+                        &initialized.light,
+                        previous_inputs.captured(),
+                        worker_inputs.captured(),
+                        |generated| check_replayed_generated_ticks(generated, replayed.ticks()),
+                        || {
+                            check()?;
+                            crate::fresh_generation::existing::CapturedCompletedSpawn::rebase_new_chunk_times(
+                                spawns,
+                                previous_inputs.spawn.last_update,
+                                worker_inputs.spawn.last_update,
+                            )
+                        },
+                    )?;
+                    paused.spawned.inputs = worker_inputs.spawn.clone();
+                    paused.inputs = worker_inputs.clone();
+                    drop(previous);
+                    check()?;
+                    Ok(replayed)
+                })();
+                let _ = sender.send((paused, work));
+            },
+            |task| {
+                thread::Builder::new()
+                    .name("missing-generation-paused-tick-replay".into())
+                    .spawn(task)
+                    .map(|_| ())
+            },
+        )
+        .map_err(|(paused, error)| MissingGenerationPausedTickReplayError {
+            paused,
+            error: anyhow::Error::new(error).context("cannot start paused tick replay"),
+        })?;
+        Ok(Self {
+            observed,
+            inputs,
+            cancelled,
+            result,
+            finished: false,
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn try_result(
+        &mut self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> Result<Option<MissingGenerationPausedTickReplayResult>> {
+        if self.finished {
+            return Ok(None);
+        }
+        let (paused, result) = match self.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                self.finished = true;
+                anyhow::bail!("paused tick replay stopped unexpectedly");
+            }
+        };
+        self.finished = true;
+        if self.cancelled.load(Ordering::Acquire) {
+            crate::generation_staging::discard_async(result);
+            return Ok(Some(MissingGenerationPausedTickReplayResult::Cancelled {
+                paused,
+            }));
+        }
+        if !self.observed.is_current(streamer, session)
+            || !paused.can_replay_ticks(streamer, session, inputs)
+        {
+            crate::generation_staging::discard_async(result);
+            return Ok(Some(MissingGenerationPausedTickReplayResult::Stale {
+                paused,
+            }));
+        }
+        if self.inputs != *inputs {
+            crate::generation_staging::discard_async(result);
+            return Ok(Some(MissingGenerationPausedTickReplayResult::Retry {
+                paused,
+            }));
+        }
+        Ok(Some(match result {
+            Ok(replayed)
+                if replayed.is_current(session) && paused.is_current(streamer, session, inputs) =>
+            {
+                MissingGenerationPausedTickReplayResult::Completed(
+                    ReplayedPausedMissingGenerationTicks {
+                        paused,
+                        inputs: inputs.clone(),
+                        replayed,
+                    },
+                )
+            }
+            Ok(replayed) => {
+                crate::generation_staging::discard_async(replayed);
+                MissingGenerationPausedTickReplayResult::Retry { paused }
+            }
+            Err(error) => MissingGenerationPausedTickReplayResult::Failed { paused, error },
+        }))
+    }
+}
+
+impl Drop for MissingGenerationPausedTickReplayWorker {
     fn drop(&mut self) {
         self.cancel();
         crate::generation_staging::discard_receiver(&mut self.result);

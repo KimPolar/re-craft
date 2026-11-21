@@ -1678,7 +1678,7 @@ pub(crate) struct CapturedMixedSaveCandidate {
 
 #[cfg(test)]
 impl CapturedMixedSaveCandidate {
-    fn chunk_count(&self) -> usize {
+    pub(crate) fn chunk_count(&self) -> usize {
         self._plan.chunk_count()
     }
 }
@@ -14246,8 +14246,12 @@ mod tests {
                             (
                                 "Records".into(),
                                 Tag::List {
-                                    element_type: TagType::End,
-                                    values: vec![],
+                                    element_type: TagType::Compound,
+                                    values: vec![Tag::Compound(vec![
+                                        ("pos".into(), Tag::IntArray(vec![8, 0, 40])),
+                                        ("type".into(), Tag::String("minecraft:home".into())),
+                                        ("free_tickets".into(), Tag::Int(1)),
+                                    ])],
                                 },
                             ),
                         ]),
@@ -16552,6 +16556,101 @@ mod tests {
                     stale = post_worker_inputs.clone();
                     stale.water_source_conversion = !stale.water_source_conversion;
                     assert!(!completed.is_current(&streamer, &worker_session, &stale));
+                    let rejected = match crate::chunk_stream::MissingGenerationSaveWorker::start(
+                        completed,
+                        &streamer,
+                        &worker_session,
+                        stale.clone(),
+                        10,
+                        |_| Ok(()),
+                    ) {
+                        Ok(_) => bail!("stale postprocessing was accepted for save preparation"),
+                        Err(failure) => failure,
+                    };
+                    assert!(rejected.error.to_string().contains("stale"));
+                    let wait_for_save = |worker: &mut crate::chunk_stream::MissingGenerationSaveWorker| -> Result<_> {
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+                        loop {
+                            if let Some(result) = worker.try_result(&streamer, &worker_session, &post_worker_inputs)? {
+                                break Ok(result);
+                            }
+                            ensure!(std::time::Instant::now() < deadline, "save candidate preparation timed out");
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                    };
+                    let mut cancelled = crate::chunk_stream::MissingGenerationSaveWorker::start(
+                        rejected.postprocessed,
+                        &streamer,
+                        &worker_session,
+                        post_worker_inputs.clone(),
+                        10,
+                        |_| Ok(()),
+                    )
+                    .map_err(|failure| failure.error)?;
+                    cancelled.cancel();
+                    let postprocessed = match wait_for_save(&mut cancelled)? {
+                        crate::chunk_stream::MissingGenerationSaveResult::Cancelled {
+                            postprocessed,
+                        } => postprocessed,
+                        _ => bail!("cancelled save preparation returned another outcome"),
+                    };
+                    assert!(
+                        cancelled
+                            .try_result(&streamer, &worker_session, &post_worker_inputs)?
+                            .is_none()
+                    );
+                    let mut rejected_poi = crate::chunk_stream::MissingGenerationSaveWorker::start(
+                        postprocessed,
+                        &streamer,
+                        &worker_session,
+                        post_worker_inputs.clone(),
+                        10,
+                        |_| bail!("unsupported test POI type"),
+                    )
+                    .map_err(|failure| failure.error)?;
+                    let postprocessed = match wait_for_save(&mut rejected_poi)? {
+                        crate::chunk_stream::MissingGenerationSaveResult::Failed {
+                            postprocessed,
+                            error,
+                        } => {
+                            assert!(
+                                error.to_string().contains("unsupported test POI type"),
+                                "{error:#}"
+                            );
+                            postprocessed
+                        }
+                        _ => bail!("invalid POI type was accepted"),
+                    };
+                    let mut save_worker = crate::chunk_stream::MissingGenerationSaveWorker::start(
+                        postprocessed,
+                        &streamer,
+                        &worker_session,
+                        post_worker_inputs.clone(),
+                        10,
+                        |id| {
+                            ensure!(id.matches("minecraft:home"), "unexpected POI type");
+                            Ok(())
+                        },
+                    )
+                    .map_err(|failure| failure.error)?;
+                    let prepared = match wait_for_save(&mut save_worker)? {
+                        crate::chunk_stream::MissingGenerationSaveResult::Completed(prepared) => {
+                            prepared
+                        }
+                        crate::chunk_stream::MissingGenerationSaveResult::Failed {
+                            error, ..
+                        } => return Err(error.context("save candidate preparation failed")),
+                        _ => bail!("save candidate preparation was unexpectedly cancelled"),
+                    };
+                    assert_eq!(prepared.targets(), &[target, second]);
+                    assert!(prepared.is_current(&streamer, &worker_session, &post_worker_inputs));
+                    assert!(!prepared.is_current(&streamer, &worker_session, &stale));
+                    let (completed, candidate) = prepared.into_checked_parts(
+                        &streamer,
+                        &worker_session,
+                        &post_worker_inputs,
+                    )?;
+                    assert_eq!(candidate.chunk_count(), 2);
                     let (spawned, completed) = completed.into_checked_parts(
                         &streamer,
                         &worker_session,

@@ -3241,6 +3241,257 @@ impl Drop for MissingGenerationPostprocessingWorker {
     }
 }
 
+/// A generated storage candidate and the exact private pass that produced it.
+/// Live effects, other converted chunks, clocks and disk writes still require
+/// reconciliation before this can be attached to a session or saved.
+pub(crate) struct PreparedMissingGenerationSave {
+    postprocessed: PostprocessedMissingGeneration,
+    candidate: crate::fresh_generation::existing::CapturedMixedSaveCandidate,
+}
+
+impl PreparedMissingGenerationSave {
+    pub fn is_current(
+        &self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> bool {
+        self.postprocessed.is_current(streamer, session, inputs)
+    }
+
+    pub fn targets(&self) -> &[ChunkPos] {
+        self.postprocessed.targets()
+    }
+
+    /// Neither returned part authorizes publication or a save by itself.
+    pub fn into_checked_parts(
+        self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> Result<(
+        PostprocessedMissingGeneration,
+        crate::fresh_generation::existing::CapturedMixedSaveCandidate,
+    )> {
+        if !self.is_current(streamer, session, inputs) {
+            crate::generation_staging::discard_async(self);
+            anyhow::bail!("captured save candidate is stale");
+        }
+        Ok((self.postprocessed, self.candidate))
+    }
+}
+
+pub(crate) struct MissingGenerationSaveStartError {
+    pub postprocessed: PostprocessedMissingGeneration,
+    pub error: anyhow::Error,
+}
+
+/// A reported error or cancellation retains the private postprocessing result
+/// so its caller can retry with an appropriate validator.
+pub(crate) enum MissingGenerationSaveResult {
+    Completed(PreparedMissingGenerationSave),
+    Cancelled {
+        postprocessed: PostprocessedMissingGeneration,
+    },
+    Failed {
+        postprocessed: PostprocessedMissingGeneration,
+        error: anyhow::Error,
+    },
+}
+
+pub(crate) struct MissingGenerationSaveWorker {
+    observed: MissingGenerationTargets,
+    inputs: MissingGenerationPostprocessingInputs,
+    cancelled: Arc<AtomicBool>,
+    result: Receiver<MissingGenerationSaveResult>,
+    finished: bool,
+}
+
+impl MissingGenerationSaveWorker {
+    /// Encode postprocessed terrain, entities and POIs on a worker. The POI
+    /// validator must use the same registry as the captured generation inputs.
+    /// The result remains private and cannot be written or attached yet.
+    pub fn start(
+        postprocessed: PostprocessedMissingGeneration,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: MissingGenerationPostprocessingInputs,
+        region_timestamp_seconds: u32,
+        mut validate_poi_type: impl FnMut(&native_persistence::nbt::JavaString) -> Result<()>
+        + Send
+        + 'static,
+    ) -> std::result::Result<Self, MissingGenerationSaveStartError> {
+        if !postprocessed.is_current(streamer, session, &inputs) {
+            return Err(MissingGenerationSaveStartError {
+                postprocessed,
+                error: anyhow::anyhow!("postprocessed generation is stale"),
+            });
+        }
+        let observed = postprocessed.spawned.initialized.state.observed.clone();
+        let worker_inputs = inputs.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let (sender, result) = mpsc::channel();
+        crate::generation_staging::spawn_with_payload(
+            postprocessed,
+            move |mut postprocessed| {
+                let work = (|| -> Result<_> {
+                    let initialized = &mut postprocessed.spawned.initialized;
+                    let state = &mut initialized.state;
+                    let stamp = state.observed.stamp.clone();
+                    let check = || -> Result<()> {
+                        anyhow::ensure!(
+                            !worker_cancelled.load(Ordering::Acquire),
+                            "save candidate preparation cancelled"
+                        );
+                        anyhow::ensure!(stamp.is_current(), "terrain assembly is stale");
+                        Ok(())
+                    };
+                    let captured = worker_inputs.captured();
+                    check()?;
+                    let sections = state.generator.captured_mixed_postprocessed_sections(
+                        &state.batch,
+                        &initialized.light,
+                        &postprocessed.completed,
+                        postprocessed.targets.iter().copied(),
+                        captured,
+                    )?;
+                    check()?;
+                    let components = state.generator.captured_mixed_postprocessed_components(
+                        &state.batch,
+                        &initialized.light,
+                        &postprocessed.completed,
+                        &sections,
+                        captured,
+                    )?;
+                    check()?;
+                    let drafts = state.generator.draft_captured_mixed_full_chunks(
+                        &state.batch,
+                        &initialized.light,
+                        &postprocessed.completed,
+                        &components,
+                        captured,
+                    )?;
+                    check()?;
+                    let poi = state.generator.draft_captured_mixed_existing_poi(
+                        &state.batch,
+                        &initialized.light,
+                        &postprocessed.completed,
+                        &components,
+                        captured,
+                        &mut validate_poi_type,
+                    )?;
+                    check()?;
+                    let candidate = state.generator.stage_captured_mixed_full_save_plan(
+                        &state.batch,
+                        &initialized.light,
+                        &postprocessed.completed,
+                        &components,
+                        &drafts,
+                        &poi,
+                        captured,
+                        region_timestamp_seconds,
+                    )?;
+                    check()?;
+                    Ok(candidate)
+                })();
+                let outcome = match work {
+                    Ok(candidate) => {
+                        MissingGenerationSaveResult::Completed(PreparedMissingGenerationSave {
+                            postprocessed,
+                            candidate,
+                        })
+                    }
+                    Err(error) => MissingGenerationSaveResult::Failed {
+                        postprocessed,
+                        error,
+                    },
+                };
+                let _ = sender.send(outcome);
+            },
+            |task| {
+                thread::Builder::new()
+                    .name("missing-generation-save-candidate".into())
+                    .spawn(task)
+                    .map(|_| ())
+            },
+        )
+        .map_err(|(postprocessed, error)| MissingGenerationSaveStartError {
+            postprocessed,
+            error: anyhow::Error::new(error).context("cannot start save candidate preparation"),
+        })?;
+        Ok(Self {
+            observed,
+            inputs,
+            cancelled,
+            result,
+            finished: false,
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn try_result(
+        &mut self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> Result<Option<MissingGenerationSaveResult>> {
+        if self.finished {
+            return Ok(None);
+        }
+        let result = match self.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                self.finished = true;
+                anyhow::bail!("save candidate preparation stopped unexpectedly");
+            }
+        };
+        self.finished = true;
+        let current = match &result {
+            MissingGenerationSaveResult::Completed(prepared) => {
+                prepared.is_current(streamer, session, inputs)
+            }
+            MissingGenerationSaveResult::Cancelled { postprocessed }
+            | MissingGenerationSaveResult::Failed { postprocessed, .. } => {
+                postprocessed.is_current(streamer, session, inputs)
+            }
+        };
+        if self.inputs != *inputs || !self.observed.is_current(streamer, session) || !current {
+            crate::generation_staging::discard_async(result);
+            anyhow::bail!("save candidate preparation became stale");
+        }
+        if self.cancelled.load(Ordering::Acquire) {
+            let postprocessed = match result {
+                MissingGenerationSaveResult::Completed(prepared) => {
+                    let PreparedMissingGenerationSave {
+                        postprocessed,
+                        candidate,
+                    } = prepared;
+                    crate::generation_staging::discard_async(candidate);
+                    postprocessed
+                }
+                MissingGenerationSaveResult::Cancelled { postprocessed }
+                | MissingGenerationSaveResult::Failed { postprocessed, .. } => postprocessed,
+            };
+            return Ok(Some(MissingGenerationSaveResult::Cancelled {
+                postprocessed,
+            }));
+        }
+        Ok(Some(result))
+    }
+}
+
+impl Drop for MissingGenerationSaveWorker {
+    fn drop(&mut self) {
+        self.cancel();
+        crate::generation_staging::discard_receiver(&mut self.result);
+    }
+}
+
 /// Build a controlled scheduling observation around real captured generation
 /// data so the worker's ownership and result path can be exercised in tests.
 #[cfg(test)]

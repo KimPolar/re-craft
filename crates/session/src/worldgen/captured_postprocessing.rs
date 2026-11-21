@@ -23,11 +23,44 @@ use super::{
 
 /// Non-writable components of a captured postprocessing result. Sections,
 /// entity sidecars, source metadata and live state require separate validation.
+#[derive(Clone)]
 pub struct CapturedPostprocessedChunkData {
     pub heightmaps: native_persistence::nbt::Tag,
     pub block_ticks: native_persistence::nbt::Tag,
     pub fluid_ticks: native_persistence::nbt::Tag,
     pub block_entities: native_persistence::nbt::Tag,
+}
+
+/// A converted chunk's preview, including marks that still need processing.
+/// Source documents, light, entity sidecars and live state remain separate.
+pub struct CapturedConvertedChunkData {
+    pub data: CapturedPostprocessedChunkData,
+    pub deferred_postprocessing: Option<native_persistence::nbt::Tag>,
+}
+
+/// A worker-prepared view of every chunk registered by one captured pass.
+/// Saving, publishing, and activating deferred chunks still require their
+/// source and all other generated effects to be reconciled.
+pub struct CapturedConvertedChunkPreview {
+    source: Arc<()>,
+    region: super::PostprocessedGeneratedRegion,
+    chunks: BTreeMap<ChunkPos, CapturedConvertedChunkData>,
+}
+
+impl CapturedConvertedChunkPreview {
+    /// The identity test does not replace validation of the source pass or
+    /// of the live session that will eventually receive these chunks.
+    pub fn matches_source(&self, source: &super::PostprocessedGeneratedRegion) -> bool {
+        Arc::ptr_eq(&self.source, &source.identity)
+    }
+
+    pub fn region(&self) -> &super::PostprocessedGeneratedRegion {
+        &self.region
+    }
+
+    pub fn chunks(&self) -> &BTreeMap<ChunkPos, CapturedConvertedChunkData> {
+        &self.chunks
+    }
 }
 
 pub(super) struct CapturedPostprocessingTags {
@@ -242,7 +275,8 @@ impl CarvedTerrainWorld {
         )
     }
 
-    fn validate_captured_postprocessing(
+    /// Recheck a captured pass without authorizing publication or saving.
+    pub fn validate_captured_postprocessing(
         &self,
         completed: &super::PostprocessedGeneratedRegion,
     ) -> Result<()> {
@@ -271,6 +305,115 @@ impl CarvedTerrainWorld {
         Ok(())
     }
 
+    /// Preview all converted chunks, preserving the marks and pending ticks of
+    /// neighbors that have not run their postprocessing callbacks. Run on a
+    /// worker: preparing block entities and encoding queues can be expensive.
+    /// A failed check or conversion leaves the completed pass unchanged.
+    pub fn captured_converted_chunk_preview(
+        &self,
+        completed: &super::PostprocessedGeneratedRegion,
+        engine: &StagedGenerationLightEngine,
+        registry: &GeneratedBlockRegistry,
+        block_ids: &BTreeSet<String>,
+        positions: impl IntoIterator<Item = ChunkPos>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<CapturedConvertedChunkPreview> {
+        check()?;
+        self.validate_captured_postprocessing(completed)?;
+        let mut selected = BTreeSet::new();
+        for pos in positions {
+            check()?;
+            ensure!(selected.insert(pos), "duplicate converted chunk");
+        }
+        let available: BTreeSet<_> = completed
+            .chunks
+            .iter()
+            .copied()
+            .chain(completed.deferred_chunks())
+            .collect();
+        let registered: BTreeSet<_> = completed
+            .ticks()
+            .registration_order()
+            .iter()
+            .copied()
+            .collect();
+        ensure!(
+            !selected.is_empty() && selected == available,
+            "all converted chunks must be selected"
+        );
+        ensure!(
+            registered == available
+                && registered.len() == completed.ticks().registration_order().len(),
+            "converted tick registrations differ"
+        );
+        let mut marks = BTreeMap::new();
+        for pos in completed.deferred_chunks() {
+            check()?;
+            marks.insert(pos, completed.deferred_postprocessing_data(pos)?);
+        }
+        let mut stage = self.resume_captured_postprocessing(registry, engine, completed)?;
+        let mut deferred_entities = BTreeMap::new();
+        for &pos in marks.keys() {
+            check()?;
+            deferred_entities.insert(pos, stage.capture_deferred_block_entities(pos)?);
+        }
+        check()?;
+        let region = stage.finish()?;
+        let data = self.captured_converted_chunk_data_inner(
+            &region,
+            registry,
+            block_ids,
+            selected,
+            Some(&deferred_entities),
+            &mut check,
+        )?;
+        let mut chunks = BTreeMap::new();
+        for (pos, data) in data {
+            check()?;
+            chunks.insert(
+                pos,
+                CapturedConvertedChunkData {
+                    data,
+                    deferred_postprocessing: marks.remove(&pos),
+                },
+            );
+        }
+        ensure!(marks.is_empty(), "deferred chunk preview is missing");
+        check()?;
+        Ok(CapturedConvertedChunkPreview {
+            source: Arc::clone(&completed.identity),
+            region,
+            chunks,
+        })
+    }
+
+    /// Recheck both sealed passes and their identity before consuming a
+    /// preview. Callers must separately validate all live and disk inputs.
+    pub fn validate_captured_converted_preview(
+        &self,
+        completed: &super::PostprocessedGeneratedRegion,
+        preview: &CapturedConvertedChunkPreview,
+    ) -> Result<()> {
+        self.validate_captured_postprocessing(completed)?;
+        ensure!(
+            preview.matches_source(completed),
+            "converted preview is stale"
+        );
+        self.validate_captured_postprocessing(&preview.region)?;
+        ensure!(
+            preview.chunks.keys().copied().collect::<BTreeSet<_>>()
+                == preview
+                    .region
+                    .ticks()
+                    .registration_order()
+                    .iter()
+                    .copied()
+                    .collect(),
+            "converted preview coverage differs"
+        );
+        Ok(())
+    }
+
     /// Encode heightmaps, pending LevelChunk ticks and promoted block entities
     /// from one sealed pass. This alone does not authorize a chunk save.
     pub fn captured_postprocessed_chunk_data(
@@ -280,18 +423,42 @@ impl CarvedTerrainWorld {
         block_ids: &BTreeSet<String>,
         positions: impl IntoIterator<Item = ChunkPos>,
     ) -> Result<BTreeMap<ChunkPos, CapturedPostprocessedChunkData>> {
+        self.captured_converted_chunk_data_inner(
+            completed,
+            registry,
+            block_ids,
+            positions,
+            None,
+            &mut || Ok(()),
+        )
+    }
+
+    fn captured_converted_chunk_data_inner(
+        &self,
+        completed: &super::PostprocessedGeneratedRegion,
+        registry: &GeneratedBlockRegistry,
+        block_ids: &BTreeSet<String>,
+        positions: impl IntoIterator<Item = ChunkPos>,
+        deferred_entities: Option<&BTreeMap<ChunkPos, native_persistence::nbt::Tag>>,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<BTreeMap<ChunkPos, CapturedPostprocessedChunkData>> {
         use native_world::loaded::{SavedBlockTick, SavedFluidTick};
+        check()?;
         self.validate_captured_postprocessing(completed)?;
         let mut selected = BTreeSet::new();
         for pos in positions {
+            check()?;
             ensure!(selected.insert(pos), "duplicate postprocessed chunk");
             ensure!(
-                completed.chunks.contains(&pos),
+                completed.chunks.contains(&pos)
+                    || (completed.deferred_tasks.contains_key(&pos)
+                        && deferred_entities.is_some_and(|entities| entities.contains_key(&pos))),
                 "chunk was not postprocessed"
             );
         }
         ensure!(!selected.is_empty(), "no postprocessed chunks selected");
         for edit in &completed.sealed_edits {
+            check()?;
             if !selected.contains(&edit.chunk()) {
                 continue;
             }
@@ -322,6 +489,7 @@ impl CarvedTerrainWorld {
         selected
             .into_iter()
             .map(|pos| {
+                check()?;
                 let ticks = completed
                     .ticks()
                     .chunk(pos)
@@ -364,7 +532,14 @@ impl CarvedTerrainWorld {
                         fluid_ticks: native_persistence::generated_ticks::encode_level_fluid_ticks(
                             pos, &fluids,
                         )?,
-                        block_entities: completed.block_entity_data(pos)?,
+                        block_entities: if completed.chunks.contains(&pos) {
+                            completed.block_entity_data(pos)?
+                        } else {
+                            deferred_entities
+                                .and_then(|entities| entities.get(&pos))
+                                .context("deferred block entity snapshot is missing")?
+                                .clone()
+                        },
                     },
                 ))
             })
@@ -380,11 +555,35 @@ impl CarvedTerrainWorld {
         registry: &GeneratedBlockRegistry,
         positions: impl IntoIterator<Item = ChunkPos>,
     ) -> Result<BTreeMap<ChunkPos, Option<native_persistence::nbt::NamedTag>>> {
+        self.captured_converted_missing_poi_inner(completed, registry, positions, false)
+    }
+
+    /// Prepare POI previews for completed and deferred converted chunks.
+    /// Actual source sidecars and live tickets must still be checked.
+    pub fn captured_converted_missing_poi_snapshot(
+        &self,
+        completed: &super::PostprocessedGeneratedRegion,
+        preview: &CapturedConvertedChunkPreview,
+        registry: &GeneratedBlockRegistry,
+        positions: impl IntoIterator<Item = ChunkPos>,
+    ) -> Result<BTreeMap<ChunkPos, Option<native_persistence::nbt::NamedTag>>> {
+        self.validate_captured_converted_preview(completed, preview)?;
+        self.captured_converted_missing_poi_inner(&preview.region, registry, positions, true)
+    }
+
+    fn captured_converted_missing_poi_inner(
+        &self,
+        completed: &super::PostprocessedGeneratedRegion,
+        registry: &GeneratedBlockRegistry,
+        positions: impl IntoIterator<Item = ChunkPos>,
+        include_deferred: bool,
+    ) -> Result<BTreeMap<ChunkPos, Option<native_persistence::nbt::NamedTag>>> {
         self.validate_captured_postprocessing(completed)?;
         let mut output = BTreeMap::new();
         for pos in positions {
             ensure!(
-                completed.chunks.contains(&pos),
+                completed.chunks.contains(&pos)
+                    || (include_deferred && completed.deferred_tasks.contains_key(&pos)),
                 "chunk was not postprocessed"
             );
             ensure!(!output.contains_key(&pos), "duplicate postprocessed chunk");
@@ -420,13 +619,51 @@ impl CarvedTerrainWorld {
         completed: &super::PostprocessedGeneratedRegion,
         registry: &GeneratedBlockRegistry,
         sources: impl IntoIterator<Item = (ChunkPos, &'a native_persistence::world::SavedPoiChunk)>,
+        validate_type: impl FnMut(&native_persistence::nbt::JavaString) -> Result<()>,
+    ) -> Result<BTreeMap<ChunkPos, native_persistence::nbt::NamedTag>> {
+        self.captured_converted_existing_poi_inner(
+            completed,
+            registry,
+            sources,
+            validate_type,
+            false,
+        )
+    }
+
+    /// Refresh captured existing POI sidecars against a converted preview.
+    /// The caller must recheck the original sidecars and live tickets.
+    pub fn captured_converted_existing_poi_snapshot<'a>(
+        &self,
+        completed: &super::PostprocessedGeneratedRegion,
+        preview: &CapturedConvertedChunkPreview,
+        registry: &GeneratedBlockRegistry,
+        sources: impl IntoIterator<Item = (ChunkPos, &'a native_persistence::world::SavedPoiChunk)>,
+        validate_type: impl FnMut(&native_persistence::nbt::JavaString) -> Result<()>,
+    ) -> Result<BTreeMap<ChunkPos, native_persistence::nbt::NamedTag>> {
+        self.validate_captured_converted_preview(completed, preview)?;
+        self.captured_converted_existing_poi_inner(
+            &preview.region,
+            registry,
+            sources,
+            validate_type,
+            true,
+        )
+    }
+
+    fn captured_converted_existing_poi_inner<'a>(
+        &self,
+        completed: &super::PostprocessedGeneratedRegion,
+        registry: &GeneratedBlockRegistry,
+        sources: impl IntoIterator<Item = (ChunkPos, &'a native_persistence::world::SavedPoiChunk)>,
         mut validate_type: impl FnMut(&native_persistence::nbt::JavaString) -> Result<()>,
+        include_deferred: bool,
     ) -> Result<BTreeMap<ChunkPos, native_persistence::nbt::NamedTag>> {
         self.validate_captured_postprocessing(completed)?;
         let mut output = BTreeMap::new();
         for (pos, source) in sources {
             ensure!(
-                completed.chunks.contains(&pos),
+                completed.chunks.contains(&pos)
+                    || (include_deferred && completed.deferred_tasks.contains_key(&pos)),
                 "chunk was not postprocessed"
             );
             ensure!(!output.contains_key(&pos), "duplicate postprocessed chunk");
@@ -470,12 +707,45 @@ impl CarvedTerrainWorld {
         registry: &GeneratedBlockRegistry,
         positions: impl IntoIterator<Item = ChunkPos>,
     ) -> Result<VisibleLightSnapshot> {
+        self.captured_converted_light_snapshot_inner(completed, engine, registry, positions, false)
+    }
+
+    /// Drain light for a preview that also contains deferred converted chunks.
+    /// The original captured pass is checked again; this is not a live light
+    /// engine update or permission to publish the preview.
+    pub fn captured_converted_light_snapshot(
+        &self,
+        completed: &super::PostprocessedGeneratedRegion,
+        preview: &CapturedConvertedChunkPreview,
+        engine: &StagedGenerationLightEngine,
+        registry: &GeneratedBlockRegistry,
+        positions: impl IntoIterator<Item = ChunkPos>,
+    ) -> Result<VisibleLightSnapshot> {
+        self.validate_captured_converted_preview(completed, preview)?;
+        self.captured_converted_light_snapshot_inner(
+            &preview.region,
+            engine,
+            registry,
+            positions,
+            true,
+        )
+    }
+
+    fn captured_converted_light_snapshot_inner(
+        &self,
+        completed: &super::PostprocessedGeneratedRegion,
+        engine: &StagedGenerationLightEngine,
+        registry: &GeneratedBlockRegistry,
+        positions: impl IntoIterator<Item = ChunkPos>,
+        include_deferred: bool,
+    ) -> Result<VisibleLightSnapshot> {
         self.validate_captured_postprocessing(completed)?;
         let mut covered = BTreeSet::new();
         for pos in positions {
             ensure!(covered.insert(pos), "duplicate postprocessed light chunk");
             ensure!(
-                completed.chunks.contains(&pos),
+                completed.chunks.contains(&pos)
+                    || (include_deferred && completed.deferred_tasks.contains_key(&pos)),
                 "light chunk was not postprocessed"
             );
         }
@@ -739,7 +1009,8 @@ mod tests {
     #[ignore = "requires installed Minecraft Java Edition 26.3"]
     fn captured_completed_pass_resumes_deferred_without_replaying_ticks() -> Result<()> {
         use super::super::PostprocessingAttempt;
-        use super::super::chunk_ticks::{ChunkTicks, RegionTicks};
+        use super::super::chunk_ticks::{ChunkTicks, RegionTicks, SavedTick};
+        use super::super::entity_order::PendingPositions;
         use native_core::postprocessing::PostProcessing;
         use native_persistence::nbt::{Tag, TagType};
 
@@ -766,11 +1037,19 @@ mod tests {
                 .default_properties("minecraft:barrel")
                 .context("barrel state is unavailable")?,
         });
+        let chest = world.intern_state(BlockState {
+            name: "minecraft:chest".into(),
+            properties: registry
+                .default_properties("minecraft:chest")
+                .context("chest state is unavailable")?,
+        });
         for pos in [first, second] {
             let mut blocks = Box::new([stone; BLOCK_COUNT]);
             if pos == first {
                 blocks[8 + 8 * 16 + 8 * 256] = sand;
                 blocks[1 + 1 * 16 + 2 * 256] = barrel;
+            } else {
+                blocks[1 + 1 * 16 + 2 * 256] = chest;
             }
             world.chunks.insert(
                 pos,
@@ -805,21 +1084,54 @@ mod tests {
             StagedGenerationLightEngine::new(FreshGenerationLightTracker::new(&terrain, false)?);
         let mut marks = PostProcessing::new(0, 16).context("invalid postprocessing bounds")?;
         marks.mark(8, 8, 8);
-        let empty = Arc::new(PostProcessing::new(0, 16).context("invalid postprocessing bounds")?);
+        let mut deferred_marks =
+            PostProcessing::new(0, 16).context("invalid postprocessing bounds")?;
+        deferred_marks.mark(18, 8, 8);
+        deferred_marks.mark(18, 8, 8);
+        let deferred_marks = Arc::new(deferred_marks);
         let mut ticks = BTreeMap::new();
         for pos in [first, second] {
+            let block_tick = SavedTick {
+                kind: "minecraft:stone".into(),
+                position: [18, 8, 8],
+                delay: 7,
+                priority: -1,
+            };
+            let fluid_tick = SavedTick {
+                kind: "minecraft:water".into(),
+                position: [18, 8, 8],
+                delay: 8,
+                priority: 1,
+            };
             ticks.insert(
                 pos,
                 ConvertedChunkTicks {
-                    blocks: ChunkTicks::from_saved(pos, vec![])?,
-                    fluids: ChunkTicks::from_saved(pos, vec![])?,
+                    blocks: ChunkTicks::from_saved(
+                        pos,
+                        if pos == second {
+                            vec![block_tick.clone(), block_tick]
+                        } else {
+                            vec![]
+                        },
+                    )?,
+                    fluids: ChunkTicks::from_saved(
+                        pos,
+                        if pos == second {
+                            vec![fluid_tick]
+                        } else {
+                            vec![]
+                        },
+                    )?,
                 },
             );
         }
         let region = ConvertedPostprocessingRegion {
             tasks: BTreeMap::from([
                 (first, PostprocessingTask::new(Arc::new(marks), first)),
-                (second, PostprocessingTask::new(empty, second)),
+                (
+                    second,
+                    PostprocessingTask::new(Arc::clone(&deferred_marks), second),
+                ),
             ]),
             ticks: RegionTicks::new(ticks, 100, 0)?,
         };
@@ -854,15 +1166,27 @@ mod tests {
         let entities = [first, second]
             .into_iter()
             .map(|pos| {
+                let mut pending = PendingPositions::default();
+                let mut values = Vec::new();
+                if pos == second {
+                    let position = [17, 2, 1];
+                    pending.insert(position);
+                    values.push(Tag::Compound(vec![
+                        ("id".into(), Tag::String("DUMMY".into())),
+                        ("x".into(), Tag::Int(position[0])),
+                        ("y".into(), Tag::Int(position[1])),
+                        ("z".into(), Tag::Int(position[2])),
+                    ]));
+                }
                 Ok((
                     pos,
                     ConvertedBlockEntities::from_proto(
                         Tag::List {
                             element_type: TagType::Compound,
-                            values: vec![],
+                            values,
                         },
                         None,
-                        None,
+                        Some(&pending),
                     )?,
                 ))
             })
@@ -873,6 +1197,36 @@ mod tests {
         assert_eq!(
             initial.try_poll(first, 64)?,
             PostprocessingAttempt::Progress { complete: true }
+        );
+        let mut unsupported = initial.clone();
+        *unsupported.region.tasks.get_mut(&second).unwrap() =
+            PostprocessingTask::new(Arc::clone(&deferred_marks), second).with_upgrade_ticks(
+                super::super::postprocessing::UpgradeTicks {
+                    blocks: vec![SavedTick {
+                        kind: "minecraft:stone".into(),
+                        position: [18, 8, 8],
+                        delay: 1,
+                        priority: 0,
+                    }],
+                    fluids: vec![],
+                },
+            )?;
+        let unsupported = unsupported.finish()?;
+        let error = terrain
+            .captured_converted_chunk_preview(
+                &unsupported,
+                &engine,
+                &registry,
+                &ids,
+                [first, second],
+                || Ok(()),
+            )
+            .err()
+            .context("unserialized upgrade ticks were accepted")?;
+        assert!(error.to_string().contains("deferred upgrade ticks"));
+        assert_eq!(
+            unsupported.deferred_chunks().collect::<Vec<_>>(),
+            vec![second]
         );
         let mut expected_light = None;
         for drain in [false, true] {
@@ -888,6 +1242,127 @@ mod tests {
                 )?);
             }
             let mut completed = original.finish()?;
+            let original_ticks = completed.ticks().activated_snapshot();
+            for invalid in [
+                vec![],
+                vec![first],
+                vec![first, first, second],
+                vec![first, second, ChunkPos { x: 9, z: 9 }],
+            ] {
+                assert!(
+                    terrain
+                        .captured_converted_chunk_preview(
+                            &completed,
+                            &engine,
+                            &registry,
+                            &ids,
+                            invalid,
+                            || Ok(()),
+                        )
+                        .is_err()
+                );
+            }
+            let mut checks = 0;
+            let cancelled = terrain.captured_converted_chunk_preview(
+                &completed,
+                &engine,
+                &registry,
+                &ids,
+                [first, second],
+                || {
+                    checks += 1;
+                    if checks == 6 {
+                        anyhow::bail!("injected preview cancellation");
+                    }
+                    Ok(())
+                },
+            );
+            assert!(
+                cancelled
+                    .err()
+                    .context("cancelled preview succeeded")?
+                    .to_string()
+                    .contains("injected preview cancellation")
+            );
+            assert_eq!(completed.ticks().activated_snapshot(), original_ticks);
+            assert_eq!(
+                completed.deferred_chunks().collect::<Vec<_>>(),
+                vec![second]
+            );
+            assert!(completed.block_entity_data(second).is_err());
+            let converted = terrain.captured_converted_chunk_preview(
+                &completed,
+                &engine,
+                &registry,
+                &ids,
+                [first, second],
+                || Ok(()),
+            )?;
+            assert!(converted.matches_source(&completed));
+            terrain.validate_captured_converted_preview(&completed, &converted)?;
+            assert_eq!(converted.chunks().len(), 2);
+            assert!(converted.chunks()[&first].deferred_postprocessing.is_none());
+            let deferred = &converted.chunks()[&second];
+            let marks = native_persistence::postprocessing::decode(
+                deferred.deferred_postprocessing.as_ref().unwrap(),
+                0,
+                16,
+            )?;
+            assert_eq!(&marks, deferred_marks.as_ref());
+            assert_eq!(deferred.data.heightmaps, maps.to_tag()?);
+            let Tag::List { values: blocks, .. } = &deferred.data.block_ticks else {
+                unreachable!()
+            };
+            assert_eq!(blocks.len(), 2);
+            assert_eq!(blocks[0], blocks[1]);
+            assert_eq!(
+                blocks[0].get("i"),
+                Some(&Tag::String("minecraft:stone".into()))
+            );
+            assert_eq!(blocks[0].get("t"), Some(&Tag::Int(7)));
+            let Tag::List { values: fluids, .. } = &deferred.data.fluid_ticks else {
+                unreachable!()
+            };
+            assert_eq!(fluids.len(), 1);
+            assert_eq!(
+                fluids[0].get("i"),
+                Some(&Tag::String("minecraft:water".into()))
+            );
+            assert_eq!(fluids[0].get("t"), Some(&Tag::Int(8)));
+            let Tag::List {
+                values: entities, ..
+            } = &deferred.data.block_entities
+            else {
+                unreachable!()
+            };
+            assert_eq!(entities.len(), 1);
+            assert_eq!(
+                entities[0].get("id"),
+                Some(&Tag::String("minecraft:chest".into()))
+            );
+            assert_eq!(entities[0].get("keepPacked"), Some(&Tag::Byte(0)));
+            let converted_light = terrain.captured_converted_light_snapshot(
+                &completed,
+                &converted,
+                &engine,
+                &registry,
+                [first, second],
+            )?;
+            assert!(converted_light.has_block_channel());
+            assert!(converted_light.expanded_section(second, 0).is_some());
+            assert!(
+                terrain
+                    .captured_converted_chunk_preview(
+                        &completed,
+                        &engine,
+                        &registry,
+                        &BTreeSet::new(),
+                        [first, second],
+                        || Ok(()),
+                    )
+                    .is_err()
+            );
+            assert_eq!(completed.ticks().activated_snapshot(), original_ticks);
             let data =
                 terrain.captured_postprocessed_chunk_data(&completed, &registry, &ids, [first])?;
             let chunk = &data[&first];
@@ -939,6 +1414,57 @@ mod tests {
                 decoded.sections[&0].records[0]
                     .type_id
                     .matches("minecraft:fisherman")
+            );
+            let converted_poi = terrain.captured_converted_missing_poi_snapshot(
+                &completed,
+                &converted,
+                &registry,
+                [first, second],
+            )?;
+            assert_eq!(converted_poi[&first], poi[&first]);
+            assert!(converted_poi[&second].is_none());
+            let empty_poi = native_persistence::world::SavedPoiChunk::from_document(
+                native_persistence::nbt::NamedTag {
+                    name: "".into(),
+                    value: Tag::Compound(vec![
+                        ("DataVersion".into(), Tag::Int(5023)),
+                        ("Sections".into(), Tag::Compound(vec![])),
+                    ]),
+                },
+                native_persistence::world::ChunkPos { x: 1, z: 0 },
+            )?;
+            let converted_existing = terrain.captured_converted_existing_poi_snapshot(
+                &completed,
+                &converted,
+                &registry,
+                [(first, &decoded), (second, &empty_poi)],
+                |kind| {
+                    ensure!(kind.matches("minecraft:fisherman"), "unknown POI type");
+                    Ok(())
+                },
+            )?;
+            assert_eq!(converted_existing[&first], *decoded.document);
+            assert!(converted_existing.contains_key(&second));
+            assert!(
+                terrain
+                    .captured_converted_missing_poi_snapshot(
+                        &completed,
+                        &converted,
+                        &registry,
+                        [second, second],
+                    )
+                    .is_err()
+            );
+            assert!(
+                terrain
+                    .captured_converted_existing_poi_snapshot(
+                        &completed,
+                        &converted,
+                        &registry,
+                        [(first, &decoded), (first, &decoded)],
+                        |_| Ok(()),
+                    )
+                    .is_err()
             );
             let existing = terrain.captured_postprocessed_existing_poi_snapshot(
                 &completed,
@@ -1082,6 +1608,32 @@ mod tests {
                 vec![second]
             );
             completed.edits.push(BlockPosition { x: 8, y: 8, z: 8 });
+            assert!(
+                terrain
+                    .validate_captured_converted_preview(&completed, &converted)
+                    .is_err()
+            );
+            assert!(
+                terrain
+                    .captured_converted_missing_poi_snapshot(
+                        &completed,
+                        &converted,
+                        &registry,
+                        [second],
+                    )
+                    .is_err()
+            );
+            assert!(
+                terrain
+                    .captured_converted_light_snapshot(
+                        &completed,
+                        &converted,
+                        &engine,
+                        &registry,
+                        [first, second],
+                    )
+                    .is_err()
+            );
             assert!(
                 terrain
                     .captured_postprocessed_missing_poi_snapshot(&completed, &registry, [first])

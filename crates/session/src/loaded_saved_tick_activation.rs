@@ -140,6 +140,18 @@ impl PreparedGeneratedTickTransfer {
         self.next_sub_tick
     }
 
+    /// Check that a later capture still shares the exact queues installed by
+    /// this transfer. This does not validate terrain, entities or storage.
+    pub fn matches_installed_queues(&self, captured: &SavedTickQueueCapture) -> bool {
+        Arc::ptr_eq(&self.capture.session, &captured.session)
+            && self.capture.base_time == captured.base_time
+            && self.capture.game_time == captured.game_time
+            && self.capture.tick == captured.tick
+            && self.next_sub_tick == captured.next_sub_tick
+            && Arc::ptr_eq(&self.blocks, &captured.blocks)
+            && Arc::ptr_eq(&self.fluids, &captured.fluids)
+    }
+
     pub fn is_current(&self, replay: &ReplayedGeneratedTicks, session: &LoadedSession) -> bool {
         Arc::ptr_eq(&self.replay, &replay.identity)
             && Arc::ptr_eq(&self.history, &replay.history)
@@ -2153,6 +2165,7 @@ mod tests {
 
         let previous_world = Arc::clone(&session.world);
         let previous_ticks = session.capture_saved_tick_queues()?;
+        assert!(!transfer.matches_installed_queues(&previous_ticks));
         let mut source = session.world.as_ref().clone();
         Arc::make_mut(source.chunks.get_mut(&proto).unwrap()).status =
             Some("minecraft:full".into());
@@ -2228,6 +2241,7 @@ mod tests {
         assert_eq!(session.spawn_heightmaps[&proto].as_ref(), &updated_maps);
         assert_eq!(session.spawn_heightmaps[&missing].as_ref(), &updated_maps);
         let current = session.capture_saved_tick_queues()?;
+        assert!(transfer.matches_installed_queues(&current));
         for position in [home, proto, missing] {
             let expected = replay.ticks().chunk(position).unwrap();
             assert!(current.blocks.container(position) == Some(&expected.blocks));

@@ -90,7 +90,9 @@ mod template_entities;
 pub mod template_feature;
 mod terrain_batch;
 pub mod tick_index;
-pub use captured_postprocessing::CapturedPostprocessedChunkData;
+pub use captured_postprocessing::{
+    CapturedConvertedChunkData, CapturedConvertedChunkPreview, CapturedPostprocessedChunkData,
+};
 pub use carving::CarverBlockState;
 pub use generated_barrel::GeneratedBarrel;
 pub use generated_beehive::GeneratedBeeNest;

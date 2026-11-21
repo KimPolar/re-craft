@@ -476,6 +476,40 @@ pub struct PostprocessedGeneratedRegion {
     bonus_chest_attempted: bool,
 }
 
+/// A generated-only queue rebased on a worker and bound to its source pass.
+/// Live queues and all other effects must still be reconciled separately.
+pub struct PreparedPostprocessedTickRebase {
+    source: Arc<()>,
+    ticks: RegionTicks,
+}
+
+impl PreparedPostprocessedTickRebase {
+    pub fn ticks(&self) -> &RegionTicks {
+        &self.ticks
+    }
+}
+
+/// A checked, uncommitted tick replacement. Dropping or cancelling the guard
+/// leaves the completed pass untouched.
+pub struct PostprocessedTickRebase<'a> {
+    region: &'a mut PostprocessedGeneratedRegion,
+    prepared: PreparedPostprocessedTickRebase,
+}
+
+impl PostprocessedTickRebase<'_> {
+    pub fn cancel(self) -> PreparedPostprocessedTickRebase {
+        self.prepared
+    }
+
+    /// Return the old queues so a caller can dispose of them off the event loop.
+    pub fn commit(self) -> RegionTicks {
+        let previous = std::mem::replace(&mut self.region.ticks, self.prepared.ticks);
+        // Derived checkpoints made before the replacement must not be reused.
+        self.region.identity = Arc::new(());
+        previous
+    }
+}
+
 /// A completed explicit light drain and the world revision it covered.
 /// Positions before `drained_checks` must not be applied again.
 #[derive(Clone)]
@@ -487,6 +521,34 @@ pub(super) struct PostprocessingLightCheckpoint {
 }
 
 impl PostprocessedGeneratedRegion {
+    /// Prepare a scheduling-clock change without changing the completed pass.
+    /// Run on a worker; this can replay every recorded scheduling operation.
+    pub fn prepare_tick_rebase(
+        &self,
+        game_time: i64,
+        next_sub_tick: i64,
+    ) -> Result<PreparedPostprocessedTickRebase> {
+        Ok(PreparedPostprocessedTickRebase {
+            source: Arc::clone(&self.identity),
+            ticks: self.ticks.rebase_generated(game_time, next_sub_tick)?,
+        })
+    }
+
+    /// Stage a replacement only for the same completed pass. The returned
+    /// guard commits infallibly after the caller's other updates succeed.
+    pub fn begin_tick_rebase(
+        &mut self,
+        prepared: PreparedPostprocessedTickRebase,
+    ) -> std::result::Result<PostprocessedTickRebase<'_>, PreparedPostprocessedTickRebase> {
+        if !Arc::ptr_eq(&self.identity, &prepared.source) {
+            return Err(prepared);
+        }
+        Ok(PostprocessedTickRebase {
+            region: self,
+            prepared,
+        })
+    }
+
     /// Candidate proto-entity records captured by the pass. These do not by
     /// themselves establish complete sidecars or unchanged live entities.
     pub fn recorded_entity_candidates(
@@ -6531,6 +6593,36 @@ pub(super) mod tests {
             world,
             pos,
         )
+    }
+
+    #[test]
+    fn postprocessed_tick_rebase_is_transactional_and_invalidates_old_preparations() -> Result<()> {
+        let (mut stage, source, pos) = fixture(false);
+        stage.region.ticks.begin_generated_replay()?;
+        while !stage.poll(pos, 10)? {}
+        let mut completed = stage.finish()?;
+        let original_ticks = completed.ticks().activated_snapshot();
+        let original_identity = Arc::clone(&completed.identity);
+        let expected = completed
+            .ticks()
+            .rebase_generated(220, 700)?
+            .activated_snapshot();
+        let stale = completed.prepare_tick_rebase(300, 800)?;
+        let prepared = completed.prepare_tick_rebase(220, 700)?;
+
+        let guard = completed.begin_tick_rebase(prepared).ok().unwrap();
+        let prepared = guard.cancel();
+        assert_eq!(completed.ticks().activated_snapshot(), original_ticks);
+        assert!(Arc::ptr_eq(&completed.identity, &original_identity));
+        let guard = completed.begin_tick_rebase(prepared).ok().unwrap();
+        let previous = guard.commit();
+        assert_eq!(previous.activated_snapshot(), original_ticks);
+        assert_eq!(completed.ticks().activated_snapshot(), expected);
+        assert!(!Arc::ptr_eq(&completed.identity, &original_identity));
+        assert!(Arc::ptr_eq(&completed.source, &source));
+        assert!(completed.begin_tick_rebase(stale).is_err());
+        assert_eq!(completed.ticks().activated_snapshot(), expected);
+        Ok(())
     }
 
     #[test]

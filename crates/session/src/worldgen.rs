@@ -131,7 +131,8 @@ pub use ore::{
 };
 pub use postprocessing_world::{
     GeneratedLavaRules, GeneratedPostprocessing, InitialBonusChestAttempt,
-    PostprocessedGeneratedRegion, PostprocessingAttempt,
+    PostprocessedGeneratedRegion, PostprocessedTickRebase, PostprocessingAttempt,
+    PreparedPostprocessedTickRebase,
 };
 pub use terrain_batch::{
     FreshBatchLight, FreshTerrainBatch, PostprocessedChunkComponents, PostprocessedChunkDraft,

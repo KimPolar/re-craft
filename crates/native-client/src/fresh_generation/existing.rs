@@ -1270,6 +1270,24 @@ impl CapturedCompletedSpawn {
         }
     }
 
+    /// Update only new protochunk timestamps after a spawn pass has been
+    /// revalidated against later live inputs. Saved protochunks retain their
+    /// original timestamp until their FULL draft is assembled. Validate all
+    /// documents before changing any of them.
+    pub fn rebase_new_chunk_times(spawns: &mut [Self], before: i64, after: i64) -> Result<()> {
+        let documents = spawns.iter_mut().filter_map(|spawn| {
+            let lit = match spawn {
+                Self::Empty(spawn) => &mut spawn.lit,
+                Self::Planned(spawn) => &mut spawn.lit,
+            };
+            match lit {
+                CapturedLitChunkDraft::New(draft) => Some(&mut draft.document),
+                CapturedLitChunkDraft::Saved(_) => None,
+            }
+        });
+        rebase_new_spawn_document_times(documents, before, after)
+    }
+
     pub fn matches_state(
         &self,
         batch: &CapturedTerrainBatch,
@@ -1330,6 +1348,24 @@ impl CapturedCompletedSpawn {
         );
         lit.refresh_heightmaps(position, batch, light)
     }
+}
+
+fn rebase_new_spawn_document_times<'a>(
+    documents: impl IntoIterator<Item = &'a mut NamedTag>,
+    before: i64,
+    after: i64,
+) -> Result<()> {
+    let documents: Vec<_> = documents.into_iter().collect();
+    for document in &documents {
+        ensure!(
+            unique_root_field(document, "LastUpdate")? == Some(&Tag::Long(before)),
+            "generated spawn timestamp changed"
+        );
+    }
+    for document in documents {
+        *unique_compound_field_mut(&mut document.value, "LastUpdate")? = Tag::Long(after);
+    }
+    Ok(())
 }
 
 /// The caller must capture these values from the live session and revalidate
@@ -12078,6 +12114,36 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn generated_spawn_time_rebase_is_atomic_and_preserves_other_nbt() -> Result<()> {
+        let document = |time| NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![
+                ("LastUpdate".into(), Tag::Long(time)),
+                ("example:unrelated".into(), Tag::Int(17)),
+            ]),
+        };
+        let mut first = document(42);
+        let mut second = document(43);
+        let before = (first.clone(), second.clone());
+        assert!(rebase_new_spawn_document_times([&mut first, &mut second], 42, 50).is_err());
+        assert_eq!((first.clone(), second.clone()), before);
+        second = document(42);
+        rebase_new_spawn_document_times([&mut first, &mut second], 42, 50)?;
+        for current in [&first, &second] {
+            assert_eq!(current.value.get("LastUpdate"), Some(&Tag::Long(50)));
+            assert_eq!(current.value.get("example:unrelated"), Some(&Tag::Int(17)));
+        }
+        let Tag::Compound(fields) = &mut second.value else {
+            unreachable!()
+        };
+        fields.push(("LastUpdate".into(), Tag::Long(50)));
+        let before = (first.clone(), second.clone());
+        assert!(rebase_new_spawn_document_times([&mut first, &mut second], 50, 51).is_err());
+        assert_eq!((first, second), before);
+        Ok(())
+    }
+
+    #[test]
     fn resumed_spawn_priming_rolls_back_and_refreshes_stale_drafts() -> Result<()> {
         use native_resources::{
             heightmap_tags::HeightmapTags, mob_spawn_placement::MobSpawnHeightmap,
@@ -13959,6 +14025,7 @@ mod tests {
         use native_persistence::worldgen_settings::{
             NewWorldOptions, draft_baked_worldgen_settings,
         };
+        use native_session::GameSession;
         use native_session::worldgen::schedule::GenerationStage;
         use std::io::Write;
 
@@ -16328,6 +16395,7 @@ mod tests {
             true,
         );
         worker_session.set_source_conversion(true, false);
+        worker_session.set_random_tick_speed(0);
         worker_session.set_generation_world_settings(
             true,
             native_persistence::world::SavedWorldBorder {
@@ -16340,20 +16408,18 @@ mod tests {
         for spawn_mobs in [true, false] {
             worker_session.set_generation_spawn_mobs(spawn_mobs)?;
             let before_spawn = batch.terrain.snapshot();
-            let inputs = crate::chunk_stream::MissingGenerationSpawnInputs {
-                spawn_mobs,
-                clocks: clocks.clone(),
-                border: native_session::respawn::RespawnBorder {
+            let mut inputs =
+                crate::chunk_stream::MissingGenerationSpawnInputs::capture(&worker_session)?;
+            assert_eq!(inputs.spawn_mobs, spawn_mobs);
+            assert_eq!(inputs.clocks, clocks);
+            assert_eq!(
+                inputs.border,
+                native_session::respawn::RespawnBorder {
                     min_x: -1000.0,
                     max_x: 1000.0,
                     min_z: -1000.0,
                     max_z: 1000.0,
-                },
-                last_update: 42,
-            };
-            assert_eq!(
-                inputs,
-                crate::chunk_stream::MissingGenerationSpawnInputs::capture(&worker_session)?
+                }
             );
             let (streamer, initialized) = crate::chunk_stream::light_worker_test_fixture(
                 actual,
@@ -16403,8 +16469,18 @@ mod tests {
                 inputs.clone(),
             )
             .map_err(|failure| failure.error)?;
+            if !spawn_mobs {
+                // The empty spawn result is independent of the clock, so a
+                // simulation tick while the worker runs must not discard it.
+                worker_session.update(std::time::Duration::from_millis(50));
+                let current =
+                    crate::chunk_stream::MissingGenerationSpawnInputs::capture(&worker_session)?;
+                assert_eq!(current.last_update, inputs.last_update + 1);
+                assert_ne!(current.clocks, inputs.clocks);
+                inputs = current;
+            }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-            let spawned = loop {
+            let mut spawned = loop {
                 if let Some(result) = worker.try_result(&streamer, &worker_session, &inputs)? {
                     break result;
                 }
@@ -16418,6 +16494,10 @@ mod tests {
             assert_eq!(spawned.spawns()[0].position(), target);
             assert_eq!(spawned.spawns()[1].position(), second);
             assert_eq!(
+                spawned.spawns()[0].document().value.get("LastUpdate"),
+                Some(&Tag::Long(inputs.last_update))
+            );
+            assert_eq!(
                 spawned.spawns()[0].document().value.get("Status"),
                 Some(&Tag::String("minecraft:spawn".into()))
             );
@@ -16430,9 +16510,62 @@ mod tests {
             assert!(!spawned.is_current(&streamer, &worker_session, &stale));
             worker_session.set_generation_spawn_mobs(!spawn_mobs)?;
             assert!(!spawned.is_current(&streamer, &worker_session, &inputs));
+            let wrong_rule =
+                crate::chunk_stream::MissingGenerationSpawnInputs::capture(&worker_session)?;
+            let before = native_persistence::nbt::write(spawned.spawns()[0].document())?;
+            assert!(
+                spawned
+                    .rebase_inputs(&streamer, &worker_session, &wrong_rule)
+                    .is_err()
+            );
+            assert_eq!(
+                native_persistence::nbt::write(spawned.spawns()[0].document())?,
+                before
+            );
             worker_session.set_generation_spawn_mobs(spawn_mobs)?;
             assert!(spawned.is_current(&streamer, &worker_session, &inputs));
             if spawn_mobs {
+                let original_clocks = worker_session.world_clocks();
+                let mut changed_clocks = original_clocks.clone();
+                changed_clocks
+                    .values_mut()
+                    .next()
+                    .context("no registered clock")?
+                    .total_ticks += 1;
+                worker_session.set_world_clocks(changed_clocks, true);
+                let changed =
+                    crate::chunk_stream::MissingGenerationSpawnInputs::capture(&worker_session)?;
+                assert!(
+                    spawned
+                        .rebase_inputs(&streamer, &worker_session, &changed)
+                        .is_err()
+                );
+                assert_eq!(
+                    native_persistence::nbt::write(spawned.spawns()[0].document())?,
+                    before
+                );
+                worker_session.set_world_clocks(original_clocks, true);
+                assert!(spawned.is_current(&streamer, &worker_session, &inputs));
+                let original_saved =
+                    native_persistence::nbt::write(spawned.spawns()[1].document())?;
+                worker_session.set_world_clocks(worker_session.world_clocks(), false);
+                worker_session.update(std::time::Duration::from_millis(50));
+                let current =
+                    crate::chunk_stream::MissingGenerationSpawnInputs::capture(&worker_session)?;
+                assert_eq!(current.last_update, inputs.last_update + 1);
+                assert_eq!(current.clocks, inputs.clocks);
+                spawned.rebase_inputs(&streamer, &worker_session, &current)?;
+                assert_eq!(
+                    spawned.spawns()[0].document().value.get("LastUpdate"),
+                    Some(&Tag::Long(current.last_update))
+                );
+                assert_eq!(
+                    native_persistence::nbt::write(spawned.spawns()[1].document())?,
+                    original_saved
+                );
+                worker_session.set_world_clocks(worker_session.world_clocks(), true);
+                inputs = current;
+                assert!(spawned.is_current(&streamer, &worker_session, &inputs));
                 assert!(matches!(
                     spawned.spawns()[0],
                     CapturedCompletedSpawn::Planned(_)
@@ -16451,6 +16584,14 @@ mod tests {
                     spawned.spawns()[0],
                     CapturedCompletedSpawn::Empty(_)
                 ));
+                // The same adjustment must work if another tick passes after
+                // the worker result and before postprocessing starts.
+                worker_session.update(std::time::Duration::from_millis(50));
+                let current =
+                    crate::chunk_stream::MissingGenerationSpawnInputs::capture(&worker_session)?;
+                assert_eq!(current.last_update, inputs.last_update + 1);
+                assert!(!spawned.is_current(&streamer, &worker_session, &current));
+                inputs = current;
             }
             let post_worker_inputs =
                 crate::chunk_stream::MissingGenerationPostprocessingInputs::capture(
@@ -16769,9 +16910,9 @@ mod tests {
             );
             let post_inputs = CapturedPostprocessingInputs {
                 spawn_mobs,
-                clocks: &clocks,
+                clocks: &inputs.clocks,
                 border: Some(inputs.border),
-                game_time: 42,
+                game_time: post_worker_inputs.game_time,
                 next_sub_tick: post_worker_inputs.next_sub_tick,
                 water_source_conversion: true,
             };
@@ -18899,17 +19040,7 @@ mod tests {
             target,
         )?;
         worker_session.set_generation_spawn_mobs(true)?;
-        let inputs = crate::chunk_stream::MissingGenerationSpawnInputs {
-            spawn_mobs: true,
-            clocks,
-            border: native_session::respawn::RespawnBorder {
-                min_x: -1000.0,
-                max_x: 1000.0,
-                min_z: -1000.0,
-                max_z: 1000.0,
-            },
-            last_update: 42,
-        };
+        let inputs = crate::chunk_stream::MissingGenerationSpawnInputs::capture(&worker_session)?;
         let mut worker = crate::chunk_stream::MissingGenerationSpawnWorker::start(
             initialized,
             &streamer,

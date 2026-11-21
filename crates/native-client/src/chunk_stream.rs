@@ -2440,6 +2440,47 @@ impl SpawnedMissingGeneration {
         &self.spawns
     }
 
+    /// Reuse a completed spawn after time advances only when every spawn's
+    /// actual rule, clock, border and terrain dependencies still match.
+    /// Empty spawn passes do not depend on clocks or the border; planned mob
+    /// spawns retain their precise proof. Later postprocessing still needs its
+    /// own timing and live-effect reconciliation.
+    pub fn rebase_inputs(
+        &mut self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationSpawnInputs,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            MissingGenerationSpawnInputs::capture(session)? == *inputs
+                && self.initialized.is_current(streamer, session),
+            "live spawn inputs are stale"
+        );
+        anyhow::ensure!(!self.spawns.is_empty(), "spawn results are missing");
+        anyhow::ensure!(
+            self.inputs.spawn_mobs == inputs.spawn_mobs
+                && self.spawns.iter().all(|spawn| {
+                    spawn.matches_state(
+                        &self.initialized.state.batch,
+                        &self.initialized.light,
+                        self.inputs.captured(),
+                    ) && spawn.matches_state(
+                        &self.initialized.state.batch,
+                        &self.initialized.light,
+                        inputs.captured(),
+                    )
+                }),
+            "spawn dependencies changed"
+        );
+        crate::fresh_generation::existing::CapturedCompletedSpawn::rebase_new_chunk_times(
+            &mut self.spawns,
+            self.inputs.last_update,
+            inputs.last_update,
+        )?;
+        self.inputs = inputs.clone();
+        Ok(())
+    }
+
     pub fn into_checked_parts(
         self,
         streamer: &ChunkStreamer,
@@ -2610,19 +2651,20 @@ impl MissingGenerationSpawnWorker {
             }
         };
         self.finished = true;
-        if self.cancelled.load(Ordering::Acquire)
-            || self.inputs != *inputs
-            || !self.observed.is_current(streamer, session)
-        {
+        if self.cancelled.load(Ordering::Acquire) || !self.observed.is_current(streamer, session) {
             if let Ok(spawned) = result {
                 crate::generation_staging::discard_async(spawned);
             }
             anyhow::bail!("spawn generation was cancelled or became stale");
         }
-        let spawned = result?;
-        if !spawned.is_current(streamer, session, inputs) {
+        let mut spawned = result?;
+        if spawned.inputs != self.inputs {
             crate::generation_staging::discard_async(spawned);
-            anyhow::bail!("live generation inputs changed during creature spawning");
+            anyhow::bail!("spawn worker returned mismatched inputs");
+        }
+        if let Err(error) = spawned.rebase_inputs(streamer, session, inputs) {
+            crate::generation_staging::discard_async(spawned);
+            return Err(error.context("live generation inputs changed during creature spawning"));
         }
         Ok(Some(spawned))
     }
@@ -2883,7 +2925,7 @@ impl MissingGenerationPostprocessingWorker {
     /// Convert all supplied spawns and process the selected chunks in order.
     /// A missing neighbor preserves the interrupted private pass.
     pub fn start(
-        spawned: SpawnedMissingGeneration,
+        mut spawned: SpawnedMissingGeneration,
         streamer: &ChunkStreamer,
         session: &LoadedSession,
         targets: Vec<ChunkPos>,
@@ -2904,7 +2946,7 @@ impl MissingGenerationPostprocessingWorker {
             .iter()
             .map(|spawn| spawn.position())
             .collect();
-        let error = if !spawned.is_current(streamer, session, &inputs.spawn) || current != inputs {
+        let error = if current != inputs {
             Some("spawn generation is stale")
         } else if targets.is_empty() || unique.len() != targets.len() {
             Some("postprocessing requires distinct chunk positions")
@@ -2917,6 +2959,12 @@ impl MissingGenerationPostprocessingWorker {
             return Err(MissingGenerationPostprocessingStartError {
                 spawned,
                 error: anyhow::anyhow!(error),
+            });
+        }
+        if let Err(error) = spawned.rebase_inputs(streamer, session, &inputs.spawn) {
+            return Err(MissingGenerationPostprocessingStartError {
+                spawned,
+                error: error.context("spawn generation is stale"),
             });
         }
         let observed = spawned.initialized.state.observed.clone();

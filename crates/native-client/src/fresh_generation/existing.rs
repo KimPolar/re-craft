@@ -1623,6 +1623,23 @@ impl CapturedMixedPostprocessedRegion {
                 .values()
                 .all(|proof| proof.matches_state(batch, light, inputs))
     }
+
+    /// Check dependencies other than the scheduling clock. This retains the
+    /// original completed pass and does not authorize attaching its effects.
+    pub fn can_replay_ticks(
+        &self,
+        batch: &CapturedTerrainBatch,
+        light: &CapturedStagedLight,
+        original: CapturedPostprocessingInputs<'_>,
+        current: CapturedPostprocessingInputs<'_>,
+    ) -> bool {
+        self.matches_state(batch, light, original)
+            && self.water_source_conversion == current.water_source_conversion
+            && self
+                .proofs
+                .values()
+                .all(|proof| proof.matches_state(batch, light, current))
+    }
 }
 
 /// Encoded sections bound to one completed mixed postprocessing pass.
@@ -14020,6 +14037,115 @@ mod tests {
     }
 
     #[cfg(target_os = "windows")]
+    fn wait_for_generated_tick_replay(
+        worker: &mut crate::chunk_stream::MissingGenerationTickReplayWorker,
+        streamer: &crate::chunk_stream::ChunkStreamer,
+        session: &native_session::loaded::LoadedSession,
+        inputs: &crate::chunk_stream::MissingGenerationPostprocessingInputs,
+    ) -> Result<crate::chunk_stream::MissingGenerationTickReplayResult> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            if let Some(result) = worker.try_result(streamer, session, inputs)? {
+                return Ok(result);
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "tick replay timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn exercise_generated_tick_replay(
+        result: crate::chunk_stream::MissingGenerationPostprocessingResult,
+        streamer: &crate::chunk_stream::ChunkStreamer,
+        session: &mut native_session::loaded::LoadedSession,
+        inputs: &mut crate::chunk_stream::MissingGenerationPostprocessingInputs,
+        targets: &[native_world::loaded::ChunkPos],
+    ) -> Result<crate::chunk_stream::SpawnedMissingGeneration> {
+        use crate::chunk_stream::{
+            MissingGenerationPostprocessingInputs, MissingGenerationPostprocessingResult,
+            MissingGenerationTickReplayResult, MissingGenerationTickReplayWorker,
+        };
+        use native_session::GameSession;
+
+        let postprocessed = match result {
+            MissingGenerationPostprocessingResult::NeedsTickReplay(postprocessed) => postprocessed,
+            _ => bail!("advanced empty-spawn postprocessing was not retained"),
+        };
+        assert!(!postprocessed.is_current(streamer, session, inputs));
+        let mut cancelled = MissingGenerationTickReplayWorker::start(
+            postprocessed,
+            streamer,
+            session,
+            inputs.clone(),
+        )
+        .map_err(|failure| failure.error)?;
+        cancelled.cancel();
+        let postprocessed =
+            match wait_for_generated_tick_replay(&mut cancelled, streamer, session, inputs)? {
+                MissingGenerationTickReplayResult::Cancelled { postprocessed } => postprocessed,
+                _ => bail!("cancelled tick replay returned another outcome"),
+            };
+
+        let mut stale = MissingGenerationTickReplayWorker::start(
+            postprocessed,
+            streamer,
+            session,
+            inputs.clone(),
+        )
+        .map_err(|failure| failure.error)?;
+        session.set_source_conversion(false, false);
+        let changed = MissingGenerationPostprocessingInputs::capture(session)?;
+        let postprocessed =
+            match wait_for_generated_tick_replay(&mut stale, streamer, session, &changed)? {
+                MissingGenerationTickReplayResult::Stale { postprocessed } => postprocessed,
+                _ => bail!("changed water rule did not stale tick replay"),
+            };
+        session.set_source_conversion(true, false);
+        *inputs = MissingGenerationPostprocessingInputs::capture(session)?;
+
+        let mut retry = MissingGenerationTickReplayWorker::start(
+            postprocessed,
+            streamer,
+            session,
+            inputs.clone(),
+        )
+        .map_err(|failure| failure.error)?;
+        session.update(std::time::Duration::from_millis(50));
+        *inputs = MissingGenerationPostprocessingInputs::capture(session)?;
+        let postprocessed =
+            match wait_for_generated_tick_replay(&mut retry, streamer, session, inputs)? {
+                MissingGenerationTickReplayResult::Retry { postprocessed } => postprocessed,
+                _ => bail!("advanced replay did not retain its pass for retry"),
+            };
+
+        let mut replay = MissingGenerationTickReplayWorker::start(
+            postprocessed,
+            streamer,
+            session,
+            inputs.clone(),
+        )
+        .map_err(|failure| failure.error)?;
+        let replayed = match wait_for_generated_tick_replay(&mut replay, streamer, session, inputs)?
+        {
+            MissingGenerationTickReplayResult::Completed(replayed) => replayed,
+            MissingGenerationTickReplayResult::Failed { error, .. } => {
+                return Err(error.context("generated tick replay failed"));
+            }
+            _ => bail!("generated tick replay returned another outcome"),
+        };
+        assert_eq!(replayed.targets(), targets);
+        assert!(replayed.is_current(streamer, session, inputs));
+        let (postprocessed, tick_replay) =
+            replayed.into_checked_parts(streamer, session, inputs)?;
+        assert!(tick_replay.is_current(session));
+        assert_eq!(tick_replay.ticks().game_time(), inputs.game_time);
+        postprocessed.into_spawned_for_retry(streamer, session, inputs)
+    }
+
+    #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "requires installed Minecraft Java Edition 26.3"]
     fn captured_empty_chunk_generates_scheduled_terrain_without_structures() -> Result<()> {
@@ -16378,6 +16504,20 @@ mod tests {
         worker_session
             .set_initial_game_time(42)
             .map_err(anyhow::Error::msg)?;
+        let live_registration: Vec<_> = worker_session
+            .snapshot()
+            .world
+            .loaded()
+            .context("worker session is not a loaded world")?
+            .chunks
+            .keys()
+            .copied()
+            .collect();
+        worker_session.require_saved_chunk_sources()?;
+        ensure!(
+            worker_session.install_saved_tick_orders(&live_registration)? == (true, true),
+            "worker session tick indexes are unavailable"
+        );
         worker_session.set_world_clocks(
             clocks
                 .iter()
@@ -16595,7 +16735,7 @@ mod tests {
                 assert!(!spawned.is_current(&streamer, &worker_session, &current));
                 inputs = current;
             }
-            let post_worker_inputs =
+            let mut post_worker_inputs =
                 crate::chunk_stream::MissingGenerationPostprocessingInputs::capture(
                     &worker_session,
                 )?;
@@ -16670,6 +16810,13 @@ mod tests {
                     post_worker_inputs.clone(),
                 )
                 .map_err(|failure| failure.error)?;
+            if !spawn_mobs {
+                worker_session.update(std::time::Duration::from_millis(50));
+                post_worker_inputs =
+                    crate::chunk_stream::MissingGenerationPostprocessingInputs::capture(
+                        &worker_session,
+                    )?;
+            }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
             let result = loop {
                 if let Some(result) =
@@ -16689,6 +16836,37 @@ mod tests {
                     .is_none()
             );
             let mut result = result;
+            if !spawn_mobs {
+                let spawned = exercise_generated_tick_replay(
+                    result,
+                    &streamer,
+                    &mut worker_session,
+                    &mut post_worker_inputs,
+                    &[target, second],
+                )?;
+                inputs = post_worker_inputs.spawn.clone();
+                post_worker = crate::chunk_stream::MissingGenerationPostprocessingWorker::start(
+                    spawned,
+                    &streamer,
+                    &worker_session,
+                    vec![target, second],
+                    post_worker_inputs.clone(),
+                )
+                .map_err(|failure| failure.error)?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+                result = loop {
+                    if let Some(result) =
+                        post_worker.try_result(&streamer, &worker_session, &post_worker_inputs)?
+                    {
+                        break result;
+                    }
+                    ensure!(
+                        std::time::Instant::now() < deadline,
+                        "retried postprocessing timed out"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                };
+            }
             let mut resumed_count = 0;
             while let crate::chunk_stream::MissingGenerationPostprocessingResult::NeedsChunk {
                 paused,

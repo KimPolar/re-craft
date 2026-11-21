@@ -55,6 +55,9 @@ pub use saved_tick_activation::{
 #[path = "loaded_player_loading.rs"]
 mod player_loading;
 
+#[path = "loaded_sugar_cane.rs"]
+mod sugar_cane;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{
@@ -1835,6 +1838,7 @@ pub struct LoadedSession {
     generator_sea_level: Option<i32>,
     vanilla_block_ids: Option<Arc<BTreeSet<String>>>,
     lava_fire_spread_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
+    sugar_cane_support: Option<Arc<crate::sugar_cane::SugarCaneSupportTags>>,
     vibration_event_tags: Option<Arc<native_resources::game_event_tags::GameEventTags>>,
     vibration_block_tags: Option<Arc<native_resources::game_event_tags::VibrationBlockTags>>,
     movement_climbable: Option<Arc<BTreeSet<String>>>,
@@ -2799,6 +2803,43 @@ impl RandomTickCounts {
             || self.other
             || self.lava
     }
+}
+
+fn count_random_ticks(
+    section: &Section,
+    mut kind: impl FnMut(BlockStateId) -> u8,
+) -> RandomTickCounts {
+    let mut active = RandomTickCounts::default();
+    let mut snow = Vec::new();
+    let mut farmland = Vec::new();
+    let mut leaves = Vec::new();
+    let mut crop_positions = Vec::new();
+    if let Some(blocks) = &section.blocks {
+        for (index, id) in blocks.iter().enumerate() {
+            match kind(*id) {
+                1 => active.lit_ores += 1,
+                2 => snow.push(index),
+                3 | 4 => {
+                    active.has_farmland = true;
+                    farmland.push(index);
+                }
+                5 => leaves.push(index),
+                6 => {
+                    active.crops += 1;
+                    crop_positions.push(index);
+                }
+                7 => active.spreading_soil += 1,
+                8 => active.other = true,
+                9 => active.lava = true,
+                _ => {}
+            }
+        }
+    }
+    active.snow = snow.into();
+    active.farmland = farmland.into();
+    active.leaves = leaves.into();
+    active.crop_positions = crop_positions.into();
+    active
 }
 
 pub(crate) fn random_tick_kind(state: &BlockState) -> u8 {
@@ -10666,6 +10707,7 @@ impl LoadedSession {
             generator_sea_level: None,
             vanilla_block_ids: None,
             lava_fire_spread_tags: None,
+            sugar_cane_support: None,
             vibration_event_tags: None,
             vibration_block_tags: None,
             movement_climbable: None,
@@ -18861,36 +18903,9 @@ impl LoadedSession {
                 if same {
                     continue;
                 }
-                let mut active = RandomTickCounts::default();
-                let mut snow = Vec::new();
-                let mut farmland = Vec::new();
-                let mut leaves = Vec::new();
-                let mut crop_positions = Vec::new();
-                if let Some(blocks) = &section.blocks {
-                    for (index, id) in blocks.iter().enumerate() {
-                        match kinds.get(id.0 as usize) {
-                            Some(1) => active.lit_ores += 1,
-                            Some(2) => snow.push(index),
-                            Some(3) | Some(4) => {
-                                active.has_farmland = true;
-                                farmland.push(index);
-                            }
-                            Some(5) => leaves.push(index),
-                            Some(6) => {
-                                active.crops += 1;
-                                crop_positions.push(index);
-                            }
-                            Some(7) => active.spreading_soil += 1,
-                            Some(8) => active.other = true,
-                            Some(9) => active.lava = true,
-                            _ => {}
-                        }
-                    }
-                }
-                active.snow = snow.into();
-                active.farmland = farmland.into();
-                active.leaves = leaves.into();
-                active.crop_positions = crop_positions.into();
+                let active = count_random_ticks(section, |id| {
+                    kinds.get(id.0 as usize).copied().unwrap_or(0)
+                });
                 self.random_tick_sections
                     .insert(key, (Arc::downgrade(section), active));
             }
@@ -18937,8 +18952,12 @@ impl LoadedSession {
             return;
         }
         self.refresh_random_tick_sections();
-        let sections = self.active_random_tick_sections.clone();
-        for (chunk, section, mut active) in sections {
+        let mut sections = self.active_random_tick_sections.clone();
+        let mut section_index = 0;
+        while section_index < sections.len() {
+            let (chunk, section, mut active) = sections[section_index].clone();
+            section_index += 1;
+            let mut recheck_upper_section = false;
             let Some(x) = chunk.x.checked_mul(16) else {
                 continue;
             };
@@ -19030,6 +19049,16 @@ impl LoadedSession {
                         self.random_tick_kelp(&state, absolute)
                             .err()
                             .map(|error| format!("minecraft:kelp at {absolute:?}: {error:#}"))
+                    } else if state.name == "minecraft:sugar_cane" {
+                        match self.random_tick_sugar_cane(&state, absolute) {
+                            Ok(recheck) => {
+                                recheck_upper_section |= recheck;
+                                None
+                            }
+                            Err(error) => {
+                                Some(format!("minecraft:sugar_cane at {absolute:?}: {error:#}"))
+                            }
+                        }
                     } else {
                         Some(format!("{} at {absolute:?}", state.name))
                     };
@@ -19125,6 +19154,33 @@ impl LoadedSession {
                                 self.leaf_can_decay_in_section(chunk, section, &active.leaves);
                         }
                     }
+                }
+            }
+            if recheck_upper_section && let Some(upper) = section.checked_add(1) {
+                // Java checks each section's current random-tick count as it
+                // reaches it, so a new cane in the next section can tick now.
+                let current = self
+                    .world
+                    .chunks
+                    .get(&chunk)
+                    .and_then(|chunk| chunk.sections.get(&upper))
+                    .map(|section| {
+                        count_random_ticks(section, |id| {
+                            self.world.state(id).map_or(0, random_tick_kind)
+                        })
+                    })
+                    .filter(RandomTickCounts::active)
+                    .map(|active| (chunk, upper, active));
+                let was_queued = sections
+                    .get(section_index)
+                    .is_some_and(|(position, y, _)| *position == chunk && *y == upper);
+                match (current, was_queued) {
+                    (Some(entry), true) => sections[section_index] = entry,
+                    (Some(entry), false) => sections.insert(section_index, entry),
+                    (None, true) => {
+                        sections.remove(section_index);
+                    }
+                    (None, false) => {}
                 }
             }
         }

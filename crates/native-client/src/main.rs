@@ -1673,6 +1673,13 @@ fn prepare_world_with_session(
                     Ok(tags) => session.set_lava_fire_spread_tags(Arc::new(tags)),
                     Err(error) => eprintln!("Lava fire spread tag is unavailable: {error:#}"),
                 }
+                match native_session::sugar_cane::SugarCaneSupportTags::load(
+                    &mut resources,
+                    &registry,
+                ) {
+                    Ok(tags) => session.set_sugar_cane_support_tags(Arc::new(tags)),
+                    Err(error) => eprintln!("Sugar cane support tags are unavailable: {error:#}"),
+                }
                 let fence_tags = [
                     "minecraft:fences",
                     "minecraft:wooden_fences",

@@ -86,6 +86,7 @@ pub mod spreading_soil;
 mod stair_items;
 mod stair_mining;
 pub mod stair_placement;
+pub mod sugar_cane;
 mod sulfur_random_tick;
 pub mod survival;
 pub mod ticking_preparation;

@@ -523,6 +523,7 @@ struct GeneratedSessionBlockTags {
     farmland_water: Option<Arc<BTreeSet<String>>>,
     lava_fluid: Option<Arc<BTreeSet<String>>>,
     lava_fire_spread: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
+    sugar_cane_support: Option<Arc<crate::sugar_cane::SugarCaneSupportTags>>,
     snow_support: Option<Arc<native_resources::respawn_tags::SnowSupportTags>>,
     snowy: Option<Arc<BTreeSet<String>>>,
     mining: Option<Arc<native_resources::mining_tags::MiningTags>>,
@@ -558,6 +559,9 @@ impl GeneratedSessionBlockTags {
             )
             .ok()
             .map(Arc::new),
+            sugar_cane_support: crate::sugar_cane::SugarCaneSupportTags::load(provider, registry)
+                .ok()
+                .map(Arc::new),
             snow_support: respawn_tags::SnowSupportTags::load(provider, registry)
                 .ok()
                 .map(Arc::new),
@@ -1315,6 +1319,9 @@ impl FreshTerrainBatch {
         }
         if let Some(value) = &tags.lava_fire_spread {
             session.set_lava_fire_spread_tags(Arc::clone(value));
+        }
+        if let Some(value) = &tags.sugar_cane_support {
+            session.set_sugar_cane_support_tags(Arc::clone(value));
         }
         if let Some(value) = &tags.snow_support {
             session.set_snow_support_tags(Arc::clone(value));

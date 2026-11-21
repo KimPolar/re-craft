@@ -6,6 +6,8 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.ticks.LevelChunkTicks;
 import net.minecraft.world.ticks.LevelTicks;
+import net.minecraft.world.ticks.ProtoChunkTicks;
+import net.minecraft.world.ticks.ScheduledTick;
 import net.minecraft.world.ticks.SavedTick;
 import net.minecraft.world.ticks.TickPriority;
 
@@ -42,9 +44,11 @@ public class GeneratedLiveTickReplayOracle {
         blocks.addContainer(first, firstBlocks);
         fluids.addContainer(first, firstFluids);
 
-        // The generated chunk replaces an identical pending live container.
-        firstBlocks = new LevelChunkTicks<String>(List.of(
+        // Generation keeps the original proto tick and appends a new one.
+        var proto = ProtoChunkTicks.load(List.of(
             new SavedTick<>("minecraft:sand", new BlockPos(1, 4, 1), 3, TickPriority.NORMAL)));
+        proto.schedule(new ScheduledTick<>("minecraft:gravel", new BlockPos(4, 4, 1), 999, TickPriority.HIGH, 0));
+        firstBlocks = new LevelChunkTicks<String>(proto.scheduledTicks());
         firstFluids = new LevelChunkTicks<String>(List.of());
         blocks.addContainer(first, firstBlocks);
         fluids.addContainer(first, firstFluids);

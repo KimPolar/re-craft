@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use native_resources::packs::ResourceId;
 use native_world::loaded::ChunkPos;
 
@@ -850,10 +850,11 @@ impl RegionTicks {
     }
 
     /// Replay the generated registrations and schedules into a captured live
-    /// queue fork. A pristine already-registered container can be reused only
-    /// when it matches exactly. Changed duplicate or missing-container
-    /// outcomes fail the entire operation. The caller must still check all
-    /// live effects and Java holder ordering before using the result.
+    /// queue fork. A pristine already-registered container may be replaced by
+    /// generated pending ticks only when its complete original pending list is
+    /// an unchanged prefix. Changed duplicate or missing-container outcomes
+    /// fail the entire operation. The caller must still check all live effects
+    /// and Java holder ordering before using the result.
     pub(crate) fn replay_generated_on(&self, mut live: Self) -> Result<Self> {
         let journal = self.validate_generated_replay()?;
         ensure!(
@@ -880,10 +881,29 @@ impl RegionTicks {
             && let Some(existing) = self.chunks.get(&position)
         {
             expected.validate_pristine(position)?;
+            existing.validate_pristine(position).with_context(|| {
+                format!(
+                    "live tick container at ({}, {}) was already changed or activated",
+                    position.x, position.z
+                )
+            })?;
+            let retains_pending = |old: &ChunkTicks, new: &ChunkTicks| {
+                old.pending
+                    .as_deref()
+                    .zip(new.pending.as_deref())
+                    .is_some_and(|(old, new)| new.starts_with(old))
+            };
             ensure!(
-                existing == expected,
-                "live tick container differs from generated registration"
+                retains_pending(&existing.blocks, &expected.blocks)
+                    && retains_pending(&existing.fluids, &expected.fluids),
+                "generated ticks do not preserve the pending live ticks at ({}, {})",
+                position.x,
+                position.z,
             );
+            // Both containers have no active heap. Java addContainer replaces
+            // the old pending container without changing its registration or
+            // index entry, even when generated proto ticks were appended.
+            self.chunks.insert(position, expected.clone());
             return Ok(());
         }
         self.register_chunk(position, expected.clone())
@@ -1390,6 +1410,59 @@ mod live_capture_tests {
     }
 
     #[test]
+    fn generated_replay_preserves_saved_ticks_before_appended_proto_ticks() -> Result<()> {
+        let pos = ChunkPos { x: 0, z: 0 };
+        let old = SavedTick {
+            kind: "minecraft:sand".into(),
+            position: [1, 4, 1],
+            delay: 3,
+            priority: 0,
+        };
+        let added = SavedTick {
+            kind: "minecraft:gravel".into(),
+            position: [4, 4, 1],
+            delay: 0,
+            priority: -1,
+        };
+        let converted = |ticks| -> Result<ConvertedChunkTicks> {
+            Ok(ConvertedChunkTicks {
+                blocks: ChunkTicks::from_saved(pos, ticks)?,
+                fluids: ChunkTicks::from_saved(pos, vec![])?,
+            })
+        };
+        let mut generated = RegionTicks::new(
+            BTreeMap::from([(pos, converted(vec![old.clone(), added.clone()])?)]),
+            100,
+            10,
+        )?;
+        generated.begin_generated_replay()?;
+        assert_eq!(
+            generated.schedule(TickRegistry::Block, "gravel", [4, 4, 1], 5, 0)?,
+            ScheduleOutcome::Duplicate
+        );
+        generated.unpack_chunk(pos)?;
+        let mut blocks = IndexedRegionQueue::default();
+        let mut fluids = IndexedRegionQueue::default();
+        blocks.add_container(pos, ChunkTicks::from_saved(pos, vec![old.clone()])?)?;
+        fluids.add_container(pos, ChunkTicks::from_saved(pos, vec![])?)?;
+        let live = RegionTicks::from_indexed_queues(&blocks, &fluids, 200, 20)?;
+        let replayed = generated.replay_generated_on(live)?;
+        let active = replayed.activated_snapshot();
+        assert_eq!(active.chunks[&pos].blocks.len(), 2);
+        assert_eq!(active.chunks[&pos].blocks[0].kind, "minecraft:gravel");
+        assert_eq!(active.chunks[&pos].blocks[1].kind, "minecraft:sand");
+        assert_eq!(
+            blocks.container(pos).unwrap().pending_saved(),
+            Some([old.clone()].as_slice())
+        );
+
+        blocks.add_container(pos, ChunkTicks::from_saved(pos, vec![added, old])?)?;
+        let changed = RegionTicks::from_indexed_queues(&blocks, &fluids, 200, 20)?;
+        assert!(generated.replay_generated_on(changed).is_err());
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
     fn generated_replay_of_registered_containers_matches_java_26_3() -> Result<()> {
         let first = ChunkPos { x: 0, z: 0 };
@@ -1406,8 +1479,15 @@ mod live_capture_tests {
                 fluids: ChunkTicks::from_saved(pos, vec![])?,
             })
         };
+        let mut generated_saved = saved.clone();
+        generated_saved.push(SavedTick {
+            kind: "minecraft:gravel".into(),
+            position: [4, 4, 1],
+            delay: 0,
+            priority: -1,
+        });
         let mut generated = RegionTicks::new(
-            BTreeMap::from([(first, converted(first, saved.clone())?)]),
+            BTreeMap::from([(first, converted(first, generated_saved)?)]),
             100,
             20,
         )?;

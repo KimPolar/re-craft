@@ -1327,6 +1327,70 @@ pub struct MaterializedCapturedGeneration {
     pub chunks: BTreeMap<crate::world::ChunkPos, MaterializedGeneratedChunk>,
 }
 
+/// Replacement timing data for one captured FULL chunk. The expected values
+/// must describe the original candidate, including duplicate pending ticks.
+pub struct CapturedGeneratedTimingChange {
+    pub position: crate::world::ChunkPos,
+    pub expected_time: i64,
+    pub expected_block_ticks: Tag,
+    pub expected_fluid_ticks: Tag,
+    pub time: i64,
+    pub block_ticks: Tag,
+    pub fluid_ticks: Tag,
+}
+
+/// Timing replacements prepared without changing the candidate or preview.
+/// This only updates detached storage data; it does not authorize a save.
+pub struct PreparedCapturedGenerationTiming {
+    entries: Vec<PreparedCapturedGenerationTimingEntry>,
+}
+
+struct PreparedCapturedGenerationTimingEntry {
+    index: usize,
+    dimension: DimensionId,
+    position: crate::world::ChunkPos,
+    source: Vec<u8>,
+    source_terrain: Weak<crate::world::LoadedChunk>,
+    document: Vec<u8>,
+    terrain: Arc<crate::world::LoadedChunk>,
+}
+
+/// Exclusive validation of the original candidate and its preview. Committing
+/// this guard only replaces prevalidated terrain documents and cannot fail.
+pub struct CapturedGenerationTimingGuard<'a> {
+    plan: &'a mut WorldSavePlan,
+    preview: &'a mut MaterializedCapturedGeneration,
+    prepared: PreparedCapturedGenerationTiming,
+}
+
+impl CapturedGenerationTimingGuard<'_> {
+    pub fn cancel(self) -> PreparedCapturedGenerationTiming {
+        self.prepared
+    }
+
+    /// Return replaced buffers so callers can dispose of them on a worker.
+    pub fn commit(self) -> Vec<(Vec<u8>, Arc<crate::world::LoadedChunk>)> {
+        let mut retired = Vec::with_capacity(self.prepared.entries.len());
+        for entry in self.prepared.entries {
+            let old_document = std::mem::replace(
+                &mut self.plan.generated_chunks[entry.index].document,
+                entry.document,
+            );
+            let old_terrain = std::mem::replace(
+                &mut self
+                    .preview
+                    .chunks
+                    .get_mut(&entry.position)
+                    .expect("validated preview coverage")
+                    .terrain,
+                entry.terrain,
+            );
+            retired.push((old_document, old_terrain));
+        }
+        retired
+    }
+}
+
 /// The ordinary world reader deliberately ignores malformed scheduled ticks.
 /// A generation preview must not mistake such a filtered list for its source.
 fn validate_materialized_source_ticks(
@@ -1618,6 +1682,166 @@ impl WorldSavePlan {
 
     pub fn chunk_count(&self) -> usize {
         self.chunks.len() + self.generated_chunks.len() + self.treasure_sources.len()
+    }
+
+    /// Prepare timing-only changes on a worker. Every captured terrain entry
+    /// and preview must be covered exactly once, with identical original NBT.
+    /// Unknown fields and all source, entity, POI and dependency data remain
+    /// untouched. The caller must separately validate the tick replay and all
+    /// live-state and storage dependencies.
+    pub fn prepare_captured_generation_timing(
+        &self,
+        dimension: &DimensionId,
+        preview: &MaterializedCapturedGeneration,
+        changes: &[CapturedGeneratedTimingChange],
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<PreparedCapturedGenerationTiming> {
+        check()?;
+        ensure!(!changes.is_empty(), "no captured timing changes");
+        let mut by_position = BTreeMap::new();
+        for change in changes {
+            ensure!(
+                by_position.insert(change.position, change).is_none(),
+                "duplicate captured timing change"
+            );
+        }
+        ensure!(
+            preview.chunks.len() == changes.len(),
+            "timing preview coverage differs"
+        );
+        let mut entries = Vec::with_capacity(changes.len());
+        let mut seen = BTreeSet::new();
+        for (index, entry) in self
+            .generated_chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.captured)
+        {
+            check()?;
+            ensure!(
+                entry.dimension == *dimension,
+                "captured timing dimension differs"
+            );
+            ensure!(
+                seen.insert(entry.position),
+                "duplicate captured timing terrain"
+            );
+            let change = by_position
+                .get(&entry.position)
+                .context("captured timing is missing")?;
+            let chunk = preview
+                .chunks
+                .get(&entry.position)
+                .context("timing preview is missing")?;
+            ensure!(
+                chunk.terrain.position == entry.position && chunk.terrain.is_full(),
+                "timing preview is not the captured FULL chunk"
+            );
+            ensure!(
+                nbt::write(&chunk.terrain.document)? == entry.document,
+                "timing preview terrain differs"
+            );
+            let mut document =
+                nbt::read(&entry.document).context("invalid captured timing terrain")?;
+            validate_chunk(&document.value, entry.position.x, entry.position.z)?;
+            ensure!(
+                *unique_treasure_field_mut(&mut document.value, "LastUpdate")?
+                    == Tag::Long(change.expected_time),
+                "captured timing clock differs"
+            );
+            ensure!(
+                *unique_treasure_field_mut(&mut document.value, "block_ticks")?
+                    == change.expected_block_ticks,
+                "captured block ticks differ"
+            );
+            ensure!(
+                *unique_treasure_field_mut(&mut document.value, "fluid_ticks")?
+                    == change.expected_fluid_ticks,
+                "captured fluid ticks differ"
+            );
+            *unique_treasure_field_mut(&mut document.value, "LastUpdate")? = Tag::Long(change.time);
+            *unique_treasure_field_mut(&mut document.value, "block_ticks")? =
+                change.block_ticks.clone();
+            *unique_treasure_field_mut(&mut document.value, "fluid_ticks")? =
+                change.fluid_ticks.clone();
+            let runtime_position = native_world::loaded::ChunkPos {
+                x: entry.position.x,
+                z: entry.position.z,
+            };
+            validate_materialized_source_ticks(&document.value, "block_ticks", runtime_position)?;
+            validate_materialized_source_ticks(&document.value, "fluid_ticks", runtime_position)?;
+            let encoded = nbt::write(&document)?;
+            let mut terrain = (*chunk.terrain).clone();
+            terrain.document = Arc::new(document);
+            entries.push(PreparedCapturedGenerationTimingEntry {
+                index,
+                dimension: entry.dimension.clone(),
+                position: entry.position,
+                source: entry.document.clone(),
+                source_terrain: Arc::downgrade(&chunk.terrain),
+                document: encoded,
+                terrain: Arc::new(terrain),
+            });
+        }
+        ensure!(
+            entries.len() == changes.len(),
+            "captured timing coverage differs"
+        );
+        check()?;
+        Ok(PreparedCapturedGenerationTiming { entries })
+    }
+
+    /// Check that neither side of a prepared timing replacement has changed.
+    /// On failure the prepared replacements remain available to the caller.
+    pub fn begin_captured_generation_timing<'a>(
+        &'a mut self,
+        preview: &'a mut MaterializedCapturedGeneration,
+        prepared: PreparedCapturedGenerationTiming,
+    ) -> std::result::Result<
+        CapturedGenerationTimingGuard<'a>,
+        (PreparedCapturedGenerationTiming, anyhow::Error),
+    > {
+        let validation = (|| -> Result<()> {
+            ensure!(
+                self.generated_chunks
+                    .iter()
+                    .filter(|entry| entry.captured)
+                    .count()
+                    == prepared.entries.len()
+                    && preview.chunks.len() == prepared.entries.len(),
+                "captured timing coverage changed"
+            );
+            for expected in &prepared.entries {
+                let entry = self
+                    .generated_chunks
+                    .get(expected.index)
+                    .context("captured timing entry disappeared")?;
+                ensure!(
+                    entry.captured
+                        && entry.dimension == expected.dimension
+                        && entry.position == expected.position
+                        && entry.document == expected.source,
+                    "captured timing terrain changed"
+                );
+                let chunk = preview
+                    .chunks
+                    .get(&expected.position)
+                    .context("timing preview disappeared")?;
+                ensure!(
+                    Weak::ptr_eq(&expected.source_terrain, &Arc::downgrade(&chunk.terrain)),
+                    "timing preview changed"
+                );
+            }
+            Ok(())
+        })();
+        if let Err(error) = validation {
+            return Err((prepared, error));
+        }
+        Ok(CapturedGenerationTimingGuard {
+            plan: self,
+            preview,
+            prepared,
+        })
     }
 
     /// Decode captured generated entries directly from the bytes in this
@@ -10289,6 +10513,218 @@ mod tests {
             region_timestamp_seconds: 7,
         });
         assert!(plan.decode_captured_generated_chunks(|| Ok(())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn captured_generation_timing_changes_are_atomic_and_preserve_other_data() -> Result<()> {
+        let dimension = DimensionId::parse("overworld")?;
+        let old = ChunkPos { x: 0, z: 0 };
+        let new = ChunkPos { x: 1, z: 0 };
+        let tick = |id: &str, x: i32, delay: i32| {
+            Tag::Compound(vec![
+                ("i".into(), Tag::String(id.into())),
+                ("x".into(), Tag::Int(x)),
+                ("y".into(), Tag::Int(1)),
+                ("z".into(), Tag::Int(0)),
+                ("t".into(), Tag::Int(delay)),
+                ("p".into(), Tag::Int(0)),
+            ])
+        };
+        let list = |values: Vec<Tag>| Tag::List {
+            element_type: if values.is_empty() {
+                TagType::End
+            } else {
+                TagType::Compound
+            },
+            values,
+        };
+        let original_blocks = list(vec![
+            tick("minecraft:sand", 0, 7),
+            tick("minecraft:sand", 0, 7),
+        ]);
+        let original_fluids = list(vec![tick("minecraft:water", 16, 5)]);
+        let mut plan = WorldSavePlan::new();
+        let mut source = editable_chunk(old.x);
+        *unique_treasure_field_mut(&mut source.value, "Status")? =
+            Tag::String("minecraft:spawn".into());
+        let source_bytes = nbt::write(&source)?;
+        let entities = nbt::write(&entity_chunk(old.x, vec![]))?;
+        let poi = nbt::write(&poi_document())?;
+        for position in [old, new] {
+            let mut document = editable_chunk(position.x);
+            let Tag::Compound(fields) = &mut document.value else {
+                unreachable!()
+            };
+            fields.push(("LastUpdate".into(), Tag::Long(100)));
+            fields.push((
+                "block_ticks".into(),
+                if position == old {
+                    original_blocks.clone()
+                } else {
+                    list(vec![])
+                },
+            ));
+            fields.push((
+                "fluid_ticks".into(),
+                if position == new {
+                    original_fluids.clone()
+                } else {
+                    list(vec![])
+                },
+            ));
+            plan.generated_chunks.push(PlannedGeneratedChunk {
+                dimension: dimension.clone(),
+                position,
+                source_nbt: (position == old).then(|| source_bytes.clone()),
+                captured: true,
+                document: nbt::write(&document)?,
+                region_timestamp_seconds: 7,
+            });
+            plan.entity_chunks.push(PlannedEntityChunk {
+                dimension: dimension.clone(),
+                position,
+                source_nbt: (position == old).then(|| entities.clone()),
+                replacement: (position == old).then(|| entities.clone()),
+                region_timestamp_seconds: 7,
+            });
+            plan.poi_chunks.push(PlannedEntityChunk {
+                dimension: dimension.clone(),
+                position,
+                source_nbt: (position == old).then(|| poi.clone()),
+                replacement: (position == old).then(|| poi.clone()),
+                region_timestamp_seconds: 7,
+            });
+        }
+        let mut preview =
+            plan.materialize_captured_generated_chunks(&dimension, &BTreeMap::new(), || Ok(()))?;
+        let documents: Vec<_> = plan
+            .generated_chunks
+            .iter()
+            .map(|entry| entry.document.clone())
+            .collect();
+        let original_runtime = Arc::clone(&preview.chunks[&old].terrain);
+        let mut changes = vec![
+            CapturedGeneratedTimingChange {
+                position: old,
+                expected_time: 100,
+                expected_block_ticks: original_blocks,
+                expected_fluid_ticks: list(vec![]),
+                time: 105,
+                block_ticks: list(vec![
+                    tick("minecraft:sand", 0, 2),
+                    tick("minecraft:sand", 0, 2),
+                ]),
+                fluid_ticks: list(vec![]),
+            },
+            CapturedGeneratedTimingChange {
+                position: new,
+                expected_time: 100,
+                expected_block_ticks: list(vec![]),
+                expected_fluid_ticks: original_fluids,
+                time: 105,
+                block_ticks: list(vec![]),
+                fluid_ticks: list(vec![tick("minecraft:water", 16, 0)]),
+            },
+        ];
+        assert!(
+            plan.prepare_captured_generation_timing(&dimension, &preview, &changes[..1], || Ok(()))
+                .is_err()
+        );
+        changes[1].expected_time = 99;
+        assert!(
+            plan.prepare_captured_generation_timing(&dimension, &preview, &changes, || Ok(()))
+                .is_err()
+        );
+        changes[1].expected_time = 100;
+        changes[1].position = old;
+        assert!(
+            plan.prepare_captured_generation_timing(&dimension, &preview, &changes, || Ok(()))
+                .is_err()
+        );
+        changes[1].position = new;
+        let valid_ticks = std::mem::replace(
+            &mut changes[1].fluid_ticks,
+            list(vec![tick("minecraft:water", 0, 0)]),
+        );
+        assert!(
+            plan.prepare_captured_generation_timing(&dimension, &preview, &changes, || Ok(()))
+                .is_err()
+        );
+        changes[1].fluid_ticks = valid_ticks;
+        let mut calls = 0;
+        assert!(
+            plan.prepare_captured_generation_timing(&dimension, &preview, &changes, || {
+                calls += 1;
+                ensure!(calls < 3, "cancelled");
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(
+            plan.generated_chunks
+                .iter()
+                .map(|entry| &entry.document)
+                .collect::<Vec<_>>(),
+            documents.iter().collect::<Vec<_>>()
+        );
+        assert!(Arc::ptr_eq(
+            &preview.chunks[&old].terrain,
+            &original_runtime
+        ));
+
+        let prepared =
+            plan.prepare_captured_generation_timing(&dimension, &preview, &changes, || Ok(()))?;
+        let stale =
+            plan.prepare_captured_generation_timing(&dimension, &preview, &changes, || Ok(()))?;
+        preview.chunks.get_mut(&old).unwrap().terrain = Arc::new((*original_runtime).clone());
+        let (prepared, _) = match plan.begin_captured_generation_timing(&mut preview, prepared) {
+            Ok(_) => panic!("changed preview was accepted"),
+            Err(error) => error,
+        };
+        preview.chunks.get_mut(&old).unwrap().terrain = Arc::clone(&original_runtime);
+        plan.generated_chunks[1].document.push(0);
+        let (prepared, _) = match plan.begin_captured_generation_timing(&mut preview, prepared) {
+            Ok(_) => panic!("changed candidate was accepted"),
+            Err(error) => error,
+        };
+        plan.generated_chunks[1].document = documents[1].clone();
+        let prepared = plan
+            .begin_captured_generation_timing(&mut preview, prepared)
+            .map_err(|(_, error)| error)?
+            .cancel();
+        assert_eq!(plan.generated_chunks[0].document, documents[0]);
+        let retired = plan
+            .begin_captured_generation_timing(&mut preview, prepared)
+            .map_err(|(_, error)| error)?
+            .commit();
+        assert_eq!(retired.len(), 2);
+        for (index, change) in changes.iter().enumerate() {
+            let mut expected = nbt::read(&documents[index])?;
+            *unique_treasure_field_mut(&mut expected.value, "LastUpdate")? = Tag::Long(change.time);
+            *unique_treasure_field_mut(&mut expected.value, "block_ticks")? =
+                change.block_ticks.clone();
+            *unique_treasure_field_mut(&mut expected.value, "fluid_ticks")? =
+                change.fluid_ticks.clone();
+            assert_eq!(nbt::read(&plan.generated_chunks[index].document)?, expected);
+            assert_eq!(*preview.chunks[&change.position].terrain.document, expected);
+        }
+        assert_eq!(
+            plan.generated_chunks[0].source_nbt.as_deref(),
+            Some(source_bytes.as_slice())
+        );
+        assert_eq!(
+            plan.entity_chunks[0].source_nbt.as_deref(),
+            Some(entities.as_slice())
+        );
+        assert_eq!(
+            plan.poi_chunks[0].source_nbt.as_deref(),
+            Some(poi.as_slice())
+        );
+        assert!(
+            plan.begin_captured_generation_timing(&mut preview, stale)
+                .is_err()
+        );
         Ok(())
     }
 

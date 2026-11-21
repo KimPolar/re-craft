@@ -1684,6 +1684,7 @@ pub(crate) struct CapturedMixedPostprocessedRegion {
 
 /// A worker-prepared replacement bound to one completed mixed pass.
 pub(crate) struct CapturedMixedTickRebase {
+    identity: Arc<()>,
     source: Arc<()>,
     ticks: native_session::worldgen::PreparedPostprocessedTickRebase,
     game_time: i64,
@@ -1745,6 +1746,7 @@ impl CapturedMixedPostprocessedRegion {
             "postprocessing tick clock differs from its capture"
         );
         Ok(CapturedMixedTickRebase {
+            identity: Arc::new(()),
             source: Arc::clone(&self.identity),
             ticks: self.region.prepare_tick_rebase(game_time, next_sub_tick)?,
             game_time,
@@ -1763,6 +1765,7 @@ impl CapturedMixedPostprocessedRegion {
             return Err((prepared, anyhow::anyhow!("postprocessing pass changed")));
         }
         let CapturedMixedTickRebase {
+            identity,
             source,
             ticks,
             game_time,
@@ -1773,6 +1776,7 @@ impl CapturedMixedPostprocessedRegion {
             Err(ticks) => {
                 return Err((
                     CapturedMixedTickRebase {
+                        identity,
                         source,
                         ticks,
                         game_time,
@@ -1785,6 +1789,7 @@ impl CapturedMixedPostprocessedRegion {
         if let Err(error) = update_spawns() {
             return Err((
                 CapturedMixedTickRebase {
+                    identity,
                     source,
                     ticks: guard.cancel(),
                     game_time,
@@ -1891,6 +1896,14 @@ pub(crate) struct CapturedMixedSaveCandidate {
     _plan: native_persistence::save::WorldSavePlan,
 }
 
+/// Replacements tied to one candidate, completed pass and tick replay.
+pub(crate) struct CapturedMixedSaveTimingRebase {
+    source: Arc<()>,
+    generator: Arc<()>,
+    tick_rebase: Arc<()>,
+    timing: native_persistence::save::PreparedCapturedGenerationTiming,
+}
+
 impl CapturedMixedSaveCandidate {
     /// A candidate belongs only to the postprocessing pass that encoded it.
     pub fn matches_pass(&self, completed: &CapturedMixedPostprocessedRegion) -> bool {
@@ -1917,6 +1930,73 @@ impl CapturedMixedSaveCandidate {
     ) -> Result<native_persistence::save::MaterializedCapturedGeneration> {
         self._plan
             .materialize_captured_generated_chunks(dimension, defaults, check)
+    }
+
+    /// Commit a prepared tick replay and its storage changes together. The
+    /// live spawn update must succeed before either detached output changes.
+    pub fn apply_tick_rebase(
+        &mut self,
+        completed: &mut CapturedMixedPostprocessedRegion,
+        runtime: &mut native_persistence::save::MaterializedCapturedGeneration,
+        ticks: CapturedMixedTickRebase,
+        timing: CapturedMixedSaveTimingRebase,
+        update_spawns: impl FnOnce() -> Result<()>,
+    ) -> std::result::Result<
+        (),
+        (
+            CapturedMixedTickRebase,
+            CapturedMixedSaveTimingRebase,
+            anyhow::Error,
+        ),
+    > {
+        if !self.matches_pass(completed)
+            || !Arc::ptr_eq(&timing.source, &completed.identity)
+            || !Arc::ptr_eq(&timing.generator, &self.generator_identity)
+            || !Arc::ptr_eq(&timing.tick_rebase, &ticks.identity)
+        {
+            return Err((
+                ticks,
+                timing,
+                anyhow::anyhow!("captured save timing changed"),
+            ));
+        }
+        let CapturedMixedSaveTimingRebase {
+            source,
+            generator,
+            tick_rebase,
+            timing,
+        } = timing;
+        let guard = match self._plan.begin_captured_generation_timing(runtime, timing) {
+            Ok(guard) => guard,
+            Err((timing, error)) => {
+                return Err((
+                    ticks,
+                    CapturedMixedSaveTimingRebase {
+                        source,
+                        generator,
+                        tick_rebase,
+                        timing,
+                    },
+                    error,
+                ));
+            }
+        };
+        if let Err((ticks, error)) = completed.apply_tick_rebase(ticks, update_spawns) {
+            return Err((
+                ticks,
+                CapturedMixedSaveTimingRebase {
+                    source,
+                    generator,
+                    tick_rebase,
+                    timing: guard.cancel(),
+                },
+                error,
+            ));
+        }
+        let retired = guard.commit();
+        self.result_identity = Arc::clone(&completed.identity);
+        crate::generation_staging::discard_async(retired);
+        Ok(())
     }
 }
 
@@ -5041,6 +5121,107 @@ impl PreparedExistingGenerator {
             &defaults,
             check,
         )
+    }
+
+    /// Prepare only the storage fields affected by a generated tick replay.
+    /// The expensive terrain, sidecars and heightmaps remain unchanged.
+    pub fn prepare_captured_mixed_save_timing(
+        &self,
+        completed: &CapturedMixedPostprocessedRegion,
+        candidate: &CapturedMixedSaveCandidate,
+        runtime: &native_persistence::save::MaterializedCapturedGeneration,
+        targets: &[native_world::loaded::ChunkPos],
+        replay: &CapturedMixedTickRebase,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<CapturedMixedSaveTimingRebase> {
+        use native_persistence::save::CapturedGeneratedTimingChange;
+        use native_session::worldgen::chunk_ticks::RegionTicks;
+        use native_world::loaded::{ChunkPos, SavedBlockTick, SavedFluidTick};
+
+        fn tick_tags(
+            ticks: &RegionTicks,
+            position: ChunkPos,
+            block_ids: &BTreeSet<String>,
+        ) -> Result<(Tag, Tag)> {
+            let chunk = ticks
+                .chunk(position)
+                .context("captured timing ticks are missing")?;
+            let blocks: Vec<_> = chunk
+                .blocks
+                .pack(ticks.game_time())
+                .into_iter()
+                .map(|tick| SavedBlockTick {
+                    block: tick.kind,
+                    position: tick.position,
+                    delay: tick.delay,
+                    priority: tick.priority,
+                })
+                .collect();
+            let fluids: Vec<_> = chunk
+                .fluids
+                .pack(ticks.game_time())
+                .into_iter()
+                .map(|tick| SavedFluidTick {
+                    fluid: tick.kind,
+                    position: tick.position,
+                    delay: tick.delay,
+                    priority: tick.priority,
+                })
+                .collect();
+            Ok((
+                native_persistence::generated_ticks::encode_level_block_ticks(
+                    position,
+                    &blocks,
+                    |id| block_ids.contains(id),
+                )?,
+                native_persistence::generated_ticks::encode_level_fluid_ticks(position, &fluids)?,
+            ))
+        }
+
+        check()?;
+        ensure!(
+            candidate.matches_pass(completed)
+                && Arc::ptr_eq(&candidate.generator_identity, &self.identity)
+                && Arc::ptr_eq(&replay.source, &completed.identity),
+            "captured save timing belongs to another pass"
+        );
+        let block_ids = &self
+            .terrain_assets
+            .as_ref()
+            .context("terrain registry is missing")?
+            .block_ids;
+        let old = completed.region().ticks();
+        let new = replay.ticks();
+        let mut changes = Vec::with_capacity(targets.len());
+        for &position in targets {
+            check()?;
+            let (expected_block_ticks, expected_fluid_ticks) = tick_tags(old, position, block_ids)?;
+            let (block_ticks, fluid_ticks) = tick_tags(new, position, block_ids)?;
+            changes.push(CapturedGeneratedTimingChange {
+                position: native_persistence::world::ChunkPos {
+                    x: position.x,
+                    z: position.z,
+                },
+                expected_time: old.game_time(),
+                expected_block_ticks,
+                expected_fluid_ticks,
+                time: new.game_time(),
+                block_ticks,
+                fluid_ticks,
+            });
+        }
+        let timing = candidate._plan.prepare_captured_generation_timing(
+            self.context.inputs().sources().dimension(),
+            runtime,
+            &changes,
+            check,
+        )?;
+        Ok(CapturedMixedSaveTimingRebase {
+            source: Arc::clone(&completed.identity),
+            generator: Arc::clone(&self.identity),
+            tick_rebase: Arc::clone(&replay.identity),
+            timing,
+        })
     }
 
     /// Bind external saved treasure starts to the same generation capture as
@@ -14583,6 +14764,96 @@ mod tests {
     }
 
     #[cfg(target_os = "windows")]
+    fn wait_for_save_tick_replay(
+        worker: &mut crate::chunk_stream::MissingGenerationSaveTickReplayWorker,
+        streamer: &crate::chunk_stream::ChunkStreamer,
+        session: &native_session::loaded::LoadedSession,
+        inputs: &crate::chunk_stream::MissingGenerationPostprocessingInputs,
+    ) -> Result<crate::chunk_stream::MissingGenerationSaveTickReplayResult> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            if let Some(result) = worker.try_result(streamer, session, inputs)? {
+                return Ok(result);
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "save tick replay timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn assert_generated_save_tick_tags(
+        completed: &CapturedMixedPostprocessedRegion,
+        candidate: &CapturedMixedSaveCandidate,
+        runtime: &crate::chunk_stream::MaterializedMissingGeneration,
+        targets: &[native_world::loaded::ChunkPos],
+    ) -> Result<()> {
+        use native_world::loaded::{SavedBlockTick, SavedFluidTick};
+        let outputs = candidate.decode_outputs(|| Ok(()))?;
+        let ticks = completed.region().ticks();
+        for &position in targets {
+            let key = native_persistence::world::ChunkPos {
+                x: position.x,
+                z: position.z,
+            };
+            let output = outputs
+                .iter()
+                .find(|output| output.position == key)
+                .context("candidate tick chunk missing")?;
+            let container = ticks
+                .chunk(position)
+                .context("candidate tick container missing")?;
+            let blocks: Vec<_> = container
+                .blocks
+                .pack(ticks.game_time())
+                .into_iter()
+                .map(|tick| SavedBlockTick {
+                    block: tick.kind,
+                    position: tick.position,
+                    delay: tick.delay,
+                    priority: tick.priority,
+                })
+                .collect();
+            let fluids: Vec<_> = container
+                .fluids
+                .pack(ticks.game_time())
+                .into_iter()
+                .map(|tick| SavedFluidTick {
+                    fluid: tick.kind,
+                    position: tick.position,
+                    delay: tick.delay,
+                    priority: tick.priority,
+                })
+                .collect();
+            assert_eq!(
+                output.terrain.document.value.get("block_ticks"),
+                Some(
+                    &native_persistence::generated_ticks::encode_level_block_ticks(
+                        position,
+                        &blocks,
+                        |_| true
+                    )?
+                )
+            );
+            assert_eq!(
+                output.terrain.document.value.get("fluid_ticks"),
+                Some(
+                    &native_persistence::generated_ticks::encode_level_fluid_ticks(
+                        position, &fluids
+                    )?
+                )
+            );
+            assert_eq!(
+                native_persistence::nbt::write(&output.terrain.document)?,
+                native_persistence::nbt::write(&runtime.data.chunks[&key].terrain.document)?
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
     fn exercise_save_clock_replay(
         postprocessed: crate::chunk_stream::PostprocessedMissingGeneration,
         streamer: &crate::chunk_stream::ChunkStreamer,
@@ -14591,8 +14862,8 @@ mod tests {
     ) -> Result<crate::chunk_stream::PostprocessedMissingGeneration> {
         use crate::chunk_stream::{
             MissingGenerationPostprocessingInputs, MissingGenerationSaveResult,
-            MissingGenerationSaveWorker, MissingGenerationTickReplayResult,
-            MissingGenerationTickReplayWorker,
+            MissingGenerationSaveTickReplayResult, MissingGenerationSaveTickReplayWorker,
+            MissingGenerationSaveWorker,
         };
         use native_session::GameSession;
 
@@ -14619,32 +14890,31 @@ mod tests {
         session.update(std::time::Duration::from_millis(50));
         *inputs = MissingGenerationPostprocessingInputs::capture(session)?;
         resume_tx.send(())?;
-        let postprocessed = match wait_for_generated_save(&mut worker, streamer, session, inputs)? {
-            MissingGenerationSaveResult::NeedsTickReplay { postprocessed } => postprocessed,
-            _ => bail!("advanced save preparation did not retain its pass"),
+        let prepared = match wait_for_generated_save(&mut worker, streamer, session, inputs)? {
+            MissingGenerationSaveResult::NeedsTickReplay { prepared } => prepared,
+            _ => bail!("advanced save preparation did not retain its candidate"),
         };
-        let mut replay = MissingGenerationTickReplayWorker::start(
-            postprocessed,
+        let mut replay = MissingGenerationSaveTickReplayWorker::start(
+            prepared,
             streamer,
             session,
             inputs.clone(),
         )
         .map_err(|failure| failure.error)?;
-        let replayed = match wait_for_generated_tick_replay(&mut replay, streamer, session, inputs)?
-        {
-            MissingGenerationTickReplayResult::Completed(replayed) => replayed,
-            MissingGenerationTickReplayResult::Failed { error, .. } => return Err(error),
+        let replayed = match wait_for_save_tick_replay(&mut replay, streamer, session, inputs)? {
+            MissingGenerationSaveTickReplayResult::Completed(replayed) => replayed,
+            MissingGenerationSaveTickReplayResult::Failed { error, .. } => return Err(error),
             _ => bail!("save preparation tick replay failed"),
         };
-        let (postprocessed, replayed, transfer) = replayed
+        let (prepared, replayed, transfer) = replayed
             .into_rebased(streamer, session, inputs)
             .map_err(|failure| failure.error)?;
-        assert!(postprocessed.is_current(streamer, session, inputs));
+        assert!(prepared.is_current(streamer, session, inputs));
         assert!(replayed.is_current(session));
         if let Ok(transfer) = transfer {
             assert!(transfer.is_current(&replayed, session));
         }
-        Ok(postprocessed)
+        Ok(prepared.into_postprocessed_for_replay())
     }
 
     #[cfg(target_os = "windows")]
@@ -14704,9 +14974,8 @@ mod tests {
         inputs: &mut crate::chunk_stream::MissingGenerationPostprocessingInputs,
     ) -> Result<crate::chunk_stream::PreparedMissingGenerationSave> {
         use crate::chunk_stream::{
-            MissingGenerationPostprocessingInputs, MissingGenerationSaveResult,
-            MissingGenerationSaveWorker, MissingGenerationTickReplayResult,
-            MissingGenerationTickReplayWorker,
+            MissingGenerationPostprocessingInputs, MissingGenerationSaveTickReplayResult,
+            MissingGenerationSaveTickReplayWorker,
         };
         use native_session::GameSession;
 
@@ -14717,44 +14986,71 @@ mod tests {
             Err(failure) => failure,
         };
         assert!(failure.error.to_string().contains("stale"));
-        let postprocessed = (*failure.prepared).into_postprocessed_for_replay();
-        let mut replay = MissingGenerationTickReplayWorker::start(
-            postprocessed,
+        let mut cancelled = MissingGenerationSaveTickReplayWorker::start(
+            *failure.prepared,
             streamer,
             session,
             inputs.clone(),
         )
         .map_err(|failure| failure.error)?;
-        let replayed = match wait_for_generated_tick_replay(&mut replay, streamer, session, inputs)?
-        {
-            MissingGenerationTickReplayResult::Completed(replayed) => replayed,
-            MissingGenerationTickReplayResult::Failed { error, .. } => return Err(error),
+        cancelled.cancel();
+        let prepared = match wait_for_save_tick_replay(&mut cancelled, streamer, session, inputs)? {
+            MissingGenerationSaveTickReplayResult::Cancelled { prepared } => prepared,
+            _ => bail!("cancelled save tick replay did not retain its candidate"),
+        };
+        let mut replay = MissingGenerationSaveTickReplayWorker::start(
+            prepared,
+            streamer,
+            session,
+            inputs.clone(),
+        )
+        .map_err(|failure| failure.error)?;
+        session.update(std::time::Duration::from_millis(50));
+        *inputs = MissingGenerationPostprocessingInputs::capture(session)?;
+        let prepared = match wait_for_save_tick_replay(&mut replay, streamer, session, inputs)? {
+            MissingGenerationSaveTickReplayResult::Retry { prepared } => prepared,
+            _ => bail!("advanced save tick replay did not retain its candidate"),
+        };
+        let mut replay = MissingGenerationSaveTickReplayWorker::start(
+            prepared,
+            streamer,
+            session,
+            inputs.clone(),
+        )
+        .map_err(|failure| failure.error)?;
+        let replayed = match wait_for_save_tick_replay(&mut replay, streamer, session, inputs)? {
+            MissingGenerationSaveTickReplayResult::Completed(replayed) => replayed,
+            MissingGenerationSaveTickReplayResult::Failed { error, .. } => return Err(error),
             _ => bail!("time-stale prepared save replay failed"),
         };
-        let (postprocessed, replayed, transfer) = replayed
+        session.update(std::time::Duration::from_millis(50));
+        *inputs = MissingGenerationPostprocessingInputs::capture(session)?;
+        let failure = match replayed.into_rebased(streamer, session, inputs) {
+            Ok(_) => bail!("time-stale replay was accepted"),
+            Err(failure) => failure,
+        };
+        let mut replay = MissingGenerationSaveTickReplayWorker::start(
+            failure.prepared,
+            streamer,
+            session,
+            inputs.clone(),
+        )
+        .map_err(|failure| failure.error)?;
+        let replayed = match wait_for_save_tick_replay(&mut replay, streamer, session, inputs)? {
+            MissingGenerationSaveTickReplayResult::Completed(replayed) => replayed,
+            MissingGenerationSaveTickReplayResult::Failed { error, .. } => return Err(error),
+            _ => bail!("retained save tick replay failed"),
+        };
+        let replayed = crate::chunk_stream::exercise_failed_save_tick_rebase(replayed)?;
+        let (prepared, replayed, transfer) = replayed
             .into_rebased(streamer, session, inputs)
             .map_err(|failure| failure.error)?;
+        assert!(prepared.is_current(streamer, session, inputs));
         assert!(replayed.is_current(session));
         if let Ok(transfer) = transfer {
             assert!(transfer.is_current(&replayed, session));
         }
-        let mut worker = MissingGenerationSaveWorker::start(
-            postprocessed,
-            streamer,
-            session,
-            inputs.clone(),
-            10,
-            |id| {
-                ensure!(id.matches("minecraft:home"), "unexpected POI type");
-                Ok(())
-            },
-        )
-        .map_err(|failure| failure.error)?;
-        match wait_for_generated_save(&mut worker, streamer, session, inputs)? {
-            MissingGenerationSaveResult::Completed(prepared) => Ok(prepared),
-            MissingGenerationSaveResult::Failed { error, .. } => Err(error),
-            _ => bail!("replayed save preparation did not complete"),
-        }
+        Ok(prepared)
     }
 
     #[cfg(target_os = "windows")]
@@ -17757,6 +18053,12 @@ mod tests {
                         &streamer,
                         &worker_session,
                         &post_worker_inputs,
+                    )?;
+                    assert_generated_save_tick_tags(
+                        &completed,
+                        &candidate,
+                        &runtime,
+                        &[target, second],
                     )?;
                     let before = completed.region().ticks().activated_snapshot();
                     let identity = Arc::clone(&completed.identity);

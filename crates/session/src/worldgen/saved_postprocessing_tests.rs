@@ -926,6 +926,53 @@ fn generated_tick_replay_uses_one_live_session_capture() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn generated_tick_replay_reuses_the_same_pending_saved_container() -> Result<()> {
+    use crate::worldgen::chunk_ticks::{RegionTicks, ScheduleOutcome, TickRegistry};
+
+    let (_, _, registration, mut session, _, _) = live_ticking_fixture()?;
+    session
+        .set_initial_game_time(100)
+        .map_err(anyhow::Error::msg)?;
+    session.require_saved_chunk_sources()?;
+    assert_eq!(
+        session.install_saved_tick_orders(&registration)?,
+        (true, true)
+    );
+    let capture = session.capture_saved_tick_queues()?;
+    let center = ChunkPos { x: 0, z: 0 };
+    let saved = capture
+        .isolated_region_ticks()?
+        .chunk(center)
+        .unwrap()
+        .clone();
+    let mut generated = RegionTicks::new(BTreeMap::from([(center, saved)]), 25, 50)?;
+    generated.begin_generated_replay()?;
+    assert_eq!(
+        generated.schedule(TickRegistry::Block, "sand", [8, 8, 8], 5, 0)?,
+        ScheduleOutcome::Duplicate
+    );
+    assert_eq!(
+        generated.schedule(TickRegistry::Fluid, "water", [9, 8, 8], 5, 0)?,
+        ScheduleOutcome::Added
+    );
+    let replay = capture.replay_generated_ticks(&generated)?;
+    assert!(replay.is_current(&session));
+    assert_eq!(replay.ticks().registration_order(), registration);
+    let tick = replay.ticks().chunk(center).unwrap().fluids.peek().unwrap();
+    assert_eq!((tick.trigger, tick.sub_tick), (105, 1));
+    assert!(
+        capture
+            .isolated_region_ticks()?
+            .chunk(center)
+            .unwrap()
+            .fluids
+            .peek()
+            .is_none()
+    );
+    Ok(())
+}
+
 fn begin_live_session_fixture(
     area: &ChunkArea,
     ids: &BTreeSet<String>,

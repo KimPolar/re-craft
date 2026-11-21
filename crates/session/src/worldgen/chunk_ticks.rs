@@ -775,7 +775,7 @@ impl RegionTicks {
         for operation in journal.operations() {
             match operation {
                 GeneratedTickOperation::Register(position, ticks) => {
-                    target.register_chunk(*position, ticks.as_ref().clone())?;
+                    target.register_generated_replay_chunk(*position, ticks.as_ref())?;
                 }
                 GeneratedTickOperation::Schedule {
                     registry,
@@ -850,9 +850,10 @@ impl RegionTicks {
     }
 
     /// Replay the generated registrations and schedules into a captured live
-    /// queue fork. Changed duplicate or missing-container outcomes fail the
-    /// entire operation. The caller must still check all live effects and
-    /// Java holder ordering before using the result.
+    /// queue fork. A pristine already-registered container can be reused only
+    /// when it matches exactly. Changed duplicate or missing-container
+    /// outcomes fail the entire operation. The caller must still check all
+    /// live effects and Java holder ordering before using the result.
     pub(crate) fn replay_generated_on(&self, mut live: Self) -> Result<Self> {
         let journal = self.validate_generated_replay()?;
         ensure!(
@@ -864,10 +865,28 @@ impl RegionTicks {
                 .initial
                 .get(&position)
                 .ok_or_else(|| anyhow::anyhow!("initial generated ticks are missing"))?;
-            live.register_chunk(position, ticks.clone())?;
+            live.register_generated_replay_chunk(position, ticks)?;
         }
         Self::replay_generated_operations(journal, &mut live)?;
         Ok(live)
+    }
+
+    fn register_generated_replay_chunk(
+        &mut self,
+        position: ChunkPos,
+        expected: &ConvertedChunkTicks,
+    ) -> Result<()> {
+        if self.live_attempts.is_some()
+            && let Some(existing) = self.chunks.get(&position)
+        {
+            expected.validate_pristine(position)?;
+            ensure!(
+                existing == expected,
+                "live tick container differs from generated registration"
+            );
+            return Ok(());
+        }
+        self.register_chunk(position, expected.clone())
     }
 
     pub fn chunk(&self, pos: ChunkPos) -> Option<&ConvertedChunkTicks> {
@@ -1296,6 +1315,34 @@ mod live_capture_tests {
         assert!(blocks.container(unrelated).unwrap().is_empty());
         assert!(fluids.container(unrelated).unwrap().is_empty());
 
+        // A captured saved protochunk may already have its exact pending
+        // container in the live index. Keep that registration and its index
+        // history instead of rejecting the whole generated pass.
+        let first = ChunkPos { x: 0, z: 0 };
+        let saved = original.generated_replay.as_ref().unwrap().initial[&first].clone();
+        blocks.add_container(first, saved.blocks.clone())?;
+        fluids.add_container(first, saved.fluids.clone())?;
+        let live = RegionTicks::from_indexed_queues(&blocks, &fluids, 500, 250)?;
+        let reused = original.replay_generated_on(live)?;
+        assert_eq!(reused.activated_snapshot(), replayed.activated_snapshot());
+        assert!(reused.indexes == replayed.indexes);
+        assert_eq!(reused.registration_order(), replayed.registration_order());
+        assert!(blocks.container(first).unwrap() == &saved.blocks);
+        assert!(fluids.container(first).unwrap() == &saved.fluids);
+
+        let mut changed = saved.blocks.clone();
+        changed.schedule(ScheduledTick {
+            kind: "minecraft:stone".into(),
+            position: [4, 4, 1],
+            trigger: 501,
+            priority: 0,
+            sub_tick: 249,
+        })?;
+        blocks.add_container(first, changed)?;
+        let live = RegionTicks::from_indexed_queues(&blocks, &fluids, 500, 250)?;
+        assert!(original.replay_generated_on(live).is_err());
+        blocks.add_container(first, saved.blocks)?;
+
         let conflicting = ChunkPos { x: 1, z: 0 };
         for queue in [&mut blocks, &mut fluids] {
             queue.add_container(conflicting, ChunkTicks::from_saved(conflicting, vec![])?)?;
@@ -1304,6 +1351,131 @@ mod live_capture_tests {
         assert!(original.replay_generated_on(live).is_err());
         assert!(blocks.container(conflicting).unwrap().is_empty());
         assert!(fluids.container(conflicting).unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn generated_replay_keeps_existing_dynamic_registration_order() -> Result<()> {
+        let first = ChunkPos { x: 0, z: 0 };
+        let second = ChunkPos { x: 1, z: 0 };
+        let empty = |pos| -> Result<ConvertedChunkTicks> {
+            Ok(ConvertedChunkTicks {
+                blocks: ChunkTicks::from_saved(pos, vec![])?,
+                fluids: ChunkTicks::from_saved(pos, vec![])?,
+            })
+        };
+        let mut generated = RegionTicks::new(BTreeMap::from([(first, empty(first)?)]), 100, 2)?;
+        generated.begin_generated_replay()?;
+        generated.register_chunk(second, empty(second)?)?;
+        assert_eq!(
+            generated.schedule(TickRegistry::Fluid, "water", [17, 4, 1], 5, 0)?,
+            ScheduleOutcome::Added
+        );
+        generated.unpack_chunk(second)?;
+
+        let mut blocks = IndexedRegionQueue::default();
+        let mut fluids = IndexedRegionQueue::default();
+        for pos in [second, first] {
+            blocks.add_container(pos, ChunkTicks::from_saved(pos, vec![])?)?;
+            fluids.add_container(pos, ChunkTicks::from_saved(pos, vec![])?)?;
+        }
+        let live = RegionTicks::from_indexed_queues(&blocks, &fluids, 200, 10)?;
+        let replayed = generated.replay_generated_on(live)?;
+        assert_eq!(replayed.registration_order(), &[second, first]);
+        assert_eq!(replayed.next_sub_tick(), 11);
+        let tick = replayed.chunk(second).unwrap().fluids.peek().unwrap();
+        assert_eq!((tick.trigger, tick.sub_tick), (205, 10));
+        assert!(fluids.container(second).unwrap().peek().is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn generated_replay_of_registered_containers_matches_java_26_3() -> Result<()> {
+        let first = ChunkPos { x: 0, z: 0 };
+        let second = ChunkPos { x: 1, z: 0 };
+        let saved = vec![SavedTick {
+            kind: "minecraft:sand".into(),
+            position: [1, 4, 1],
+            delay: 3,
+            priority: 0,
+        }];
+        let converted = |pos, saved: Vec<SavedTick>| -> Result<ConvertedChunkTicks> {
+            Ok(ConvertedChunkTicks {
+                blocks: ChunkTicks::from_saved(pos, saved)?,
+                fluids: ChunkTicks::from_saved(pos, vec![])?,
+            })
+        };
+        let mut generated = RegionTicks::new(
+            BTreeMap::from([(first, converted(first, saved.clone())?)]),
+            100,
+            20,
+        )?;
+        generated.begin_generated_replay()?;
+        assert_eq!(
+            generated.schedule(TickRegistry::Block, "sand", [1, 4, 1], 4, 0)?,
+            ScheduleOutcome::Duplicate
+        );
+        generated.schedule(TickRegistry::Fluid, "water", [2, 4, 1], 3, 0)?;
+        generated.schedule(TickRegistry::Block, "stone", [3, 4, 1], 2, 0)?;
+        generated.register_chunk(second, converted(second, vec![])?)?;
+        generated.schedule(TickRegistry::Block, "gravel", [17, 4, 1], 4, 0)?;
+        generated.schedule(TickRegistry::Fluid, "water", [18, 4, 1], 1, 0)?;
+        generated.unpack_chunk(first)?;
+        generated.unpack_chunk(second)?;
+
+        let mut blocks = IndexedRegionQueue::default();
+        let mut fluids = IndexedRegionQueue::default();
+        for pos in [second, first] {
+            blocks.add_container(
+                pos,
+                ChunkTicks::from_saved(pos, if pos == first { saved.clone() } else { vec![] })?,
+            )?;
+            fluids.add_container(pos, ChunkTicks::from_saved(pos, vec![])?)?;
+        }
+        let live = RegionTicks::from_indexed_queues(&blocks, &fluids, 220, 700)?;
+        let replayed = generated.replay_generated_on(live)?;
+        let mut actual = vec![format!("counter {}", replayed.next_sub_tick())];
+        for (label, registry, pos) in [
+            ("B0", TickRegistry::Block, first),
+            ("B1", TickRegistry::Block, second),
+            ("F0", TickRegistry::Fluid, first),
+            ("F1", TickRegistry::Fluid, second),
+        ] {
+            let chunk = replayed.chunk(pos).unwrap();
+            let ticks = match registry {
+                TickRegistry::Block => &chunk.blocks,
+                TickRegistry::Fluid => &chunk.fluids,
+            };
+            let mut line = label.to_owned();
+            for tick in ticks.pack(220) {
+                line.push_str(&format!(
+                    " {}/{},{},{}/{}/{}",
+                    tick.kind,
+                    tick.position[0],
+                    tick.position[1],
+                    tick.position[2],
+                    tick.delay,
+                    tick.priority
+                ));
+            }
+            actual.push(line);
+        }
+        for (label, registry) in [("B", TickRegistry::Block), ("F", TickRegistry::Fluid)] {
+            let mut queue = replayed.captured_indexed_queue_for(registry, &[])?;
+            for tick in queue.collect_due(230, 100, |_| true) {
+                actual.push(format!(
+                    "{} {}/{},{},{}",
+                    label, tick.kind, tick.position[0], tick.position[1], tick.position[2]
+                ));
+            }
+        }
+        let java = super::super::postprocessing_world::tests::java_results_with_args(
+            "GeneratedLiveTickReplayOracle",
+            include_str!("../../tests/java/GeneratedLiveTickReplayOracle.java"),
+            &[],
+        );
+        assert_eq!(actual, java);
         Ok(())
     }
 

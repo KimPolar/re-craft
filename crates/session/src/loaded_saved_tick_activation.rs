@@ -98,8 +98,9 @@ impl SavedTickQueueCapture {
     }
 
     /// Replay a generated pass into these exact live queues on a worker.
-    /// An incompatible container or changed scheduling outcome rejects the
-    /// entire replay without changing either the capture or generated pass.
+    /// An already registered pristine container must match the generated
+    /// input exactly. A conflicting container or changed scheduling outcome
+    /// rejects the replay without changing either original.
     /// This is not authorization to attach chunks or write a world.
     pub fn replay_generated_ticks(
         &self,

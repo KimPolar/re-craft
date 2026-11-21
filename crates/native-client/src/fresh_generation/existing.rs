@@ -4153,17 +4153,19 @@ impl PreparedExistingGenerator {
             registration.push(position);
         }
         ensure!(!proofs.is_empty(), "no converted chunks");
+        let mut region_ticks = native_session::worldgen::chunk_ticks::RegionTicks::new_ordered(
+            ticks,
+            inputs.game_time,
+            inputs.next_sub_tick,
+            &registration,
+        )?;
+        region_ticks.begin_generated_replay()?;
         Ok(CapturedMixedConvertedRegion {
             proofs,
             entity_candidates,
             region: native_session::worldgen::postprocessing::ConvertedPostprocessingRegion {
                 tasks,
-                ticks: native_session::worldgen::chunk_ticks::RegionTicks::new_ordered(
-                    ticks,
-                    inputs.game_time,
-                    inputs.next_sub_tick,
-                    &registration,
-                )?,
+                ticks: region_ticks,
             },
         })
     }
@@ -16926,16 +16928,29 @@ mod tests {
             )?;
             assert!(converted.matches_state(&batch, &staged, post_inputs));
             if let Some(completed) = completed {
+                let baseline_inputs = CapturedPostprocessingInputs {
+                    game_time: post_inputs.game_time + 37,
+                    next_sub_tick: post_inputs.next_sub_tick + 53,
+                    ..post_inputs
+                };
+                let converted = actual.begin_captured_mixed_postprocessing_region(
+                    &batch,
+                    &staged,
+                    spawns
+                        .iter()
+                        .map(CapturedCompletedSpawn::as_postprocessing_spawn),
+                    baseline_inputs,
+                )?;
                 let mut baseline = actual.run_captured_mixed_postprocessing(
                     &batch,
                     &staged,
                     converted,
                     [target, second],
-                    post_inputs,
+                    baseline_inputs,
                 )?;
                 for position in [target, second] {
                     loop {
-                        match baseline.try_poll(&batch, &staged, post_inputs, position, 64)? {
+                        match baseline.try_poll(&batch, &staged, baseline_inputs, position, 64)? {
                             native_session::worldgen::PostprocessingAttempt::Progress {
                                 complete: true,
                             } => break,
@@ -16954,13 +16969,17 @@ mod tests {
                     &batch,
                     &staged,
                     &mut baseline,
-                    post_inputs,
+                    baseline_inputs,
                 )?;
-                let baseline = baseline.finish(&batch, &staged, post_inputs)?;
+                let baseline = baseline.finish(&batch, &staged, baseline_inputs)?;
                 assert_eq!(completed.region().chunks, baseline.region().chunks);
                 assert_eq!(completed.region().edits, baseline.region().edits);
                 assert_eq!(
-                    completed.region().ticks().activated_snapshot(),
+                    completed
+                        .region()
+                        .ticks()
+                        .rebase_generated(baseline_inputs.game_time, baseline_inputs.next_sub_tick)?
+                        .activated_snapshot(),
                     baseline.region().ticks().activated_snapshot()
                 );
                 assert_eq!(
@@ -16993,7 +17012,7 @@ mod tests {
                     &staged,
                     &baseline,
                     [target, second],
-                    post_inputs,
+                    baseline_inputs,
                 )?;
                 assert_eq!(actual_sections.sections(), expected_sections.sections());
             }

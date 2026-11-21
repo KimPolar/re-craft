@@ -205,5 +205,37 @@ public class GeneratedChunkTicksOracle {
             final long now = time;
             dynamic.tick(time, 100, (p, type) -> System.out.println("D " + now + " " + type));
         }
+        long[] replayCounter = {700};
+        var replayLevel = (LevelAccessor)Proxy.newProxyInstance(LevelAccessor.class.getClassLoader(), new Class[]{LevelAccessor.class}, (proxy, method, arguments) -> {
+            return switch (method.getName()) {
+                case "getGameTime" -> 220L;
+                case "nextSubTickCount" -> replayCounter[0]++;
+                default -> InvocationHandler.invokeDefault(proxy, method, arguments);
+            };
+        });
+        var replayBlocks = new LevelTicks<String>(p -> true);
+        var replayFluids = new LevelTicks<String>(p -> true);
+        var firstReplayBlock = new LevelChunkTicks<String>(List.of(new SavedTick<>("minecraft:sand", new BlockPos(1, 4, 1), 3, TickPriority.NORMAL)));
+        var firstReplayFluid = new LevelChunkTicks<String>(List.of());
+        replayBlocks.addContainer(new ChunkPos(0, 0), firstReplayBlock);
+        replayFluids.addContainer(new ChunkPos(0, 0), firstReplayFluid);
+        replayBlocks.schedule(replayLevel.createTick(new BlockPos(1, 4, 1), "minecraft:sand", 4, TickPriority.NORMAL));
+        replayFluids.schedule(replayLevel.createTick(new BlockPos(2, 4, 1), "minecraft:water", 5, TickPriority.NORMAL));
+        var secondReplayBlock = new LevelChunkTicks<String>(List.of(new SavedTick<>("minecraft:gravel", new BlockPos(17, 4, 1), 3, TickPriority.NORMAL)));
+        var secondReplayFluid = new LevelChunkTicks<String>(List.of());
+        replayBlocks.addContainer(new ChunkPos(1, 0), secondReplayBlock);
+        replayFluids.addContainer(new ChunkPos(1, 0), secondReplayFluid);
+        replayBlocks.schedule(replayLevel.createTick(new BlockPos(17, 4, 1), "minecraft:gravel", 2, TickPriority.NORMAL));
+        for (int y = 0; y < 140; y++) {
+            replayBlocks.schedule(replayLevel.createTick(new BlockPos(3, y, 1), "minecraft:stone", y % 7, TickPriority.byValue(y % 7 - 3)));
+        }
+        firstReplayBlock.unpack(220);
+        firstReplayFluid.unpack(220);
+        secondReplayBlock.unpack(220);
+        secondReplayFluid.unpack(220);
+        System.out.println("Q counter " + replayCounter[0]);
+        for (var container : List.of(firstReplayBlock, firstReplayFluid, secondReplayBlock, secondReplayFluid)) {
+            while (container.peek() != null) polled(container.poll());
+        }
     }
 }

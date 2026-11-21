@@ -66,6 +66,23 @@ pub struct SavedTickQueueCapture {
     packs: Option<native_persistence::world::WorldDataPackSnapshot>,
 }
 
+/// Generated scheduling replayed into one exact live queue snapshot. Terrain,
+/// entities, holder callback order and disk data still require reconciliation.
+pub struct ReplayedGeneratedTicks {
+    capture: SavedTickQueueCapture,
+    ticks: RegionTicks,
+}
+
+impl ReplayedGeneratedTicks {
+    pub fn ticks(&self) -> &RegionTicks {
+        &self.ticks
+    }
+
+    pub fn is_current(&self, session: &LoadedSession) -> bool {
+        session.verify_saved_tick_queues(&self.capture).is_ok()
+    }
+}
+
 impl SavedTickQueueCapture {
     pub fn game_time(&self) -> i64 {
         self.game_time
@@ -78,6 +95,21 @@ impl SavedTickQueueCapture {
     /// Actual attachment order of the registered tick containers.
     pub fn registration_order(&self) -> &[ChunkPos] {
         self.blocks.registration_order()
+    }
+
+    /// Replay a generated pass into these exact live queues on a worker.
+    /// An incompatible container or changed scheduling outcome rejects the
+    /// entire replay without changing either the capture or generated pass.
+    /// This is not authorization to attach chunks or write a world.
+    pub fn replay_generated_ticks(
+        &self,
+        generated: &RegionTicks,
+    ) -> Result<ReplayedGeneratedTicks> {
+        let ticks = generated.replay_generated_on(self.isolated_region_ticks()?)?;
+        Ok(ReplayedGeneratedTicks {
+            capture: self.clone(),
+            ticks,
+        })
     }
 
     pub(crate) fn belongs_to_terrain(&self, terrain: &GenerationTerrainStage) -> bool {

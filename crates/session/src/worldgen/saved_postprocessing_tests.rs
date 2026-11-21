@@ -860,6 +860,72 @@ fn live_session_tick_fixture() -> Result<(
     Ok((area, ids, registration, session, terrain, ticks))
 }
 
+#[test]
+fn generated_tick_replay_uses_one_live_session_capture() -> Result<()> {
+    use crate::worldgen::chunk_ticks::{
+        ChunkTicks, ConvertedChunkTicks, RegionTicks, ScheduleOutcome, TickRegistry,
+    };
+
+    let (_, _, _, mut session, _, capture) = live_session_tick_fixture()?;
+    let generated_position = ChunkPos { x: 20, z: 20 };
+    let mut generated = RegionTicks::new(
+        BTreeMap::from([(
+            generated_position,
+            ConvertedChunkTicks {
+                blocks: ChunkTicks::from_saved(generated_position, vec![])?,
+                fluids: ChunkTicks::from_saved(generated_position, vec![])?,
+            },
+        )]),
+        25,
+        50,
+    )?;
+    generated.begin_generated_replay()?;
+    let position = [
+        generated_position.x * 16 + 1,
+        8,
+        generated_position.z * 16 + 1,
+    ];
+    assert_eq!(
+        generated.schedule(TickRegistry::Block, "sand", position, 5, 0)?,
+        ScheduleOutcome::Added
+    );
+    let replay = capture.replay_generated_ticks(&generated)?;
+    assert!(replay.is_current(&session));
+    let tick = replay
+        .ticks()
+        .chunk(generated_position)
+        .unwrap()
+        .blocks
+        .peek()
+        .unwrap();
+    assert_eq!((tick.trigger, tick.sub_tick), (105, 1));
+    assert!(
+        capture
+            .isolated_region_ticks()?
+            .chunk(generated_position)
+            .is_none()
+    );
+    assert_eq!(
+        generated
+            .chunk(generated_position)
+            .unwrap()
+            .blocks
+            .peek()
+            .unwrap()
+            .trigger,
+        30
+    );
+
+    let (_, _, _, other_session, _, _) = live_session_tick_fixture()?;
+    assert!(!replay.is_current(&other_session));
+    session.schedule_sand_for_postprocessing_test(
+        glam::IVec3::new(8, 8, 8),
+        crate::falling_block::FallingKind::RedSand,
+    );
+    assert!(!replay.is_current(&session));
+    Ok(())
+}
+
 fn begin_live_session_fixture(
     area: &ChunkArea,
     ids: &BTreeSet<String>,

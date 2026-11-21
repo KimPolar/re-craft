@@ -170,6 +170,66 @@ fn trace() -> Vec<String> {
     out.extend(reloaded_containers_trace());
     out.extend(captured_index_history_trace());
     out.extend(incremental_registration_trace());
+    let first = ChunkPos { x: 0, z: 0 };
+    let second = ChunkPos { x: 1, z: 0 };
+    let converted = |pos, ticks| ConvertedChunkTicks {
+        blocks: ChunkTicks::from_saved(pos, ticks).unwrap(),
+        fluids: ChunkTicks::from_saved(pos, vec![]).unwrap(),
+    };
+    let mut generated = RegionTicks::new(
+        std::collections::BTreeMap::from([(
+            first,
+            converted(first, vec![saved("sand", [1, 4, 1], 3, 0)]),
+        )]),
+        100,
+        50,
+    )
+    .unwrap();
+    generated.begin_generated_replay().unwrap();
+    assert_eq!(
+        generated
+            .schedule(TickRegistry::Block, "sand", [1, 4, 1], 4, 0)
+            .unwrap(),
+        ScheduleOutcome::Duplicate
+    );
+    assert_eq!(
+        generated
+            .schedule(TickRegistry::Fluid, "water", [2, 4, 1], 5, 0)
+            .unwrap(),
+        ScheduleOutcome::Added
+    );
+    generated
+        .register_chunk(
+            second,
+            converted(second, vec![saved("gravel", [17, 4, 1], 3, 0)]),
+        )
+        .unwrap();
+    assert_eq!(
+        generated
+            .schedule(TickRegistry::Block, "gravel", [17, 4, 1], 2, 0)
+            .unwrap(),
+        ScheduleOutcome::Duplicate
+    );
+    for y in 0..140 {
+        assert_eq!(
+            generated
+                .schedule(TickRegistry::Block, "stone", [3, y, 1], y % 7, y % 7 - 3)
+                .unwrap(),
+            ScheduleOutcome::Added
+        );
+    }
+    let rebased = generated.rebase_generated(220, 700).unwrap();
+    out.push(format!("Q counter {}", rebased.next_sub_tick()));
+    let active = rebased.activated_snapshot();
+    for position in [first, second] {
+        for tick in active.chunks[&position]
+            .blocks
+            .iter()
+            .chain(&active.chunks[&position].fluids)
+        {
+            out.push(format_tick(Some(tick.clone())));
+        }
+    }
     out
 }
 

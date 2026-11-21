@@ -2381,6 +2381,20 @@ pub(crate) struct MissingGenerationSpawnInputs {
 }
 
 impl MissingGenerationSpawnInputs {
+    fn from_timing(timing: native_session::loaded::LiveGenerationTiming) -> Self {
+        Self {
+            spawn_mobs: timing.spawn_mobs,
+            clocks: timing.clocks,
+            border: timing.border,
+            last_update: timing.game_time,
+        }
+    }
+
+    /// Sample all spawn inputs from the same running session boundary.
+    pub fn capture(session: &LoadedSession) -> Result<Self> {
+        Ok(Self::from_timing(session.live_generation_timing()?))
+    }
+
     fn captured(&self) -> crate::fresh_generation::existing::CapturedCreatureSpawnInputs<'_> {
         crate::fresh_generation::existing::CapturedCreatureSpawnInputs {
             spawn_mobs: self.spawn_mobs,
@@ -2410,6 +2424,8 @@ impl SpawnedMissingGeneration {
         inputs: &MissingGenerationSpawnInputs,
     ) -> bool {
         self.inputs == *inputs
+            && MissingGenerationSpawnInputs::capture(session)
+                .is_ok_and(|current| current == *inputs)
             && self.initialized.is_current(streamer, session)
             && self.spawns.iter().all(|spawn| {
                 spawn.matches_state(
@@ -2465,8 +2481,17 @@ impl MissingGenerationSpawnWorker {
         inputs: MissingGenerationSpawnInputs,
     ) -> std::result::Result<Self, MissingGenerationSpawnStartError> {
         use native_session::worldgen::schedule::GenerationStage;
+        let current = match MissingGenerationSpawnInputs::capture(session) {
+            Ok(current) => current,
+            Err(error) => {
+                return Err(MissingGenerationSpawnStartError {
+                    initialized,
+                    error: error.context("cannot sample live spawn inputs"),
+                });
+            }
+        };
         let unique: BTreeSet<_> = positions.iter().copied().collect();
-        let error = if !initialized.is_current(streamer, session) {
+        let error = if !initialized.is_current(streamer, session) || current != inputs {
             Some("initialized generation light is stale")
         } else if !inputs.border.is_valid() {
             Some("invalid mob spawn border")
@@ -2622,6 +2647,20 @@ pub(crate) struct MissingGenerationPostprocessingInputs {
 }
 
 impl MissingGenerationPostprocessingInputs {
+    /// Sample the spawn and postprocessing inputs in one session snapshot.
+    pub fn capture(session: &LoadedSession) -> Result<Self> {
+        let timing = session.live_generation_timing()?;
+        let game_time = timing.game_time;
+        let next_sub_tick = timing.next_sub_tick;
+        let water_source_conversion = timing.water_source_conversion;
+        Ok(Self {
+            spawn: MissingGenerationSpawnInputs::from_timing(timing),
+            game_time,
+            next_sub_tick,
+            water_source_conversion,
+        })
+    }
+
     fn captured(&self) -> crate::fresh_generation::existing::CapturedPostprocessingInputs<'_> {
         crate::fresh_generation::existing::CapturedPostprocessingInputs {
             spawn_mobs: self.spawn.spawn_mobs,
@@ -2651,6 +2690,8 @@ impl PostprocessedMissingGeneration {
         inputs: &MissingGenerationPostprocessingInputs,
     ) -> bool {
         self.inputs == *inputs
+            && MissingGenerationPostprocessingInputs::capture(session)
+                .is_ok_and(|current| current == *inputs)
             && self.spawned.is_current(streamer, session, &inputs.spawn)
             && self.completed.matches_state(
                 &self.spawned.initialized.state.batch,
@@ -2712,6 +2753,8 @@ impl PausedMissingPostprocessing {
         inputs: &MissingGenerationPostprocessingInputs,
     ) -> bool {
         self.inputs == *inputs
+            && MissingGenerationPostprocessingInputs::capture(session)
+                .is_ok_and(|current| current == *inputs)
             && self.next_target < self.targets.len()
             && self.stage.waiting_neighbor().is_some()
             && self.spawned.is_current(streamer, session, &inputs.spawn)
@@ -2846,13 +2889,22 @@ impl MissingGenerationPostprocessingWorker {
         targets: Vec<ChunkPos>,
         inputs: MissingGenerationPostprocessingInputs,
     ) -> std::result::Result<Self, MissingGenerationPostprocessingStartError> {
+        let current = match MissingGenerationPostprocessingInputs::capture(session) {
+            Ok(current) => current,
+            Err(error) => {
+                return Err(MissingGenerationPostprocessingStartError {
+                    spawned,
+                    error: error.context("cannot sample live postprocessing inputs"),
+                });
+            }
+        };
         let unique: BTreeSet<_> = targets.iter().copied().collect();
         let available: BTreeSet<_> = spawned
             .spawns
             .iter()
             .map(|spawn| spawn.position())
             .collect();
-        let error = if !spawned.is_current(streamer, session, &inputs.spawn) {
+        let error = if !spawned.is_current(streamer, session, &inputs.spawn) || current != inputs {
             Some("spawn generation is stale")
         } else if targets.is_empty() || unique.len() != targets.len() {
             Some("postprocessing requires distinct chunk positions")

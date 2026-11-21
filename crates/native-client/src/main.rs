@@ -2006,6 +2006,12 @@ fn prepare_world_with_session(
         session.set_block_drops(rules.block_drops);
         session.set_entity_drops(rules.entity_drops);
         session.set_source_conversion(rules.water_source_conversion, rules.lava_source_conversion);
+        if let Err(error) = reader
+            .world_border()
+            .and_then(|border| session.set_generation_world_settings(rules.spawn_mobs, border))
+        {
+            eprintln!("Live generation settings are unavailable: {error:#}");
+        }
         let player_skin = if assets.is_some() {
             let uuid = match new_player_uuid {
                 Some(words) => {

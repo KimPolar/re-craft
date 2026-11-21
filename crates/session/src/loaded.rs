@@ -1744,6 +1744,25 @@ pub struct LiveGenerationEnvironmentSnapshot {
     pub clocks: Option<BTreeMap<native_resources::packs::ResourceId, i64>>,
 }
 
+/// Values sampled together on the simulation thread before preparing spawn or
+/// postprocessing work. Terrain, entities, light and disk inputs need their
+/// own guards before generated data can be applied or saved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveGenerationTiming {
+    pub spawn_mobs: bool,
+    pub clocks: BTreeMap<native_resources::packs::ResourceId, i64>,
+    pub border: crate::respawn::RespawnBorder,
+    pub game_time: i64,
+    pub next_sub_tick: i64,
+    pub water_source_conversion: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LiveGenerationWorldSettings {
+    spawn_mobs: bool,
+    border: native_persistence::world::SavedWorldBorder,
+}
+
 /// Shares complete tick-boundary generation inputs without sharing the mutable
 /// game session. Each session owns a separate handle.
 #[derive(Clone)]
@@ -2142,6 +2161,8 @@ pub struct LoadedSession {
         BTreeMap<native_persistence::world::DimensionId, native_persistence::world::SavedClock>,
     generation_clocks_initialized: bool,
     generation_difficulty_initialized: bool,
+    generation_world_settings: Option<LiveGenerationWorldSettings>,
+    generation_source_conversion_initialized: bool,
     generation_environment: Arc<std::sync::RwLock<Arc<LiveGenerationEnvironmentSnapshot>>>,
     // None: not captured; Some(None): verified absent; Some(Some): existing NBT.
     saved_clock_source: Option<Option<Vec<u8>>>,
@@ -10954,6 +10975,8 @@ impl LoadedSession {
             world_clocks: BTreeMap::new(),
             generation_clocks_initialized: false,
             generation_difficulty_initialized: false,
+            generation_world_settings: None,
+            generation_source_conversion_initialized: false,
             generation_environment: Arc::new(std::sync::RwLock::new(Arc::new(
                 LiveGenerationEnvironmentSnapshot {
                     difficulty: None,
@@ -15431,6 +15454,7 @@ impl LoadedSession {
     pub fn set_source_conversion(&mut self, water: bool, lava: bool) {
         self.water_source_conversion = water;
         self.lava_source_conversion = lava;
+        self.generation_source_conversion_initialized = true;
     }
 
     /// Set the dimension-wide environment value before the first tick.
@@ -15619,6 +15643,78 @@ impl LoadedSession {
     ) -> BTreeMap<native_persistence::world::DimensionId, native_persistence::world::SavedClock>
     {
         self.world_clocks.clone()
+    }
+
+    /// Bind the current dimension's saved border and mob rule before ticking.
+    /// A missing or invalid border must not be replaced with a guessed value.
+    pub fn set_generation_world_settings(
+        &mut self,
+        spawn_mobs: bool,
+        border: native_persistence::world::SavedWorldBorder,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.tick == 0 && self.accumulated == Duration::ZERO,
+            "generation settings must be bound before the first tick"
+        );
+        anyhow::ensure!(
+            self.generation_world_settings.is_none(),
+            "generation settings are already bound"
+        );
+        crate::respawn::RespawnBorder::from_saved(border, 0)?;
+        self.generation_world_settings = Some(LiveGenerationWorldSettings { spawn_mobs, border });
+        Ok(())
+    }
+
+    /// Update the generation view after the mob-spawning rule changes.
+    pub fn set_generation_spawn_mobs(&mut self, enabled: bool) -> anyhow::Result<()> {
+        let settings = self
+            .generation_world_settings
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("generation world settings are unavailable"))?;
+        settings.spawn_mobs = enabled;
+        Ok(())
+    }
+
+    /// Capture the active clocks, border and tick counters from one session
+    /// boundary. Unknown inputs remain an error; this is not a save guard.
+    pub fn live_generation_timing(&self) -> anyhow::Result<LiveGenerationTiming> {
+        use anyhow::Context;
+        let settings = self
+            .generation_world_settings
+            .context("generation world settings are unavailable")?;
+        anyhow::ensure!(
+            self.initial_game_time_set,
+            "generation game time is unavailable"
+        );
+        anyhow::ensure!(
+            self.generation_clocks_initialized,
+            "generation clocks are unavailable"
+        );
+        anyhow::ensure!(
+            self.generation_source_conversion_initialized,
+            "generation fluid rules are unavailable"
+        );
+        let clocks = self
+            .world_clocks
+            .iter()
+            .map(|(id, clock)| {
+                (
+                    native_resources::packs::ResourceId {
+                        namespace: id.namespace.clone(),
+                        path: id.path.clone(),
+                    },
+                    clock.total_ticks,
+                )
+            })
+            .collect();
+        Ok(LiveGenerationTiming {
+            spawn_mobs: settings.spawn_mobs,
+            clocks,
+            border: crate::respawn::RespawnBorder::from_saved(settings.border, self.tick)?,
+            game_time: self.game_time,
+            next_sub_tick: self.next_sub_tick,
+            water_source_conversion: self.water_source_conversion,
+        })
     }
 
     /// Obtain live generation inputs for this session. Publishing is skipped
@@ -37220,6 +37316,93 @@ pub(crate) mod tests {
         session.apply_streaming();
         assert!(session.world.chunks.contains_key(&home));
         assert_eq!(session.world.saved_chunk_source(home), Some([9; 32]));
+    }
+
+    #[test]
+    fn live_generation_timing_requires_and_samples_current_session_inputs() {
+        use native_persistence::world::{DimensionId, SavedClock, SavedWorldBorder};
+        use native_resources::packs::ResourceId;
+
+        let mut session = session();
+        assert!(session.live_generation_timing().is_err());
+        assert!(session.set_generation_spawn_mobs(false).is_err());
+        let invalid = SavedWorldBorder {
+            size: f64::NAN,
+            ..Default::default()
+        };
+        assert!(
+            session
+                .set_generation_world_settings(true, invalid)
+                .is_err()
+        );
+        let border = SavedWorldBorder {
+            center_x: 5.0,
+            center_z: -10.0,
+            size: 100.0,
+            lerp_target: 40.0,
+            lerp_time: 10,
+            ..Default::default()
+        };
+        session
+            .set_generation_world_settings(false, border)
+            .unwrap();
+        assert!(session.set_generation_world_settings(true, border).is_err());
+        assert!(session.live_generation_timing().is_err());
+        session.set_initial_game_time(42).unwrap();
+        assert!(session.live_generation_timing().is_err());
+        let clock = DimensionId::parse("minecraft:overworld").unwrap();
+        session.set_world_clocks(
+            BTreeMap::from([(
+                clock,
+                SavedClock {
+                    total_ticks: 90,
+                    ..Default::default()
+                },
+            )]),
+            true,
+        );
+        assert!(session.live_generation_timing().is_err());
+        session.set_source_conversion(false, true);
+        let original = session.live_generation_timing().unwrap();
+        assert!(!original.spawn_mobs);
+        assert_eq!(original.game_time, 42);
+        assert_eq!(original.next_sub_tick, 0);
+        assert!(!original.water_source_conversion);
+        assert_eq!(
+            original.clocks[&ResourceId::parse("minecraft:overworld").unwrap()],
+            90
+        );
+        assert_eq!(
+            original.border,
+            crate::respawn::RespawnBorder::from_saved(border, 0).unwrap()
+        );
+
+        assert_eq!(session.next_scheduled_sub_tick(), 0);
+        session.set_source_conversion(true, true);
+        session.update(Duration::from_millis(50));
+        let current = session.live_generation_timing().unwrap();
+        assert_eq!(current.game_time, 43);
+        assert_eq!(current.next_sub_tick, 1);
+        assert!(current.water_source_conversion);
+        assert_eq!(
+            current.clocks[&ResourceId::parse("minecraft:overworld").unwrap()],
+            91
+        );
+        assert_eq!(
+            current.border,
+            crate::respawn::RespawnBorder::from_saved(border, 1).unwrap()
+        );
+        assert_eq!(original.game_time, 42);
+        assert_eq!(original.next_sub_tick, 0);
+        assert!(!original.water_source_conversion);
+        session.set_generation_spawn_mobs(true).unwrap();
+        assert!(session.live_generation_timing().unwrap().spawn_mobs);
+        assert!(!original.spawn_mobs);
+        assert!(
+            session
+                .set_generation_world_settings(false, border)
+                .is_err()
+        );
     }
 
     #[test]

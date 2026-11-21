@@ -16295,9 +16295,39 @@ mod tests {
                 .into_iter()
                 .map(|id| (id, 0))
                 .collect();
+        worker_session
+            .set_initial_game_time(42)
+            .map_err(anyhow::Error::msg)?;
+        worker_session.set_world_clocks(
+            clocks
+                .iter()
+                .map(|(id, &total_ticks)| {
+                    (
+                        native_persistence::world::DimensionId {
+                            namespace: id.namespace.clone(),
+                            path: id.path.clone(),
+                        },
+                        native_persistence::world::SavedClock {
+                            total_ticks,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+            true,
+        );
+        worker_session.set_source_conversion(true, false);
+        worker_session.set_generation_world_settings(
+            true,
+            native_persistence::world::SavedWorldBorder {
+                size: 2000.0,
+                ..Default::default()
+            },
+        )?;
         let spawn_schedule = batch.schedule.clone();
         let mut worker_spawn_document = None;
         for spawn_mobs in [true, false] {
+            worker_session.set_generation_spawn_mobs(spawn_mobs)?;
             let before_spawn = batch.terrain.snapshot();
             let inputs = crate::chunk_stream::MissingGenerationSpawnInputs {
                 spawn_mobs,
@@ -16310,6 +16340,10 @@ mod tests {
                 },
                 last_update: 42,
             };
+            assert_eq!(
+                inputs,
+                crate::chunk_stream::MissingGenerationSpawnInputs::capture(&worker_session)?
+            );
             let (streamer, initialized) = crate::chunk_stream::light_worker_test_fixture(
                 actual,
                 batch,
@@ -16321,8 +16355,21 @@ mod tests {
                     .context("world session lock missing")?,
                 target,
             )?;
+            let mut wrong_session_inputs = inputs.clone();
+            wrong_session_inputs.spawn_mobs = !spawn_mobs;
             let rejected = match crate::chunk_stream::MissingGenerationSpawnWorker::start(
                 initialized,
+                &streamer,
+                &worker_session,
+                vec![target],
+                wrong_session_inputs,
+            ) {
+                Ok(_) => bail!("spawn inputs differing from the session were accepted"),
+                Err(error) => error,
+            };
+            assert!(rejected.error.to_string().contains("stale"));
+            let rejected = match crate::chunk_stream::MissingGenerationSpawnWorker::start(
+                rejected.initialized,
                 &streamer,
                 &worker_session,
                 vec![target, target],
@@ -16370,6 +16417,10 @@ mod tests {
             let mut stale = inputs.clone();
             stale.last_update += 1;
             assert!(!spawned.is_current(&streamer, &worker_session, &stale));
+            worker_session.set_generation_spawn_mobs(!spawn_mobs)?;
+            assert!(!spawned.is_current(&streamer, &worker_session, &inputs));
+            worker_session.set_generation_spawn_mobs(spawn_mobs)?;
+            assert!(spawned.is_current(&streamer, &worker_session, &inputs));
             if spawn_mobs {
                 assert!(matches!(
                     spawned.spawns()[0],
@@ -16390,12 +16441,11 @@ mod tests {
                     CapturedCompletedSpawn::Empty(_)
                 ));
             }
-            let post_worker_inputs = crate::chunk_stream::MissingGenerationPostprocessingInputs {
-                spawn: inputs.clone(),
-                game_time: 42,
-                next_sub_tick: 9,
-                water_source_conversion: true,
-            };
+            let post_worker_inputs =
+                crate::chunk_stream::MissingGenerationPostprocessingInputs::capture(
+                    &worker_session,
+                )?;
+            assert_eq!(post_worker_inputs.spawn, inputs);
             let mut stale_post_inputs = post_worker_inputs.clone();
             stale_post_inputs.spawn.last_update += 1;
             let rejected = match crate::chunk_stream::MissingGenerationPostprocessingWorker::start(
@@ -16556,6 +16606,10 @@ mod tests {
                     stale = post_worker_inputs.clone();
                     stale.water_source_conversion = !stale.water_source_conversion;
                     assert!(!completed.is_current(&streamer, &worker_session, &stale));
+                    worker_session.set_source_conversion(false, false);
+                    assert!(!completed.is_current(&streamer, &worker_session, &post_worker_inputs));
+                    worker_session.set_source_conversion(true, false);
+                    assert!(completed.is_current(&streamer, &worker_session, &post_worker_inputs));
                     let rejected = match crate::chunk_stream::MissingGenerationSaveWorker::start(
                         completed,
                         &streamer,
@@ -16692,7 +16746,7 @@ mod tests {
                 clocks: &clocks,
                 border: Some(inputs.border),
                 game_time: 42,
-                next_sub_tick: 9,
+                next_sub_tick: post_worker_inputs.next_sub_tick,
                 water_source_conversion: true,
             };
             let converted = actual.begin_captured_mixed_postprocessing_region(
@@ -18781,6 +18835,7 @@ mod tests {
                 .context("world session lock missing")?,
             target,
         )?;
+        worker_session.set_generation_spawn_mobs(true)?;
         let inputs = crate::chunk_stream::MissingGenerationSpawnInputs {
             spawn_mobs: true,
             clocks,

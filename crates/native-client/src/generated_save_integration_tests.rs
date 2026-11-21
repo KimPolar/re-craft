@@ -1647,6 +1647,30 @@ fn verify_live_saved_holder_runtime(generate_after_ticks: bool) -> Result<()> {
         holder_runtime,
         ..
     } = *prepared;
+    let initial_inputs =
+        crate::chunk_stream::MissingGenerationPostprocessingInputs::capture(&session)?;
+    let saved_rules = reader.fluid_game_rules()?;
+    assert_eq!(initial_inputs.spawn.spawn_mobs, saved_rules.spawn_mobs);
+    assert_eq!(
+        initial_inputs.water_source_conversion,
+        saved_rules.water_source_conversion
+    );
+    assert_eq!(initial_inputs.game_time, reader.game_time()?);
+    assert_eq!(initial_inputs.spawn.last_update, initial_inputs.game_time);
+    assert_eq!(
+        initial_inputs.spawn.border,
+        native_session::respawn::RespawnBorder::from_saved(reader.world_border()?, 0)?
+    );
+    for (id, clock) in session.world_clocks() {
+        let resource = native_resources::packs::ResourceId {
+            namespace: id.namespace,
+            path: id.path,
+        };
+        assert_eq!(
+            initial_inputs.spawn.clocks.get(&resource),
+            Some(&clock.total_ticks)
+        );
+    }
     let mut runtime = holder_runtime.context("saved holder runtime was not installed")?;
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut observed_center_worker = false;
@@ -1727,9 +1751,19 @@ fn verify_live_saved_holder_runtime(generate_after_ticks: bool) -> Result<()> {
     );
     eprintln!("largest debug runtime update in this fixture: {max_update:?}");
     if generate_after_ticks {
+        let before = crate::chunk_stream::MissingGenerationPostprocessingInputs::capture(&session)?;
         for _ in 0..20 {
             advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
         }
+        let after = crate::chunk_stream::MissingGenerationPostprocessingInputs::capture(&session)?;
+        assert_eq!(after.game_time, before.game_time.wrapping_add(20));
+        assert_eq!(after.spawn.last_update, after.game_time);
+        assert_eq!(after.spawn.spawn_mobs, before.spawn.spawn_mobs);
+        assert_eq!(
+            after.water_source_conversion,
+            before.water_source_conversion
+        );
+        assert_ne!(after, before);
     }
     let deadline = Instant::now() + Duration::from_secs(120);
     let assignment = loop {

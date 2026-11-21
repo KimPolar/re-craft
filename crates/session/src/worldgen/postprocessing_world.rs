@@ -811,6 +811,31 @@ pub(super) fn drain_postprocessing_light(
 }
 
 impl GeneratedPostprocessing {
+    /// The private queues accumulated by completed callbacks so far.
+    pub fn ticks(&self) -> &RegionTicks {
+        &self.region.ticks
+    }
+
+    /// Rebase the partial tick history on a worker while retaining the
+    /// interrupted callback and world. Both checks run before replacing the
+    /// queues; `commit_other` must leave its state unchanged on error.
+    pub fn rebase_tick_clock(
+        &mut self,
+        game_time: i64,
+        next_sub_tick: i64,
+        validate: impl FnOnce(&RegionTicks) -> Result<()>,
+        commit_other: impl FnOnce() -> Result<()>,
+    ) -> Result<RegionTicks> {
+        ensure!(!self.failed, "postprocessing attempt failed");
+        let rebased = self
+            .region
+            .ticks
+            .rebase_generated(game_time, next_sub_tick)?;
+        validate(&rebased)?;
+        commit_other()?;
+        Ok(std::mem::replace(&mut self.region.ticks, rebased))
+    }
+
     /// Compare later creature reads with this private terrain revision. Until
     /// a light drain occurs, queued checks do not alter published light. A
     /// caller must additionally bind the guard to the same captured engine.
@@ -6622,6 +6647,67 @@ pub(super) mod tests {
         assert!(Arc::ptr_eq(&completed.source, &source));
         assert!(completed.begin_tick_rebase(stale).is_err());
         assert_eq!(completed.ticks().activated_snapshot(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_postprocessing_rebases_without_repeating_finished_callbacks() -> Result<()> {
+        let (mut stage, _, pos) = fixture(false);
+        stage.region.ticks.begin_generated_replay()?;
+        assert_eq!(
+            stage.try_poll(pos, 1)?,
+            PostprocessingAttempt::Progress { complete: false }
+        );
+        let before = stage.ticks().activated_snapshot();
+        let before_world = Arc::clone(&stage.world);
+        let before_edits = stage.edits.clone();
+        assert!(
+            stage
+                .rebase_tick_clock(220, 700, |_| bail!("changed live queue"), || Ok(()))
+                .is_err()
+        );
+        assert!(
+            stage
+                .rebase_tick_clock(220, 700, |_| Ok(()), || bail!("timestamp update failed"))
+                .is_err()
+        );
+        assert_eq!(stage.ticks().activated_snapshot(), before);
+        assert!(Arc::ptr_eq(&stage.world, &before_world));
+        assert_eq!(stage.edits, before_edits);
+        let previous = stage.rebase_tick_clock(220, 700, |_| Ok(()), || Ok(()))?;
+        assert_eq!(previous.activated_snapshot(), before);
+        while !stage.poll(pos, 1)? {}
+        let completed = stage.finish()?;
+
+        let (mut direct, _, _) = fixture(false);
+        direct.region.ticks = RegionTicks::new(
+            BTreeMap::from([(
+                pos,
+                ConvertedChunkTicks {
+                    blocks: ChunkTicks::from_saved(
+                        pos,
+                        vec![SavedTick {
+                            kind: "minecraft:sand".into(),
+                            position: [8, 8, 8],
+                            delay: 0,
+                            priority: 0,
+                        }],
+                    )?,
+                    fluids: ChunkTicks::from_saved(pos, vec![])?,
+                },
+            )]),
+            220,
+            700,
+        )?;
+        direct.region.ticks.begin_generated_replay()?;
+        while !direct.poll(pos, 1)? {}
+        let direct = direct.finish()?;
+        assert_eq!(
+            completed.ticks().activated_snapshot(),
+            direct.ticks().activated_snapshot()
+        );
+        assert_eq!(completed.edits, direct.edits);
+        assert_eq!(completed.light_checks, direct.light_checks);
         Ok(())
     }
 

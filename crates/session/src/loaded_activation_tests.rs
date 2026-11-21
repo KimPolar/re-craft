@@ -2275,6 +2275,7 @@ fn pending_activation_retimes_each_supported_block_tick_queue() {
                 registered_at: 0,
                 blocks: ticks,
                 fluids: vec![],
+                source: None,
             },
         );
         session.set_initial_game_time(42).unwrap();

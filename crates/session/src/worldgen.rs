@@ -70,6 +70,8 @@ pub(crate) use ore::{directional_multiface_support, generation_face_sturdy};
 pub mod postprocessing;
 pub mod postprocessing_drops;
 mod postprocessing_world;
+#[cfg(test)]
+pub(crate) use postprocessing_world::tests::java_results_with_args as java_worldgen_test_results;
 #[cfg(all(test, target_os = "windows"))]
 pub(crate) use postprocessing_world::tests::java_results_with_args as postprocessing_java_results;
 pub(crate) use postprocessing_world::{

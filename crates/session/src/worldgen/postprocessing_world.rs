@@ -6037,7 +6037,7 @@ fn snowy_bonus_neighbor_changes(state: &BlockState, dy: i32) -> bool {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::worldgen::{
         chunk_ticks::{ChunkTicks, ConvertedChunkTicks, SavedTick},

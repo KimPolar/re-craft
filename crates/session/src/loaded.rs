@@ -2885,6 +2885,22 @@ struct PendingSavedTickActivation {
     registered_at: i128,
     blocks: Vec<SavedBlockTick>,
     fluids: Vec<SavedFluidTick>,
+    /// The disk source differs when generation appends ticks before activation.
+    source: Option<(Vec<SavedBlockTick>, Vec<SavedFluidTick>)>,
+}
+
+impl PendingSavedTickActivation {
+    fn source_blocks(&self) -> &[SavedBlockTick] {
+        self.source
+            .as_ref()
+            .map_or(self.blocks.as_slice(), |(blocks, _)| blocks.as_slice())
+    }
+
+    fn source_fluids(&self) -> &[SavedFluidTick] {
+        self.source
+            .as_ref()
+            .map_or(self.fluids.as_slice(), |(_, fluids)| fluids.as_slice())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -7732,6 +7748,7 @@ impl LoadedSession {
                         .get(&pos)
                         .cloned()
                         .unwrap_or_default(),
+                    source: None,
                 },
             );
         }
@@ -8248,13 +8265,13 @@ impl LoadedSession {
             let (block_count, fluid_count) = queued.get(&position).copied().unwrap_or_default();
             if let Some(pending) = self.pending_saved_tick_activation.get(&position) {
                 ensure!(
-                    pending.blocks.as_slice()
+                    pending.source_blocks()
                         == self
                             .world
                             .saved_block_ticks
                             .get(&position)
                             .map_or(&[][..], Vec::as_slice)
-                        && pending.fluids.as_slice()
+                        && pending.source_fluids()
                             == self
                                 .world
                                 .saved_fluid_ticks
@@ -14015,9 +14032,14 @@ impl LoadedSession {
         pos: ChunkPos,
         preparation: Option<&'a DeferredSavedPostprocessingProof>,
     ) -> anyhow::Result<Option<&'a SavedTickQueueCapture>> {
-        if !self.holder_managed_saved_ticks
-            || !self.pending_saved_tick_activation.contains_key(&pos)
-        {
+        let Some(pending) = self.pending_saved_tick_activation.get(&pos) else {
+            return Ok(None);
+        };
+        if !self.holder_managed_saved_ticks {
+            anyhow::ensure!(
+                pending.source.is_none(),
+                "generated pending ticks require holder activation before saving at {pos:?}"
+            );
             return Ok(None);
         }
         let proof = preparation
@@ -21867,6 +21889,7 @@ impl LoadedSession {
                     registered_at,
                     blocks: blocks.to_vec(),
                     fluids: fluids.to_vec(),
+                    source: None,
                 });
         }
         let mut fluid_order = self.generated_fluid_order.take();
@@ -35809,7 +35832,7 @@ pub(crate) mod tests {
         session
     }
 
-    fn locked_session_for_save() -> (
+    pub(super) fn locked_session_for_save() -> (
         tempfile::TempDir,
         native_persistence::world::WorldReader,
         LoadedSession,

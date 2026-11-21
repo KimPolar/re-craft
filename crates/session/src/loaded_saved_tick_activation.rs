@@ -22,6 +22,8 @@ use crate::worldgen::chunk_ticks::{
 };
 use native_world::loaded::{BlockState, ChunkPos, SavedBlockTick, SavedFluidTick};
 
+#[path = "loaded_generated_tick_apply.rs"]
+mod generated_tick_apply;
 #[path = "loaded_generated_tick_sources.rs"]
 mod generated_tick_sources;
 
@@ -1715,6 +1717,656 @@ mod tests {
     }
 
     #[test]
+    fn generated_transfer_installs_active_and_pending_live_ticks() -> Result<()> {
+        let (mut session, home, capture) = session_with_captured_ticks()?;
+        let neighbor = ChunkPos {
+            x: home.x + 1,
+            z: home.z,
+        };
+        let at = |pos: ChunkPos, x| [pos.x * 16 + x, 4, pos.z * 16 + 1];
+        let mut generated = RegionTicks::new_ordered(
+            BTreeMap::from([(
+                home,
+                converted_ticks(
+                    home,
+                    vec![saved_tick("sand", at(home, 1), 3)],
+                    vec![saved_tick("water", at(home, 1), 4)],
+                )?,
+            )]),
+            100,
+            0,
+            &[home],
+        )?;
+        generated.begin_generated_replay()?;
+        assert_eq!(
+            generated.schedule(TickRegistry::Block, "gravel", at(home, 2), 5, 0)?,
+            ScheduleOutcome::Added
+        );
+        assert_eq!(
+            generated.schedule(TickRegistry::Fluid, "flowing_water", at(home, 2), 5, 0)?,
+            ScheduleOutcome::Added
+        );
+        assert_eq!(
+            generated.schedule(TickRegistry::Block, "sand", at(neighbor, 1), 1, 0)?,
+            ScheduleOutcome::MissingChunk
+        );
+        generated.register_chunk(
+            neighbor,
+            converted_ticks(
+                neighbor,
+                vec![
+                    saved_tick("sand", at(neighbor, 1), 7),
+                    saved_tick("sand", at(neighbor, 1), 7),
+                ],
+                vec![saved_tick("water", at(neighbor, 1), 8)],
+            )?,
+        )?;
+        generated.unpack_for_transfer_test(home)?;
+        let replay = capture.replay_generated_ticks(&generated)?;
+        let transfer = replay.prepare_transfer()?;
+        let mut neighbor_chunk = (**session.world.chunks.get(&home).unwrap()).clone();
+        neighbor_chunk.position = neighbor;
+        Arc::make_mut(&mut session.world)
+            .chunks
+            .insert(neighbor, Arc::new(neighbor_chunk));
+        session.apply_generated_tick_transfer(&replay, &transfer)?;
+
+        assert!(!replay.is_current(&session));
+        let current = session.capture_saved_tick_queues()?;
+        assert_eq!(current.next_sub_tick(), 3);
+        for position in [home, neighbor] {
+            let expected = replay.ticks().chunk(position).unwrap();
+            assert!(current.blocks.container(position) == Some(&expected.blocks));
+            assert!(current.fluids.container(position) == Some(&expected.fluids));
+        }
+        assert!(!session.pending_saved_tick_activation.contains_key(&home));
+        let pending = session
+            .pending_saved_tick_activation
+            .get(&neighbor)
+            .unwrap();
+        assert_eq!(pending.blocks.len(), 2);
+        assert_eq!(pending.fluids.len(), 1);
+        assert!(pending.source_blocks().is_empty());
+        assert!(pending.source_fluids().is_empty());
+        assert_eq!(session.sand_ticks.len(), 4);
+        assert_eq!(session.fluid_ticks.len(), 3);
+        assert!(session.tick_dirty_chunks.contains(&home));
+        assert!(session.tick_dirty_chunks.contains(&neighbor));
+        session.tick = 5;
+        session.game_time = 105;
+        session.activate_pending_saved_ticks(neighbor)?;
+        assert!(
+            !session
+                .pending_saved_tick_activation
+                .contains_key(&neighbor)
+        );
+        let expected = replay.ticks().chunk(neighbor).unwrap();
+        let indexed = session.capture_saved_tick_queues()?;
+        assert_eq!(
+            indexed.blocks.container(neighbor).unwrap().activated(105),
+            expected.blocks.activated(105)
+        );
+        assert_eq!(
+            indexed.fluids.container(neighbor).unwrap().activated(105),
+            expected.fluids.activated(105)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn generated_pending_ticks_keep_the_original_saved_source() -> Result<()> {
+        let template = super::super::tests::session();
+        let home = template.player_chunk().unwrap();
+        let at = |x| [home.x * 16 + x, 4, home.z * 16 + 1];
+        let original = SavedBlockTick {
+            block: "minecraft:sand".into(),
+            position: at(1),
+            delay: 5,
+            priority: 0,
+        };
+        let mut world = template.world.as_ref().clone();
+        world
+            .saved_block_ticks
+            .insert(home, vec![original.clone(), original.clone()]);
+        let mut session =
+            LoadedSession::new(world, template.origin, template.bounds, template.player)
+                .map_err(anyhow::Error::msg)?;
+        session
+            .set_initial_game_time(100)
+            .map_err(anyhow::Error::msg)?;
+        session.require_saved_chunk_sources()?;
+        assert_eq!(session.install_saved_tick_orders(&[home])?, (true, true));
+        session.tick = 5;
+        session.game_time = 105;
+        let capture = session.capture_saved_tick_queues()?;
+        let mut generated = RegionTicks::new(
+            BTreeMap::from([(
+                home,
+                converted_ticks(
+                    home,
+                    vec![
+                        saved_tick("sand", at(1), 5),
+                        saved_tick("sand", at(1), 5),
+                        saved_tick("gravel", at(2), 3),
+                    ],
+                    vec![saved_tick("water", at(3), 7)],
+                )?,
+            )]),
+            100,
+            0,
+        )?;
+        generated.begin_generated_replay()?;
+        let replay = capture.replay_generated_ticks(&generated)?;
+        let transfer = replay.prepare_transfer()?;
+        session.apply_generated_tick_transfer(&replay, &transfer)?;
+        let pending = session.pending_saved_tick_activation.get(&home).unwrap();
+        assert_eq!(pending.registered_at, 5);
+        assert_eq!(pending.blocks.len(), 3);
+        assert_eq!(pending.fluids.len(), 1);
+        assert_eq!(
+            pending.source_blocks(),
+            &[original.clone(), original.clone()]
+        );
+        assert!(pending.source_fluids().is_empty());
+        assert_eq!(
+            session.world.saved_block_ticks.get(&home).unwrap(),
+            &vec![original.clone(), original]
+        );
+        assert!(session.world.saved_fluid_ticks.get(&home).is_none());
+        session.validate_unstarted_saved_ticks(home)?;
+        assert!(
+            format!("{:#}", session.draft_block_ticks(home).unwrap_err())
+                .contains("generated pending ticks")
+        );
+        assert!(
+            format!("{:#}", session.draft_fluid_ticks(home).unwrap_err())
+                .contains("generated pending ticks")
+        );
+
+        session.tick = 10;
+        session.game_time = 110;
+        let pending = session.pending_saved_tick_activation.get(&home).unwrap();
+        let mut typed_blocks = pending.blocks.clone();
+        for tick in &mut typed_blocks {
+            tick.delay -= 5;
+        }
+        let mut typed_fluids = pending.fluids.clone();
+        for tick in &mut typed_fluids {
+            tick.delay -= 5;
+        }
+        let saved_blocks = pending.blocks.clone();
+        let saved_fluids = pending.fluids.clone();
+        let capture = session.capture_saved_tick_queues()?;
+        assert_eq!(
+            session.pack_pending_saved_block_ticks(
+                home,
+                typed_blocks,
+                vec![-3, -2, -1],
+                &capture
+            )?,
+            saved_blocks
+        );
+        assert_eq!(
+            session.pack_pending_saved_fluid_ticks(home, typed_fluids, vec![-1], &capture)?,
+            saved_fluids
+        );
+        session.activate_pending_saved_ticks(home)?;
+        assert!(!session.pending_saved_tick_activation.contains_key(&home));
+        let sand: Vec<_> = session
+            .sand_ticks
+            .iter()
+            .filter(|(_, key)| key.kind == crate::falling_block::FallingKind::Sand)
+            .collect();
+        let gravel: Vec<_> = session
+            .sand_ticks
+            .iter()
+            .filter(|(_, key)| key.kind == crate::falling_block::FallingKind::Gravel)
+            .collect();
+        assert_eq!(sand.len(), 2);
+        assert!(sand.iter().all(|(order, _)| order.0 == 15));
+        assert_eq!(gravel.len(), 1);
+        assert_eq!(gravel[0].0.0, 13);
+        assert!(session.fluid_ticks.keys().all(|order| order.0 == 17));
+        Ok(())
+    }
+
+    #[test]
+    fn generated_transfer_rejects_missing_terrain_without_changing_live_queues() -> Result<()> {
+        let (mut session, home, capture) = session_with_captured_ticks()?;
+        let neighbor = ChunkPos {
+            x: home.x + 1,
+            z: home.z,
+        };
+        let mut generated = RegionTicks::new(
+            BTreeMap::from([(home, converted_ticks(home, vec![], vec![])?)]),
+            100,
+            0,
+        )?;
+        generated.begin_generated_replay()?;
+        generated.register_chunk(
+            neighbor,
+            converted_ticks(
+                neighbor,
+                vec![saved_tick(
+                    "sand",
+                    [neighbor.x * 16 + 1, 4, neighbor.z * 16 + 1],
+                    3,
+                )],
+                vec![],
+            )?,
+        )?;
+        let replay = capture.replay_generated_ticks(&generated)?;
+        let transfer = replay.prepare_transfer()?;
+        let random = session.level_random.state();
+        assert!(
+            session
+                .apply_generated_tick_transfer(&replay, &transfer)
+                .is_err()
+        );
+        assert!(session.verify_saved_tick_queues(&capture).is_ok());
+        assert!(session.sand_ticks.is_empty());
+        assert!(session.sand_pending.is_empty());
+        assert!(
+            !session
+                .pending_saved_tick_activation
+                .contains_key(&neighbor)
+        );
+        assert_eq!(session.next_sub_tick, 0);
+        assert_eq!(session.level_random.state(), random);
+
+        let mut neighbor_chunk = (**session.world.chunks.get(&home).unwrap()).clone();
+        neighbor_chunk.position = neighbor;
+        let world = Arc::make_mut(&mut session.world);
+        world.chunks.insert(neighbor, Arc::new(neighbor_chunk));
+        let source = SavedBlockTick {
+            block: "minecraft:gravel".into(),
+            position: [neighbor.x * 16 + 1, 4, neighbor.z * 16 + 1],
+            delay: 3,
+            priority: 0,
+        };
+        world
+            .saved_block_ticks
+            .insert(neighbor, vec![source.clone()]);
+        assert!(
+            session
+                .apply_generated_tick_transfer(&replay, &transfer)
+                .is_err()
+        );
+        assert_eq!(session.world.saved_block_ticks[&neighbor], vec![source]);
+        assert!(session.verify_saved_tick_queues(&capture).is_ok());
+        assert!(session.sand_ticks.is_empty());
+        Arc::make_mut(&mut session.world)
+            .saved_block_ticks
+            .remove(&neighbor);
+        session.apply_generated_tick_transfer(&replay, &transfer)?;
+        assert_eq!(session.sand_ticks.len(), 1);
+        assert!(
+            session
+                .pending_saved_tick_activation
+                .contains_key(&neighbor)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn generated_transfer_requires_locked_world_data_packs() -> Result<()> {
+        let (_directory, reader, mut session) = super::super::tests::locked_session_for_save();
+        let home = session.player_chunk().unwrap();
+        session
+            .set_initial_game_time(100)
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(session.install_saved_tick_orders(&[home])?, (true, true));
+        let capture = session.capture_saved_tick_queues()?;
+        let mut generated = RegionTicks::new(
+            BTreeMap::from([(
+                home,
+                converted_ticks(
+                    home,
+                    vec![saved_tick("sand", [home.x * 16 + 1, 4, home.z * 16 + 1], 3)],
+                    vec![],
+                )?,
+            )]),
+            100,
+            0,
+        )?;
+        generated.begin_generated_replay()?;
+        let replay = capture.replay_generated_ticks(&generated)?;
+        let result = session.apply_generated_tick_transfer(&replay, &replay.prepare_transfer()?);
+        assert!(format!("{:#}", result.unwrap_err()).contains("data-pack snapshot"));
+        assert!(session.verify_saved_tick_queues(&capture).is_ok());
+        assert!(session.sand_ticks.is_empty());
+        assert!(session.tick_dirty_chunks.is_empty());
+
+        session.bind_world_data_packs(reader.capture_world_data_packs()?)?;
+        let capture = session.capture_saved_tick_queues()?;
+        let replay = capture.replay_generated_ticks(&generated)?;
+        session.apply_generated_tick_transfer(&replay, &replay.prepare_transfer()?)?;
+        assert_eq!(session.sand_ticks.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn generated_transfer_rejects_a_stale_locked_world_snapshot() -> Result<()> {
+        let (_directory, reader, mut session) = super::super::tests::locked_session_for_save();
+        let home = session.player_chunk().unwrap();
+        session
+            .set_initial_game_time(100)
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(session.install_saved_tick_orders(&[home])?, (true, true));
+        session.bind_world_data_packs(reader.capture_world_data_packs()?)?;
+        let capture = session.capture_saved_tick_queues()?;
+        let mut generated = RegionTicks::new(
+            BTreeMap::from([(
+                home,
+                converted_ticks(
+                    home,
+                    vec![saved_tick("sand", [home.x * 16 + 1, 4, home.z * 16 + 1], 3)],
+                    vec![],
+                )?,
+            )]),
+            100,
+            0,
+        )?;
+        generated.begin_generated_replay()?;
+        let replay = capture.replay_generated_ticks(&generated)?;
+        let transfer = replay.prepare_transfer()?;
+        drop(reader.session_guard().unwrap().acquire_write()?);
+        assert!(
+            session
+                .apply_generated_tick_transfer(&replay, &transfer)
+                .is_err()
+        );
+        assert!(session.sand_ticks.is_empty());
+        assert!(session.tick_dirty_chunks.is_empty());
+        assert_eq!(session.next_sub_tick, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn generated_transfer_installs_every_supported_typed_queue() -> Result<()> {
+        let kinds = [
+            "minecraft:air",
+            "minecraft:sand",
+            "minecraft:oak_button",
+            "minecraft:farmland",
+            "minecraft:redstone_lamp",
+            "minecraft:frosted_ice",
+            "minecraft:sculk_sensor",
+            "minecraft:water",
+            "minecraft:oak_leaves",
+            "minecraft:pointed_dripstone",
+        ];
+        for activated in [false, true] {
+            let (mut session, home, capture) = session_with_captured_ticks()?;
+            session.block_tick_sequence = u64::MAX;
+            session.fluid_sequence = u64::MAX;
+            let position = |index| [home.x * 16 + index + 1, 4, home.z * 16 + 1];
+            let blocks = kinds
+                .iter()
+                .enumerate()
+                .map(|(index, kind)| saved_tick(kind, position(index as i32), 3))
+                .collect();
+            let fluids = [
+                "minecraft:water",
+                "minecraft:flowing_water",
+                "minecraft:lava",
+                "minecraft:flowing_lava",
+            ]
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| saved_tick(kind, position(index as i32), 5))
+            .collect();
+            let mut generated = RegionTicks::new(
+                BTreeMap::from([(home, converted_ticks(home, blocks, fluids)?)]),
+                100,
+                0,
+            )?;
+            generated.begin_generated_replay()?;
+            if activated {
+                generated.unpack_for_transfer_test(home)?;
+            }
+            let replay = capture.replay_generated_ticks(&generated)?;
+            session.apply_generated_tick_transfer(&replay, &replay.prepare_transfer()?)?;
+            assert_eq!(session.air_ticks.len(), 1);
+            assert_eq!(session.sand_ticks.len(), 1);
+            assert_eq!(session.button_ticks.len(), 1);
+            assert_eq!(session.soil_ticks.len(), 1);
+            assert_eq!(session.lamp_ticks.len(), 1);
+            assert_eq!(session.ice_ticks.len(), 1);
+            assert_eq!(session.sensor_ticks.len(), 1);
+            assert_eq!(session.bubble_ticks.len(), 1);
+            assert_eq!(session.leaf_ticks.len(), 1);
+            assert_eq!(session.speleothem_ticks.len(), 1);
+            assert_eq!(session.fluid_ticks.len(), 4);
+            assert_eq!(session.block_tick_sequence, 9);
+            assert_eq!(session.fluid_sequence, 3);
+            assert_eq!(
+                session.pending_saved_tick_activation.contains_key(&home),
+                !activated
+            );
+            if !activated {
+                session.validate_unstarted_saved_ticks(home)?;
+                session.activate_pending_saved_ticks(home)?;
+            }
+            let current = session.capture_saved_tick_queues()?;
+            let expected = replay.ticks().chunk(home).unwrap();
+            assert_eq!(
+                current.blocks.container(home).unwrap().activated(100),
+                expected.blocks.activated(100)
+            );
+            assert_eq!(
+                current.fluids.container(home).unwrap().activated(100),
+                expected.fluids.activated(100)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generated_transfer_preserves_other_chunks_when_sequence_wraps_into_a_live_order()
+    -> Result<()> {
+        let template = super::super::tests::session();
+        let home = template.player_chunk().unwrap();
+        let neighbor = ChunkPos {
+            x: home.x + 1,
+            z: home.z,
+        };
+        let mut world = template.world.as_ref().clone();
+        let mut neighbor_chunk = (**world.chunks.get(&home).unwrap()).clone();
+        neighbor_chunk.position = neighbor;
+        world.chunks.insert(neighbor, Arc::new(neighbor_chunk));
+        let neighbor_position = [neighbor.x * 16 + 1, 4, neighbor.z * 16 + 1];
+        world.saved_block_ticks.insert(
+            neighbor,
+            vec![SavedBlockTick {
+                block: "minecraft:sand".into(),
+                position: neighbor_position,
+                delay: 3,
+                priority: 0,
+            }],
+        );
+        let mut session =
+            LoadedSession::new(world, template.origin, template.bounds, template.player)
+                .map_err(anyhow::Error::msg)?;
+        session
+            .set_initial_game_time(100)
+            .map_err(anyhow::Error::msg)?;
+        session.require_saved_chunk_sources()?;
+        assert_eq!(
+            session.install_saved_tick_orders(&[neighbor, home])?,
+            (true, true)
+        );
+        let existing = *session.sand_ticks.first_key_value().unwrap().0;
+        session.block_tick_sequence = existing.3;
+        let capture = session.capture_saved_tick_queues()?;
+        let home_position = [home.x * 16 + 1, 4, home.z * 16 + 1];
+        let mut generated = RegionTicks::new(
+            BTreeMap::from([(
+                home,
+                converted_ticks(home, vec![saved_tick("sand", home_position, 3)], vec![])?,
+            )]),
+            100,
+            0,
+        )?;
+        generated.begin_generated_replay()?;
+        let replay = capture.replay_generated_ticks(&generated)?;
+        session.apply_generated_tick_transfer(&replay, &replay.prepare_transfer()?)?;
+        assert_eq!(session.sand_ticks.len(), 2);
+        assert_eq!(session.sand_ticks[&existing].x, neighbor_position[0]);
+        assert!(
+            session
+                .sand_ticks
+                .values()
+                .any(|key| key.x == home_position[0])
+        );
+        assert_eq!(session.sand_pending.len(), 2);
+        assert_eq!(session.block_tick_sequence, existing.3.wrapping_add(2));
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn applied_generated_ticks_match_java_saved_and_execution_order() -> Result<()> {
+        let template = super::super::tests::session();
+        let original_position = template.player_chunk().unwrap();
+        let first = ChunkPos { x: 0, z: 0 };
+        let second = ChunkPos { x: 1, z: 0 };
+        let mut world = template.world.as_ref().clone();
+        let mut original_chunk = (*world.chunks.remove(&original_position).unwrap()).clone();
+        original_chunk.position = first;
+        let mut second_chunk = original_chunk.clone();
+        second_chunk.position = second;
+        world.chunks.insert(first, Arc::new(original_chunk));
+        world.chunks.insert(second, Arc::new(second_chunk));
+        world.saved_block_ticks.insert(
+            first,
+            vec![SavedBlockTick {
+                block: "minecraft:sand".into(),
+                position: [1, 4, 1],
+                delay: 3,
+                priority: 0,
+            }],
+        );
+        world.remember_saved_chunk_source(first, [1; 32]);
+        world.remember_saved_chunk_source(second, [2; 32]);
+        let mut session =
+            LoadedSession::new(world, glam::IVec3::ZERO, template.bounds, template.player)
+                .map_err(anyhow::Error::msg)?;
+        session
+            .set_initial_game_time(220)
+            .map_err(anyhow::Error::msg)?;
+        session.require_saved_chunk_sources()?;
+        assert_eq!(
+            session.install_saved_tick_orders(&[second, first])?,
+            (true, true)
+        );
+        session.checked_chunk_preparation.insert(first, [1; 32]);
+        session.checked_chunk_preparation.insert(second, [2; 32]);
+        session.next_sub_tick = 700;
+        let capture = session.capture_saved_tick_queues()?;
+        let mut generated = RegionTicks::new(
+            BTreeMap::from([(
+                first,
+                converted_ticks(
+                    first,
+                    vec![
+                        saved_tick("sand", [1, 4, 1], 3),
+                        SavedTick {
+                            kind: "minecraft:gravel".into(),
+                            position: [4, 4, 1],
+                            delay: 0,
+                            priority: -1,
+                        },
+                    ],
+                    vec![],
+                )?,
+            )]),
+            100,
+            20,
+        )?;
+        generated.begin_generated_replay()?;
+        assert_eq!(
+            generated.schedule(TickRegistry::Block, "sand", [1, 4, 1], 4, 0)?,
+            ScheduleOutcome::Duplicate
+        );
+        generated.schedule(TickRegistry::Fluid, "water", [2, 4, 1], 3, 0)?;
+        generated.schedule(TickRegistry::Block, "red_sand", [3, 4, 1], 2, 0)?;
+        generated.register_chunk(second, converted_ticks(second, vec![], vec![])?)?;
+        generated.schedule(TickRegistry::Block, "gravel", [17, 4, 1], 4, 0)?;
+        generated.schedule(TickRegistry::Fluid, "water", [18, 4, 1], 1, 0)?;
+        generated.unpack_for_transfer_test(first)?;
+        generated.unpack_for_transfer_test(second)?;
+        let replay = capture.replay_generated_ticks(&generated)?;
+        session.apply_generated_tick_transfer(&replay, &replay.prepare_transfer()?)?;
+        let mut actual = vec![format!("counter {}", session.next_sub_tick)];
+        for (label, position) in [("B0", first), ("B1", second)] {
+            let mut line = label.to_owned();
+            for tick in session.draft_block_ticks(position)? {
+                line.push_str(&format!(
+                    " {}/{},{},{}/{}/{}",
+                    tick.block,
+                    tick.position[0],
+                    tick.position[1],
+                    tick.position[2],
+                    tick.delay,
+                    tick.priority
+                ));
+            }
+            actual.push(line);
+        }
+        for (label, position) in [("F0", first), ("F1", second)] {
+            let mut line = label.to_owned();
+            for tick in session.draft_fluid_ticks(position)? {
+                line.push_str(&format!(
+                    " {}/{},{},{}/{}/{}",
+                    tick.fluid,
+                    tick.position[0],
+                    tick.position[1],
+                    tick.position[2],
+                    tick.delay,
+                    tick.priority
+                ));
+            }
+            actual.push(line);
+        }
+        session.tick = 10;
+        session.game_time = 230;
+        for (_, tick) in session
+            .collect_generated_block_ticks()
+            .context("block tick collection failed")?
+        {
+            let (id, position) = tick.identity();
+            actual.push(format!(
+                "B {}/{},{},{}",
+                id, position[0], position[1], position[2]
+            ));
+        }
+        for (_, scheduled) in session
+            .collect_generated_fluid_ticks()
+            .context("fluid tick collection failed")?
+        {
+            let tick = scheduled.key;
+            let id = match (tick.kind, tick.source) {
+                (native_world::fluid::FluidKind::Water, true) => "minecraft:water",
+                (native_world::fluid::FluidKind::Water, false) => "minecraft:flowing_water",
+                (native_world::fluid::FluidKind::Lava, true) => "minecraft:lava",
+                (native_world::fluid::FluidKind::Lava, false) => "minecraft:flowing_lava",
+            };
+            actual.push(format!("F {}/{},{},{}", id, tick.x, tick.y, tick.z));
+        }
+        let source = include_str!("../tests/java/GeneratedLiveTickReplayOracle.java")
+            .replace("\"minecraft:stone\"", "\"minecraft:red_sand\"");
+        let java = crate::worldgen::java_worldgen_test_results(
+            "GeneratedLiveTickReplayOracle",
+            &source,
+            &[],
+        );
+        assert_eq!(actual, java);
+        Ok(())
+    }
+
+    #[test]
     fn generated_transfer_checks_live_saved_duplicates_and_unindexed_ticks() -> Result<()> {
         let template = super::super::tests::session();
         let home = template.player_chunk().context("missing player chunk")?;
@@ -1877,7 +2529,7 @@ mod tests {
 
     #[test]
     fn generated_transfer_retains_discarded_schedule_counter() -> Result<()> {
-        let (session, home, capture) = session_with_captured_ticks()?;
+        let (mut session, home, capture) = session_with_captured_ticks()?;
         let mut generated = RegionTicks::new(
             BTreeMap::from([(home, converted_ticks(home, vec![], vec![])?)]),
             100,
@@ -1900,6 +2552,12 @@ mod tests {
         assert!(transfer.changes().is_empty());
         assert_eq!(transfer.next_sub_tick(), 1);
         transfer.verify_live_sources(&replayed, &session)?;
+        let dirty = session.tick_dirty_chunks.clone();
+        session.apply_generated_tick_transfer(&replayed, &transfer)?;
+        assert_eq!(session.next_sub_tick, 1);
+        assert_eq!(session.tick_dirty_chunks, dirty);
+        assert!(session.sand_ticks.is_empty());
+        assert!(session.fluid_ticks.is_empty());
         Ok(())
     }
 
@@ -2280,13 +2938,13 @@ impl LoadedSession {
                 .saved_block_ticks
                 .get(&pos)
                 .map_or(&[][..], Vec::as_slice)
-                == pending.blocks.as_slice()
+                == pending.source_blocks()
                 && self
                     .world
                     .saved_fluid_ticks
                     .get(&pos)
                     .map_or(&[][..], Vec::as_slice)
-                    == pending.fluids.as_slice(),
+                    == pending.source_fluids(),
             "pending saved tick source changed"
         );
         let blocks = ChunkTicks::from_saved(pos, saved_blocks(pending))?;

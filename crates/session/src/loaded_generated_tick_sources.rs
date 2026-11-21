@@ -94,13 +94,13 @@ impl LoadedSession {
                                 .saved_block_ticks
                                 .get(&pos)
                                 .map_or(&[][..], Vec::as_slice)
-                                == pending.blocks.as_slice()
+                                == pending.source_blocks()
                             && self
                                 .world
                                 .saved_fluid_ticks
                                 .get(&pos)
                                 .map_or(&[][..], Vec::as_slice)
-                                == pending.fluids.as_slice(),
+                                == pending.source_fluids(),
                         "source saved ticks changed at {pos:?}"
                     );
                     Some(pending.registered_at)

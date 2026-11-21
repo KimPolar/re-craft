@@ -1830,6 +1830,39 @@ impl CapturedMixedPostprocessedSections {
     }
 }
 
+/// One source-bound worker preview of completed and deferred converted chunks.
+/// It does not reconcile live holders, sidecars, lighting history, or storage.
+pub(crate) struct CapturedMixedConvertedPreview {
+    result_identity: Arc<()>,
+    converted: native_session::worldgen::CapturedConvertedChunkPreview,
+    sections: BTreeMap<native_world::loaded::ChunkPos, Tag>,
+}
+
+impl CapturedMixedConvertedPreview {
+    pub fn matches_state(
+        &self,
+        completed: &CapturedMixedPostprocessedRegion,
+        batch: &CapturedTerrainBatch,
+        light: &CapturedStagedLight,
+        inputs: CapturedPostprocessingInputs<'_>,
+    ) -> bool {
+        Arc::ptr_eq(&self.result_identity, &completed.identity)
+            && batch
+                .terrain
+                .validate_captured_converted_preview(&completed.region, &self.converted)
+                .is_ok()
+            && completed.matches_state(batch, light, inputs)
+    }
+
+    pub fn converted(&self) -> &native_session::worldgen::CapturedConvertedChunkPreview {
+        &self.converted
+    }
+
+    pub fn sections(&self) -> &BTreeMap<native_world::loaded::ChunkPos, Tag> {
+        &self.sections
+    }
+}
+
 /// Isolated output for a sealed mixed pass, still requiring live and disk
 /// source checks and one coordinated save transaction.
 pub(crate) struct CapturedMixedPostprocessedComponents {
@@ -1841,6 +1874,7 @@ pub(crate) struct CapturedMixedPostprocessedComponents {
     structures: BTreeMap<native_world::loaded::ChunkPos, Option<Tag>>,
     external_structure_sources: BTreeMap<native_world::loaded::ChunkPos, ResumedStructureDraft>,
     missing_poi: BTreeMap<native_world::loaded::ChunkPos, Option<NamedTag>>,
+    deferred_postprocessing: BTreeMap<native_world::loaded::ChunkPos, Tag>,
 }
 
 impl CapturedMixedPostprocessedComponents {
@@ -1872,6 +1906,10 @@ impl CapturedMixedPostprocessedComponents {
     ) -> bool {
         Arc::ptr_eq(&self.result_identity, &completed.identity)
             && completed.matches_state(batch, light, inputs)
+    }
+
+    pub fn deferred_postprocessing(&self) -> &BTreeMap<native_world::loaded::ChunkPos, Tag> {
+        &self.deferred_postprocessing
     }
 }
 
@@ -4628,6 +4666,115 @@ impl PreparedExistingGenerator {
         })
     }
 
+    /// Prepare every converted chunk from the same sealed mixed pass,
+    /// including unstarted neighbors and their pending postprocessing marks.
+    /// This is a detached worker preview; it cannot be published or saved
+    /// until live terrain, holders, entities, POI and light are reconciled.
+    pub fn captured_mixed_converted_preview(
+        &mut self,
+        batch: &CapturedTerrainBatch,
+        light: &CapturedStagedLight,
+        completed: &CapturedMixedPostprocessedRegion,
+        inputs: CapturedPostprocessingInputs<'_>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<CapturedMixedConvertedPreview> {
+        check()?;
+        ensure!(
+            Arc::ptr_eq(&self.identity, &batch.identity)
+                && completed.matches_state(batch, light, inputs),
+            "captured postprocessing inputs changed"
+        );
+        let positions = completed.region.ticks().registration_order().to_vec();
+        ensure!(
+            positions.len() == completed.proofs.len(),
+            "converted chunk proofs differ"
+        );
+        for &pos in &positions {
+            check()?;
+            let source = batch
+                .sources
+                .get(&native_persistence::world::ChunkPos { x: pos.x, z: pos.z })
+                .context("terrain source was not captured")?;
+            let proof = completed
+                .proofs
+                .get(&pos)
+                .context("converted chunk proof is missing")?;
+            ensure!(
+                proof.matches_source(source.as_deref())?,
+                "converted terrain source differs"
+            );
+        }
+        let biomes: BTreeSet<_> = self
+            .resources
+            .list_data("worldgen/biome")?
+            .into_iter()
+            .collect();
+        let assets = self
+            .terrain_assets
+            .as_ref()
+            .context("terrain registry is missing")?;
+        let converted = batch.terrain.captured_converted_chunk_preview(
+            &completed.region,
+            &light.engine,
+            &assets.blocks,
+            &assets.block_ids,
+            positions.iter().copied(),
+            &mut check,
+        )?;
+        check()?;
+        let visible = batch.terrain.captured_converted_light_snapshot(
+            &completed.region,
+            &converted,
+            &light.engine,
+            &assets.blocks,
+            positions.iter().copied(),
+        )?;
+        let mut sections = BTreeMap::new();
+        for pos in positions {
+            check()?;
+            let source = batch
+                .sources
+                .get(&native_persistence::world::ChunkPos { x: pos.x, z: pos.z })
+                .context("terrain source was not captured")?;
+            let generated = native_persistence::generated_section::encode_generated_sections(
+                &converted.region().world,
+                pos,
+                self.lighting.min_y,
+                self.lighting.height,
+                self.lighting.has_skylight,
+                |state| {
+                    assets
+                        .blocks
+                        .is_canonical_state(&state.name, &state.properties)
+                },
+                |name| {
+                    ResourceId::parse(name)
+                        .ok()
+                        .is_some_and(|id| biomes.contains(&id))
+                },
+            )?;
+            let merged = merge_captured_postprocessed_sections(source.as_deref(), &generated)?;
+            let merged = native_persistence::generated_section::merge_generated_light_sections(
+                &merged,
+                &visible,
+                pos,
+                self.lighting.min_y,
+                self.lighting.height,
+                self.lighting.has_skylight,
+            )?;
+            ensure!(
+                sections.insert(pos, merged).is_none(),
+                "duplicate converted chunk"
+            );
+        }
+        check()?;
+        Ok(CapturedMixedConvertedPreview {
+            result_identity: Arc::clone(&completed.identity),
+            converted,
+            sections,
+        })
+    }
+
     /// Encode terrain and drained light from the exact sealed mixed pass.
     pub fn captured_mixed_postprocessed_sections(
         &mut self,
@@ -4724,10 +4871,6 @@ impl PreparedExistingGenerator {
                 && sections.matches_state(completed, batch, light, inputs),
             "captured postprocessing inputs changed"
         );
-        let (mut updated_sources, external_structure_sources) =
-            partition_structure_sources(self.draft_captured_structure_sources(batch)?, |source| {
-                sections.sections.contains_key(&source)
-            });
         let assets = self
             .terrain_assets
             .as_ref()
@@ -4751,13 +4894,109 @@ impl PreparedExistingGenerator {
                 missing_poi_positions,
             )?
         };
-        let drops_occurred = completed
-            .region
+        self.assemble_captured_mixed_components(
+            batch,
+            completed,
+            &completed.region,
+            &sections.sections,
+            data,
+            missing_poi,
+            BTreeMap::new(),
+            || Ok(()),
+        )
+    }
+
+    /// Gather completed and deferred chunks from the same converted preview.
+    /// This prepares data only; sidecars and the live session remain separate.
+    pub fn captured_mixed_converted_components(
+        &self,
+        batch: &CapturedTerrainBatch,
+        light: &CapturedStagedLight,
+        completed: &CapturedMixedPostprocessedRegion,
+        preview: &CapturedMixedConvertedPreview,
+        inputs: CapturedPostprocessingInputs<'_>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<CapturedMixedPostprocessedComponents> {
+        check()?;
+        ensure!(
+            Arc::ptr_eq(&self.identity, &batch.identity)
+                && preview.matches_state(completed, batch, light, inputs),
+            "captured converted preview is stale"
+        );
+        let assets = self
+            .terrain_assets
+            .as_ref()
+            .context("terrain registry is missing")?;
+        let mut data = BTreeMap::new();
+        let mut deferred = BTreeMap::new();
+        for (&pos, chunk) in preview.converted.chunks() {
+            check()?;
+            data.insert(pos, chunk.data.clone());
+            if let Some(marks) = &chunk.deferred_postprocessing {
+                deferred.insert(pos, marks.clone());
+            }
+        }
+        let missing_poi_positions = captured_missing_poi_positions(
+            self.context.inputs().sources().chunks(),
+            preview.sections.keys().copied(),
+        )?;
+        let missing_poi = if missing_poi_positions.is_empty() {
+            BTreeMap::new()
+        } else {
+            batch.terrain.captured_converted_missing_poi_snapshot(
+                &completed.region,
+                &preview.converted,
+                &assets.blocks,
+                missing_poi_positions,
+            )?
+        };
+        check()?;
+        self.assemble_captured_mixed_components(
+            batch,
+            completed,
+            preview.converted.region(),
+            &preview.sections,
+            data,
+            missing_poi,
+            deferred,
+            check,
+        )
+    }
+
+    fn assemble_captured_mixed_components(
+        &self,
+        batch: &CapturedTerrainBatch,
+        completed: &CapturedMixedPostprocessedRegion,
+        region: &native_session::worldgen::PostprocessedGeneratedRegion,
+        sections: &BTreeMap<native_world::loaded::ChunkPos, Tag>,
+        data: BTreeMap<
+            native_world::loaded::ChunkPos,
+            native_session::worldgen::CapturedPostprocessedChunkData,
+        >,
+        missing_poi: BTreeMap<native_world::loaded::ChunkPos, Option<NamedTag>>,
+        deferred_postprocessing: BTreeMap<native_world::loaded::ChunkPos, Tag>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<CapturedMixedPostprocessedComponents> {
+        check()?;
+        ensure!(
+            !data.is_empty()
+                && data.keys().eq(sections.keys())
+                && deferred_postprocessing
+                    .keys()
+                    .all(|pos| data.contains_key(pos)),
+            "captured chunk component coverage differs"
+        );
+        let (mut updated_sources, external_structure_sources) =
+            partition_structure_sources(self.draft_captured_structure_sources(batch)?, |source| {
+                sections.contains_key(&source)
+            });
+        let drops_occurred = region
             .block_drops()
             .is_some_and(|drops| drops.operations() != 0 || drops.item_chunks().next().is_some());
         let mut chunks = BTreeMap::new();
         let mut structures = BTreeMap::new();
         for (pos, data) in data {
+            check()?;
             let proof = completed
                 .proofs
                 .get(&pos)
@@ -4810,17 +5049,12 @@ impl PreparedExistingGenerator {
             let entity_records = if drops_occurred {
                 None
             } else {
-                completed
-                    .region
-                    .recorded_entity_candidates(pos)
-                    .flatten()
-                    .cloned()
+                region.recorded_entity_candidates(pos).flatten().cloned()
             };
             chunks.insert(
                 pos,
                 native_session::worldgen::PostprocessedChunkComponents {
                     sections: sections
-                        .sections
                         .get(&pos)
                         .context("postprocessed sections are missing")?
                         .clone(),
@@ -4836,12 +5070,14 @@ impl PreparedExistingGenerator {
             updated_sources.is_empty(),
             "postprocessed structure source is missing"
         );
+        check()?;
         Ok(CapturedMixedPostprocessedComponents {
             result_identity: Arc::clone(&completed.identity),
             chunks,
             structures,
             external_structure_sources,
             missing_poi,
+            deferred_postprocessing,
         })
     }
 
@@ -4861,6 +5097,17 @@ impl PreparedExistingGenerator {
                 && components.matches_state(completed, batch, light, inputs),
             "captured postprocessing inputs changed"
         );
+        if !components.deferred_postprocessing.is_empty() {
+            batch
+                .terrain
+                .validate_captured_postprocessing(&completed.region)?;
+            for (&position, marks) in &components.deferred_postprocessing {
+                ensure!(
+                    completed.region.deferred_postprocessing_data(position)? == *marks,
+                    "deferred postprocessing marks changed"
+                );
+            }
+        }
         ensure!(
             !components.chunks.is_empty(),
             "no postprocessed chunks selected"
@@ -4887,7 +5134,13 @@ impl PreparedExistingGenerator {
                 "postprocessing source differs"
             );
             if let Some(source) = source {
-                parse_captured_upgrade_data(source, self.lighting.height, &assets.block_ids)?;
+                let upgrade =
+                    parse_captured_upgrade_data(source, self.lighting.height, &assets.block_ids)?;
+                ensure!(
+                    !components.deferred_postprocessing.contains_key(&position)
+                        || upgrade.is_empty(),
+                    "deferred upgrade ticks require separate serialization"
+                );
             }
             let structures = components
                 .structures
@@ -4901,6 +5154,7 @@ impl PreparedExistingGenerator {
                 source.as_deref(),
                 structures.as_ref(),
                 parts,
+                components.deferred_postprocessing.get(&position),
             )?;
             let sidecar = self
                 .context
@@ -4954,9 +5208,73 @@ impl PreparedExistingGenerator {
         inputs: CapturedPostprocessingInputs<'_>,
         validate_type: impl FnMut(&native_persistence::nbt::JavaString) -> Result<()>,
     ) -> Result<CapturedMixedExistingPoi> {
+        self.draft_captured_mixed_existing_poi_inner(
+            batch,
+            light,
+            completed,
+            components,
+            None,
+            inputs,
+            validate_type,
+        )
+    }
+
+    /// Prepare existing POI sidecars for every converted chunk in a preview.
+    /// The original sidecars and live POI tickets must still be rechecked.
+    pub fn draft_captured_mixed_converted_existing_poi(
+        &self,
+        batch: &CapturedTerrainBatch,
+        light: &CapturedStagedLight,
+        completed: &CapturedMixedPostprocessedRegion,
+        components: &CapturedMixedPostprocessedComponents,
+        preview: &CapturedMixedConvertedPreview,
+        inputs: CapturedPostprocessingInputs<'_>,
+        validate_type: impl FnMut(&native_persistence::nbt::JavaString) -> Result<()>,
+    ) -> Result<CapturedMixedExistingPoi> {
+        self.draft_captured_mixed_existing_poi_inner(
+            batch,
+            light,
+            completed,
+            components,
+            Some(preview),
+            inputs,
+            validate_type,
+        )
+    }
+
+    fn draft_captured_mixed_existing_poi_inner(
+        &self,
+        batch: &CapturedTerrainBatch,
+        light: &CapturedStagedLight,
+        completed: &CapturedMixedPostprocessedRegion,
+        components: &CapturedMixedPostprocessedComponents,
+        preview: Option<&CapturedMixedConvertedPreview>,
+        inputs: CapturedPostprocessingInputs<'_>,
+        validate_type: impl FnMut(&native_persistence::nbt::JavaString) -> Result<()>,
+    ) -> Result<CapturedMixedExistingPoi> {
         ensure!(
             Arc::ptr_eq(&self.identity, &batch.identity)
-                && components.matches_state(completed, batch, light, inputs),
+                && components.matches_state(completed, batch, light, inputs)
+                && preview.is_none_or(|preview| {
+                    preview.matches_state(completed, batch, light, inputs)
+                        && components.chunks.keys().eq(preview.sections.keys())
+                        && components
+                            .deferred_postprocessing
+                            .iter()
+                            .all(|(pos, marks)| {
+                                preview
+                                    .converted
+                                    .chunks()
+                                    .get(pos)
+                                    .and_then(|chunk| chunk.deferred_postprocessing.as_ref())
+                                    == Some(marks)
+                            })
+                        && preview.converted.chunks().iter().all(|(pos, chunk)| {
+                            chunk.deferred_postprocessing.as_ref()
+                                == components.deferred_postprocessing.get(pos)
+                        })
+                })
+                && (components.deferred_postprocessing.is_empty() || preview.is_some()),
             "captured postprocessing inputs changed"
         );
         let sources = self.context.inputs().sources().chunks();
@@ -4977,12 +5295,22 @@ impl PreparedExistingGenerator {
                 .terrain_assets
                 .as_ref()
                 .context("terrain registry is missing")?;
-            batch.terrain.captured_postprocessed_existing_poi_snapshot(
-                &completed.region,
-                &assets.blocks,
-                selected,
-                validate_type,
-            )?
+            if let Some(preview) = preview {
+                batch.terrain.captured_converted_existing_poi_snapshot(
+                    &completed.region,
+                    &preview.converted,
+                    &assets.blocks,
+                    selected,
+                    validate_type,
+                )?
+            } else {
+                batch.terrain.captured_postprocessed_existing_poi_snapshot(
+                    &completed.region,
+                    &assets.blocks,
+                    selected,
+                    validate_type,
+                )?
+            }
         };
         Ok(CapturedMixedExistingPoi {
             result_identity: Arc::clone(&completed.identity),
@@ -5018,6 +5346,22 @@ impl PreparedExistingGenerator {
             !drafts.chunks.is_empty() && drafts.chunks.keys().eq(components.chunks.keys()),
             "captured FULL draft coverage differs"
         );
+        if !components.deferred_postprocessing.is_empty() {
+            batch
+                .terrain
+                .validate_captured_postprocessing(&completed.region)?;
+            for (&position, marks) in &components.deferred_postprocessing {
+                ensure!(
+                    completed.region.deferred_postprocessing_data(position)? == *marks
+                        && drafts.chunks.get(&position).is_some_and(|draft| draft
+                            .chunk
+                            .value
+                            .get("PostProcessing")
+                            == Some(marks)),
+                    "deferred postprocessing draft changed"
+                );
+            }
+        }
         let sources = self.context.inputs().sources();
         let mut chunks = Vec::with_capacity(drafts.chunks.len());
         for (&position, draft) in &drafts.chunks {
@@ -11845,6 +12189,7 @@ fn assemble_captured_mixed_full_chunk(
     source: Option<&NamedTag>,
     structures: Option<&Tag>,
     parts: &native_session::worldgen::PostprocessedChunkComponents,
+    deferred_postprocessing: Option<&Tag>,
 ) -> Result<(NamedTag, NamedTag)> {
     let entities = parts
         .entity_records
@@ -11871,19 +12216,25 @@ fn assemble_captured_mixed_full_chunk(
             .cloned()
             .collect(),
     );
-    let mut canonical = native_persistence::generated_chunk::assemble_full_chunk(
-        native_persistence::generated_chunk::FullChunkComponents {
-            position,
-            min_y,
-            height,
-            last_update: game_time,
-            sections: parts.sections.clone(),
-            heightmaps: full_maps,
-            block_ticks: parts.block_ticks.clone(),
-            fluid_ticks: parts.fluid_ticks.clone(),
-            block_entities: parts.block_entities.clone(),
-        },
-    )?;
+    let fields = native_persistence::generated_chunk::FullChunkComponents {
+        position,
+        min_y,
+        height,
+        last_update: game_time,
+        sections: parts.sections.clone(),
+        heightmaps: full_maps,
+        block_ticks: parts.block_ticks.clone(),
+        fluid_ticks: parts.fluid_ticks.clone(),
+        block_entities: parts.block_entities.clone(),
+    };
+    let mut canonical = if let Some(marks) = deferred_postprocessing {
+        native_persistence::generated_chunk::assemble_full_chunk_with_postprocessing(
+            fields,
+            marks.clone(),
+        )?
+    } else {
+        native_persistence::generated_chunk::assemble_full_chunk(fields)?
+    };
     replace_unique_root_field(&mut canonical, "Heightmaps", parts.heightmaps.clone())?;
     if let Some(structures) = structures {
         ensure!(
@@ -11913,8 +12264,8 @@ fn assemble_captured_mixed_full_chunk(
     let Tag::Compound(fields) = &mut document.value else {
         unreachable!()
     };
-    // Proto entities moved to the separate entity chunk. Validated upgrade
-    // callbacks have completed, so retaining their pending ticks would replay them.
+    // Proto entities moved to the separate entity chunk. Completed upgrades
+    // have run, and deferred upgrades were required to have no pending ticks.
     fields.retain(|(name, _)| !name.matches("entities") && !name.matches("UpgradeData"));
     let Tag::Compound(fields) = canonical.value else {
         unreachable!()
@@ -14936,6 +15287,102 @@ mod tests {
             after.world.loaded().context("current world is missing")?,
         ));
         private.verify_saved_tick_queues(&capture)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    fn exercise_converted_terrain_transfer_in_private_session(
+        source_session: &native_session::loaded::LoadedSession,
+        completed: &CapturedMixedPostprocessedRegion,
+        candidate: &CapturedMixedSaveCandidate,
+        runtime: &native_persistence::save::MaterializedCapturedGeneration,
+        bounds: native_session::loaded::BuildBounds,
+    ) -> Result<()> {
+        use native_session::GameSession;
+
+        ensure!(candidate.matches_pass(completed), "converted pass differs");
+        let positions = completed.region().ticks().registration_order();
+        ensure!(
+            runtime.chunks.len() == positions.len(),
+            "converted terrain coverage differs"
+        );
+        let snapshot = source_session.snapshot();
+        let original = snapshot.world.loaded().context("source world is missing")?;
+        let mut private = native_session::loaded::LoadedSession::new(
+            original.as_ref().clone(),
+            snapshot.origin,
+            bounds,
+            snapshot.player,
+        )
+        .map_err(anyhow::Error::msg)?;
+        private
+            .set_initial_game_time(completed.region().ticks().game_time())
+            .map_err(anyhow::Error::msg)?;
+        private.set_random_tick_speed(0);
+        private.require_saved_chunk_sources()?;
+        let registration: Vec<_> = original.chunks.keys().copied().collect();
+        ensure!(
+            private.install_saved_tick_orders(&registration)? == (true, true),
+            "private tick indexes are unavailable"
+        );
+        let replacements: Vec<_> = positions
+            .iter()
+            .copied()
+            .filter(|pos| {
+                original
+                    .chunks
+                    .get(pos)
+                    .is_none_or(|chunk| chunk.status.as_deref() != Some("minecraft:full"))
+            })
+            .collect();
+        ensure!(
+            !replacements.is_empty(),
+            "no converted terrain replacements"
+        );
+        let guard = private.capture_generation_terrain_with_deferred_shapes_and_unstarted_ticks(
+            original,
+            positions.iter().copied(),
+        )?;
+        let capture = private.capture_saved_tick_queues()?;
+        let replay = capture.replay_generated_ticks(completed.region().ticks())?;
+        let transfer = replay.prepare_transfer_for_targets(positions)?;
+        let before = private.snapshot();
+        private.apply_generated_tick_transfer_with_terrain(
+            &runtime.world,
+            &replacements,
+            &guard,
+            &BTreeMap::new(),
+            &replay,
+            &transfer,
+        )?;
+        let installed = private.capture_saved_tick_queues()?;
+        assert!(transfer.matches_installed_queues(&installed));
+        for &pos in &replacements {
+            assert!(private.has_resident_or_parked_chunk(pos));
+        }
+        // The isolated session only republishes its world snapshot at a tick
+        // boundary or explicitly during initial loading. Do not advance a
+        // tick here: that could consume the queues just checked above.
+        private
+            .publish_initial_weather_terrain()
+            .map_err(anyhow::Error::msg)?;
+        let after = private.snapshot();
+        let world = after.world.loaded().context("converted world is missing")?;
+        for &pos in &replacements {
+            assert_eq!(world.chunks[&pos].status.as_deref(), Some("minecraft:full"));
+            for y in [bounds.min_y, bounds.min_y + 1, bounds.max_y - 1] {
+                for (dx, dz) in [(0, 0), (7, 7), (15, 15)] {
+                    let x = pos.x * 16 + dx;
+                    let z = pos.z * 16 + dz;
+                    assert_eq!(world.block(x, y, z), runtime.world.block(x, y, z));
+                }
+            }
+            assert!(installed.registration_order().contains(&pos));
+        }
+        assert!(!Arc::ptr_eq(
+            before.world.loaded().context("original world is missing")?,
+            world,
+        ));
         Ok(())
     }
 
@@ -18140,6 +18587,101 @@ mod tests {
                         }
                         _ => bail!("invalid POI type was accepted"),
                     };
+                    let postprocessed = if spawn_mobs {
+                        let expected_targets = postprocessed.targets().to_vec();
+                        let mut converted_worker =
+                            crate::chunk_stream::MissingGenerationSaveWorker::start_with_converted_neighbors(
+                                postprocessed,
+                                &streamer,
+                                &worker_session,
+                                post_worker_inputs.clone(),
+                                10,
+                                |id| {
+                                    ensure!(id.matches("minecraft:home"), "unexpected POI type");
+                                    Ok(())
+                                },
+                            )
+                            .map_err(|failure| failure.error)?;
+                        let converted = match wait_for_save(
+                            &mut converted_worker,
+                            &worker_session,
+                            &post_worker_inputs,
+                        )? {
+                            crate::chunk_stream::MissingGenerationSaveResult::Completed(result) => {
+                                result
+                            }
+                            crate::chunk_stream::MissingGenerationSaveResult::Failed {
+                                error,
+                                ..
+                            } => {
+                                return Err(
+                                    error.context("converted save candidate preparation failed")
+                                );
+                            }
+                            _ => bail!("converted save preparation was unexpectedly cancelled"),
+                        };
+                        assert_eq!(converted.targets(), expected_targets);
+                        assert!(converted.materialized_positions().len() > expected_targets.len());
+                        assert!(
+                            expected_targets
+                                .iter()
+                                .all(|pos| converted.materialized_positions().contains(pos))
+                        );
+                        assert!(converted.is_current(
+                            &streamer,
+                            &worker_session,
+                            &post_worker_inputs
+                        ));
+                        let converted_positions = converted.materialized_positions().to_vec();
+                        let mut tick_worker =
+                            crate::chunk_stream::MissingGenerationSaveTickReplayWorker::start(
+                                converted,
+                                &streamer,
+                                &worker_session,
+                                post_worker_inputs.clone(),
+                            )
+                            .map_err(|failure| failure.error)?;
+                        let replayed = match wait_for_save_tick_replay(
+                            &mut tick_worker,
+                            &streamer,
+                            &worker_session,
+                            &post_worker_inputs,
+                        )? {
+                            crate::chunk_stream::MissingGenerationSaveTickReplayResult::Completed(result) => result,
+                            crate::chunk_stream::MissingGenerationSaveTickReplayResult::Failed { error, .. } => {
+                                return Err(error.context("converted save tick replay failed"));
+                            }
+                            _ => bail!("converted save tick replay was unexpectedly retried"),
+                        };
+                        let (converted, replayed, transfer) = replayed
+                            .into_rebased(&streamer, &worker_session, &post_worker_inputs)
+                            .map_err(|failure| failure.error)?;
+                        let transfer = transfer?;
+                        assert!(replayed.is_current(&worker_session));
+                        assert!(transfer.is_current(&replayed, &worker_session));
+                        for position in converted_positions {
+                            assert!(
+                                transfer
+                                    .changes()
+                                    .iter()
+                                    .any(|change| change.position() == position)
+                            );
+                        }
+                        assert!(converted.is_current(
+                            &streamer,
+                            &worker_session,
+                            &post_worker_inputs
+                        ));
+                        let postprocessed = converted.into_postprocessed_for_replay();
+                        assert!(postprocessed.is_current(
+                            &streamer,
+                            &worker_session,
+                            &post_worker_inputs
+                        ));
+                        postprocessed
+                    } else {
+                        postprocessed
+                    };
                     let mut save_worker = crate::chunk_stream::MissingGenerationSaveWorker::start(
                         postprocessed,
                         &streamer,
@@ -18419,6 +18961,100 @@ mod tests {
                     [target, second],
                     post_inputs,
                 )?;
+                let converted_preview = actual.captured_mixed_converted_preview(
+                    &batch,
+                    &staged,
+                    &completed,
+                    post_inputs,
+                    || Ok(()),
+                )?;
+                assert!(converted_preview.matches_state(&completed, &batch, &staged, post_inputs));
+                assert_eq!(
+                    converted_preview.sections().len(),
+                    completed.region().ticks().registration_order().len()
+                );
+                for position in [target, second] {
+                    assert_eq!(
+                        converted_preview.sections()[&position],
+                        actual_sections.sections()[&position]
+                    );
+                }
+                for position in completed.region().deferred_chunks() {
+                    let data = &converted_preview.converted().chunks()[&position];
+                    assert_eq!(
+                        data.deferred_postprocessing.as_ref(),
+                        Some(&completed.region().deferred_postprocessing_data(position)?)
+                    );
+                    assert!(converted_preview.sections().contains_key(&position));
+                }
+                if spawn_mobs {
+                    let components = actual.captured_mixed_converted_components(
+                        &batch,
+                        &staged,
+                        &completed,
+                        &converted_preview,
+                        post_inputs,
+                        || Ok(()),
+                    )?;
+                    assert_eq!(
+                        components.deferred_postprocessing().len(),
+                        completed.region().deferred_chunks().count()
+                    );
+                    let drafts = actual.draft_captured_mixed_full_chunks(
+                        &batch,
+                        &staged,
+                        &completed,
+                        &components,
+                        post_inputs,
+                    )?;
+                    for (&position, marks) in components.deferred_postprocessing() {
+                        assert_eq!(
+                            drafts.chunks()[&position]
+                                .chunk()
+                                .value
+                                .get("PostProcessing"),
+                            Some(marks)
+                        );
+                    }
+                    let poi = actual.draft_captured_mixed_converted_existing_poi(
+                        &batch,
+                        &staged,
+                        &completed,
+                        &components,
+                        &converted_preview,
+                        post_inputs,
+                        |id| {
+                            ensure!(id.matches("minecraft:home"), "unexpected POI type");
+                            Ok(())
+                        },
+                    )?;
+                    let candidate = actual.stage_captured_mixed_full_save_plan(
+                        &batch,
+                        &staged,
+                        &completed,
+                        &components,
+                        &drafts,
+                        &poi,
+                        post_inputs,
+                        10,
+                    )?;
+                    assert_eq!(candidate.chunk_count(), converted_preview.sections().len());
+                    let runtime = actual.materialize_captured_mixed_save_candidate(
+                        &completed,
+                        &candidate,
+                        || Ok(()),
+                    )?;
+                    exercise_converted_terrain_transfer_in_private_session(
+                        &worker_session,
+                        &completed,
+                        &candidate,
+                        &runtime,
+                        native_session::loaded::BuildBounds {
+                            min_y: lighting.min_y,
+                            max_y: lighting.min_y + lighting.height,
+                        },
+                    )?;
+                }
                 let expected_sections = actual.captured_mixed_postprocessed_sections(
                     &batch,
                     &staged,
@@ -19329,6 +19965,7 @@ mod tests {
                 None,
                 None,
                 &unknown_entities,
+                None,
             )
             .is_err()
         );

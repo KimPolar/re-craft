@@ -4022,6 +4022,7 @@ pub(crate) struct PreparedMissingGenerationSave {
     postprocessed: PostprocessedMissingGeneration,
     candidate: crate::fresh_generation::existing::CapturedMixedSaveCandidate,
     runtime: Box<MaterializedMissingGeneration>,
+    materialized_positions: Vec<ChunkPos>,
 }
 
 /// Runtime terrain and the heightmaps encoded by the same completed pass.
@@ -4106,6 +4107,12 @@ impl PreparedMissingGenerationSave {
         self.postprocessed.targets()
     }
 
+    /// Chunk documents and runtime terrain covered by this candidate.
+    /// Converted neighbors can extend beyond the requested targets.
+    pub fn materialized_positions(&self) -> &[ChunkPos] {
+        &self.materialized_positions
+    }
+
     /// Recover the completed pass for tick replay. Encoded and materialized
     /// outputs still carry the old clock, so discard them off the event loop.
     pub fn into_postprocessed_for_replay(self) -> PostprocessedMissingGeneration {
@@ -4113,6 +4120,7 @@ impl PreparedMissingGenerationSave {
             postprocessed,
             candidate,
             runtime,
+            materialized_positions: _,
         } = self;
         crate::generation_staging::discard_async((candidate, runtime));
         postprocessed
@@ -4178,6 +4186,12 @@ pub(crate) struct MissingGenerationSaveWorker {
     finished: bool,
 }
 
+#[derive(Clone, Copy)]
+enum MissingGenerationSaveCoverage {
+    Requested,
+    Converted,
+}
+
 impl MissingGenerationSaveWorker {
     /// Encode and materialize postprocessed terrain, entities and POIs on a
     /// worker. The POI validator must use the captured generation registry.
@@ -4188,9 +4202,55 @@ impl MissingGenerationSaveWorker {
         session: &LoadedSession,
         inputs: MissingGenerationPostprocessingInputs,
         region_timestamp_seconds: u32,
+        validate_poi_type: impl FnMut(&native_persistence::nbt::JavaString) -> Result<()>
+        + Send
+        + 'static,
+    ) -> std::result::Result<Self, MissingGenerationSaveStartError> {
+        Self::start_with_coverage(
+            postprocessed,
+            streamer,
+            session,
+            inputs,
+            region_timestamp_seconds,
+            validate_poi_type,
+            MissingGenerationSaveCoverage::Requested,
+        )
+    }
+
+    /// Prepare the same candidate together with every converted neighbor.
+    /// Deferred callbacks and the remaining live effects still need a
+    /// coordinated publication; this does not authorize writing the world.
+    pub fn start_with_converted_neighbors(
+        postprocessed: PostprocessedMissingGeneration,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: MissingGenerationPostprocessingInputs,
+        region_timestamp_seconds: u32,
+        validate_poi_type: impl FnMut(&native_persistence::nbt::JavaString) -> Result<()>
+        + Send
+        + 'static,
+    ) -> std::result::Result<Self, MissingGenerationSaveStartError> {
+        Self::start_with_coverage(
+            postprocessed,
+            streamer,
+            session,
+            inputs,
+            region_timestamp_seconds,
+            validate_poi_type,
+            MissingGenerationSaveCoverage::Converted,
+        )
+    }
+
+    fn start_with_coverage(
+        postprocessed: PostprocessedMissingGeneration,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: MissingGenerationPostprocessingInputs,
+        region_timestamp_seconds: u32,
         mut validate_poi_type: impl FnMut(&native_persistence::nbt::JavaString) -> Result<()>
         + Send
         + 'static,
+        coverage: MissingGenerationSaveCoverage,
     ) -> std::result::Result<Self, MissingGenerationSaveStartError> {
         if !postprocessed.is_current(streamer, session, &inputs) {
             return Err(MissingGenerationSaveStartError {
@@ -4220,21 +4280,44 @@ impl MissingGenerationSaveWorker {
                     };
                     let captured = worker_inputs.captured();
                     check()?;
-                    let sections = state.generator.captured_mixed_postprocessed_sections(
-                        &state.batch,
-                        &initialized.light,
-                        &postprocessed.completed,
-                        postprocessed.targets.iter().copied(),
-                        captured,
-                    )?;
-                    check()?;
-                    let components = state.generator.captured_mixed_postprocessed_components(
-                        &state.batch,
-                        &initialized.light,
-                        &postprocessed.completed,
-                        &sections,
-                        captured,
-                    )?;
+                    let converted = match coverage {
+                        MissingGenerationSaveCoverage::Requested => None,
+                        MissingGenerationSaveCoverage::Converted => {
+                            Some(state.generator.captured_mixed_converted_preview(
+                                &state.batch,
+                                &initialized.light,
+                                &postprocessed.completed,
+                                captured,
+                                &check,
+                            )?)
+                        }
+                    };
+                    let components = if let Some(converted) = &converted {
+                        state.generator.captured_mixed_converted_components(
+                            &state.batch,
+                            &initialized.light,
+                            &postprocessed.completed,
+                            converted,
+                            captured,
+                            &check,
+                        )?
+                    } else {
+                        let sections = state.generator.captured_mixed_postprocessed_sections(
+                            &state.batch,
+                            &initialized.light,
+                            &postprocessed.completed,
+                            postprocessed.targets.iter().copied(),
+                            captured,
+                        )?;
+                        check()?;
+                        state.generator.captured_mixed_postprocessed_components(
+                            &state.batch,
+                            &initialized.light,
+                            &postprocessed.completed,
+                            &sections,
+                            captured,
+                        )?
+                    };
                     check()?;
                     let drafts = state.generator.draft_captured_mixed_full_chunks(
                         &state.batch,
@@ -4244,14 +4327,28 @@ impl MissingGenerationSaveWorker {
                         captured,
                     )?;
                     check()?;
-                    let poi = state.generator.draft_captured_mixed_existing_poi(
-                        &state.batch,
-                        &initialized.light,
-                        &postprocessed.completed,
-                        &components,
-                        captured,
-                        &mut validate_poi_type,
-                    )?;
+                    let poi = if let Some(converted) = &converted {
+                        state
+                            .generator
+                            .draft_captured_mixed_converted_existing_poi(
+                                &state.batch,
+                                &initialized.light,
+                                &postprocessed.completed,
+                                &components,
+                                converted,
+                                captured,
+                                &mut validate_poi_type,
+                            )?
+                    } else {
+                        state.generator.draft_captured_mixed_existing_poi(
+                            &state.batch,
+                            &initialized.light,
+                            &postprocessed.completed,
+                            &components,
+                            captured,
+                            &mut validate_poi_type,
+                        )?
+                    };
                     check()?;
                     let candidate = state.generator.stage_captured_mixed_full_save_plan(
                         &state.batch,
@@ -4269,9 +4366,18 @@ impl MissingGenerationSaveWorker {
                         &candidate,
                         &check,
                     )?;
+                    let materialized_positions = match coverage {
+                        MissingGenerationSaveCoverage::Requested => postprocessed.targets.clone(),
+                        MissingGenerationSaveCoverage::Converted => postprocessed
+                            .completed
+                            .region()
+                            .ticks()
+                            .registration_order()
+                            .to_vec(),
+                    };
                     let heightmaps = materialized_generation_heightmaps(
                         &postprocessed.completed,
-                        &postprocessed.targets,
+                        &materialized_positions,
                         &data,
                         &check,
                     )?;
@@ -4279,14 +4385,16 @@ impl MissingGenerationSaveWorker {
                     Ok((
                         candidate,
                         Box::new(MaterializedMissingGeneration { data, heightmaps }),
+                        materialized_positions,
                     ))
                 })();
                 let outcome = match work {
-                    Ok((candidate, runtime)) => {
+                    Ok((candidate, runtime, materialized_positions)) => {
                         MissingGenerationSaveResult::Completed(PreparedMissingGenerationSave {
                             postprocessed,
                             candidate,
                             runtime,
+                            materialized_positions,
                         })
                     }
                     Err(error) => MissingGenerationSaveResult::Failed {
@@ -4596,11 +4704,12 @@ impl MissingGenerationSaveTickReplayWorker {
                         completed,
                         &prepared.candidate,
                         &prepared.runtime.data,
-                        prepared.targets(),
+                        prepared.materialized_positions(),
                         &ticks,
                         check,
                     )?;
-                    let transfer = replayed.prepare_transfer_for_targets(prepared.targets());
+                    let transfer =
+                        replayed.prepare_transfer_for_targets(prepared.materialized_positions());
                     check()?;
                     Ok((replayed, ticks, timing, transfer))
                 })();

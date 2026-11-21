@@ -614,7 +614,19 @@ fn pending_ticks_block_duplicates_and_validate_chunk_inputs() {
     assert!(ChunkTicks::from_saved(pos, vec![saved("water", [-31, 0, 50], 0, 4)]).is_err());
     assert!(ChunkTicks::from_saved(pos, vec![saved("bad id", [-31, 0, 50], 0, 0)]).is_err());
     let lines = trace();
-    assert_eq!(lines.len(), 239);
+    let replay = lines
+        .iter()
+        .position(|line| line == "Q counter 843")
+        .expect("rebased replay counter missing");
+    let replayed = &lines[replay + 1..];
+    assert_eq!(replayed.len(), 143);
+    assert_eq!(
+        replayed
+            .iter()
+            .filter(|line| line.starts_with("P minecraft:stone/3,"))
+            .count(),
+        140
+    );
 }
 
 #[test]

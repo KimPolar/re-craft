@@ -1603,6 +1603,20 @@ pub(crate) struct CapturedMixedPostprocessedRegion {
     water_source_conversion: bool,
 }
 
+/// A worker-prepared replacement bound to one completed mixed pass.
+pub(crate) struct CapturedMixedTickRebase {
+    source: Arc<()>,
+    ticks: native_session::worldgen::PreparedPostprocessedTickRebase,
+    game_time: i64,
+    next_sub_tick: i64,
+}
+
+impl CapturedMixedTickRebase {
+    pub fn ticks(&self) -> &native_session::worldgen::chunk_ticks::RegionTicks {
+        self.ticks.ticks()
+    }
+}
+
 impl CapturedMixedPostprocessedRegion {
     pub fn region(&self) -> &native_session::worldgen::PostprocessedGeneratedRegion {
         &self.region
@@ -1639,6 +1653,73 @@ impl CapturedMixedPostprocessedRegion {
                 .proofs
                 .values()
                 .all(|proof| proof.matches_state(batch, light, current))
+    }
+
+    /// Prepare the generated-only tick queues away from the simulation thread.
+    pub fn prepare_tick_rebase(
+        &self,
+        game_time: i64,
+        next_sub_tick: i64,
+    ) -> Result<CapturedMixedTickRebase> {
+        ensure!(
+            self.region.ticks().game_time() == self.game_time,
+            "postprocessing tick clock differs from its capture"
+        );
+        Ok(CapturedMixedTickRebase {
+            source: Arc::clone(&self.identity),
+            ticks: self.region.prepare_tick_rebase(game_time, next_sub_tick)?,
+            game_time,
+            next_sub_tick,
+        })
+    }
+
+    /// Commit only after the caller's spawn timestamp update succeeds. On
+    /// failure both the pass and prepared tick queues remain available.
+    pub fn apply_tick_rebase(
+        &mut self,
+        prepared: CapturedMixedTickRebase,
+        update_spawns: impl FnOnce() -> Result<()>,
+    ) -> std::result::Result<(), (CapturedMixedTickRebase, anyhow::Error)> {
+        if !Arc::ptr_eq(&self.identity, &prepared.source) {
+            return Err((prepared, anyhow::anyhow!("postprocessing pass changed")));
+        }
+        let CapturedMixedTickRebase {
+            source,
+            ticks,
+            game_time,
+            next_sub_tick,
+        } = prepared;
+        let guard = match self.region.begin_tick_rebase(ticks) {
+            Ok(guard) => guard,
+            Err(ticks) => {
+                return Err((
+                    CapturedMixedTickRebase {
+                        source,
+                        ticks,
+                        game_time,
+                        next_sub_tick,
+                    },
+                    anyhow::anyhow!("postprocessing tick pass changed"),
+                ));
+            }
+        };
+        if let Err(error) = update_spawns() {
+            return Err((
+                CapturedMixedTickRebase {
+                    source,
+                    ticks: guard.cancel(),
+                    game_time,
+                    next_sub_tick,
+                },
+                error,
+            ));
+        }
+        let previous = guard.commit();
+        crate::generation_staging::discard_async(previous);
+        self.identity = Arc::new(());
+        self.game_time = game_time;
+        self.next_sub_tick = next_sub_tick;
+        Ok(())
     }
 }
 
@@ -14063,7 +14144,7 @@ mod tests {
         session: &mut native_session::loaded::LoadedSession,
         inputs: &mut crate::chunk_stream::MissingGenerationPostprocessingInputs,
         targets: &[native_world::loaded::ChunkPos],
-    ) -> Result<crate::chunk_stream::SpawnedMissingGeneration> {
+    ) -> Result<crate::chunk_stream::PostprocessedMissingGeneration> {
         use crate::chunk_stream::{
             MissingGenerationPostprocessingInputs, MissingGenerationPostprocessingResult,
             MissingGenerationTickReplayResult, MissingGenerationTickReplayWorker,
@@ -14138,11 +14219,59 @@ mod tests {
         };
         assert_eq!(replayed.targets(), targets);
         assert!(replayed.is_current(streamer, session, inputs));
-        let (postprocessed, tick_replay) =
-            replayed.into_checked_parts(streamer, session, inputs)?;
+        session.update(std::time::Duration::from_millis(50));
+        *inputs = MissingGenerationPostprocessingInputs::capture(session)?;
+        let failure = match replayed.into_rebased(streamer, session, inputs) {
+            Ok(_) => bail!("stale replay was accepted after another game tick"),
+            Err(failure) => failure,
+        };
+        assert!(failure.error.to_string().contains("stale"));
+        let mut replay = MissingGenerationTickReplayWorker::start(
+            failure.postprocessed,
+            streamer,
+            session,
+            inputs.clone(),
+        )
+        .map_err(|failure| failure.error)?;
+        let replayed = match wait_for_generated_tick_replay(&mut replay, streamer, session, inputs)?
+        {
+            MissingGenerationTickReplayResult::Completed(replayed) => replayed,
+            MissingGenerationTickReplayResult::Failed { error, .. } => {
+                return Err(error.context("retried generated tick replay failed"));
+            }
+            _ => bail!("retried generated tick replay returned another outcome"),
+        };
+        let (postprocessed, tick_replay) = replayed
+            .into_rebased(streamer, session, inputs)
+            .map_err(|failure| failure.error)?;
         assert!(tick_replay.is_current(session));
         assert_eq!(tick_replay.ticks().game_time(), inputs.game_time);
-        postprocessed.into_spawned_for_retry(streamer, session, inputs)
+        assert!(postprocessed.is_current(streamer, session, inputs));
+
+        // A later tick must also be able to rebase the already rebased pass.
+        session.update(std::time::Duration::from_millis(50));
+        *inputs = MissingGenerationPostprocessingInputs::capture(session)?;
+        let mut again = MissingGenerationTickReplayWorker::start(
+            postprocessed,
+            streamer,
+            session,
+            inputs.clone(),
+        )
+        .map_err(|failure| failure.error)?;
+        let replayed = match wait_for_generated_tick_replay(&mut again, streamer, session, inputs)?
+        {
+            MissingGenerationTickReplayResult::Completed(replayed) => replayed,
+            MissingGenerationTickReplayResult::Failed { error, .. } => {
+                return Err(error.context("second generated tick replay failed"));
+            }
+            _ => bail!("second generated tick replay returned another outcome"),
+        };
+        let (postprocessed, tick_replay) = replayed
+            .into_rebased(streamer, session, inputs)
+            .map_err(|failure| failure.error)?;
+        assert!(postprocessed.is_current(streamer, session, inputs));
+        assert!(tick_replay.is_current(session));
+        Ok(postprocessed)
     }
 
     #[cfg(target_os = "windows")]
@@ -16801,6 +16930,8 @@ mod tests {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(2));
             };
+            let saved_proto_before =
+                native_persistence::nbt::write(spawned.spawns()[1].document())?;
             let mut post_worker =
                 crate::chunk_stream::MissingGenerationPostprocessingWorker::start(
                     spawned,
@@ -16837,7 +16968,7 @@ mod tests {
             );
             let mut result = result;
             if !spawn_mobs {
-                let spawned = exercise_generated_tick_replay(
+                let postprocessed = exercise_generated_tick_replay(
                     result,
                     &streamer,
                     &mut worker_session,
@@ -16845,27 +16976,9 @@ mod tests {
                     &[target, second],
                 )?;
                 inputs = post_worker_inputs.spawn.clone();
-                post_worker = crate::chunk_stream::MissingGenerationPostprocessingWorker::start(
-                    spawned,
-                    &streamer,
-                    &worker_session,
-                    vec![target, second],
-                    post_worker_inputs.clone(),
-                )
-                .map_err(|failure| failure.error)?;
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-                result = loop {
-                    if let Some(result) =
-                        post_worker.try_result(&streamer, &worker_session, &post_worker_inputs)?
-                    {
-                        break result;
-                    }
-                    ensure!(
-                        std::time::Instant::now() < deadline,
-                        "retried postprocessing timed out"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                };
+                result = crate::chunk_stream::MissingGenerationPostprocessingResult::Completed(
+                    postprocessed,
+                );
             }
             let mut resumed_count = 0;
             while let crate::chunk_stream::MissingGenerationPostprocessingResult::NeedsChunk {
@@ -17048,15 +17161,39 @@ mod tests {
                             .context("worker save candidate chunk missing")?;
                         assert!(output.terrain.is_full());
                         assert_eq!(
+                            output.terrain.document.value.get("LastUpdate"),
+                            Some(&Tag::Long(post_worker_inputs.game_time))
+                        );
+                        assert_eq!(
                             output.dimension,
                             &DimensionId::parse("minecraft:overworld")?
                         );
                     }
-                    let (spawned, completed) = completed.into_checked_parts(
+                    let (spawned, mut completed) = completed.into_checked_parts(
                         &streamer,
                         &worker_session,
                         &post_worker_inputs,
                     )?;
+                    let before = completed.region().ticks().activated_snapshot();
+                    let identity = Arc::clone(&completed.identity);
+                    let prepared = completed.prepare_tick_rebase(
+                        post_worker_inputs.game_time + 1,
+                        post_worker_inputs.next_sub_tick + 1,
+                    )?;
+                    let (prepared, error) = match completed
+                        .apply_tick_rebase(prepared, || bail!("injected spawn timestamp failure"))
+                    {
+                        Ok(()) => bail!("failed timestamp update changed postprocessing"),
+                        Err(error) => error,
+                    };
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("injected spawn timestamp failure")
+                    );
+                    assert_eq!(completed.region().ticks().activated_snapshot(), before);
+                    assert!(Arc::ptr_eq(&completed.identity, &identity));
+                    drop(prepared);
                     (spawned, Some(completed))
                 }
                 crate::chunk_stream::MissingGenerationPostprocessingResult::Failed {
@@ -17075,6 +17212,16 @@ mod tests {
             drop(post_worker);
             let (initialized, spawns) =
                 spawned.into_checked_parts(&streamer, &worker_session, &inputs)?;
+            assert_eq!(
+                spawns[0].document().value.get("LastUpdate"),
+                Some(&Tag::Long(inputs.last_update))
+            );
+            if !spawn_mobs {
+                assert_eq!(
+                    native_persistence::nbt::write(spawns[1].document())?,
+                    saved_proto_before
+                );
+            }
             let (assembled, next_staged) =
                 initialized.into_checked_parts(&streamer, &worker_session)?;
             let (next_batch, next_actual, next_restored, _, _, _) =

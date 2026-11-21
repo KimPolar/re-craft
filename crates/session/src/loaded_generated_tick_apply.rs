@@ -3,8 +3,9 @@
 //! Terrain, entities, lighting, holder order and disk data must be reconciled
 //! separately by the caller before the generated world is exposed or saved.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::OnceLock, time::Duration};
 
+use super::super::{GeneratedInitialChunkInputs, SavedEntityData, SavedPoiData};
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -66,7 +67,157 @@ fn block_tag(tick: CollectedBlockTick) -> u8 {
     }
 }
 
+fn same_sidecar_source(
+    captured: Option<&Arc<native_persistence::nbt::NamedTag>>,
+    materialized: Option<&native_persistence::nbt::NamedTag>,
+) -> Result<bool> {
+    match (captured, materialized) {
+        (None, None) => Ok(true),
+        (Some(captured), Some(materialized)) => Ok(native_persistence::nbt::write(captured)?
+            == native_persistence::nbt::write(materialized)?),
+        _ => Ok(false),
+    }
+}
+
 impl LoadedSession {
+    /// Install generated terrain, ticks and validated entity/POI documents in
+    /// an unbound initial inspection session. Nothing here authorizes a world
+    /// save or normal gameplay: entity activation, deferred postprocessing,
+    /// listeners, light history, holder callbacks and disk dependencies still
+    /// require reconciliation. A session with these uncommitted sidecars cannot
+    /// be bound to a saved world or produce a complete save draft.
+    ///
+    /// This must run with exclusive session ownership on a worker. A failure
+    /// leaves the terrain, tick queues and sidecars unchanged. The caller must
+    /// establish that the materialized batch and tick replay came from the
+    /// same complete generation pass.
+    pub fn apply_generated_initial_chunks_with_sidecars(
+        &mut self,
+        inputs: GeneratedInitialChunkInputs<'_>,
+        replay: &ReplayedGeneratedTicks,
+        transfer: &PreparedGeneratedTickTransfer,
+    ) -> Result<()> {
+        ensure!(
+            self.tick == 0
+                && self.accumulated == Duration::ZERO
+                && self.saved_world_session.is_none()
+                && !self.uncommitted_generated_sidecars
+                && !self.generated_drops_installed,
+            "generated sidecars require a fresh unbound inspection session"
+        );
+        self.verify_generation_entities(inputs.entities)?;
+        self.verify_generation_poi(inputs.poi)?;
+        let positions: BTreeSet<_> = inputs.positions.iter().copied().collect();
+        ensure!(
+            !positions.is_empty()
+                && positions.len() == inputs.positions.len()
+                && positions.len() == inputs.generated.chunks.len(),
+            "generated sidecar coverage differs"
+        );
+        let mut sidecars = Vec::with_capacity(positions.len());
+        for &position in &positions {
+            let key = native_persistence::world::ChunkPos {
+                x: position.x,
+                z: position.z,
+            };
+            let generated = inputs
+                .generated
+                .chunks
+                .get(&key)
+                .context("generated sidecar chunk is missing")?;
+            ensure!(
+                generated.terrain.position == key && generated.terrain.is_full(),
+                "generated sidecar terrain differs"
+            );
+            let captured_entities = inputs
+                .entities
+                .sources
+                .get(&position)
+                .context("generated entity source was not captured")?;
+            let captured_poi = inputs
+                .poi
+                .sources
+                .get(&position)
+                .context("generated POI source was not captured")?;
+            ensure!(
+                same_sidecar_source(
+                    captured_entities.as_ref(),
+                    generated
+                        .source_entities
+                        .as_ref()
+                        .map(|chunk| chunk.document.as_ref()),
+                )?,
+                "generated entity source differs"
+            );
+            ensure!(
+                same_sidecar_source(
+                    captured_poi.as_ref(),
+                    generated
+                        .source_poi
+                        .as_ref()
+                        .map(|chunk| chunk.document.as_ref()),
+                )?,
+                "generated POI source differs"
+            );
+            ensure!(
+                (generated.source_entities.is_none() || generated.entities.is_some())
+                    && (generated.source_poi.is_none() || generated.poi.is_some()),
+                "generated sidecar would discard a captured source"
+            );
+            ensure!(
+                !self.item_chunks_seen.contains(&position)
+                    && !self.orb_chunks_seen.contains(&position)
+                    && !self.falling_chunks_seen.contains(&position)
+                    && !self.dropped_items.has_in_chunk(position)
+                    && !self.experience_orbs.has_in_chunk(position)
+                    && !self.falling_sand.iter().any(|entity| {
+                        let at = entity.motion.position.floor().as_ivec3();
+                        at.x.div_euclid(16) == position.x && at.z.div_euclid(16) == position.z
+                    }),
+                "generated entity chunk was already activated or occupied"
+            );
+            let entities = match &generated.entities {
+                Some(chunk) => {
+                    ensure!(chunk.position == key, "generated entity position differs");
+                    let decoded = native_persistence::world::SavedEntityChunk::from_document(
+                        (*chunk.document).clone(),
+                        key,
+                    )?;
+                    SavedEntityData::Present(Arc::new(decoded))
+                }
+                None => SavedEntityData::Empty,
+            };
+            let poi = match &generated.poi {
+                Some(chunk) => {
+                    ensure!(chunk.position == key, "generated POI position differs");
+                    let decoded = native_persistence::world::SavedPoiChunk::from_document(
+                        (*chunk.document).clone(),
+                        key,
+                    )?;
+                    SavedPoiData::Present(Arc::new(decoded))
+                }
+                None => SavedPoiData::Missing,
+            };
+            sidecars.push((position, entities, poi));
+        }
+        self.apply_generated_tick_transfer_with_terrain(
+            &inputs.generated.world,
+            inputs.positions,
+            inputs.terrain,
+            inputs.heightmaps,
+            replay,
+            transfer,
+        )?;
+        for (position, entities, poi) in sidecars {
+            self.entity_chunks.insert(position, entities);
+            self.entity_collision_cache
+                .insert(position, OnceLock::new());
+            self.poi_chunks.insert(position, poi);
+        }
+        self.uncommitted_generated_sidecars = true;
+        Ok(())
+    }
+
     /// Install one replay into actual typed queues at the captured tick
     /// boundary. The caller must separately reconcile generated terrain,
     /// entities, lighting and holder callbacks as one world transaction.

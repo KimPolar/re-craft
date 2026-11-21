@@ -15339,19 +15339,65 @@ mod tests {
             !replacements.is_empty(),
             "no converted terrain replacements"
         );
+        ensure!(
+            replacements.len() == runtime.chunks.len(),
+            "converted sidecar coverage differs"
+        );
+        let mut entity_sources = BTreeMap::new();
+        let mut poi_sources = BTreeMap::new();
+        for (&key, chunk) in &runtime.chunks {
+            let position = native_world::loaded::ChunkPos { x: key.x, z: key.z };
+            entity_sources.insert(
+                position,
+                chunk
+                    .source_entities
+                    .as_ref()
+                    .map(|source| Arc::clone(&source.document)),
+            );
+            poi_sources.insert(
+                position,
+                chunk
+                    .source_poi
+                    .as_ref()
+                    .map(|source| Arc::clone(&source.document)),
+            );
+            if original.chunks.contains_key(&position) {
+                let entities = match &chunk.source_entities {
+                    Some(source) => {
+                        native_session::loaded::SavedEntityData::Present(Arc::clone(source))
+                    }
+                    None => native_session::loaded::SavedEntityData::Empty,
+                };
+                let poi = match &chunk.source_poi {
+                    Some(source) => {
+                        native_session::loaded::SavedPoiData::Present(Arc::clone(source))
+                    }
+                    None => native_session::loaded::SavedPoiData::Missing,
+                };
+                private.set_initial_entity_chunk(position, entities)?;
+                private.set_initial_poi_chunk(position, poi)?;
+            }
+        }
         let guard = private.capture_generation_terrain_with_deferred_shapes_and_unstarted_ticks(
             original,
             positions.iter().copied(),
         )?;
+        let entity_guard = private.capture_generation_entities(&entity_sources)?;
+        let poi_guard = private
+            .capture_generation_poi_with_deferred_shapes_and_unstarted_ticks(&poi_sources)?;
         let capture = private.capture_saved_tick_queues()?;
         let replay = capture.replay_generated_ticks(completed.region().ticks())?;
         let transfer = replay.prepare_transfer_for_targets(positions)?;
         let before = private.snapshot();
-        private.apply_generated_tick_transfer_with_terrain(
-            &runtime.world,
-            &replacements,
-            &guard,
-            &BTreeMap::new(),
+        private.apply_generated_initial_chunks_with_sidecars(
+            native_session::loaded::GeneratedInitialChunkInputs {
+                generated: runtime,
+                positions: &replacements,
+                terrain: &guard,
+                entities: &entity_guard,
+                poi: &poi_guard,
+                heightmaps: &BTreeMap::new(),
+            },
             &replay,
             &transfer,
         )?;
@@ -15359,6 +15405,25 @@ mod tests {
         assert!(transfer.matches_installed_queues(&installed));
         for &pos in &replacements {
             assert!(private.has_resident_or_parked_chunk(pos));
+            let key = native_persistence::world::ChunkPos { x: pos.x, z: pos.z };
+            let chunk = &runtime.chunks[&key];
+            match (private.saved_entity_chunk(pos), &chunk.entities) {
+                (Some(native_session::loaded::SavedEntityData::Empty), None) => {}
+                (
+                    Some(native_session::loaded::SavedEntityData::Present(actual)),
+                    Some(expected),
+                ) => {
+                    assert_eq!(actual.document, expected.document);
+                }
+                _ => bail!("generated entity sidecar differs at {pos:?}"),
+            }
+            match (private.saved_poi_chunk(pos), &chunk.poi) {
+                (Some(native_session::loaded::SavedPoiData::Missing), None) => {}
+                (Some(native_session::loaded::SavedPoiData::Present(actual)), Some(expected)) => {
+                    assert_eq!(actual.document, expected.document);
+                }
+                _ => bail!("generated POI sidecar differs at {pos:?}"),
+            }
         }
         // The isolated session only republishes its world snapshot at a tick
         // boundary or explicitly during initial loading. Do not advance a

@@ -1997,6 +1997,11 @@ mod tests {
 
     #[test]
     fn generated_terrain_and_ticks_replace_guarded_protochunk_atomically() -> Result<()> {
+        use native_persistence::nbt::{NamedTag, Tag, TagType};
+        use native_persistence::save::{
+            MaterializedCapturedGeneration, MaterializedGeneratedChunk,
+        };
+        use native_persistence::world::{LoadedChunk, SavedEntityChunk, SavedPoiChunk};
         use native_world::loaded::SavedBlockEntities;
 
         let template = super::super::tests::session();
@@ -2009,6 +2014,7 @@ mod tests {
             x: home.x + 2,
             z: home.z,
         };
+        let persistent = |pos: ChunkPos| native_persistence::world::ChunkPos { x: pos.x, z: pos.z };
         let at = |pos: ChunkPos, x| [pos.x * 16 + x, 4, pos.z * 16 + 1];
         let mut world = template.world.as_ref().clone();
         let mut chunk = (**world.chunks.get(&home).unwrap()).clone();
@@ -2063,8 +2069,38 @@ mod tests {
         let updated_maps = native_persistence::heightmap::SpawnHeightmaps::from_first_available(
             bounds, &[2; 256], &[2; 256], &[2; 256],
         )?;
+        let original_entity = native_persistence::generated_chunk::assemble_entity_chunk(
+            proto,
+            &[Tag::Compound(vec![
+                ("id".into(), Tag::String("minecraft:sheep".into())),
+                ("custom".into(), Tag::Int(19)),
+            ])],
+        )?;
+        let original_poi = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![
+                ("DataVersion".into(), Tag::Int(5023)),
+                ("Sections".into(), Tag::Compound(vec![])),
+                ("custom".into(), Tag::Int(23)),
+            ]),
+        };
+        let original_entities = Arc::new(SavedEntityChunk::from_document(
+            original_entity.clone(),
+            persistent(proto),
+        )?);
+        let original_poi_chunk = Arc::new(SavedPoiChunk::from_document(
+            original_poi.clone(),
+            persistent(proto),
+        )?);
         session.set_initial_spawn_heightmaps(proto, original_maps.clone())?;
-        session.set_initial_poi_chunk(proto, super::super::SavedPoiData::Missing)?;
+        session.set_initial_poi_chunk(
+            proto,
+            super::super::SavedPoiData::Present(Arc::clone(&original_poi_chunk)),
+        )?;
+        session.set_initial_entity_chunk(
+            proto,
+            super::super::SavedEntityData::Present(Arc::clone(&original_entities)),
+        )?;
         session.require_saved_chunk_sources()?;
         ensure!(
             session.install_saved_tick_orders(&[home, proto])? == (true, true),
@@ -2081,9 +2117,17 @@ mod tests {
                 &session.world,
                 [proto, missing],
             )?;
-        let poi_source = BTreeMap::from([(proto, None), (missing, None)]);
+        let poi_source = BTreeMap::from([
+            (proto, Some(Arc::clone(&original_poi_chunk.document))),
+            (missing, None),
+        ]);
+        let entity_source = BTreeMap::from([
+            (proto, Some(Arc::clone(&original_entities.document))),
+            (missing, None),
+        ]);
         let poi_guard =
             session.capture_generation_poi_with_deferred_shapes_and_unstarted_ticks(&poi_source)?;
+        let entity_guard = session.capture_generation_entities(&entity_source)?;
         let original_sand = session.sand_ticks.clone();
         session.sand_ticks.clear();
         assert!(session.verify_generation_terrain(&terrain_guard).is_err());
@@ -2212,14 +2256,208 @@ mod tests {
         );
         assert!(Arc::ptr_eq(&session.world, &previous_world));
         session.verify_saved_tick_queues(&previous_ticks)?;
-        session.apply_generated_tick_transfer_with_terrain(
-            &source,
-            &[missing, proto],
-            &terrain_guard,
-            &maps,
-            &replay,
-            &transfer,
+        let entity = native_persistence::generated_chunk::assemble_entity_chunk(
+            missing,
+            &[Tag::Compound(vec![
+                ("id".into(), Tag::String("minecraft:cow".into())),
+                ("custom".into(), Tag::Int(37)),
+            ])],
         )?;
+        let poi = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![
+                ("DataVersion".into(), Tag::Int(5023)),
+                (
+                    "Sections".into(),
+                    Tag::Compound(vec![(
+                        "0".into(),
+                        Tag::Compound(vec![
+                            ("Valid".into(), Tag::Byte(1)),
+                            (
+                                "Records".into(),
+                                Tag::List {
+                                    element_type: TagType::Compound,
+                                    values: vec![Tag::Compound(vec![
+                                        ("pos".into(), Tag::IntArray(at(missing, 1).to_vec())),
+                                        ("type".into(), Tag::String("minecraft:home".into())),
+                                        ("free_tickets".into(), Tag::Int(1)),
+                                    ])],
+                                },
+                            ),
+                        ]),
+                    )]),
+                ),
+            ]),
+        };
+        let entities = Arc::new(SavedEntityChunk::from_document(
+            entity.clone(),
+            persistent(missing),
+        )?);
+        let generated_poi = Arc::new(SavedPoiChunk::from_document(
+            poi.clone(),
+            persistent(missing),
+        )?);
+        let mut runtime = MaterializedCapturedGeneration {
+            world: source.clone(),
+            chunks: [proto, missing]
+                .into_iter()
+                .map(|position| {
+                    let key = persistent(position);
+                    let terrain = Arc::new(LoadedChunk {
+                        position: key,
+                        data_version: 5023,
+                        status: Some("minecraft:full".into()),
+                        document: Arc::new(NamedTag {
+                            name: "".into(),
+                            value: Tag::Compound(vec![]),
+                        }),
+                        sections: vec![],
+                    });
+                    (
+                        key,
+                        MaterializedGeneratedChunk {
+                            terrain,
+                            source_terrain: None,
+                            entities: Some(if position == missing {
+                                Arc::clone(&entities)
+                            } else {
+                                Arc::clone(&original_entities)
+                            }),
+                            source_entities: (position == proto)
+                                .then(|| Arc::clone(&original_entities)),
+                            poi: Some(if position == missing {
+                                Arc::clone(&generated_poi)
+                            } else {
+                                Arc::clone(&original_poi_chunk)
+                            }),
+                            source_poi: (position == proto)
+                                .then(|| Arc::clone(&original_poi_chunk)),
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let targets = [missing, proto];
+        macro_rules! apply {
+            () => {
+                session.apply_generated_initial_chunks_with_sidecars(
+                    super::super::GeneratedInitialChunkInputs {
+                        generated: &runtime,
+                        positions: &targets,
+                        terrain: &terrain_guard,
+                        entities: &entity_guard,
+                        poi: &poi_guard,
+                        heightmaps: &maps,
+                    },
+                    &replay,
+                    &transfer,
+                )
+            };
+        }
+        // An unloaded chunk's source must also match the original capture.
+        runtime
+            .chunks
+            .get_mut(&persistent(missing))
+            .unwrap()
+            .source_poi = Some(Arc::clone(&generated_poi));
+        assert!(apply!().is_err());
+        runtime
+            .chunks
+            .get_mut(&persistent(missing))
+            .unwrap()
+            .source_poi = None;
+        let proto_output = runtime.chunks.get_mut(&persistent(proto)).unwrap();
+        proto_output.source_entities = Some(Arc::clone(&entities));
+        assert!(apply!().is_err());
+        let proto_output = runtime.chunks.get_mut(&persistent(proto)).unwrap();
+        proto_output.source_entities = Some(Arc::clone(&original_entities));
+        proto_output.entities = None;
+        assert!(apply!().is_err());
+        let proto_output = runtime.chunks.get_mut(&persistent(proto)).unwrap();
+        proto_output.entities = Some(Arc::clone(&original_entities));
+        proto_output.poi = None;
+        assert!(apply!().is_err());
+        runtime.chunks.get_mut(&persistent(proto)).unwrap().poi =
+            Some(Arc::clone(&original_poi_chunk));
+        session.item_chunks_seen.insert(missing);
+        assert!(apply!().is_err());
+        session.item_chunks_seen.remove(&missing);
+        let mut invalid = (*entities).clone();
+        invalid.document = Arc::new(NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![]),
+        });
+        runtime
+            .chunks
+            .get_mut(&persistent(missing))
+            .unwrap()
+            .entities = Some(Arc::new(invalid));
+        assert!(apply!().is_err());
+        runtime
+            .chunks
+            .get_mut(&persistent(missing))
+            .unwrap()
+            .entities = Some(entities);
+        let mut invalid_poi = (*generated_poi).clone();
+        invalid_poi.document = Arc::new(NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![]),
+        });
+        runtime.chunks.get_mut(&persistent(missing)).unwrap().poi = Some(Arc::new(invalid_poi));
+        assert!(apply!().is_err());
+        runtime.chunks.get_mut(&persistent(missing)).unwrap().poi =
+            Some(Arc::clone(&generated_poi));
+        assert!(Arc::ptr_eq(&session.world, &previous_world));
+        session.verify_saved_tick_queues(&previous_ticks)?;
+        session.verify_generation_entities(&entity_guard)?;
+        session.verify_generation_poi(&poi_guard)?;
+        assert!(!session.uncommitted_generated_sidecars);
+        apply!()?;
+        match session.saved_entity_chunk(proto) {
+            Some(super::super::SavedEntityData::Present(actual)) => {
+                assert_eq!(actual.document.as_ref(), &original_entity);
+            }
+            _ => panic!("original entity sidecar was not retained"),
+        }
+        match session.saved_poi_chunk(proto) {
+            Some(super::super::SavedPoiData::Present(actual)) => {
+                assert_eq!(actual.document.as_ref(), &original_poi);
+            }
+            _ => panic!("original POI sidecar was not retained"),
+        }
+        match session.saved_entity_chunk(missing) {
+            Some(super::super::SavedEntityData::Present(actual)) => {
+                assert_eq!(actual.document.as_ref(), &entity);
+            }
+            _ => panic!("generated entity sidecar was not retained"),
+        }
+        match session.saved_poi_chunk(missing) {
+            Some(super::super::SavedPoiData::Present(actual)) => {
+                assert_eq!(actual.document.as_ref(), &poi);
+                assert_eq!(actual.sections[&0].records[0].position, at(missing, 1));
+            }
+            _ => panic!("generated POI sidecar was not retained"),
+        }
+        assert!(
+            session
+                .validate_saved_chunk_preparation()
+                .unwrap_err()
+                .to_string()
+                .contains("sidecars")
+        );
+        #[cfg(windows)]
+        {
+            let (_directory, reader, _other) = super::super::tests::locked_session_for_save();
+            assert!(
+                session
+                    .bind_saved_world_session(
+                        reader
+                            .session_guard()
+                            .context("fixture has no session guard")?,
+                    )
+                    .is_err()
+            );
+        }
         assert_eq!(
             previous_world.chunks[&proto].status.as_deref(),
             Some("minecraft:spawn")

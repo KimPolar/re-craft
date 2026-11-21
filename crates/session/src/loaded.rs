@@ -810,6 +810,7 @@ impl GenerationTerrainStage {
 /// need their own validation before generated results can be applied.
 pub struct GenerationPoiGuard {
     session: Arc<()>,
+    sources: BTreeMap<ChunkPos, Option<Arc<native_persistence::nbt::NamedTag>>>,
     chunks: BTreeMap<ChunkPos, Option<SavedPoiData>>,
     deferred_shapes: Option<GenerationDeferredShapes>,
     unstarted_ticks: Option<BTreeMap<ChunkPos, Option<PendingSavedTickActivation>>>,
@@ -831,6 +832,18 @@ pub struct GenerationEntityGuard {
     session: Arc<()>,
     sources: BTreeMap<ChunkPos, Option<Arc<native_persistence::nbt::NamedTag>>>,
     chunks: BTreeMap<ChunkPos, Option<SavedEntityData>>,
+}
+
+/// Inputs for inspecting one generated chunk batch in an unbound initial
+/// session. The caller must bind the materialized outputs to the same
+/// completed generation pass and verify the remaining world effects.
+pub struct GeneratedInitialChunkInputs<'a> {
+    pub generated: &'a native_persistence::save::MaterializedCapturedGeneration,
+    pub positions: &'a [ChunkPos],
+    pub terrain: &'a GenerationTerrainGuard,
+    pub entities: &'a GenerationEntityGuard,
+    pub poi: &'a GenerationPoiGuard,
+    pub heightmaps: &'a BTreeMap<ChunkPos, SpawnHeightmaps>,
 }
 
 /// Compare represented terrain, biome and saved-light data across worlds with
@@ -2019,6 +2032,7 @@ pub struct LoadedSession {
     unsupported_states: usize,
     require_saved_chunk_sources: bool,
     saved_world_session: Option<native_persistence::save::WorldSessionGuard>,
+    uncommitted_generated_sidecars: bool,
     world_data_packs: Option<native_persistence::world::WorldDataPackSnapshot>,
     checked_chunk_preparation: BTreeMap<ChunkPos, [u8; 32]>,
     rejected_chunk_preparation: BTreeMap<ChunkPos, [u8; 32]>,
@@ -7955,6 +7969,10 @@ impl LoadedSession {
             !self.save_lighting_failed,
             "save lighting worker failed; reopen the world before saving"
         );
+        anyhow::ensure!(
+            !self.uncommitted_generated_sidecars,
+            "generated entity and POI sidecars have not been committed"
+        );
         if let Some(error) = self.unresolved_chunk_preparation.values().next() {
             anyhow::bail!("saved chunk preparation could not be preserved: {error}");
         }
@@ -8407,7 +8425,9 @@ impl LoadedSession {
         holder_managed: bool,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.tick == 0 && self.saved_world_session.is_none(),
+            self.tick == 0
+                && self.saved_world_session.is_none()
+                && !self.uncommitted_generated_sidecars,
             "world session must be bound once before the first tick"
         );
         self.require_saved_chunk_sources_inner(holder_managed)?;
@@ -9269,6 +9289,7 @@ impl LoadedSession {
         }
         Ok(GenerationPoiGuard {
             session: Arc::clone(&self.generation_identity),
+            sources: source.clone(),
             chunks,
             deferred_shapes,
             unstarted_ticks,
@@ -11005,6 +11026,7 @@ impl LoadedSession {
             unsupported_states,
             require_saved_chunk_sources: false,
             saved_world_session: None,
+            uncommitted_generated_sidecars: false,
             world_data_packs: None,
             checked_chunk_preparation: BTreeMap::new(),
             rejected_chunk_preparation: BTreeMap::new(),

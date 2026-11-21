@@ -489,6 +489,11 @@ pub struct SavedPoiRecord {
 }
 
 impl SavedEntityChunk {
+    /// Decode and validate an entity document for its containing chunk.
+    pub fn from_document(document: NamedTag, position: ChunkPos) -> Result<Self> {
+        decode_entity_chunk(document, position)
+    }
+
     pub fn entities(&self) -> &[Tag] {
         match self.document.value.get("Entities") {
             Some(Tag::List { values, .. }) => values,

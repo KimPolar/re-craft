@@ -47,7 +47,10 @@ mod simulation_tests;
 
 #[path = "loaded_saved_tick_activation.rs"]
 mod saved_tick_activation;
-pub use saved_tick_activation::{ReplayedGeneratedTicks, SavedTickQueueCapture};
+pub use saved_tick_activation::{
+    GeneratedTickContainerTransfer, PreparedGeneratedTickTransfer, ReplayedGeneratedTicks,
+    SavedTickQueueCapture,
+};
 
 #[path = "loaded_player_loading.rs"]
 mod player_loading;

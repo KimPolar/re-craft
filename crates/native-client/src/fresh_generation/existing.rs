@@ -14466,10 +14466,14 @@ mod tests {
             }
             _ => bail!("retried generated tick replay returned another outcome"),
         };
-        let (postprocessed, tick_replay) = replayed
+        let (postprocessed, tick_replay, transfer) = replayed
             .into_rebased(streamer, session, inputs)
             .map_err(|failure| failure.error)?;
         assert!(tick_replay.is_current(session));
+        match transfer {
+            Ok(transfer) => assert!(transfer.is_current(&tick_replay, session)),
+            Err(error) => assert!(error.to_string().contains("unsupported")),
+        }
         assert_eq!(tick_replay.ticks().game_time(), inputs.game_time);
         assert!(postprocessed.is_current(streamer, session, inputs));
 
@@ -14491,11 +14495,15 @@ mod tests {
             }
             _ => bail!("second generated tick replay returned another outcome"),
         };
-        let (postprocessed, tick_replay) = replayed
+        let (postprocessed, tick_replay, transfer) = replayed
             .into_rebased(streamer, session, inputs)
             .map_err(|failure| failure.error)?;
         assert!(postprocessed.is_current(streamer, session, inputs));
         assert!(tick_replay.is_current(session));
+        match transfer {
+            Ok(transfer) => assert!(transfer.is_current(&tick_replay, session)),
+            Err(error) => assert!(error.to_string().contains("unsupported")),
+        }
         Ok(postprocessed)
     }
 

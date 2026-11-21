@@ -96,6 +96,12 @@ impl ChunkTicks {
         self.pending.as_deref()
     }
 
+    /// Scheduled heap entries without unpacking saved ticks. Heap order must
+    /// be retained separately from the scheduler's execution order.
+    pub(crate) fn queued_ticks(&self) -> &[ScheduledTick] {
+        &self.heap
+    }
+
     /// A duplicate is ignored even if the old tick is still pending.
     pub fn schedule(&mut self, mut tick: ScheduledTick) -> Result<bool> {
         Self::validate(self.chunk, tick.position, tick.priority)?;
@@ -1023,6 +1029,11 @@ impl RegionTicks {
             });
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unpack_for_transfer_test(&mut self, pos: ChunkPos) -> Result<()> {
+        self.unpack_chunk(pos)
     }
 
     /// Capture every converted queue as it would look after activation at the

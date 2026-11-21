@@ -16,8 +16,8 @@ use super::{
     ScheduledFluid, generated_block_key, generated_fluid_key,
 };
 use crate::worldgen::chunk_ticks::{
-    CapturedTickAttempt, ChunkTicks, IndexedRegionQueue, RegionTicks, SavedTick, ScheduleOutcome,
-    ScheduledTick, TickRegistry,
+    CapturedTickAttempt, ChunkTicks, ConvertedChunkTicks, IndexedRegionQueue, RegionTicks,
+    SavedTick, ScheduleOutcome, ScheduledTick, TickRegistry,
 };
 use native_world::loaded::{BlockState, ChunkPos, SavedBlockTick, SavedFluidTick};
 
@@ -71,6 +71,71 @@ pub struct SavedTickQueueCapture {
 pub struct ReplayedGeneratedTicks {
     capture: SavedTickQueueCapture,
     ticks: RegionTicks,
+    identity: Arc<()>,
+}
+
+/// Before and after one generated tick-container transition. Both the saved
+/// pending lists and already scheduled heap entries retain their original
+/// order and duplicate entries.
+pub struct GeneratedTickContainerTransfer {
+    position: ChunkPos,
+    before: Option<ConvertedChunkTicks>,
+    after: ConvertedChunkTicks,
+    before_typed: Option<TypedGeneratedTickContainer>,
+    after_typed: TypedGeneratedTickContainer,
+}
+
+struct TypedGeneratedTickEntries<K> {
+    // Keys use the same order as the corresponding container entries. The
+    // source tick data stays in the container rather than being copied again.
+    pending: Option<Vec<K>>,
+    queued: Vec<K>,
+}
+
+struct TypedGeneratedTickContainer {
+    blocks: TypedGeneratedTickEntries<CollectedBlockTick>,
+    fluids: TypedGeneratedTickEntries<FluidTickKey>,
+}
+
+/// A worker-prepared tick transfer bound to one replay and live capture. The
+/// result retains exact queue indexes and typed tick entries, but cannot by
+/// itself attach chunks, authorize a save, or establish holder callback order.
+pub struct PreparedGeneratedTickTransfer {
+    capture: SavedTickQueueCapture,
+    replay: Arc<()>,
+    blocks: Arc<IndexedRegionQueue>,
+    fluids: Arc<IndexedRegionQueue>,
+    changes: Vec<GeneratedTickContainerTransfer>,
+    next_sub_tick: i64,
+}
+
+impl GeneratedTickContainerTransfer {
+    pub fn position(&self) -> ChunkPos {
+        self.position
+    }
+
+    pub fn before(&self) -> Option<&ConvertedChunkTicks> {
+        self.before.as_ref()
+    }
+
+    pub fn after(&self) -> &ConvertedChunkTicks {
+        &self.after
+    }
+}
+
+impl PreparedGeneratedTickTransfer {
+    pub fn changes(&self) -> &[GeneratedTickContainerTransfer] {
+        &self.changes
+    }
+
+    pub fn next_sub_tick(&self) -> i64 {
+        self.next_sub_tick
+    }
+
+    pub fn is_current(&self, replay: &ReplayedGeneratedTicks, session: &LoadedSession) -> bool {
+        Arc::ptr_eq(&self.replay, &replay.identity)
+            && session.verify_saved_tick_queues(&self.capture).is_ok()
+    }
 }
 
 impl ReplayedGeneratedTicks {
@@ -81,6 +146,136 @@ impl ReplayedGeneratedTicks {
     pub fn is_current(&self, session: &LoadedSession) -> bool {
         session.verify_saved_tick_queues(&self.capture).is_ok()
     }
+
+    /// Prepare only changed containers and the exact final indexes on a
+    /// worker. Unsupported typed ticks reject the complete transfer without
+    /// changing the live session or the replay.
+    pub fn prepare_transfer(&self) -> Result<PreparedGeneratedTickTransfer> {
+        ensure!(
+            self.ticks.game_time() == self.capture.game_time,
+            "replayed tick time differs from its live capture"
+        );
+        let blocks = Arc::new(
+            self.ticks
+                .captured_indexed_queue_for(TickRegistry::Block, &[])?,
+        );
+        let fluids = Arc::new(
+            self.ticks
+                .captured_indexed_queue_for(TickRegistry::Fluid, &[])?,
+        );
+        let registration = self.ticks.registration_order();
+        ensure!(
+            blocks.registration_order() == registration
+                && fluids.registration_order() == registration,
+            "replayed tick registrations differ"
+        );
+        let mut previous = self.capture.registration_order().iter();
+        let mut expected = previous.next();
+        for position in registration {
+            if expected == Some(position) {
+                expected = previous.next();
+            }
+        }
+        ensure!(
+            expected.is_none(),
+            "replayed tick registrations lost their live order"
+        );
+        let mut changes = Vec::new();
+        for &position in registration {
+            let before_blocks = self.capture.blocks.container(position);
+            let before_fluids = self.capture.fluids.container(position);
+            ensure!(
+                before_blocks.is_some() == before_fluids.is_some(),
+                "captured block and fluid containers differ at {position:?}"
+            );
+            let after = self
+                .ticks
+                .chunk(position)
+                .context("replayed tick container missing")?;
+            if before_blocks == Some(&after.blocks) && before_fluids == Some(&after.fluids) {
+                continue;
+            }
+            let before =
+                before_blocks
+                    .zip(before_fluids)
+                    .map(|(blocks, fluids)| ConvertedChunkTicks {
+                        blocks: blocks.clone(),
+                        fluids: fluids.clone(),
+                    });
+            let before_typed = before
+                .as_ref()
+                .map(|before| typed_generated_container(before, self.capture.game_time))
+                .transpose()?;
+            let after_typed = typed_generated_container(after, self.capture.game_time)?;
+            changes.push(GeneratedTickContainerTransfer {
+                position,
+                before,
+                after: after.clone(),
+                before_typed,
+                after_typed,
+            });
+        }
+        Ok(PreparedGeneratedTickTransfer {
+            capture: self.capture.clone(),
+            replay: Arc::clone(&self.identity),
+            blocks,
+            fluids,
+            changes,
+            next_sub_tick: self.ticks.next_sub_tick(),
+        })
+    }
+}
+
+fn typed_generated_entries<K>(
+    ticks: &ChunkTicks,
+    time: i64,
+    classify: impl Fn(&ScheduledTick) -> Option<K>,
+) -> Result<TypedGeneratedTickEntries<K>> {
+    let pending = ticks
+        .pending_saved()
+        .map(|pending| {
+            pending
+                .iter()
+                .enumerate()
+                .map(|(index, tick)| {
+                    let trigger = time
+                        .checked_add(i64::from(tick.delay))
+                        .context("pending generated tick would overflow level time")?;
+                    let scheduled = ScheduledTick {
+                        kind: tick.kind.clone(),
+                        position: tick.position,
+                        trigger,
+                        priority: tick.priority,
+                        sub_tick: index as i64 - pending.len() as i64,
+                    };
+                    let key = classify(&scheduled).with_context(|| {
+                        format!("unsupported pending generated tick {}", tick.kind)
+                    })?;
+                    Ok(key)
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?;
+    let queued = ticks
+        .queued_ticks()
+        .iter()
+        .map(|tick| {
+            let key = classify(tick)
+                .with_context(|| format!("unsupported scheduled generated tick {}", tick.kind))?;
+            Ok(key)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(TypedGeneratedTickEntries { pending, queued })
+}
+
+fn typed_generated_container(
+    ticks: &ConvertedChunkTicks,
+    time: i64,
+) -> Result<TypedGeneratedTickContainer> {
+    Ok(TypedGeneratedTickContainer {
+        blocks: typed_generated_entries(&ticks.blocks, time, generated_block_key)?,
+        fluids: typed_generated_entries(&ticks.fluids, time, generated_fluid_key)?,
+    })
 }
 
 impl SavedTickQueueCapture {
@@ -110,6 +305,7 @@ impl SavedTickQueueCapture {
         Ok(ReplayedGeneratedTicks {
             capture: self.clone(),
             ticks,
+            identity: Arc::new(()),
         })
     }
 
@@ -1152,6 +1348,239 @@ impl LoadedSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::GameSession;
+
+    fn session_with_captured_ticks() -> Result<(LoadedSession, ChunkPos, SavedTickQueueCapture)> {
+        let mut session = super::super::tests::session();
+        session.set_random_tick_speed(0);
+        session
+            .set_initial_game_time(100)
+            .map_err(anyhow::Error::msg)?;
+        session.require_saved_chunk_sources()?;
+        let home = session.player_chunk().context("missing player chunk")?;
+        ensure!(
+            session.install_saved_tick_orders(&[home])? == (true, true),
+            "fixture tick indexes were not installed"
+        );
+        let capture = session.capture_saved_tick_queues()?;
+        Ok((session, home, capture))
+    }
+
+    fn saved_tick(kind: &str, position: [i32; 3], delay: i32) -> SavedTick {
+        SavedTick {
+            kind: kind.into(),
+            position,
+            delay,
+            priority: 0,
+        }
+    }
+
+    fn converted_ticks(
+        pos: ChunkPos,
+        blocks: Vec<SavedTick>,
+        fluids: Vec<SavedTick>,
+    ) -> Result<ConvertedChunkTicks> {
+        Ok(ConvertedChunkTicks {
+            blocks: ChunkTicks::from_saved(pos, blocks)?,
+            fluids: ChunkTicks::from_saved(pos, fluids)?,
+        })
+    }
+
+    #[test]
+    fn generated_transfer_retains_pending_and_activated_ticks_with_their_indexes() -> Result<()> {
+        let (mut session, home, capture) = session_with_captured_ticks()?;
+        let neighbor = ChunkPos {
+            x: home.x + 1,
+            z: home.z,
+        };
+        let at = |chunk: ChunkPos, x| [chunk.x * 16 + x, 4, chunk.z * 16 + 1];
+        let sand = saved_tick("minecraft:sand", at(home, 1), 3);
+        let neighbor_sand = saved_tick("minecraft:sand", at(neighbor, 1), 7);
+        let mut generated = RegionTicks::new_ordered(
+            BTreeMap::from([(
+                home,
+                converted_ticks(
+                    home,
+                    vec![
+                        sand.clone(),
+                        sand.clone(),
+                        saved_tick("minecraft:gravel", at(home, 2), 2),
+                    ],
+                    vec![saved_tick("minecraft:water", at(home, 1), 4)],
+                )?,
+            )]),
+            100,
+            0,
+            &[home],
+        )?;
+        generated.begin_generated_replay()?;
+        assert_eq!(
+            generated.schedule(TickRegistry::Block, "sand", at(home, 1), 5, 0)?,
+            ScheduleOutcome::Duplicate
+        );
+        assert_eq!(
+            generated.schedule(TickRegistry::Block, "gravel", at(home, 3), 5, 0)?,
+            ScheduleOutcome::Added
+        );
+        assert_eq!(
+            generated.schedule(TickRegistry::Fluid, "flowing_water", at(home, 3), 5, 0)?,
+            ScheduleOutcome::Added
+        );
+        assert_eq!(
+            generated.schedule(TickRegistry::Block, "sand", at(neighbor, 1), 5, 0)?,
+            ScheduleOutcome::MissingChunk
+        );
+        generated.register_chunk(
+            neighbor,
+            converted_ticks(
+                neighbor,
+                vec![neighbor_sand.clone(), neighbor_sand],
+                vec![saved_tick("minecraft:water", at(neighbor, 1), 8)],
+            )?,
+        )?;
+        generated.unpack_for_transfer_test(home)?;
+
+        let replayed = capture.replay_generated_ticks(&generated)?;
+        let transfer = replayed.prepare_transfer()?;
+        assert!(transfer.is_current(&replayed, &session));
+        assert_eq!(transfer.next_sub_tick(), 4);
+        assert_eq!(
+            transfer
+                .changes()
+                .iter()
+                .map(|change| change.position())
+                .collect::<Vec<_>>(),
+            [home, neighbor]
+        );
+        let existing = &transfer.changes()[0];
+        assert!(existing.before().is_some());
+        assert!(
+            existing
+                .before_typed
+                .as_ref()
+                .unwrap()
+                .blocks
+                .pending
+                .as_ref()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(existing.after_typed.blocks.pending.is_none());
+        assert_eq!(existing.after_typed.blocks.queued.len(), 4);
+        assert_eq!(existing.after_typed.fluids.queued.len(), 2);
+        for (key, tick) in existing
+            .after_typed
+            .blocks
+            .queued
+            .iter()
+            .zip(existing.after().blocks.queued_ticks())
+        {
+            assert_eq!(Some(*key), generated_block_key(tick));
+        }
+        for (key, tick) in existing
+            .after_typed
+            .fluids
+            .queued
+            .iter()
+            .zip(existing.after().fluids.queued_ticks())
+        {
+            assert_eq!(Some(*key), generated_fluid_key(tick));
+        }
+        let created = &transfer.changes()[1];
+        assert!(created.before().is_none());
+        assert_eq!(
+            created.after_typed.blocks.pending.as_ref().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            created.after_typed.fluids.pending.as_ref().unwrap().len(),
+            1
+        );
+        let pending_blocks = created.after_typed.blocks.pending.as_ref().unwrap();
+        assert_eq!(pending_blocks[0], pending_blocks[1]);
+        assert!(created.after_typed.blocks.queued.is_empty());
+        for change in transfer.changes() {
+            assert!(transfer.blocks.container(change.position()) == Some(&change.after().blocks));
+            assert!(transfer.fluids.container(change.position()) == Some(&change.after().fluids));
+        }
+        let other_replay = capture.replay_generated_ticks(&generated)?;
+        assert!(!transfer.is_current(&other_replay, &session));
+        let (other_session, _, _) = session_with_captured_ticks()?;
+        assert!(!transfer.is_current(&replayed, &other_session));
+        session.update(crate::TICK);
+        assert!(!transfer.is_current(&replayed, &session));
+        Ok(())
+    }
+
+    #[test]
+    fn generated_transfer_refuses_unsupported_ticks_without_changing_replay_or_session()
+    -> Result<()> {
+        let (session, home, capture) = session_with_captured_ticks()?;
+        for pending in [true, false] {
+            let position = [home.x * 16 + 1, 4, home.z * 16 + 1];
+            let saved = if pending {
+                vec![saved_tick("minecraft:melon", position, 1)]
+            } else {
+                vec![]
+            };
+            let mut generated = RegionTicks::new(
+                BTreeMap::from([(home, converted_ticks(home, saved, vec![])?)]),
+                100,
+                0,
+            )?;
+            generated.begin_generated_replay()?;
+            if !pending {
+                assert_eq!(
+                    generated.schedule(TickRegistry::Block, "melon", position, 1, 0)?,
+                    ScheduleOutcome::Added
+                );
+            }
+            let replayed = capture.replay_generated_ticks(&generated)?;
+            let error = replayed
+                .prepare_transfer()
+                .err()
+                .context("unsupported tick was accepted")?;
+            assert!(error.to_string().contains("unsupported"));
+            assert!(replayed.is_current(&session));
+            assert!(session.verify_saved_tick_queues(&capture).is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generated_transfer_retains_discarded_schedule_counter() -> Result<()> {
+        let (session, home, capture) = session_with_captured_ticks()?;
+        let mut generated = RegionTicks::new(
+            BTreeMap::from([(home, converted_ticks(home, vec![], vec![])?)]),
+            100,
+            0,
+        )?;
+        generated.begin_generated_replay()?;
+        assert_eq!(
+            generated.schedule(
+                TickRegistry::Block,
+                "sand",
+                [(home.x + 1) * 16, 4, home.z * 16],
+                1,
+                0
+            )?,
+            ScheduleOutcome::MissingChunk
+        );
+        let replayed = capture.replay_generated_ticks(&generated)?;
+        let transfer = replayed.prepare_transfer()?;
+        assert!(transfer.is_current(&replayed, &session));
+        assert!(transfer.changes().is_empty());
+        assert_eq!(transfer.next_sub_tick(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn generated_transfer_rejects_unrepresentable_pending_time() -> Result<()> {
+        let pos = ChunkPos { x: 0, z: 0 };
+        let ticks = ChunkTicks::from_saved(pos, vec![saved_tick("minecraft:sand", [1, 2, 1], 1)])?;
+        assert!(typed_generated_entries(&ticks, i64::MAX, generated_block_key).is_err());
+        Ok(())
+    }
 
     #[test]
     fn completing_one_saved_callback_preserves_other_unresolved_sources() {

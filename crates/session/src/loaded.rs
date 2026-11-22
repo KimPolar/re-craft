@@ -8953,6 +8953,7 @@ impl LoadedSession {
         let (journal, observation) = crate::observed_terrain::TerrainJournal::new(
             self.tick,
             self.world.registries_snapshot(),
+            &initial,
         );
         self.terrain_journal = Some(journal);
         Ok((observation, initial))
@@ -8983,6 +8984,38 @@ impl LoadedSession {
             "terrain observation belongs to another session or is no longer active"
         );
         self.terrain_journal = None;
+        Ok(())
+    }
+
+    /// Ensure every recorded event has reached this replay and nothing remains
+    /// queued. This does not prove the externally supplied light-drain order.
+    pub fn verify_terrain_light_replay(
+        &self,
+        observation: &crate::observed_terrain::TerrainObservation,
+        replay: &crate::observed_terrain::SessionLightReplay,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            replay.belongs_to(observation)
+                && self.terrain_journal.as_ref().is_some_and(|journal| {
+                    journal.is_caught_up(observation, replay.sequence())
+                }),
+            "terrain light replay is stale or incomplete"
+        );
+        Ok(())
+    }
+
+    /// Revalidate a previously bound light revision without retaining a
+    /// mutable session or the observer itself on a generation worker.
+    pub fn verify_terrain_light_stamp(
+        &self,
+        stamp: &crate::observed_terrain::SessionLightReplayStamp,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.terrain_journal
+                .as_ref()
+                .is_some_and(|journal| journal.matches_light_stamp(stamp)),
+            "terrain light revision is stale or incomplete"
+        );
         Ok(())
     }
 

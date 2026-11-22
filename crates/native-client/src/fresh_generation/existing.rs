@@ -8809,6 +8809,26 @@ impl PreparedExistingGenerator {
         self.bind_captured_queued_light(&batch.batch, tracker, registered, sky_sources)
     }
 
+    /// Rebind a continuously observed engine only after its registered blocks
+    /// and active neighborhoods match this reconstructed generation terrain.
+    pub fn bind_staged_live_observed_engine(
+        &self,
+        batch: &StagedLiveTerrainBatch,
+        engine: &native_session::worldgen::QueuedGenerationLightEngine,
+    ) -> Result<CapturedQueuedLight> {
+        ensure!(
+            Arc::ptr_eq(&self.identity, &batch.batch.identity),
+            "terrain belongs to another generation capture"
+        );
+        let rebound = engine.rebase_generation_terrain(&batch.batch.terrain)?;
+        self.bind_captured_queued_light(
+            &batch.batch,
+            rebound.tracker().clone(),
+            rebound.registered_positions(),
+            rebound.sky_sources().clone(),
+        )
+    }
+
     /// Add an observed saved-chunk load to a captured generation revision.
     /// The caller must account for every light event and verify live changes
     /// independently before publishing or saving generated terrain.

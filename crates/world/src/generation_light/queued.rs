@@ -122,6 +122,16 @@ impl QueuedSectionLightTracker {
         &self.tracker.active
     }
 
+    /// Columns retaining saved queue or layer-form history. These may be
+    /// unregistered even though later loads can still observe their state.
+    pub fn saved_history_chunks(&self) -> impl Iterator<Item = ChunkPos> + '_ {
+        self.retained
+            .iter()
+            .copied()
+            .chain(self.queued.keys().map(|(_, position, _)| *position))
+            .chain(self.forms.keys().map(|(_, position, _)| *position))
+    }
+
     /// Whether a covered column has saved data still waiting in either queue.
     pub fn has_queued_data(&self, position: ChunkPos) -> Option<bool> {
         self.valid_position(position, 0)?;

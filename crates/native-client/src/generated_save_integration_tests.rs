@@ -3660,7 +3660,23 @@ fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<
     let mut staged = failure.terrain;
     let tracker = native_world::generation_light::QueuedSectionLightTracker::fresh(true, true, [])
         .context("synthetic light tracker is unavailable")?;
-    staged.bind_observed_light(&streamer, &session, tracker, [], Default::default())?;
+    let (observation, initial) = session.begin_terrain_observation()?;
+    let engine = native_session::worldgen::QueuedGenerationLightEngine::new_from_world(
+        std::sync::Arc::clone(&initial),
+        -1,
+        native_session::loaded::BuildBounds {
+            min_y: -64,
+            max_y: 320,
+        },
+        tracker,
+        [],
+        Default::default(),
+        true,
+        |_| None,
+    )?;
+    let replay =
+        native_session::observed_terrain::SessionLightReplay::new(&observation, initial, engine)?;
+    staged.bind_session_observed_light(&streamer, &session, &observation, &replay)?;
     let failure = match MissingGenerationStagedLightWorker::start(
         staged,
         &streamer,

@@ -24,6 +24,74 @@ pub struct ObservedLightEdit {
 }
 
 impl QueuedGenerationLightEngine {
+    /// Bind this observed revision to a reconstructed generation snapshot.
+    /// Registered chunks and every active 3x3 input neighborhood must contain
+    /// the same blocks; a deliberately cleared saved-light layer is allowed
+    /// because the observed tracker remains authoritative. This does not prove
+    /// that the caller observed all prior engine events.
+    pub fn rebase_generation_terrain(&self, terrain: &CarvedTerrainWorld) -> Result<Self> {
+        ensure!(
+            terrain.seed == self.seed
+                && terrain.min_y == self.min_y
+                && terrain.height == self.height
+                && terrain.world.dimension == self.dimension,
+            "generation light terrain differs"
+        );
+        let max_y = self
+            .min_y
+            .checked_add(self.height)
+            .context("light height overflow")?;
+        let mut relevant: BTreeSet<_> = self.registered.keys().copied().collect();
+        relevant.extend(self.tracker.saved_history_chunks());
+        for &position in self.tracker.active_chunks() {
+            extend_coverage(&mut relevant, position, 1)?;
+        }
+        for position in relevant {
+            match (
+                self.observed_world.chunks.get(&position),
+                terrain.world.chunks.get(&position),
+            ) {
+                (None, None) => {}
+                (Some(before), Some(after)) => {
+                    ensure!(
+                        same_blocks(
+                            &self.observed_world,
+                            &terrain.world,
+                            before,
+                            after,
+                            self.min_y,
+                            max_y
+                        )?,
+                        "generation light blocks changed at {position:?}"
+                    );
+                    ensure!(
+                        unchanged_chunk_light_storage(before, after)
+                            || (!after.block_light_correct
+                                && after
+                                    .sections
+                                    .values()
+                                    .all(|section| section.block_light.is_none()
+                                        && section.sky_light.is_none())),
+                        "generation light storage changed at {position:?}"
+                    );
+                }
+                _ => anyhow::bail!("generation light neighborhood differs at {position:?}"),
+            }
+        }
+        let mut rebound = self.clone();
+        rebound.observed_world = Arc::clone(&terrain.world);
+        for (position, chunk) in &mut rebound.registered {
+            *chunk = Arc::clone(
+                terrain
+                    .world
+                    .chunks
+                    .get(position)
+                    .context("registered generation chunk is missing")?,
+            );
+        }
+        Ok(rebound)
+    }
+
     /// Replay a drain using the generation registry's validated air states.
     pub fn apply_observed_edits_with_registry(
         &mut self,
@@ -267,26 +335,37 @@ fn same_blocks(
     if expected.position != actual.position || expected.status != actual.status {
         return Ok(false);
     }
+    let shared_ids = actual_world.state_registry_extends(expected_world);
+    let mut compared = BTreeMap::new();
     for y in min_y.div_euclid(16)..max_y.div_euclid(16) {
         let y = i8::try_from(y).context("light section is out of range")?;
         let (Some(before), Some(after)) = (expected.sections.get(&y), actual.sections.get(&y))
         else {
             return Ok(false);
         };
-        if Arc::ptr_eq(before, after) {
+        if shared_ids && Arc::ptr_eq(before, after) {
             continue;
         }
         let (Some(before), Some(after)) = (&before.blocks, &after.blocks) else {
             return Ok(false);
         };
         for (&a, &b) in before.iter().zip(after.iter()) {
-            if expected_world
-                .state(a)
-                .context("expected light state missing")?
-                != actual_world
-                    .state(b)
-                    .context("actual light state missing")?
-            {
+            if shared_ids && a == b {
+                continue;
+            }
+            let equal = if let Some(&equal) = compared.get(&(a, b)) {
+                equal
+            } else {
+                let equal = expected_world
+                    .state(a)
+                    .context("expected light state missing")?
+                    == actual_world
+                        .state(b)
+                        .context("actual light state missing")?;
+                compared.insert((a, b), equal);
+                equal
+            };
+            if !equal {
                 return Ok(false);
             }
         }

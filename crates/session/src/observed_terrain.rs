@@ -7,7 +7,10 @@
 use std::sync::{Arc, Weak};
 
 use anyhow::{Context, Result, ensure};
-use native_world::loaded::{BlockStateId, Chunk, ChunkPos, WorldRegistriesSnapshot};
+use native_world::loaded::{BlockStateId, Chunk, ChunkPos, World, WorldRegistriesSnapshot};
+
+mod light_replay;
+pub use light_replay::{SessionLightReplay, SessionLightReplayStamp, SessionLightStep};
 
 // Loaded chunks are pinned until the consumer takes the next batch. Keep both
 // the number of writes and the number of retained chunk payloads bounded.
@@ -52,6 +55,7 @@ pub struct TerrainEvent {
 /// A single consumer's starting point and ordered cursor for a session.
 pub struct TerrainObservation {
     identity: Arc<()>,
+    initial_world: Weak<World>,
     initial_tick: u64,
     cursor: u64,
 }
@@ -143,6 +147,7 @@ impl TerrainJournal {
     pub(crate) fn new(
         tick: u64,
         registries: WorldRegistriesSnapshot,
+        world: &Arc<World>,
     ) -> (Self, TerrainObservation) {
         let identity = Arc::new(());
         (
@@ -157,6 +162,7 @@ impl TerrainJournal {
             },
             TerrainObservation {
                 identity,
+                initial_world: Arc::downgrade(world),
                 initial_tick: tick,
                 cursor: 0,
             },
@@ -210,6 +216,22 @@ impl TerrainJournal {
         self.identity.strong_count() == 0
     }
 
+    pub(crate) fn is_caught_up(&self, observation: &TerrainObservation, replayed: u64) -> bool {
+        self.matches(observation)
+            && !self.incomplete
+            && observation.cursor == self.delivered
+            && self.delivered == self.next
+            && replayed == self.next
+    }
+
+    pub(crate) fn matches_light_stamp(&self, stamp: &SessionLightReplayStamp) -> bool {
+        !self.incomplete
+            && !self.is_abandoned()
+            && Weak::ptr_eq(&self.identity, &stamp.identity)
+            && self.delivered == self.next
+            && stamp.sequence == self.next
+    }
+
     pub(crate) fn take(
         &mut self,
         observation: &mut TerrainObservation,
@@ -251,13 +273,13 @@ impl TerrainJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use native_world::loaded::World;
     use std::collections::BTreeMap;
 
     #[test]
     fn overflow_never_returns_a_partial_history() {
-        let world = World::new("minecraft:overworld");
-        let (mut journal, mut observation) = TerrainJournal::new(4, world.registries_snapshot());
+        let world = Arc::new(World::new("minecraft:overworld"));
+        let (mut journal, mut observation) =
+            TerrainJournal::new(4, world.registries_snapshot(), &world);
         for position in 0..=MAX_EVENTS {
             journal.record(
                 4,
@@ -294,7 +316,9 @@ mod tests {
             name: "minecraft:air".into(),
             properties: BTreeMap::new(),
         });
-        let (mut journal, mut observation) = TerrainJournal::new(0, world.registries_snapshot());
+        let world = Arc::new(world);
+        let (mut journal, mut observation) =
+            TerrainJournal::new(0, world.registries_snapshot(), &world);
         let position = ChunkPos { x: 0, z: 0 };
         let chunk = Arc::new(Chunk {
             position,
@@ -320,7 +344,8 @@ mod tests {
                 .is_err()
         );
 
-        let (mut journal, mut observation) = TerrainJournal::new(0, world.registries_snapshot());
+        let (mut journal, mut observation) =
+            TerrainJournal::new(0, world.registries_snapshot(), &world);
         let other = World::new("minecraft:overworld");
         assert!(
             journal

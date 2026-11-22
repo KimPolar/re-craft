@@ -278,24 +278,35 @@ fn saved_neighbor_arrival_matches_java_with_active_sky_sources() {
     use crate::{
         GameSession,
         loaded::{LoadedSession, SavedEntityData, SavedPoiData},
-        observed_terrain::{TerrainChange, TerrainObservation},
+        observed_terrain::{
+            SessionLightReplay, SessionLightStep, TerrainChange, TerrainObservation,
+        },
     };
 
     fn accept_load(
         session: &mut LoadedSession,
         observation: &mut TerrainObservation,
-        shadow: &mut Arc<World>,
+        replay: &mut SessionLightReplay,
         expected: ChunkPos,
+        order: SavedLightLoadOrder,
     ) {
         let batch = session.take_terrain_events(observation).unwrap();
         assert_eq!(batch.events().len(), 1);
-        let TerrainChange::Loaded { position, chunk } = &batch.events()[0].change else {
+        let TerrainChange::Loaded { position, .. } = &batch.events()[0].change else {
             panic!("expected a session chunk load");
         };
         assert_eq!(*position, expected);
-        let world = Arc::make_mut(shadow);
-        assert!(world.adopt_registries_snapshot(batch.registries()));
-        assert!(world.chunks.insert(*position, Arc::clone(chunk)).is_none());
+        replay
+            .apply_batch(
+                observation,
+                &batch,
+                &[SessionLightStep::LoadSaved { order }],
+                is_air,
+            )
+            .unwrap();
+        session
+            .verify_terrain_light_replay(observation, replay)
+            .unwrap();
     }
 
     let output = run_java_oracle(
@@ -410,10 +421,10 @@ fn saved_neighbor_arrival_matches_java_with_active_sky_sources() {
             pose: crate::PlayerPose::Standing,
         };
         let mut session = LoadedSession::new(empty, glam::IVec3::ZERO, bounds, player).unwrap();
-        let (mut observation, mut shadow) = session.begin_terrain_observation().unwrap();
+        let (mut observation, shadow) = session.begin_terrain_observation().unwrap();
         let covered = (-2..=2).flat_map(|x| (-2..=2).map(move |z| ChunkPos { x, z }));
         let tracker = QueuedSectionLightTracker::fresh(true, has_sky, covered).unwrap();
-        let mut engine = QueuedGenerationLightEngine::new_from_world(
+        let engine = QueuedGenerationLightEngine::new_from_world(
             Arc::clone(&shadow),
             42,
             bounds,
@@ -424,6 +435,7 @@ fn saved_neighbor_arrival_matches_java_with_active_sky_sources() {
             is_air,
         )
         .unwrap();
+        let mut replay = SessionLightReplay::new(&observation, shadow, engine).unwrap();
         session
             .import_initial_spawn_chunk(
                 center,
@@ -433,11 +445,12 @@ fn saved_neighbor_arrival_matches_java_with_active_sky_sources() {
                 None,
             )
             .unwrap();
-        accept_load(&mut session, &mut observation, &mut shadow, center);
-        engine
-            .load_saved_world_chunk(&shadow, center, order, is_air)
-            .unwrap();
-        compare_capture(&mut lines, &format!("{index}_before"), engine.tracker());
+        accept_load(&mut session, &mut observation, &mut replay, center, order);
+        compare_capture(
+            &mut lines,
+            &format!("{index}_before"),
+            replay.engine().tracker(),
+        );
         session
             .import_initial_spawn_chunk(
                 east,
@@ -447,37 +460,38 @@ fn saved_neighbor_arrival_matches_java_with_active_sky_sources() {
                 None,
             )
             .unwrap();
-        accept_load(&mut session, &mut observation, &mut shadow, east);
-        engine
-            .load_saved_world_chunk(&shadow, east, order, is_air)
-            .unwrap();
-        compare_capture(&mut lines, &format!("{index}_after"), engine.tracker());
+        accept_load(&mut session, &mut observation, &mut replay, east, order);
+        compare_capture(
+            &mut lines,
+            &format!("{index}_after"),
+            replay.engine().tracker(),
+        );
 
         session.queue_chunk_window(center, 0);
         session.update(crate::TICK);
-        let before_unload = Arc::clone(&shadow);
         let batch = session.take_terrain_events(&mut observation).unwrap();
         assert_eq!(batch.events().len(), 1);
-        assert!(
-            matches!(batch.events()[0].change, TerrainChange::Unloaded { position } if position == east)
-        );
-        let world = Arc::make_mut(&mut shadow);
-        assert!(world.adopt_registries_snapshot(batch.registries()));
-        assert!(world.chunks.remove(&east).is_some());
-        engine
-            .unload_world_chunk(&before_unload, &shadow, east)
+        replay
+            .apply_batch(&observation, &batch, &[SessionLightStep::Unload], is_air)
             .unwrap();
-        engine.verify_world(&shadow).unwrap();
-        compare_capture(&mut lines, &format!("{index}_unloaded"), engine.tracker());
+        session
+            .verify_terrain_light_replay(&observation, &replay)
+            .unwrap();
+        compare_capture(
+            &mut lines,
+            &format!("{index}_unloaded"),
+            replay.engine().tracker(),
+        );
 
         session.queue_chunk_window(center, 1);
         session.queue_loaded_chunk(east, full.world.as_ref().clone());
         session.update(crate::TICK);
-        accept_load(&mut session, &mut observation, &mut shadow, east);
-        engine
-            .load_saved_world_chunk(&shadow, east, order, is_air)
-            .unwrap();
-        compare_capture(&mut lines, &format!("{index}_reloaded"), engine.tracker());
+        accept_load(&mut session, &mut observation, &mut replay, east, order);
+        compare_capture(
+            &mut lines,
+            &format!("{index}_reloaded"),
+            replay.engine().tracker(),
+        );
         session.end_terrain_observation(&observation).unwrap();
     }
     assert!(lines.next().is_none());
@@ -809,6 +823,231 @@ fn observed_light_edits_reject_missing_history_without_mutating_engine() {
 }
 
 #[test]
+fn session_light_replay_rejects_gaps_and_rolls_back_failed_drains() {
+    use crate::observed_terrain::{SessionLightReplay, SessionLightStep};
+
+    let (terrain, engine) = live_edit_fixture(true);
+    let player = crate::PlayerState {
+        position: glam::Vec3::new(8.5, 2.0, 8.5),
+        yaw: 0.0,
+        pitch: 0.0,
+        vertical_velocity: 0.0,
+        on_ground: false,
+        pose: crate::PlayerPose::Standing,
+    };
+    let mut session = crate::loaded::LoadedSession::new(
+        terrain.world.as_ref().clone(),
+        glam::IVec3::ZERO,
+        crate::loaded::BuildBounds {
+            min_y: 0,
+            max_y: 32,
+        },
+        player,
+    )
+    .unwrap();
+    let (mut observation, initial) = session.begin_terrain_observation().unwrap();
+    assert!(
+        SessionLightReplay::new(
+            &observation,
+            Arc::new(initial.as_ref().clone()),
+            engine.clone(),
+        )
+        .is_err()
+    );
+    let mut replay = SessionLightReplay::new(&observation, initial, engine).unwrap();
+    let stamp = replay.stamp(&observation).unwrap();
+    session.verify_terrain_light_stamp(&stamp).unwrap();
+    let state = |name: &str| BlockState {
+        name: format!("minecraft:{name}"),
+        properties: BTreeMap::new(),
+    };
+    assert!(session.set_block_for_postprocessing_test(glam::IVec3::new(8, 20, 8), state("glass")));
+    assert!(
+        session
+            .verify_terrain_light_replay(&observation, &replay)
+            .is_err()
+    );
+    assert!(session.verify_terrain_light_stamp(&stamp).is_err());
+    let first = session.take_terrain_events(&mut observation).unwrap();
+    assert!(session.set_block_for_postprocessing_test(glam::IVec3::new(8, 20, 8), state("air")));
+    let second = session.take_terrain_events(&mut observation).unwrap();
+    let drain = [SessionLightStep::BlockDrain { edits: 1 }];
+    let original = Arc::clone(replay.world());
+    assert!(
+        replay
+            .apply_batch(&observation, &second, &drain, live_is_air)
+            .is_err()
+    );
+    assert!(
+        replay
+            .apply_batch(&observation, &first, &[], live_is_air)
+            .is_err()
+    );
+    assert!(
+        replay
+            .apply_batch(&observation, &first, &drain, |_| None)
+            .is_err()
+    );
+    assert_eq!(replay.sequence(), 0);
+    assert!(Arc::ptr_eq(replay.world(), &original));
+    replay
+        .apply_batch(&observation, &first, &drain, live_is_air)
+        .unwrap();
+    assert!(
+        session
+            .verify_terrain_light_replay(&observation, &replay)
+            .is_err()
+    );
+    replay
+        .apply_batch(&observation, &second, &drain, live_is_air)
+        .unwrap();
+    session
+        .verify_terrain_light_replay(&observation, &replay)
+        .unwrap();
+    let stamp = replay.stamp(&observation).unwrap();
+    session.verify_terrain_light_stamp(&stamp).unwrap();
+    assert!(
+        replay
+            .apply_batch(&observation, &second, &drain, live_is_air)
+            .is_err()
+    );
+    session.end_terrain_observation(&observation).unwrap();
+    assert!(session.verify_terrain_light_stamp(&stamp).is_err());
+
+    // The first drain succeeds internally; an unsupported second drain must
+    // still roll back the complete batch and its sequence.
+    let (terrain, engine) = live_edit_fixture(true);
+    let mut session = crate::loaded::LoadedSession::new(
+        terrain.world.as_ref().clone(),
+        glam::IVec3::ZERO,
+        crate::loaded::BuildBounds {
+            min_y: 0,
+            max_y: 32,
+        },
+        player,
+    )
+    .unwrap();
+    let (mut observation, initial) = session.begin_terrain_observation().unwrap();
+    let mut replay = SessionLightReplay::new(&observation, initial, engine).unwrap();
+    let before = Arc::clone(replay.world());
+    assert!(session.set_block_for_postprocessing_test(glam::IVec3::new(8, 20, 8), state("glass")));
+    assert!(
+        session.set_block_for_postprocessing_test(glam::IVec3::new(8, 20, 8), state("lantern"))
+    );
+    let batch = session.take_terrain_events(&mut observation).unwrap();
+    assert_eq!(batch.events().len(), 2);
+    assert!(
+        replay
+            .apply_batch(
+                &observation,
+                &batch,
+                &[
+                    SessionLightStep::BlockDrain { edits: 1 },
+                    SessionLightStep::BlockDrain { edits: 1 },
+                ],
+                live_is_air
+            )
+            .is_err()
+    );
+    assert_eq!(replay.sequence(), 0);
+    assert!(Arc::ptr_eq(replay.world(), &before));
+}
+
+#[test]
+fn observed_light_rebind_checks_blocks_registries_and_pending_saved_layers() {
+    let (terrain, engine) = live_edit_fixture(true);
+    let source = terrain.world.as_ref();
+    let mut reconstructed = World::new(&source.dimension);
+    let states: Vec<_> = source.states().map(|(_, state)| state.clone()).collect();
+    for state in states.into_iter().rev() {
+        reconstructed.intern_state(state);
+    }
+    for &position in source.chunks.keys() {
+        assert!(reconstructed.import_chunk(source, position).unwrap());
+        let chunk = Arc::make_mut(reconstructed.chunks.get_mut(&position).unwrap());
+        chunk.block_light_correct = false;
+        for section in chunk.sections.values_mut() {
+            let section = Arc::make_mut(section);
+            section.block_light = None;
+            section.sky_light = None;
+        }
+    }
+    let mut rebuilt = terrain.clone();
+    rebuilt.world = Arc::new(reconstructed);
+    let rebound = engine.rebase_generation_terrain(&rebuilt).unwrap();
+    rebound.verify_terrain(&rebuilt).unwrap();
+    assert_eq!(
+        rebound.tracker().active_chunks(),
+        engine.tracker().active_chunks()
+    );
+
+    let mut changed = rebuilt.clone();
+    let glass = Arc::make_mut(&mut changed.world).intern_state(BlockState {
+        name: "minecraft:glass".into(),
+        properties: BTreeMap::new(),
+    });
+    assert!(
+        Arc::make_mut(&mut changed.world)
+            .set_block_id(8, 20, 8, glass)
+            .unwrap()
+    );
+    assert!(engine.rebase_generation_terrain(&changed).is_err());
+
+    let mut changed_light = rebuilt.clone();
+    let world = Arc::make_mut(&mut changed_light.world);
+    let chunk = Arc::make_mut(world.chunks.get_mut(&ChunkPos { x: 0, z: 0 }).unwrap());
+    Arc::make_mut(chunk.sections.get_mut(&0).unwrap()).block_light =
+        Some(Box::new([7; LIGHT_BYTES]));
+    assert!(engine.rebase_generation_terrain(&changed_light).is_err());
+
+    // Sharing section pointers must not hide a different block-ID registry.
+    let mut reordered = World::new(&source.dimension);
+    let states: Vec<_> = source.states().map(|(_, state)| state.clone()).collect();
+    for state in states.into_iter().rev() {
+        reordered.intern_state(state);
+    }
+    reordered.chunks = source.chunks.clone();
+    let mut invalid = terrain.clone();
+    invalid.world = Arc::new(reordered);
+    assert!(engine.rebase_generation_terrain(&invalid).is_err());
+
+    // Unobserved distant terrain is allowed only if no saved light is waiting there.
+    let far = ChunkPos { x: 20, z: 20 };
+    let mut expanded = rebuilt.clone();
+    let world = Arc::make_mut(&mut expanded.world);
+    let mut far_chunk = world.chunks[&ChunkPos { x: 0, z: 0 }].as_ref().clone();
+    far_chunk.position = far;
+    world.chunks.insert(far, Arc::new(far_chunk));
+    engine.rebase_generation_terrain(&expanded).unwrap();
+    let mut tracker = engine.tracker().clone();
+    tracker.cover_chunk_halo(far).unwrap();
+    tracker
+        .apply_events(&[
+            QueuedLightEvent::Retain {
+                position: far,
+                retain: true,
+            },
+            QueuedLightEvent::Queue {
+                channel: LightChannel::Block,
+                position: far,
+                section_y: 0,
+                bytes: Some(Arc::new([3; LIGHT_BYTES])),
+            },
+        ])
+        .unwrap();
+    let tracked = QueuedGenerationLightEngine::new(
+        &terrain,
+        tracker,
+        engine.registered_positions(),
+        engine.sky_sources().clone(),
+        true,
+        live_is_air,
+    )
+    .unwrap();
+    assert!(tracked.rebase_generation_terrain(&expanded).is_err());
+}
+
+#[test]
 #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25"]
 fn observed_live_edits_match_java_for_ordered_drains() {
     let output = run_java_oracle(
@@ -930,7 +1169,7 @@ fn session_recorded_edits_replay_into_java_compared_light_engine() {
         .lines()
         .filter(|line| line.starts_with("H ") || line.starts_with("L "))
         .peekable();
-    let (terrain, mut engine) = live_edit_fixture(true);
+    let (terrain, engine) = live_edit_fixture(true);
     let player = crate::PlayerState {
         position: glam::Vec3::new(8.5, 2.0, 8.5),
         yaw: 0.0,
@@ -949,9 +1188,10 @@ fn session_recorded_edits_replay_into_java_compared_light_engine() {
         player,
     )
     .unwrap();
-    let (mut observation, mut shadow) = session.begin_terrain_observation().unwrap();
-    engine.verify_world(&shadow).unwrap();
-    compare_capture(&mut lines, "sky_0", engine.tracker());
+    let (mut observation, shadow) = session.begin_terrain_observation().unwrap();
+    let mut replay =
+        crate::observed_terrain::SessionLightReplay::new(&observation, shadow, engine).unwrap();
+    compare_capture(&mut lines, "sky_0", replay.engine().tracker());
     for (index, name) in ["glass", "air"].into_iter().enumerate() {
         let state = BlockState {
             name: format!("minecraft:{name}"),
@@ -959,21 +1199,25 @@ fn session_recorded_edits_replay_into_java_compared_light_engine() {
         };
         assert!(session.set_block_for_postprocessing_test(glam::IVec3::new(8, 20, 8), state));
         let batch = session.take_terrain_events(&mut observation).unwrap();
-        let edits = batch.light_edits(0..batch.events().len()).unwrap();
-        assert_eq!(edits.len(), 1);
-        for edit in &edits {
-            let [x, y, z] = edit.position;
-            let world = Arc::make_mut(&mut shadow);
-            assert_eq!(world.block(x, y, z), Some(&edit.before));
-            let id = world.intern_state(edit.after.clone());
-            assert!(world.set_block_id(x, y, z, id).unwrap());
-        }
+        assert_eq!(batch.events().len(), 1);
         // This test explicitly chooses the same one-write drain boundaries as
         // the Java oracle; the session event log does not infer those boundaries.
-        engine
-            .apply_observed_world_edits(&shadow, &edits, live_is_air)
+        replay
+            .apply_batch(
+                &observation,
+                &batch,
+                &[crate::observed_terrain::SessionLightStep::BlockDrain { edits: 1 }],
+                live_is_air,
+            )
             .unwrap();
-        compare_capture(&mut lines, &format!("sky_{}", index + 1), engine.tracker());
+        session
+            .verify_terrain_light_replay(&observation, &replay)
+            .unwrap();
+        compare_capture(
+            &mut lines,
+            &format!("sky_{}", index + 1),
+            replay.engine().tracker(),
+        );
     }
     session.end_terrain_observation(&observation).unwrap();
 }

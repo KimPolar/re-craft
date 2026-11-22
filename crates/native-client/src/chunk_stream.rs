@@ -1036,6 +1036,7 @@ impl Drop for MissingGenerationTerrainWorker {
 pub(crate) struct StagedMissingTerrain {
     batch: crate::fresh_generation::existing::StagedLiveTerrainBatch,
     queued_light: Option<crate::fresh_generation::existing::CapturedQueuedLight>,
+    light_stamp: Option<native_session::observed_terrain::SessionLightReplayStamp>,
     generator: crate::fresh_generation::existing::PreparedExistingGenerator,
     restored: crate::fresh_generation::existing::RestoredSavedTerrain,
     evaluator: native_resources::density::DensityEvaluator,
@@ -1046,6 +1047,10 @@ pub(crate) struct StagedMissingTerrain {
 impl StagedMissingTerrain {
     pub fn is_current(&self, streamer: &ChunkStreamer, session: &LoadedSession) -> bool {
         self.observed.is_current(streamer, session)
+            && self
+                .light_stamp
+                .as_ref()
+                .is_none_or(|stamp| session.verify_terrain_light_stamp(stamp).is_ok())
             && self
                 .generator
                 .verify_live_terrain_stage(session, &self.live)
@@ -1129,6 +1134,39 @@ impl StagedMissingTerrain {
         self.queued_light = Some(light);
         Ok(())
     }
+
+    /// Bind a session-backed engine revision. The caller still supplies actual
+    /// light drain boundaries while advancing the replay; subsequent session
+    /// changes invalidate the detached generation work.
+    pub fn bind_session_observed_light(
+        &mut self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        observation: &native_session::observed_terrain::TerrainObservation,
+        replay: &native_session::observed_terrain::SessionLightReplay,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.is_current(streamer, session),
+            "staged terrain is stale"
+        );
+        anyhow::ensure!(
+            self.queued_light.is_none(),
+            "observed light is already bound"
+        );
+        session.verify_terrain_light_replay(observation, replay)?;
+        let stamp = replay.stamp(observation)?;
+        session.verify_terrain_light_stamp(&stamp)?;
+        let registered: Vec<_> = replay.engine().registered_positions().collect();
+        let light = self
+            .generator
+            .bind_staged_live_observed_engine(&self.batch, replay.engine())?;
+        let candidates = self.batch.observed_light_candidates(registered)?;
+        self.batch
+            .restore_observed_queued_light_stages(&light, candidates)?;
+        self.queued_light = Some(light);
+        self.light_stamp = Some(stamp);
+        Ok(())
+    }
 }
 
 pub(crate) struct MissingGenerationStagedAssemblyStartError {
@@ -1195,6 +1233,7 @@ impl MissingGenerationStagedAssemblyWorker {
                     Ok(StagedMissingTerrain {
                         batch,
                         queued_light: None,
+                        light_stamp: None,
                         generator,
                         restored,
                         evaluator,

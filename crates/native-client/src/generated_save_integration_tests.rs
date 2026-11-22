@@ -22,6 +22,85 @@ enum MiningScenario {
     PlacedOre,
 }
 
+/// Compare two privately generated copies of the same initial world. This
+/// checks the deterministic terrain records, not entity UUIDs or vanilla parity.
+#[test]
+#[ignore = "requires two privately generated initial worlds"]
+fn initial_world_terrain_matches_schedule_baseline() -> Result<()> {
+    let root = std::fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/region-test-temp"),
+    )?;
+    let world = |name: &str| -> Result<PathBuf> {
+        let path = std::env::var_os(name).with_context(|| format!("{name} is not set"))?;
+        let path = std::fs::canonicalize(path)?;
+        ensure!(
+            path != root && path.starts_with(&root),
+            "test world is outside the private test directory"
+        );
+        Ok(path)
+    };
+    let baseline = world("RECRAFT_SCHEDULE_BASELINE_WORLD")?;
+    let optimized = world("RECRAFT_SCHEDULE_OPTIMIZED_WORLD")?;
+    ensure!(
+        baseline != optimized,
+        "comparison requires two separate worlds"
+    );
+    let mut baseline = WorldReader::open(&baseline, DimensionId::parse("overworld")?)?;
+    let mut optimized = WorldReader::open(&optimized, DimensionId::parse("overworld")?)?;
+    let baseline_player = baseline.read_player()?.context("baseline player missing")?;
+    let optimized_player = optimized
+        .read_player()?
+        .context("optimized player missing")?;
+    let baseline_position = native_session::player_data::read_saved_position(&baseline_player)?
+        .context("baseline spawn position missing")?;
+    let optimized_position = native_session::player_data::read_saved_position(&optimized_player)?
+        .context("optimized spawn position missing")?;
+    ensure!(
+        baseline_position == optimized_position,
+        "initial player positions differ"
+    );
+    let block = baseline_position.floor().as_ivec3();
+    let center = ChunkPos {
+        x: block.x.div_euclid(16),
+        z: block.z.div_euclid(16),
+    };
+    for x in center.x - 2..=center.x + 2 {
+        for z in center.z - 2..=center.z + 2 {
+            let original = baseline
+                .read_chunk(x, z)?
+                .with_context(|| format!("baseline chunk {x},{z} missing"))?;
+            let result = optimized
+                .read_chunk(x, z)?
+                .with_context(|| format!("optimized chunk {x},{z} missing"))?;
+            ensure!(
+                original.is_full() && result.is_full(),
+                "chunk {x},{z} is not FULL"
+            );
+            for field in [
+                "sections",
+                "Heightmaps",
+                "block_entities",
+                "block_ticks",
+                "fluid_ticks",
+                "PostProcessing",
+                "structures",
+                "Status",
+                "isLightOn",
+            ] {
+                ensure!(
+                    original.document.value.get(field) == result.document.value.get(field),
+                    "chunk {x},{z} differs in {field}"
+                );
+            }
+            ensure!(
+                original.document.value.get("sections").is_some(),
+                "chunk {x},{z} has no sections"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Generate the normal initial player area and exercise the actual saved
 /// holder executor. FULL neighbors alone do not complete an entity future.
 #[test]

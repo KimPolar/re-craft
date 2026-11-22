@@ -1324,6 +1324,8 @@ pub struct GenerationSchedule {
     required: BTreeMap<ChunkPos, GenerationStage>,
     completed: BTreeMap<ChunkPos, GenerationStage>,
     ready: BTreeSet<ChunkPos>,
+    /// Number of requested chunks whose completed stage is below its target.
+    unfinished: usize,
     revision: u64,
 }
 
@@ -1380,8 +1382,13 @@ impl GenerationSchedule {
         }
         let mut changed = Vec::new();
         for (pos, needed) in staged {
-            if self.required.get(&pos).is_none_or(|&old| needed > old) {
+            let previous = self.required.get(&pos).copied();
+            if previous.is_none_or(|old| needed > old) {
                 changed.push(pos);
+                let completed = self.completed.get(&pos).copied().unwrap_or(Empty);
+                if completed >= previous.unwrap_or(Empty) && completed < needed {
+                    self.unfinished += 1;
+                }
             }
             self.required
                 .entry(pos)
@@ -1418,9 +1425,7 @@ impl GenerationSchedule {
         self.required.len()
     }
     pub fn is_complete(&self) -> bool {
-        self.required
-            .iter()
-            .all(|(pos, required)| self.completed.get(pos).copied().unwrap_or(Empty) >= *required)
+        self.unfinished == 0
     }
 
     pub(super) fn has_pending_stage(&self, stage: GenerationStage) -> bool {
@@ -1497,7 +1502,11 @@ impl GenerationSchedule {
             return Ok(());
         }
 
-        for (&pos, &(_, stage)) in &changes {
+        for (&pos, &(previous, stage)) in &changes {
+            let required = self.required[&pos];
+            if previous < required && stage >= required {
+                self.unfinished -= 1;
+            }
             self.completed.insert(pos, stage);
         }
         let radius = GenerationStage::ALL
@@ -1542,6 +1551,9 @@ impl GenerationSchedule {
     /// cancelled operation must not be recorded as complete.
     pub fn complete(&mut self, pos: ChunkPos, target: GenerationStage) -> Result<()> {
         ensure!(self.ready(pos, target), "generation step is not ready");
+        if self.required[&pos] == target {
+            self.unfinished -= 1;
+        }
         self.completed.insert(pos, target);
         self.revision = self.revision.wrapping_add(1);
         self.refresh_ready(pos);
@@ -2588,6 +2600,18 @@ mod tests {
         })
     }
 
+    fn assert_completion_matches_scan(plan: &GenerationSchedule) {
+        let unfinished = plan
+            .required
+            .iter()
+            .filter(|(pos, required)| {
+                plan.completed.get(pos).copied().unwrap_or(Empty) < **required
+            })
+            .count();
+        assert_eq!(plan.unfinished, unfinished);
+        assert_eq!(plan.is_complete(), unfinished == 0);
+    }
+
     #[test]
     fn imported_stages_refresh_ready_index_and_reject_partial_updates() {
         let mut plan = GenerationSchedule::new();
@@ -2600,6 +2624,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, pos)| (pos, if i % 3 == 0 { Full } else { StructureStarts }));
             plan.restore_imported(imported).unwrap();
+            assert_completion_matches_scan(&plan);
             let expected: BTreeSet<_> = plan
                 .required
                 .keys()
@@ -2626,9 +2651,11 @@ mod tests {
         assert_eq!(plan.completed, before_completed);
         assert_eq!(plan.ready, before_ready);
         assert_eq!(plan.revision, before_revision);
+        assert_completion_matches_scan(&plan);
         while let Some((pos, stage)) = scan_next(&plan) {
             assert_eq!(plan.next_ready(), Some((pos, stage)));
             plan.complete(pos, stage).unwrap();
+            assert_completion_matches_scan(&plan);
         }
         assert!(plan.is_complete());
         for stage in GenerationStage::ALL {
@@ -2646,6 +2673,7 @@ mod tests {
         edge_plan.restore_imported([(edge, Full)]).unwrap();
         assert!(edge_plan.is_complete());
         assert_eq!(edge_plan.next_ready(), None);
+        assert_completion_matches_scan(&edge_plan);
     }
 
     #[test]
@@ -2677,6 +2705,7 @@ mod tests {
             let expected = scan_next(&plan);
             assert_eq!(plan.next_ready(), expected, "step {step}");
             if step % 31 == 0 {
+                assert_completion_matches_scan(&plan);
                 let all: BTreeSet<_> = plan
                     .required
                     .keys()
@@ -2712,6 +2741,70 @@ mod tests {
         }
         assert_eq!(plan.next_ready(), None);
         assert!(plan.is_complete());
+        assert_completion_matches_scan(&plan);
+    }
+
+    #[test]
+    fn completed_imports_remain_complete_until_a_higher_stage_is_needed() {
+        let center = ChunkPos { x: 0, z: 0 };
+        let mut plan = GenerationSchedule::new();
+        plan.request(center, Empty).unwrap();
+        assert!(plan.is_complete());
+        assert_completion_matches_scan(&plan);
+        plan.request(center, StructureStarts).unwrap();
+        assert!(!plan.is_complete());
+        assert_completion_matches_scan(&plan);
+        plan.restore_imported([(center, Full)]).unwrap();
+        assert!(plan.is_complete());
+        assert_completion_matches_scan(&plan);
+        plan.request(center, StructureReferences).unwrap();
+        assert!(!plan.is_complete());
+        assert_completion_matches_scan(&plan);
+        let imports = plan
+            .requirements()
+            .map(|(pos, required)| (pos, plan.completed(pos).unwrap().max(required)))
+            .collect::<Vec<_>>();
+        plan.restore_imported(imports).unwrap();
+        assert!(plan.is_complete());
+        assert_completion_matches_scan(&plan);
+        let clone = plan.clone();
+        assert_completion_matches_scan(&clone);
+        let before = plan.unfinished;
+        assert!(
+            plan.restore_imported([(center, Full), (center, Full)])
+                .is_err()
+        );
+        assert_eq!(plan.unfinished, before);
+        assert_completion_matches_scan(&plan);
+    }
+
+    #[test]
+    #[ignore = "manual timing of a completed generation schedule"]
+    fn benchmark_completed_schedule_checks() {
+        use std::{hint::black_box, time::Instant};
+        let mut plan = GenerationSchedule::new();
+        let positions = (0..2048).map(|x| ChunkPos { x, z: 0 }).collect::<Vec<_>>();
+        plan.request_many(positions.iter().copied().map(|pos| (pos, StructureStarts)))
+            .unwrap();
+        plan.restore_imported(positions.iter().copied().map(|pos| (pos, StructureStarts)))
+            .unwrap();
+        assert_completion_matches_scan(&plan);
+        let repetitions = 2_000;
+        let start = Instant::now();
+        for _ in 0..repetitions {
+            black_box(plan.required.iter().all(|(pos, required)| {
+                plan.completed.get(pos).copied().unwrap_or(Empty) >= *required
+            }));
+        }
+        let scan = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..repetitions {
+            black_box(plan.is_complete());
+        }
+        eprintln!(
+            "completed schedule: scan {scan:?}, indexed {:?}",
+            start.elapsed()
+        );
     }
     #[test]
     fn requirements_match_accumulated_radii_for_every_stage() {
@@ -2756,9 +2849,12 @@ mod tests {
         combined.request_many(requests).unwrap();
         assert_eq!(combined.required, sequential.required);
         assert_eq!(combined.ready, sequential.ready);
+        assert_eq!(combined.unfinished, sequential.unfinished);
+        assert_completion_matches_scan(&combined);
         let before = combined.required.clone();
         let ready = combined.ready.clone();
         let revision = combined.revision;
+        let unfinished = combined.unfinished;
         assert!(
             combined
                 .request_many([
@@ -2770,6 +2866,8 @@ mod tests {
         assert_eq!(combined.required, before);
         assert_eq!(combined.ready, ready);
         assert_eq!(combined.revision, revision);
+        assert_eq!(combined.unfinished, unfinished);
+        assert_completion_matches_scan(&combined);
         combined.request_many([]).unwrap();
         assert_eq!(combined.revision, revision);
     }

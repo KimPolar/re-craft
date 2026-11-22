@@ -25,6 +25,64 @@ import net.minecraft.world.level.gameevent.vibrations.*;
 import net.minecraft.world.phys.Vec3;
 
 public class VibrationOracle {
+    static net.minecraft.core.RegistryAccess landingRegistry;
+    static class LandingLevel extends net.minecraft.client.multiplayer.ClientLevel {
+        LandingLevel() { super(null,null,null,null,0,0,null,false,0L,0); }
+        @Override public int getNextEntityId() { return 1; }
+        @Override public net.minecraft.core.RegistryAccess registryAccess() { return landingRegistry; }
+        @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() { return net.minecraft.world.flag.FeatureFlags.VANILLA_SET; }
+    }
+    static <T> net.minecraft.core.Registry<T> copyLandingRegistry(net.minecraft.core.HolderLookup.Provider lookup,
+            net.minecraft.resources.ResourceKey<? extends net.minecraft.core.Registry<T>> key) {
+        var registry = new net.minecraft.core.MappedRegistry<T>(key, com.mojang.serialization.Lifecycle.stable());
+        lookup.lookupOrThrow(key).listElements().forEach(holder -> registry.register(holder.key(),holder.value(),net.minecraft.core.RegistrationInfo.BUILT_IN));
+        return registry.freeze();
+    }
+    static void verifyLandingListenerCoverage() throws Exception {
+        if (GameEvent.HIT_GROUND.value().notificationRadius() != 16) throw new AssertionError("landing event radius changed");
+        var lookup=net.minecraft.data.registries.VanillaRegistries.createWorldLookup();
+        var itemRegistry=net.minecraft.data.registries.VanillaRegistries.createReloadableLookup(lookup);
+        for(var pending:BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(itemRegistry)) pending.apply();
+        landingRegistry=new net.minecraft.core.RegistryAccess.ImmutableRegistryAccess(List.of(
+            copyLandingRegistry(lookup,net.minecraft.core.registries.Registries.PIG_VARIANT),
+            copyLandingRegistry(lookup,net.minecraft.core.registries.Registries.PIG_SOUND_VARIANT)));
+        var unsafeField=sun.misc.Unsafe.class.getDeclaredField("theUnsafe");unsafeField.setAccessible(true);
+        var unsafe=(sun.misc.Unsafe)unsafeField.get(null);
+        var level=(LandingLevel)unsafe.allocateInstance(LandingLevel.class);
+        for(String id:new String[]{"item","experience_orb","falling_block","pig","sheep"}) {
+            var type=BuiltInRegistries.ENTITY_TYPE.getValue(net.minecraft.resources.Identifier.withDefaultNamespace(id));
+            var entity=type.create(level,net.minecraft.world.entity.EntitySpawnReason.LOAD);
+            if(entity == null || entity.getClass().getMethod("updateDynamicGameEventListener",java.util.function.BiConsumer.class).getDeclaringClass()!=Entity.class)
+                throw new AssertionError("entity has an unmodeled listener: "+id);
+            var calls=new java.util.concurrent.atomic.AtomicInteger();
+            entity.updateDynamicGameEventListener((listener,server) -> calls.incrementAndGet());
+            if(calls.get()!=0) throw new AssertionError("entity registered a listener: "+id);
+        }
+        if(net.minecraft.server.level.ServerPlayer.class.getMethod("updateDynamicGameEventListener",java.util.function.BiConsumer.class).getDeclaringClass()!=Entity.class)
+            throw new AssertionError("player has an unmodeled listener");
+        var listenerBlocks=new TreeSet<String>();
+        for(var entry:BuiltInRegistries.BLOCK.entrySet()) {
+            var block=entry.getValue();
+            if(!(block instanceof net.minecraft.world.level.block.EntityBlock entityBlock)) continue;
+            if(block.getClass().getMethod("getListener",ServerLevel.class,net.minecraft.world.level.block.entity.BlockEntity.class).getDeclaringClass()!=net.minecraft.world.level.block.EntityBlock.class)
+                throw new AssertionError("block overrides listener registration: "+entry.getKey());
+            for(var state:block.getStateDefinition().getPossibleStates()) {
+                var blockEntity=entityBlock.newBlockEntity(BlockPos.ZERO,state);
+                if(blockEntity instanceof GameEventListener.Provider) listenerBlocks.add(entry.getKey().identifier().toString());
+            }
+        }
+        if(!listenerBlocks.equals(new TreeSet<>(Set.of("minecraft:sculk_sensor","minecraft:calibrated_sculk_sensor","minecraft:sculk_shrieker","minecraft:sculk_catalyst"))))
+            throw new AssertionError("block listener inventory changed: "+listenerBlocks);
+        for(String[] pair:new String[][]{{"spawner","mob_spawner"},{"potent_sulfur","potent_sulfur"}}) {
+            var block=BuiltInRegistries.BLOCK.getValue(net.minecraft.resources.Identifier.withDefaultNamespace(pair[0]));
+            var entityBlock=(net.minecraft.world.level.block.EntityBlock)block;
+            var blockEntity=entityBlock.newBlockEntity(BlockPos.ZERO,block.defaultBlockState());
+            if(blockEntity==null || !BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(blockEntity.getType()).toString().equals("minecraft:"+pair[1])
+                || blockEntity instanceof GameEventListener.Provider || entityBlock.getListener(null,blockEntity)!=null)
+                throw new AssertionError("block entity has an unmodeled listener: "+pair[0]);
+        }
+    }
+
     static class World extends ServerLevel {
         long now; Set<BlockPos> occluders; int signal, delay, notifications, sounds, events; BlockState sensorState, movementState, affectedState; RandomSource sensorRandom; BlockPos signalPosition; Direction signalDirection; float soundPitch; String soundId; net.minecraft.world.level.block.entity.BlockEntity sensorEntity; String movementEvent; Vec3 eventPosition; Entity eventSource; boolean captureActions;
         World() { super(null,null,null,null,null,null,false,0L,List.of(),false); }
@@ -395,5 +453,6 @@ public class VibrationOracle {
             sensorNbt.put("sensor"+n,blockEntity.saveWithFullMetadata(registryLookup));
         }
         net.minecraft.nbt.NbtIo.write(sensorNbt,Path.of(args[0]+".nbt"));
+        verifyLandingListenerCoverage();
     }
 }

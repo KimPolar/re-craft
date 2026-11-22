@@ -190,6 +190,7 @@ pub(crate) struct Orbs {
     extinguish_sounds: VecDeque<crate::ExtinguishSound>,
     landing_events: VecDeque<crate::saved_entity::LandingEvent>,
     unresolved_landing_effect: bool,
+    pending_landing_effects: usize,
     next_entity_id: i32,
     next_section_sequence: u64,
     active_chunks: Option<BTreeSet<native_world::loaded::ChunkPos>>,
@@ -218,6 +219,7 @@ impl Default for Orbs {
             extinguish_sounds: VecDeque::new(),
             landing_events: VecDeque::new(),
             unresolved_landing_effect: false,
+            pending_landing_effects: 0,
             next_entity_id: 1,
             next_section_sequence: 0,
             active_chunks: None,
@@ -238,7 +240,7 @@ impl Default for Orbs {
 impl Orbs {
     fn ensure_landing_resolved(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.unresolved_landing_effect,
+            !self.unresolved_landing_effect && self.pending_landing_effects == 0,
             "experience-orb landing events cannot yet be safely saved"
         );
         Ok(())
@@ -351,6 +353,15 @@ impl Orbs {
         &mut self,
     ) -> impl Iterator<Item = crate::saved_entity::LandingEvent> + '_ {
         self.landing_events.drain(..)
+    }
+
+    pub(crate) fn resolve_landing_effect(&mut self, verified: bool) {
+        if let Some(remaining) = self.pending_landing_effects.checked_sub(1) {
+            self.pending_landing_effects = remaining;
+            self.unresolved_landing_effect |= !verified;
+        } else {
+            self.unresolved_landing_effect = true;
+        }
     }
 
     #[cfg(test)]
@@ -1155,7 +1166,7 @@ impl Orbs {
                 None
             };
             if emits_landing {
-                self.unresolved_landing_effect = true;
+                self.pending_landing_effects += 1;
                 let legacy = movement::legacy_on_block(relative_position, support, |_| false);
                 let source = entity
                     .source
@@ -2240,8 +2251,10 @@ mod tests {
         assert_eq!(landing.entities[0].saved_fall_distance, Some(0.0));
         assert!(
             landing.draft_saved(uuid).is_err(),
-            "HIT_GROUND is not preserved yet"
+            "an undispatched landing must prevent saving"
         );
+        landing.resolve_landing_effect(true);
+        assert!(landing.draft_saved(uuid).is_ok());
         let mut landed_again = false;
         for _ in 0..30 {
             tick_landing(&mut landing);
@@ -2251,6 +2264,7 @@ mod tests {
             }
         }
         assert!(landed_again, "second orb landing was not emitted");
+        landing.resolve_landing_effect(false);
         assert!(landing.draft_saved(uuid).is_err());
         let mut duplicate = original.clone();
         if let Tag::Compound(fields) = &mut duplicate {

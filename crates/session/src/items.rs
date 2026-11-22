@@ -833,6 +833,7 @@ pub(crate) struct ItemEntities {
     water_entries: VecDeque<crate::ItemWaterEntry>,
     vibrations: VecDeque<ItemVibration>,
     unresolved_landing_effect: bool,
+    pending_landing_effects: usize,
     removed_created_chunks: BTreeSet<native_world::loaded::ChunkPos>,
     invalid_removed_created_position: bool,
     saved_merges: Vec<SavedItemMerge>,
@@ -866,6 +867,7 @@ impl Default for ItemEntities {
             water_entries: VecDeque::new(),
             vibrations: VecDeque::new(),
             unresolved_landing_effect: false,
+            pending_landing_effects: 0,
             removed_created_chunks: BTreeSet::new(),
             invalid_removed_created_position: false,
             saved_merges: Vec::new(),
@@ -995,6 +997,7 @@ impl ItemEntities {
             && self.created_pickups.is_empty()
             && self.saved_merges.is_empty()
             && !self.unresolved_landing_effect
+            && self.pending_landing_effects == 0
             && !self.entity_seed_checked
             && self.next_id == 0
             && self.next_section_sequence == 0
@@ -1014,7 +1017,7 @@ impl ItemEntities {
             "destroyed item contents cannot yet be safely saved"
         );
         anyhow::ensure!(
-            !self.unresolved_landing_effect,
+            !self.unresolved_landing_effect && self.pending_landing_effects == 0,
             "item landing events cannot yet be safely saved"
         );
         Ok(())
@@ -1673,6 +1676,15 @@ impl ItemEntities {
 
     pub(crate) fn drain_vibrations(&mut self) -> impl Iterator<Item = ItemVibration> + '_ {
         self.vibrations.drain(..)
+    }
+
+    pub(crate) fn resolve_landing_effect(&mut self, verified: bool) {
+        if let Some(remaining) = self.pending_landing_effects.checked_sub(1) {
+            self.pending_landing_effects = remaining;
+            self.unresolved_landing_effect |= !verified;
+        } else {
+            self.unresolved_landing_effect = true;
+        }
     }
 
     #[cfg(test)]
@@ -2910,7 +2922,7 @@ impl ItemEntities {
                     None
                 };
                 if emits_landing {
-                    self.unresolved_landing_effect = true;
+                    self.pending_landing_effects += 1;
                     let legacy = movement::legacy_on_block(relative_position, support, |_| false);
                     let source = entity
                         ._saved_source
@@ -5869,8 +5881,10 @@ mod tests {
         assert_eq!(landing.entities[0].saved_fall_distance, Some(0.0));
         assert!(
             landing.draft_saved_item(uuid).is_err(),
-            "HIT_GROUND is not preserved yet"
+            "an undispatched landing must prevent saving"
         );
+        landing.resolve_landing_effect(true);
+        assert!(landing.draft_saved_item(uuid).is_ok());
         // An unresolved earlier event must not prevent later gameplay events.
         landing.entities[0].velocity.y = 0.15;
         landing.entities[0].on_ground = false;
@@ -5886,6 +5900,7 @@ mod tests {
             }
         }
         assert!(landed_again, "second item landing was not emitted");
+        landing.resolve_landing_effect(false);
         assert!(landing.draft_saved_item(uuid).is_err());
     }
 

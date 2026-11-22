@@ -180,6 +180,12 @@ pub enum SavedEntityData {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LandingListenerSource {
+    terrain: [u8; 32],
+    entities: Option<[u8; 32]>,
+}
+
 impl SavedEntityData {
     /// Create the same initial entity document as a freshly staged region.
     /// The caller must establish that all entity sources and ownership are complete.
@@ -1857,6 +1863,8 @@ pub struct LoadedSession {
     sugar_cane_support: Option<Arc<crate::sugar_cane::SugarCaneSupportTags>>,
     vibration_event_tags: Option<Arc<native_resources::game_event_tags::GameEventTags>>,
     vibration_block_tags: Option<Arc<native_resources::game_event_tags::VibrationBlockTags>>,
+    landing_listener_sources: BTreeMap<ChunkPos, LandingListenerSource>,
+    landing_terrain_cache: BTreeMap<ChunkPos, Arc<native_world::loaded::Chunk>>,
     movement_climbable: Option<Arc<BTreeSet<String>>>,
     movement_events: crate::movement_events::MovementEvents,
     dropped_items: crate::items::ItemEntities,
@@ -5957,6 +5965,7 @@ impl LoadedSession {
             }
         };
         let captured = sources.chunks().chunks();
+        self.validate_landing_listener_sources(captured)?;
         let preparation = self.prove_deferred_saved_postprocessing(sources.chunks())?;
         self.validate_saved_chunk_preparation_with(Some(&preparation))?;
         let mut terrain = BTreeMap::new();
@@ -10517,6 +10526,7 @@ impl LoadedSession {
 
     pub fn set_vanilla_block_ids(&mut self, ids: Arc<BTreeSet<String>>) {
         self.vanilla_block_ids = Some(ids);
+        self.landing_terrain_cache.clear();
         self.soil_deferred_revision = None;
         self.sand_deferred_revision = None;
     }
@@ -10868,6 +10878,8 @@ impl LoadedSession {
             sugar_cane_support: None,
             vibration_event_tags: None,
             vibration_block_tags: None,
+            landing_listener_sources: BTreeMap::new(),
+            landing_terrain_cache: BTreeMap::new(),
             movement_climbable: None,
             movement_events: crate::movement_events::MovementEvents::default(),
             dropped_items: crate::items::ItemEntities::default(),
@@ -13193,13 +13205,249 @@ impl LoadedSession {
         );
     }
 
-    fn dispatch_entity_landing(&mut self, event: crate::saved_entity::LandingEvent) {
+    fn validate_landing_listener_sources(
+        &self,
+        captured: &BTreeMap<
+            native_persistence::world::ChunkPos,
+            native_persistence::world::GenerationChunkSource,
+        >,
+    ) -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        for (&position, expected) in &self.landing_listener_sources {
+            let key = native_persistence::world::ChunkPos {
+                x: position.x,
+                z: position.z,
+            };
+            let source = captured
+                .get(&key)
+                .context("landing listener source was not captured")?;
+            let terrain = source
+                .terrain
+                .as_ref()
+                .context("landing listener terrain is missing")?;
+            ensure!(
+                native_persistence::nbt::fingerprint(&terrain.document)? == expected.terrain,
+                "landing listener terrain changed at {position:?}"
+            );
+            let entities = source
+                .entities
+                .as_ref()
+                .map(|chunk| native_persistence::nbt::fingerprint(&chunk.document))
+                .transpose()?;
+            ensure!(
+                entities == expected.entities,
+                "landing listener entities changed at {position:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Prove that a landing cannot reach a registered listener in the fully
+    /// known saved neighborhood. Unknown entity or block-entity kinds defer
+    /// saving until their listener behavior is implemented.
+    fn no_landing_listeners(
+        &mut self,
+        event: crate::saved_entity::LandingEvent,
+    ) -> anyhow::Result<Vec<(ChunkPos, LandingListenerSource)>> {
+        use anyhow::{Context, ensure};
+        use native_persistence::nbt::Tag;
+
+        ensure!(
+            self.saved_world_session.is_some(),
+            "world lock is unavailable"
+        );
+        ensure!(event.position.is_finite(), "landing position is invalid");
+        let block = event.position.floor();
+        ensure!(
+            block.x.abs() <= 30_000_512.0 && block.z.abs() <= 30_000_512.0,
+            "landing position is outside the world"
+        );
+        let center = ChunkPos {
+            x: (block.x as i32).div_euclid(16),
+            z: (block.z as i32).div_euclid(16),
+        };
+        let first_section = self.bounds.min_y.div_euclid(16);
+        let last_section = self
+            .bounds
+            .max_y
+            .checked_sub(1)
+            .context("invalid build height")?
+            .div_euclid(16);
+        let edited_chunks = self.world.dirty_chunk_positions();
+        let mut dependencies = Vec::with_capacity(9);
+        for dx in -1_i32..=1 {
+            for dz in -1_i32..=1 {
+                let pos = ChunkPos {
+                    x: center.x.checked_add(dx).context("landing chunk overflow")?,
+                    z: center.z.checked_add(dz).context("landing chunk overflow")?,
+                };
+                let chunk = Arc::clone(
+                    self.world
+                        .chunks
+                        .get(&pos)
+                        .context("landing terrain is unavailable")?,
+                );
+                ensure!(
+                    chunk.status.as_deref() == Some("minecraft:full"),
+                    "landing terrain is not full"
+                );
+                ensure!(
+                    !edited_chunks.contains(&pos),
+                    "landing terrain has unsaved block edits"
+                );
+                let terrain = self
+                    .world
+                    .saved_chunk_source(pos)
+                    .context("landing terrain source is missing")?;
+                if !self
+                    .landing_terrain_cache
+                    .get(&pos)
+                    .is_some_and(|cached| Arc::ptr_eq(cached, &chunk))
+                {
+                    let registry = self
+                        .vanilla_block_ids
+                        .as_ref()
+                        .context("block registry is unavailable")?;
+                    let mut seen = vec![false; self.world.state_count()];
+                    for section_y in first_section..=last_section {
+                        let section_y =
+                            i8::try_from(section_y).context("invalid landing section")?;
+                        let blocks = chunk
+                            .sections
+                            .get(&section_y)
+                            .and_then(|section| section.blocks.as_ref())
+                            .context("landing section is unavailable")?;
+                        for id in blocks.iter().copied() {
+                            let checked = seen
+                                .get_mut(id.0 as usize)
+                                .context("unknown landing block state")?;
+                            if *checked {
+                                continue;
+                            }
+                            *checked = true;
+                            let state = self
+                                .world
+                                .state(id)
+                                .context("unknown landing block state")?;
+                            ensure!(
+                                registry.contains(&state.name),
+                                "unknown block in landing neighborhood"
+                            );
+                            ensure!(
+                                !matches!(
+                                    state.name.as_str(),
+                                    "minecraft:sculk_sensor"
+                                        | "minecraft:calibrated_sculk_sensor"
+                                        | "minecraft:sculk_shrieker"
+                                        | "minecraft:sculk_catalyst"
+                                ),
+                                "landing neighborhood contains a block listener"
+                            );
+                        }
+                    }
+                    // Keep the reusable terrain proof bounded as the player travels.
+                    if self.landing_terrain_cache.len() >= 64
+                        && !self.landing_terrain_cache.contains_key(&pos)
+                    {
+                        self.landing_terrain_cache.clear();
+                    }
+                    self.landing_terrain_cache.insert(pos, chunk);
+                }
+                let payload = self
+                    .world
+                    .visible_block_entities(&pos)
+                    .context("landing block entities are unavailable")?;
+                for (position, entity) in crate::saved_sculk::entities(payload, pos)? {
+                    let Tag::Compound(fields) = &entity else {
+                        anyhow::bail!("invalid landing block entity")
+                    };
+                    let mut ids = fields.iter().filter(|(key, _)| key.matches("id"));
+                    let id = match ids.next().map(|(_, value)| value) {
+                        Some(Tag::String(id)) => {
+                            native_resources::packs::ResourceId::parse(&String::from_utf16(&id.0)?)?
+                        }
+                        _ => anyhow::bail!("landing block entity ID is missing"),
+                    };
+                    ensure!(ids.next().is_none(), "duplicate landing block entity ID");
+                    let state = self
+                        .world
+                        .block(position.x, position.y, position.z)
+                        .context("landing block entity state is unavailable")?;
+                    ensure!(
+                        id.namespace == "minecraft"
+                            && matches!(
+                                (id.path.as_str(), state.name.as_str()),
+                                ("mob_spawner", "minecraft:spawner")
+                                    | ("potent_sulfur", "minecraft:potent_sulfur")
+                            ),
+                        "unverified block entity in landing neighborhood"
+                    );
+                }
+                let entities = match self
+                    .entity_chunks
+                    .get(&pos)
+                    .context("landing entities are unavailable")?
+                {
+                    SavedEntityData::Empty => None,
+                    SavedEntityData::Present(chunk) => {
+                        for entity in chunk.entities() {
+                            let Tag::Compound(fields) = entity else {
+                                anyhow::bail!("invalid landing entity")
+                            };
+                            ensure!(
+                                !fields.iter().any(|(key, _)| key.matches("Passengers")),
+                                "landing entity has passengers"
+                            );
+                            let mut ids = fields.iter().filter(|(key, _)| key.matches("id"));
+                            let id = match ids.next().map(|(_, value)| value) {
+                                Some(Tag::String(id)) => {
+                                    native_resources::packs::ResourceId::parse(
+                                        &String::from_utf16(&id.0)?,
+                                    )?
+                                }
+                                _ => anyhow::bail!("landing entity ID is missing"),
+                            };
+                            ensure!(ids.next().is_none(), "duplicate landing entity ID");
+                            ensure!(
+                                id.namespace == "minecraft"
+                                    && matches!(
+                                        id.path.as_str(),
+                                        "item"
+                                            | "experience_orb"
+                                            | "falling_block"
+                                            | "pig"
+                                            | "sheep"
+                                    ),
+                                "unverified entity in landing neighborhood"
+                            );
+                        }
+                        Some(native_persistence::nbt::fingerprint(&chunk.document)?)
+                    }
+                    SavedEntityData::Unavailable => {
+                        anyhow::bail!("landing entity data is unavailable")
+                    }
+                };
+                let source = LandingListenerSource { terrain, entities };
+                ensure!(
+                    self.landing_listener_sources
+                        .get(&pos)
+                        .is_none_or(|old| *old == source),
+                    "landing source changed during play"
+                );
+                dependencies.push((pos, source));
+            }
+        }
+        Ok(dependencies)
+    }
+
+    fn dispatch_entity_landing(&mut self, event: crate::saved_entity::LandingEvent) -> bool {
         let Some(affected) = add(self.origin, event.support)
             .and_then(|position| self.world.block(position.x, position.y, position.z))
             .map(|state| state.name.clone())
         else {
-            return;
+            return false;
         };
+        let dependencies = self.no_landing_listeners(event);
         self.dispatch_vibration(
             "minecraft:hit_ground",
             event.position,
@@ -13207,6 +13455,11 @@ impl LoadedSession {
             Some(crate::vibration::VibrationSource::default()),
             Some(&affected),
         );
+        let Ok(dependencies) = dependencies else {
+            return false;
+        };
+        self.landing_listener_sources.extend(dependencies);
+        true
     }
 
     /// Deliver a game event with its source and optional affected block.
@@ -13874,6 +14127,7 @@ impl LoadedSession {
         let mut positions = self.dirty_chunk_positions();
         positions.extend(self.dirty_poi_chunk_positions());
         positions.extend(self.tracked_entity_chunk_positions()?);
+        positions.extend(self.landing_listener_sources.keys().copied());
         positions.extend(
             self.deferred_saved_postprocessing
                 .keys()
@@ -27388,7 +27642,10 @@ impl LoadedSession {
         for vibration in vibrations {
             match vibration {
                 crate::items::ItemVibration::Splash(entry) => self.dispatch_item_splash(entry),
-                crate::items::ItemVibration::Landing(event) => self.dispatch_entity_landing(event),
+                crate::items::ItemVibration::Landing(event) => {
+                    let verified = self.dispatch_entity_landing(event);
+                    self.dropped_items.resolve_landing_effect(verified);
+                }
                 crate::items::ItemVibration::CactusDamage(position) => {
                     self.dispatch_vibration("minecraft:entity_damage", position, None, None, None)
                 }
@@ -27396,7 +27653,8 @@ impl LoadedSession {
         }
         let landings: Vec<_> = self.experience_orbs.drain_landing_events().collect();
         for event in landings {
-            self.dispatch_entity_landing(event);
+            let verified = self.dispatch_entity_landing(event);
+            self.experience_orbs.resolve_landing_effect(verified);
         }
         let entries: Vec<_> = self.dropped_items.drain_water_entries().collect();
         for mut entry in entries {
@@ -55901,6 +56159,215 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn landing_no_listener_proof_rechecks_chunks_and_saved_sources() {
+        use native_persistence::nbt::{NamedTag, Tag, TagType};
+        use native_persistence::world::{GenerationChunkSource, LoadedChunk, SavedEntityChunk};
+        use native_world::loaded::SavedBlockEntities;
+
+        let (_directory, _reader, mut session) = locked_session_for_save();
+        let home = session.player_chunk().unwrap();
+        let terrain_document = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![("test".into(), Tag::Int(1))]),
+        };
+        let terrain_fingerprint = native_persistence::nbt::fingerprint(&terrain_document).unwrap();
+        let air = session.states[0];
+        let mut template = session.world.chunks[&home].as_ref().clone();
+        template.sections.insert(
+            1,
+            Arc::new(Section {
+                blocks: Some(Box::new([air; BLOCK_COUNT])),
+                biomes: None,
+                block_light: None,
+                sky_light: None,
+            }),
+        );
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let pos = ChunkPos {
+                    x: home.x + dx,
+                    z: home.z + dz,
+                };
+                let mut chunk = template.clone();
+                chunk.position = pos;
+                let world = Arc::make_mut(&mut session.world);
+                world.chunks.insert(pos, Arc::new(chunk));
+                world
+                    .saved_block_entities
+                    .insert(pos, SavedBlockEntities::Empty);
+                world.remember_saved_chunk_source(pos, terrain_fingerprint);
+                session.entity_chunks.insert(pos, SavedEntityData::Empty);
+            }
+        }
+        session.set_vanilla_block_ids(Arc::new(BTreeSet::from([
+            "minecraft:air".into(),
+            "minecraft:stone".into(),
+            "minecraft:sculk_sensor".into(),
+        ])));
+        let event = crate::saved_entity::LandingEvent {
+            position: session.origin.as_dvec3() + DVec3::new(8.5, 1.0, 8.5),
+            support: IVec3::new(8, 0, 8),
+            source: Some([1, 2, 3, 4]),
+        };
+        let proof = session.no_landing_listeners(event).unwrap();
+        assert_eq!(proof.len(), 9);
+        assert_eq!(session.landing_terrain_cache.len(), 9);
+        session.landing_listener_sources.extend(proof);
+        assert_eq!(session.partial_save_source_positions().unwrap().len(), 9);
+
+        let mut sources = BTreeMap::new();
+        for (&pos, _) in &session.landing_listener_sources {
+            let key = native_persistence::world::ChunkPos { x: pos.x, z: pos.z };
+            sources.insert(
+                key,
+                GenerationChunkSource {
+                    terrain: Some(LoadedChunk {
+                        position: key,
+                        data_version: 5023,
+                        status: Some("minecraft:full".into()),
+                        document: Arc::new(terrain_document.clone()),
+                        sections: Vec::new(),
+                    }),
+                    entities: None,
+                    poi: None,
+                },
+            );
+        }
+        assert!(session.validate_landing_listener_sources(&sources).is_ok());
+        let key = native_persistence::world::ChunkPos {
+            x: home.x,
+            z: home.z,
+        };
+        let changed = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![("test".into(), Tag::Int(2))]),
+        };
+        sources
+            .get_mut(&key)
+            .unwrap()
+            .terrain
+            .as_mut()
+            .unwrap()
+            .document = Arc::new(changed);
+        assert!(session.validate_landing_listener_sources(&sources).is_err());
+        sources
+            .get_mut(&key)
+            .unwrap()
+            .terrain
+            .as_mut()
+            .unwrap()
+            .document = Arc::new(terrain_document);
+        let entity_document = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![]),
+        };
+        session
+            .landing_listener_sources
+            .get_mut(&home)
+            .unwrap()
+            .entities = Some(native_persistence::nbt::fingerprint(&entity_document).unwrap());
+        sources.get_mut(&key).unwrap().entities = Some(SavedEntityChunk {
+            position: key,
+            document: Arc::new(entity_document),
+        });
+        assert!(session.validate_landing_listener_sources(&sources).is_ok());
+        sources.get_mut(&key).unwrap().entities = None;
+        assert!(session.validate_landing_listener_sources(&sources).is_err());
+        session
+            .landing_listener_sources
+            .get_mut(&home)
+            .unwrap()
+            .entities = None;
+
+        let original = Arc::clone(&session.world.chunks[&home]);
+        let sensor = session.intern_block(state("minecraft:sculk_sensor", &[]));
+        let world = Arc::make_mut(&mut session.world);
+        let chunk = Arc::make_mut(world.chunks.get_mut(&home).unwrap());
+        Arc::make_mut(chunk.sections.get_mut(&0).unwrap())
+            .blocks
+            .as_mut()
+            .unwrap()[0] = sensor;
+        assert!(
+            session.no_landing_listeners(event).is_err(),
+            "a cached proof accepted a new listener block"
+        );
+        Arc::make_mut(&mut session.world)
+            .chunks
+            .insert(home, original);
+        assert!(session.no_landing_listeners(event).is_ok());
+        session.entity_chunks.insert(
+            home,
+            SavedEntityData::from_generated(
+                home,
+                &[Tag::Compound(vec![(
+                    "id".into(),
+                    Tag::String("minecraft:warden".into()),
+                )])],
+            )
+            .unwrap(),
+        );
+        assert!(
+            session.no_landing_listeners(event).is_err(),
+            "an unknown entity was accepted"
+        );
+        session.entity_chunks.insert(home, SavedEntityData::Empty);
+        session.entity_chunks.insert(
+            home,
+            SavedEntityData::from_generated(
+                home,
+                &[Tag::Compound(vec![
+                    ("id".into(), Tag::String("minecraft:pig".into())),
+                    (
+                        "Passengers".into(),
+                        Tag::List {
+                            element_type: TagType::Compound,
+                            values: vec![],
+                        },
+                    ),
+                ])],
+            )
+            .unwrap(),
+        );
+        assert!(
+            session.no_landing_listeners(event).is_err(),
+            "an entity with unverified passengers was accepted"
+        );
+        session.entity_chunks.insert(home, SavedEntityData::Empty);
+        let position = session.origin + IVec3::new(8, 0, 8);
+        let block_entities = SavedBlockEntities::Encoded(
+            native_persistence::nbt::write(&NamedTag {
+                name: "".into(),
+                value: Tag::List {
+                    element_type: TagType::Compound,
+                    values: vec![Tag::Compound(vec![
+                        ("id".into(), Tag::String("example:unknown".into())),
+                        ("x".into(), Tag::Int(position.x)),
+                        ("y".into(), Tag::Int(position.y)),
+                        ("z".into(), Tag::Int(position.z)),
+                    ])],
+                },
+            })
+            .unwrap()
+            .into(),
+        );
+        Arc::make_mut(&mut session.world)
+            .saved_block_entities
+            .insert(home, block_entities);
+        assert!(
+            session.no_landing_listeners(event).is_err(),
+            "an unknown block entity was accepted"
+        );
+        Arc::make_mut(&mut session.world)
+            .saved_block_entities
+            .insert(home, SavedBlockEntities::Empty);
+        Arc::make_mut(&mut session.world).chunks.remove(&home);
+        assert!(
+            session.no_landing_listeners(event).is_err(),
+            "a missing chunk was accepted"
+        );
     }
 
     #[test]

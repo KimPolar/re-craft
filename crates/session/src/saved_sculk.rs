@@ -350,7 +350,7 @@ fn listener(tag: &Tag, registry: &BTreeSet<String>) -> Result<VibrationData> {
 }
 
 /// The registry must be the complete set of game-event IDs in the active world.
-fn entities(payload: &SavedBlockEntities, chunk: ChunkPos) -> Result<Vec<(IVec3, Tag)>> {
+pub(crate) fn entities(payload: &SavedBlockEntities, chunk: ChunkPos) -> Result<Vec<(IVec3, Tag)>> {
     let bytes = match payload {
         SavedBlockEntities::Empty => return Ok(Vec::new()),
         SavedBlockEntities::Unavailable => bail!("block entity data is unavailable"),

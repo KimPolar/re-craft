@@ -369,7 +369,9 @@ fn existing_generated_world_saves_ticked_ore_entities() -> Result<()> {
     drop(runtime);
     drop(streamer);
 
-    save_private_play_session(&path, &lock, session, &mut resources, &expected)?;
+    save_private_play_session(&path, &lock, session, &mut resources, &expected, |_| {
+        anyhow::bail!("unexpected POI change")
+    })?;
 
     let mut reader =
         WorldReader::open_with_session(&path, DimensionId::parse("overworld")?, lock.clone())?;
@@ -671,7 +673,9 @@ fn existing_generated_world_saves_ticked_ore_entities() -> Result<()> {
     let collected = session.snapshot();
     drop(runtime);
     drop(streamer);
-    save_private_play_session(&path, &lock, session, &mut resources, &collected)?;
+    save_private_play_session(&path, &lock, session, &mut resources, &collected, |_| {
+        anyhow::bail!("unexpected POI change")
+    })?;
 
     let mut reader =
         WorldReader::open_with_session(&path, DimensionId::parse("overworld")?, lock.clone())?;
@@ -851,7 +855,14 @@ fn existing_generated_world_saves_ticked_ore_entities() -> Result<()> {
         .clone();
     drop(runtime);
     drop(streamer);
-    save_private_play_session(&path, &lock, session, &mut resources, &landed_snapshot)?;
+    save_private_play_session(
+        &path,
+        &lock,
+        session,
+        &mut resources,
+        &landed_snapshot,
+        |_| anyhow::bail!("unexpected POI change"),
+    )?;
 
     let mut reader =
         WorldReader::open_with_session(&path, DimensionId::parse("overworld")?, lock.clone())?;
@@ -958,6 +969,7 @@ fn save_private_play_session(
     session: native_session::loaded::LoadedSession,
     resources: &mut native_resources::packs::ResourceStack,
     expected: &native_session::WorldSnapshot,
+    validate_poi_type: impl FnMut(&native_persistence::nbt::JavaString) -> Result<()>,
 ) -> Result<()> {
     let mut reader =
         WorldReader::open_with_session(path, DimensionId::parse("overworld")?, lock.clone())?;
@@ -1020,7 +1032,7 @@ fn save_private_play_session(
             );
             Ok(())
         },
-        |_| anyhow::bail!("unexpected POI change"),
+        validate_poi_type,
         1,
     )?;
     let mut edits: std::collections::BTreeMap<_, _> = expected
@@ -1229,6 +1241,14 @@ fn existing_generated_world_saves_after_ore_mining() -> Result<()> {
 /// Add the two test items before opening the copied world; never touch the
 /// source fixture or overwrite an occupied inventory slot.
 fn equip_private_ore_mining_fixture(path: &std::path::Path) -> Result<()> {
+    equip_private_items(
+        path,
+        &[(0, "minecraft:diamond_ore"), (1, "minecraft:iron_pickaxe")],
+    )
+}
+
+/// Prepare only an independently copied world before its session is opened.
+fn equip_private_items(path: &std::path::Path, items: &[(u8, &str)]) -> Result<()> {
     use flate2::{Compression, write::GzEncoder};
     use native_persistence::nbt::{self, Tag, TagType};
     use native_session::inventory::PlayerSlot;
@@ -1243,11 +1263,13 @@ fn equip_private_ore_mining_fixture(path: &std::path::Path) -> Result<()> {
     ensure!(files.len() == 1, "expected one private test player");
     let mut player = nbt::read_gzip(std::fs::File::open(&files[0])?)?;
     let inventory = native_session::player_data::read_saved_player(&player)?;
-    ensure!(
-        inventory.slot(PlayerSlot::Storage(0)).is_none()
-            && inventory.slot(PlayerSlot::Storage(1)).is_none(),
-        "test inventory slots are occupied"
-    );
+    let mut slots = BTreeSet::new();
+    for &(slot, _) in items {
+        ensure!(
+            slot < 36 && slots.insert(slot) && inventory.slot(PlayerSlot::Storage(slot)).is_none(),
+            "test inventory slot {slot} is invalid, repeated or occupied"
+        );
+    }
     let Tag::Compound(fields) = &mut player.value else {
         anyhow::bail!("test player is not a compound");
     };
@@ -1278,9 +1300,9 @@ fn equip_private_ore_mining_fixture(path: &std::path::Path) -> Result<()> {
         "invalid test inventory"
     );
     *element_type = TagType::Compound;
-    for (slot, id) in [(0, "minecraft:diamond_ore"), (1, "minecraft:iron_pickaxe")] {
+    for &(slot, id) in items {
         values.push(Tag::Compound(vec![
-            ("Slot".into(), Tag::Byte(slot)),
+            ("Slot".into(), Tag::Byte(i8::try_from(slot)?)),
             ("id".into(), Tag::String(id.into())),
             ("count".into(), Tag::Int(1)),
         ]));
@@ -1295,6 +1317,125 @@ fn equip_private_ore_mining_fixture(path: &std::path::Path) -> Result<()> {
     compressed.write_all(&nbt::write(&player)?)?;
     std::fs::write(&files[0], compressed.finish()?)?;
     Ok(())
+}
+
+/// Exercise placement, POI reconciliation and transactional save on a private
+/// copy. The caller can then let Java inspect and rewrite that copy.
+pub(crate) fn play_and_save_lodestone(
+    path: &std::path::Path,
+    game: &std::path::Path,
+) -> Result<glam::IVec3> {
+    let fixture = private_play_save_world()?;
+    let root = std::fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/region-test-temp"),
+    )?;
+    let copy = std::fs::canonicalize(path)?;
+    ensure!(
+        copy != fixture && copy != root && copy.starts_with(&root),
+        "POI test must modify a private fixture copy"
+    );
+    equip_private_items(path, &[(0, "minecraft:lodestone")])?;
+    let dimension = DimensionId::parse("overworld")?;
+    let mut reader = WorldReader::open_for_session(path, dimension.clone())?;
+    ensure!(reader.saved_world_seed()? == Some(-1), "wrong test seed");
+    let lock = reader
+        .session_guard()
+        .context("test world session lock is missing")?;
+    let crate::PreparedWorld::Play(prepared) = crate::prepare_world_with_session(
+        path,
+        game,
+        &[],
+        crate::ViewOptions {
+            dimension: None,
+            chunk: None,
+            radius: 1,
+            smoke_test: false,
+            block_report: None,
+            play: true,
+            video: crate::menu_settings::VideoSettings::default(),
+        },
+        None,
+        Some(lock.clone()),
+    )?
+    else {
+        anyhow::bail!("generated world did not open for play")
+    };
+    let crate::PreparedPlayWorld {
+        mut session,
+        mut resources,
+        mut streamer,
+        holder_runtime,
+        ..
+    } = *prepared;
+    let mut runtime = holder_runtime.context("saved holder runtime was not installed")?;
+    for _ in 0..20 {
+        advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+    }
+    let target = place_survival_block(
+        &mut runtime,
+        &mut session,
+        &mut streamer,
+        "minecraft:lodestone",
+        None,
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !session.required_shape_update_chunks().is_empty() {
+        for pos in session.required_shape_update_chunks() {
+            if !session.has_resident_or_parked_chunk(pos) {
+                ensure!(
+                    reader
+                        .read_chunk(pos.x, pos.z)?
+                        .is_some_and(|chunk| chunk.is_full()),
+                    "required shape dependency is not generated: {pos:?}"
+                );
+            }
+        }
+        ensure!(Instant::now() < deadline, "shape updates did not settle");
+        advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !runtime.service_with_limit(&mut session, &mut streamer, 64)? {
+        ensure!(
+            Instant::now() < deadline,
+            "saved holder executor did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let snapshot = session.snapshot();
+    drop(runtime);
+    drop(streamer);
+    drop(reader);
+    save_private_play_session(path, &lock, session, &mut resources, &snapshot, |id| {
+        ensure!(id.matches("minecraft:lodestone"), "unexpected POI type");
+        Ok(())
+    })?;
+    let mut reader = WorldReader::open_with_session(path, dimension, lock)?;
+    let chunk = reader
+        .read_chunk(target.x.div_euclid(16), target.z.div_euclid(16))?
+        .context("saved lodestone terrain is missing")?;
+    ensure!(
+        chunk
+            .block(target.x, target.y, target.z)
+            .is_some_and(|state| state.name.matches("minecraft:lodestone")),
+        "saved lodestone is missing"
+    );
+    let poi = reader
+        .read_poi_chunk(target.x.div_euclid(16), target.z.div_euclid(16))?
+        .context("saved lodestone POI chunk is missing")?;
+    let section = poi
+        .sections
+        .get(&target.y.div_euclid(16))
+        .context("lodestone POI section is missing")?;
+    ensure!(section.valid, "lodestone POI section is invalid");
+    ensure!(
+        section.records.iter().any(|record| {
+            record.position == target.to_array()
+                && record.type_id.matches("minecraft:lodestone")
+                && record.free_tickets == 0
+        }),
+        "saved lodestone POI record is missing"
+    );
+    Ok(target)
 }
 
 /// Run the same play/save path with the vanilla random-tick speed. The game
@@ -5190,12 +5331,14 @@ fn verify_mined_data_with_java(
     Ok(())
 }
 
-fn place_and_mine_survival_ore(
+/// Place a supported block through the same input path as a player.
+fn place_survival_block(
     runtime: &mut crate::saved_holder_runtime::SavedHolderRuntime,
     session: &mut native_session::loaded::LoadedSession,
     streamer: &mut crate::chunk_stream::ChunkStreamer,
+    expected: &str,
     required_chunk: Option<ChunkPos>,
-) -> Result<BlockPosition> {
+) -> Result<glam::IVec3> {
     use native_session::{GameMode, inventory::PlayerSlot};
     use native_world::{collision, raycast::raycast_shapes};
 
@@ -5205,22 +5348,11 @@ fn place_and_mine_survival_ore(
         "fixture is not survival"
     );
     ensure!(
-        before.experience_orbs.is_empty(),
-        "fixture already contains experience orbs"
-    );
-    ensure!(
         before
             .inventory
             .slot(PlayerSlot::Storage(0))
-            .is_some_and(|item| item.id() == "minecraft:diamond_ore"),
-        "ore is missing"
-    );
-    ensure!(
-        before
-            .inventory
-            .slot(PlayerSlot::Storage(1))
-            .is_some_and(|item| item.id() == "minecraft:iron_pickaxe"),
-        "pickaxe is missing"
+            .is_some_and(|item| item.id() == expected),
+        "placement item is missing"
     );
     let world = before.world.loaded().context("loaded world missing")?;
     let outlines: Vec<_> = world
@@ -5281,7 +5413,7 @@ fn place_and_mine_survival_ore(
             }
         }
     }
-    let (target, yaw, pitch) = target.context("no reachable support for placing ore")?;
+    let (target, yaw, pitch) = target.context("no reachable support for placement")?;
     session.submit_command(PlayerCommand::SelectSlot(0));
     session.submit_command(PlayerCommand::Look {
         yaw: yaw - before.player.yaw,
@@ -5296,9 +5428,40 @@ fn place_and_mine_survival_ore(
             .world
             .loaded()
             .and_then(|world| world.block(target.x, target.y, target.z))
-            .is_some_and(|state| state.name == "minecraft:diamond_ore"),
-        "ore placement failed at {target:?}"
+            .is_some_and(|state| state.name == expected),
+        "{expected} placement failed at {target:?}"
     );
+    Ok(target)
+}
+
+fn place_and_mine_survival_ore(
+    runtime: &mut crate::saved_holder_runtime::SavedHolderRuntime,
+    session: &mut native_session::loaded::LoadedSession,
+    streamer: &mut crate::chunk_stream::ChunkStreamer,
+    required_chunk: Option<ChunkPos>,
+) -> Result<BlockPosition> {
+    use native_session::inventory::PlayerSlot;
+
+    let before = session.snapshot();
+    ensure!(
+        before.experience_orbs.is_empty(),
+        "fixture already contains experience orbs"
+    );
+    ensure!(
+        before
+            .inventory
+            .slot(PlayerSlot::Storage(1))
+            .is_some_and(|item| item.id() == "minecraft:iron_pickaxe"),
+        "pickaxe is missing"
+    );
+    let target = place_survival_block(
+        runtime,
+        session,
+        streamer,
+        "minecraft:diamond_ore",
+        required_chunk,
+    )?;
+    let placed = session.snapshot();
     let vector = (target - placed.origin).as_vec3() + glam::Vec3::splat(0.5) - placed.player.eye();
     let direction = vector.normalize();
     session.submit_command(PlayerCommand::SelectSlot(1));

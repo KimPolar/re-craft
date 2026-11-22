@@ -70987,7 +70987,16 @@ pub(crate) mod tests {
             values[0].get("type"),
             Some(&Tag::String("minecraft:lodestone".into()))
         );
-        assert_eq!(values[0].get("free_tickets"), Some(&Tag::Int(0)));
+        assert_eq!(values[0].get("free_tickets"), None);
+        let decoded_poi = native_persistence::world::SavedPoiChunk::from_document(
+            poi.document().clone(),
+            native_persistence::world::ChunkPos {
+                x: home.x,
+                z: home.z,
+            },
+        )
+        .unwrap();
+        assert_eq!(decoded_poi.sections[&0].records[0].free_tickets, 0);
         let terrain = snapshot.session().player_and_terrain().chunks()[&home].document();
         let sections = native_persistence::palette::decode_sections(&terrain.value).unwrap();
         assert!(

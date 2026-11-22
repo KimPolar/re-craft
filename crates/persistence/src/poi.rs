@@ -17,6 +17,18 @@ pub struct PoiBlockChange {
     pub replacement: BlockState,
 }
 
+/// PoiRecord.Packed omits its default `free_tickets` value of zero.
+fn new_poi_record(position: [i32; 3], kind: poi::PoiType) -> Tag {
+    let mut fields = vec![
+        ("pos".into(), Tag::IntArray(position.to_vec())),
+        ("type".into(), Tag::String(kind.id.into())),
+    ];
+    if kind.max_tickets != 0 {
+        fields.push(("free_tickets".into(), Tag::Int(i32::from(kind.max_tickets))));
+    }
+    Tag::Compound(fields)
+}
+
 fn section_key(pos: [i32; 3]) -> u16 {
     ((pos[0] & 15) << 8 | (pos[2] & 15) << 4 | (pos[1] & 15)) as u16
 }
@@ -413,13 +425,10 @@ pub fn refresh_section(
     );
     let mut records = Vec::with_capacity(discovered.len());
     for (position, kind) in discovered {
-        records.push(old.remove(&position).unwrap_or_else(|| {
-            Tag::Compound(vec![
-                ("pos".into(), Tag::IntArray(position.to_vec())),
-                ("type".into(), Tag::String(kind.id.into())),
-                ("free_tickets".into(), Tag::Int(i32::from(kind.max_tickets))),
-            ])
-        }));
+        records.push(
+            old.remove(&position)
+                .unwrap_or_else(|| new_poi_record(position, kind)),
+        );
     }
     let discarded_positions = old.into_keys().collect();
     let replacement = Tag::List {
@@ -899,11 +908,7 @@ fn draft_changes(
         {
             // PoiSection.add uses map.put when a different type already exists.
             // Replacing the value keeps the key's hash slot and map size.
-            values[index] = Tag::Compound(vec![
-                ("pos".into(), Tag::IntArray(change.position.to_vec())),
-                ("type".into(), Tag::String(kind.id.into())),
-                ("free_tickets".into(), Tag::Int(i32::from(kind.max_tickets))),
-            ]);
+            values[index] = new_poi_record(change.position, kind);
             section.records[index] = SavedPoiRecord {
                 position: change.position,
                 type_id: kind.id.into(),
@@ -923,11 +928,7 @@ fn draft_changes(
         if let Some(kind) = after {
             order.insert(section_key(change.position));
             *element_type = TagType::Compound;
-            values.push(Tag::Compound(vec![
-                ("pos".into(), Tag::IntArray(change.position.to_vec())),
-                ("type".into(), Tag::String(kind.id.into())),
-                ("free_tickets".into(), Tag::Int(i32::from(kind.max_tickets))),
-            ]));
+            values.push(new_poi_record(change.position, kind));
             section.records.push(SavedPoiRecord {
                 position: change.position,
                 type_id: kind.id.into(),
@@ -1523,6 +1524,71 @@ mod tests {
         assert!(section.valid);
         assert_eq!(section.records[0].position, [2, 4, 0]);
         assert_eq!(section.records[0].free_tickets, 32);
+    }
+
+    #[test]
+    fn new_poi_records_omit_default_ticket_count_but_preserve_existing_data() {
+        fn record(document: &NamedTag, position: [i32; 3]) -> &Tag {
+            let Some(Tag::List { values, .. }) = document
+                .value
+                .get("Sections")
+                .and_then(|sections| sections.get("0"))
+                .and_then(|section| section.get("Records"))
+            else {
+                panic!("POI records are missing")
+            };
+            values
+                .iter()
+                .find(|value| value.get("pos") == Some(&Tag::IntArray(position.to_vec())))
+                .expect("POI record is missing")
+        }
+
+        let position = ChunkPos { x: 0, z: 0 };
+        let refreshed = refresh_section(
+            None,
+            position,
+            0,
+            &terrain(&[(2, "lodestone"), (3, "bell")]),
+            |_| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap()
+        .document
+        .unwrap();
+        assert_eq!(record(&refreshed, [2, 4, 0]).get("free_tickets"), None);
+        assert_eq!(
+            record(&refreshed, [3, 4, 0]).get("free_tickets"),
+            Some(&Tag::Int(32))
+        );
+
+        let change = edit(2, state("air", &[]), state("lodestone", &[]));
+        let added =
+            draft_ordered_poi_notifications(None, position, &[change], |_| Ok(()), |_| Ok(()))
+                .unwrap()
+                .document
+                .unwrap();
+        assert_eq!(record(&added, [2, 4, 0]).get("free_tickets"), None);
+        assert_eq!(
+            decode_poi_chunk(added, position).unwrap().sections[&0].records[0].free_tickets,
+            0
+        );
+
+        let saved = source(true);
+        let replaced = draft_ordered_poi_notifications(
+            Some(&saved),
+            position,
+            &[edit(0, state("air", &[]), state("lodestone", &[]))],
+            |_| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap()
+        .document
+        .unwrap();
+        assert_eq!(record(&replaced, [0, 4, 0]).get("free_tickets"), None);
+        assert_eq!(
+            record(&replaced, [1, 4, 0]).get("future"),
+            Some(&Tag::String("retained".into()))
+        );
     }
 
     #[test]

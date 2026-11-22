@@ -344,7 +344,9 @@ public class GeneratedWorldJavaOracle {
                         var before = sections.get(key);
                         var packed = PoiSection.Packed.CODEC.parse(poiOps, before).getOrThrow();
                         var encoded = PoiSection.Packed.CODEC.encodeStart(poiOps, packed).getOrThrow();
-                        if (!Objects.equals(before, encoded)) throw new AssertionError("POI section changed: " + pos + " " + key);
+                        if (!Objects.equals(before, encoded)) throw new AssertionError("POI section changed: "
+                                + pos + " " + key + ": " + before + " != " + encoded);
+                        sections.put(key, encoded);
                     }
                 }
                 try (var output = region.getChunkDataOutputStream(pos)) { NbtIo.write(original, (DataOutput) output); }

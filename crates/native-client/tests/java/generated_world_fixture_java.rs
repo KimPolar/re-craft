@@ -77,6 +77,39 @@ fn played_portal_world_round_trips_through_java() -> Result<()> {
     round_trip_world(&world_path, temp.path(), &game, true)
 }
 
+/// Exercise an actual block interaction that creates a POI, then verify its
+/// region alongside all saved terrain and entities with the Java codecs.
+#[test]
+#[ignore = "requires a private generated 26.3 world, Minecraft 26.3 and Java 25 JDK"]
+fn played_lodestone_poi_round_trips_through_java() -> Result<()> {
+    let (temp, world_path) = private_fixture_copy()?;
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let target =
+        crate::generated_save_integration_tests::play_and_save_lodestone(&world_path, &game)?;
+    round_trip_world(&world_path, temp.path(), &game, true)?;
+    let mut reader = native_persistence::world::WorldReader::open(
+        &world_path,
+        native_persistence::world::DimensionId::parse("overworld")?,
+    )?;
+    let poi = reader
+        .read_poi_chunk(target.x.div_euclid(16), target.z.div_euclid(16))?
+        .context("rewritten lodestone POI chunk is missing")?;
+    ensure!(
+        poi.sections
+            .get(&target.y.div_euclid(16))
+            .is_some_and(|section| section.valid
+                && section.records.iter().any(|record| {
+                    record.position == target.to_array()
+                        && record.type_id.matches("minecraft:lodestone")
+                        && record.free_tickets == 0
+                })),
+        "Java did not preserve the lodestone POI"
+    );
+    Ok(())
+}
+
 fn round_trip_world(world_path: &Path, temp: &Path, game: &Path, played: bool) -> Result<()> {
     let dimension = native_persistence::world::DimensionId::parse("overworld")?;
     let sidecars = world_path.join("dimensions/minecraft/overworld");

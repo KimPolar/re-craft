@@ -5806,7 +5806,7 @@ impl DecorationRegion<'_> {
                     old.name.as_str(),
                     "minecraft:vine" | "minecraft:red_mushroom" | "minecraft:brown_mushroom"
                 ),
-            "unsupported fallen tree source effects"
+            "unsupported fallen tree source effects at {pos:?}: {old:?} -> {state:?}"
         );
         self.set_proto_block(pos, state)?;
         Ok(())
@@ -5814,18 +5814,24 @@ impl DecorationRegion<'_> {
 }
 impl FallenFeatureWorld for DecorationRegion<'_> {
     fn fallen_sturdy_below(&mut self, pos: [i32; 3]) -> Result<bool> {
-        let below = OreWorld::block(self, [pos[0], pos[1].wrapping_sub(1), pos[2]])?;
+        let below_pos = [pos[0], pos[1].wrapping_sub(1), pos[2]];
+        let below = OreWorld::block(self, below_pos)?;
         if tree_oak_log(&below) {
             return Ok(true);
+        }
+        if tree_leaf_litter(&below)? {
+            return Ok(false);
         }
         ensure!(
             !matches!(
                 below.name.as_str(),
                 "minecraft:cactus" | "minecraft:cactus_flower" | "minecraft:sugar_cane"
             ),
-            "unsupported fallen tree support shape"
+            "unsupported fallen tree support shape at {below_pos:?}: {below:?}"
         );
-        disk_safe_solid(&below.name).context("unsupported fallen tree support shape")
+        disk_safe_solid(&below.name).with_context(|| {
+            format!("unsupported fallen tree support shape at {below_pos:?}: {below:?}")
+        })
     }
     fn fallen_write_log(
         &mut self,
@@ -24629,6 +24635,29 @@ mod tests {
     }
 
     #[test]
+    fn fallen_tree_leaf_litter_support_rejects_malformed_states() {
+        let (mut terrain, tags, motion, _) = fixture();
+        let center = ChunkPos { x: 0, z: 0 };
+        let mut region = terrain
+            .decoration_region(&tags, &motion, BTreeSet::from([center]))
+            .unwrap();
+        for facing in ["north", "south", "east", "west"] {
+            for amount in 1..=4 {
+                let mut litter = state("leaf_litter");
+                litter.properties.insert("facing".into(), facing.into());
+                litter
+                    .properties
+                    .insert("segment_amount".into(), amount.to_string());
+                region.set_section_block([8, 7, 8], &litter).unwrap();
+                assert!(!region.fallen_sturdy_below([8, 8, 8]).unwrap());
+            }
+        }
+        let invalid = state("leaf_litter");
+        region.set_section_block([8, 7, 8], &invalid).unwrap();
+        assert!(region.fallen_sturdy_below([8, 8, 8]).is_err());
+    }
+
+    #[test]
     #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
     fn installed_fallen_oak_chunk_matches_java() {
         use std::{path::PathBuf, process::Command};
@@ -24675,6 +24704,32 @@ mod tests {
             .arg("-classpath")
             .arg(&cp)
             .arg("FallenTreeChunkOracle"));
+        let (mut terrain, support_tags, support_motion, _) = fixture();
+        let mut support_region = terrain
+            .decoration_region(
+                &support_tags,
+                &support_motion,
+                BTreeSet::from([ChunkPos { x: 0, z: 0 }]),
+            )
+            .unwrap();
+        let mut support_count = 0;
+        for line in actual.lines().filter_map(|line| line.strip_prefix("S ")) {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            assert_eq!(fields.len(), 3, "{line}");
+            let mut litter = state("leaf_litter");
+            litter.properties.insert("facing".into(), fields[0].into());
+            litter
+                .properties
+                .insert("segment_amount".into(), fields[1].into());
+            support_region.set_section_block([8, 7, 8], &litter).unwrap();
+            assert_eq!(
+                support_region.fallen_sturdy_below([8, 8, 8]).unwrap(),
+                fields[2].parse::<bool>().unwrap(),
+                "{line}"
+            );
+            support_count += 1;
+        }
+        assert_eq!(support_count, 16);
         let mut resources = native_resources::packs::ResourceStack::open(&game).unwrap();
         let generated = resources.vanilla_generated_block_registry().unwrap();
         let registry = resources.vanilla_block_ids().unwrap();

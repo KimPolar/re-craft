@@ -6,6 +6,7 @@ import net.minecraft.server.Bootstrap;
 import net.minecraft.core.*;
 import net.minecraft.util.valueproviders.UniformInt;
 import net.minecraft.util.random.WeightedList;
+import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
@@ -18,7 +19,7 @@ import net.minecraft.world.level.levelgen.feature.stateproviders.WeightedStatePr
 import net.minecraft.world.level.levelgen.feature.treedecorators.*;
 
 public class FallenTreeChunkOracle {
- @SuppressWarnings("unchecked") public static void main(String[] args){
+ @SuppressWarnings("unchecked") public static void main(String[] args) throws Exception {
   var out=System.out;SharedConstants.tryDetectVersion();Bootstrap.bootStrap();
   for(long seed:new long[]{0,1,-1,987654321,11,42,100,218}){
    var blocks=new HashMap<BlockPos,BlockState>();
@@ -41,6 +42,17 @@ public class FallenTreeChunkOracle {
     result.add(x+","+y+","+z+","+name+extra);
    }
    out.printf("C %d %s B %s R %d%n",seed,ok,String.join(";",result),random.nextLong());
+  }
+  var support=FallenTreeFeature.class.getDeclaredMethod("isOverSolidGround",LevelAccessor.class,BlockPos.class);
+  support.setAccessible(true);
+  var feature=new FallenTreeFeature(BlockStateProvider.holderOf(Blocks.OAK_LOG),UniformInt.of(4,7),List.of(),List.of());
+  var pos=new BlockPos(8,8,8);
+  for(var state:Blocks.LEAF_LITTER.getStateDefinition().getPossibleStates()){
+   var world=(LevelAccessor)Proxy.newProxyInstance(LevelAccessor.class.getClassLoader(),new Class[]{LevelAccessor.class},(proxy,m,v)->{
+    if(m.getName().equals("getBlockState") && pos.below().equals(v[0]))return state;
+    throw new AssertionError(m.toString());
+   });
+   out.printf("S %s %d %s%n",state.getValue(BlockStateProperties.HORIZONTAL_FACING),state.getValue(BlockStateProperties.SEGMENT_AMOUNT),support.invoke(feature,world,pos));
   }
  }
 }

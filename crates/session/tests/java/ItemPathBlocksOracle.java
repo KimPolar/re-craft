@@ -42,10 +42,11 @@ public class ItemPathBlocksOracle {
                 throw new AssertionError(name + " has unexpected states or fluids");
             if (!name.equals("minecraft:grass_block") && states.stream().anyMatch(state -> !state.getProperties().isEmpty()))
                 throw new AssertionError(name + " has unexpected properties");
-            boolean expectedAir = name.equals("minecraft:air") || name.equals("minecraft:cave_air") || name.equals("minecraft:void_air");
+            boolean expectedEmptyCollision = name.equals("minecraft:air") || name.equals("minecraft:cave_air") || name.equals("minecraft:void_air")
+                || name.equals("minecraft:short_grass") || name.equals("minecraft:fern") || name.equals("minecraft:dead_bush");
             for (var state : states) {
                 var shape = state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
-                if (expectedAir ? !shape.isEmpty() : !Block.isShapeFullBlock(shape))
+                if (expectedEmptyCollision ? !shape.isEmpty() : !Block.isShapeFullBlock(shape))
                     throw new AssertionError(name + " has unexpected collision shape");
             }
             if (name.equals("minecraft:grass_block") && states.stream().anyMatch(state ->

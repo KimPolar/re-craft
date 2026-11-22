@@ -30646,6 +30646,18 @@ const CREATED_ITEM_PLAIN_BLOCKS: &[&str] = &[
     "minecraft:gravel",
 ];
 
+// These states have empty collision, default contact hooks and no fluid in
+// Java 26.3. The proof still rejects unsupported water-contact combinations.
+const CREATED_ITEM_PASSABLE_BLOCKS: &[&str] = &[
+    "minecraft:short_grass",
+    "minecraft:fern",
+    "minecraft:dead_bush",
+];
+
+fn created_item_passable_block(state: &BlockState) -> bool {
+    state.properties.is_empty() && CREATED_ITEM_PASSABLE_BLOCKS.contains(&state.name.as_str())
+}
+
 fn created_item_plain_block(state: &BlockState) -> bool {
     if state.name == "minecraft:grass_block" {
         return state.properties.len() == 1
@@ -30779,7 +30791,8 @@ fn movement_start_clear(
                 if !matches!(
                     state.name.as_str(),
                     "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                ) && !(allow_water && ordinary_water_block(state))
+                ) && !(!allow_water && created_item_passable_block(state))
+                    && !(allow_water && ordinary_water_block(state))
                 {
                     return false;
                 }
@@ -30833,7 +30846,9 @@ fn movement_region_safe(
                 else {
                     return false;
                 };
-                if !created_item_plain_block(state) && !(allow_water && ordinary_water_block(state))
+                if !created_item_plain_block(state)
+                    && !(!allow_water && created_item_passable_block(state))
+                    && !(allow_water && ordinary_water_block(state))
                 {
                     return false;
                 }
@@ -70528,6 +70543,66 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn created_item_and_orb_paths_accept_collisionless_vegetation() {
+        for name in CREATED_ITEM_PASSABLE_BLOCKS {
+            assert!(created_item_passable_block(&state(name, &[])));
+            assert!(!created_item_passable_block(&state(
+                name,
+                &[("unexpected", "true")]
+            )));
+            let mut session = session();
+            let home = session.player_chunk().unwrap();
+            session
+                .set_initial_entity_chunk(home, SavedEntityData::Empty)
+                .unwrap();
+            let plant = session.intern_block(state(name, &[]));
+            assert!(session.set(IVec3::new(3, 3, 3), plant));
+            assert!(session.set(IVec3::new(4, 3, 3), plant));
+            let bounds = BoundingBox {
+                min: DVec3::new(3.25, 3.0, 3.25),
+                max: DVec3::new(3.75, 3.5, 3.75),
+            };
+            assert!(
+                created_item_path_safe(
+                    &session.world,
+                    session.origin,
+                    session.bounds,
+                    bounds,
+                    DVec3::ZERO
+                ),
+                "{name} blocked a collisionless path"
+            );
+            let (low, high) = created_item_path_region(bounds, DVec3::ZERO).unwrap();
+            assert!(!movement_region_safe(
+                &session.world,
+                session.origin,
+                session.bounds,
+                low,
+                high,
+                true
+            ));
+            assert!(!movement_start_clear(
+                &session.world,
+                session.origin,
+                bounds,
+                true
+            ));
+            let position = session.origin.as_dvec3() + DVec3::new(3.5, 3.0, 3.5);
+            session.experience_orbs.award(position, 7);
+            let stack = ItemStack::new(
+                "minecraft:stone".into(),
+                1,
+                64,
+                native_persistence::nbt::Tag::Compound(vec![]),
+            )
+            .unwrap();
+            session.dropped_items.spawn_from_entity(position, stack);
+            session.update(TICK);
+            assert!(session.draft_tracked_entity_chunks().is_ok(), "{name}");
+        }
+    }
+
+    #[test]
     #[cfg(target_os = "windows")]
     #[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
     fn created_item_plain_blocks_match_java_contact_behavior() {
@@ -70575,6 +70650,7 @@ pub(crate) mod tests {
             .arg("ItemPathBlocksOracle")
             .args(CREATED_ITEM_PLAIN_BLOCKS)
             .arg("minecraft:grass_block")
+            .args(CREATED_ITEM_PASSABLE_BLOCKS)
             .output()
             .unwrap();
         assert!(

@@ -5808,7 +5808,10 @@ impl DecorationRegion<'_> {
                 ),
             "unsupported fallen tree source effects at {pos:?}: {old:?} -> {state:?}"
         );
-        self.set_proto_block(pos, state)?;
+        self.tree_block_write = tree_generated_log(state);
+        let result = self.set_proto_block(pos, state);
+        self.tree_block_write = false;
+        result?;
         Ok(())
     }
 }
@@ -13552,6 +13555,34 @@ mod tests {
     #[test]
     #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
     fn staged_tree_section_updates_match_java_in_25_columns() {
+        check_staged_tree_section_updates(&[
+            ("log_active_sparse_birch_leaf_wide", false),
+            ("log_active_sparse_birch_log_wide", false),
+            ("tree_empty_birch_leaf_wide", false),
+            ("tree_empty_birch_log_wide", false),
+            ("tree_empty_birch_leaf_self_wide", false),
+            ("log_active_sparse_wide", false),
+            ("log_active_sparse_litter_wide", false),
+            ("tree_empty_full_wide", false),
+            ("tree_empty_partial_wide", false),
+            ("tree_empty_partial_register", false),
+            ("tree_empty_partial_register_empty", false),
+            ("tree_empty_full_activate", false),
+            ("tree_empty_active_wide", false),
+        ]);
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn staged_fallen_log_updates_match_java_in_25_columns() {
+        check_staged_tree_section_updates(&[
+            ("log_active_sparse_birch_log_wide", true),
+            ("tree_empty_birch_log_wide", true),
+            ("log_active_sparse_litter_wide", true),
+        ]);
+    }
+
+    fn check_staged_tree_section_updates(cases: &[(&str, bool)]) {
         use std::{path::PathBuf, process::Command};
         let game = std::env::var_os("MINECRAFT_DIR")
             .map(PathBuf::from)
@@ -13591,21 +13622,7 @@ mod tests {
         );
         let mut resources = native_resources::packs::ResourceStack::open(&game).unwrap();
         let registry = resources.vanilla_generated_block_registry().unwrap();
-        for mode in [
-            "log_active_sparse_birch_leaf_wide",
-            "log_active_sparse_birch_log_wide",
-            "tree_empty_birch_leaf_wide",
-            "tree_empty_birch_log_wide",
-            "tree_empty_birch_leaf_self_wide",
-            "log_active_sparse_wide",
-            "log_active_sparse_litter_wide",
-            "tree_empty_full_wide",
-            "tree_empty_partial_wide",
-            "tree_empty_partial_register",
-            "tree_empty_partial_register_empty",
-            "tree_empty_full_activate",
-            "tree_empty_active_wide",
-        ] {
+        for &(mode, fallen) in cases {
             let path = temp.path().join("staged-wide.json");
             let output = Command::new(java.join("java.exe"))
                 .arg("-classpath")
@@ -13747,7 +13764,11 @@ mod tests {
             } else {
                 block.properties.insert("axis".into(), "y".into());
             }
-            draft.set_tree_block([16, 10, 8], &block, 19).unwrap();
+            if fallen {
+                draft.fallen_write_log([16, 10, 8], block, None).unwrap();
+            } else {
+                draft.set_tree_block([16, 10, 8], &block, 19).unwrap();
+            }
             let mut tracking = Some(DecorationLightTracking::Staged(&mut engine, &registry));
             finish_decoration_with_light(draft, &mut tracking).unwrap();
             drop(tracking);

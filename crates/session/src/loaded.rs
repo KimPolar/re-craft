@@ -38078,6 +38078,27 @@ pub(crate) mod tests {
         }
     }
 
+    fn wait_save_planning(
+        mut worker: crate::save_capture::PartialSavePlanningWorker,
+    ) -> (
+        FrozenPartialSave,
+        anyhow::Result<Option<native_persistence::save::WorldSavePlan>>,
+    ) {
+        use crate::save_capture::PartialSavePlanningPoll;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match worker.poll() {
+                PartialSavePlanningPoll::Pending(next) => worker = next,
+                PartialSavePlanningPoll::Ready { frozen, result } => return (frozen, result),
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "save planning timed out"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn frozen_partial_save_restores_paused_controls_without_advancing_ticks() {
         let (_directory, _reader, mut session) = locked_session_for_save();
@@ -38614,6 +38635,163 @@ pub(crate) mod tests {
         let (session, error) = session.freeze_partial_save().err().unwrap().into_parts();
         assert!(error.to_string().contains("lighting worker failed"));
         assert!(Arc::ptr_eq(&before, &session.snapshot()));
+    }
+
+    #[test]
+    fn background_save_planning_preserves_session_on_success_failure_and_cancel() {
+        use crate::save_capture::{PartialSavePlanningPoll, PartialSavePlanningWorker};
+        use native_persistence::save::WorldSavePlan;
+        use std::sync::mpsc;
+
+        let (_directory, mut reader, mut session) = locked_session_for_save();
+        session.submit_command(PlayerCommand::StopUse);
+        let before = session.snapshot();
+        let frozen = session.freeze_partial_save().unwrap();
+        let capture = |reader: &mut native_persistence::world::WorldReader,
+                       frozen: &FrozenPartialSave| {
+            reader
+                .capture_session_save_sources(frozen.source_positions().iter().copied())
+                .unwrap()
+        };
+
+        let sources = capture(&mut reader, &frozen);
+        let worker = PartialSavePlanningWorker::start(frozen, sources, |session, sources| {
+            assert_eq!(session.snapshot().tick, 0);
+            assert!(sources.stamp().is_current());
+            Ok(WorldSavePlan::new())
+        })
+        .unwrap();
+        let (frozen, result) = wait_save_planning(worker);
+        assert!(result.unwrap().is_some());
+        assert!(Arc::ptr_eq(&before, &frozen.session().snapshot()));
+
+        let sources = capture(&mut reader, &frozen);
+        let worker = PartialSavePlanningWorker::start(frozen, sources, |_, _| {
+            anyhow::bail!("injected planning failure")
+        })
+        .unwrap();
+        let (frozen, result) = wait_save_planning(worker);
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("injected planning failure")
+        );
+
+        let sources = capture(&mut reader, &frozen);
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let worker = PartialSavePlanningWorker::start(frozen, sources, move |_, _| {
+            entered_tx.send(())?;
+            release_rx.recv()?;
+            Ok(WorldSavePlan::new())
+        })
+        .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.cancel();
+        let PartialSavePlanningPoll::Pending(worker) = worker.poll() else {
+            panic!("planning cancellation blocked on the running calculation")
+        };
+        release_tx.send(()).unwrap();
+        let (frozen, result) = wait_save_planning(worker);
+        assert!(result.unwrap().is_none());
+
+        let sources = capture(&mut reader, &frozen);
+        let worker = PartialSavePlanningWorker::start(frozen, sources, |_, _| {
+            panic!("injected planning panic")
+        })
+        .unwrap();
+        let (frozen, result) = wait_save_planning(worker);
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("stopped unexpectedly")
+        );
+        let session = frozen.resume();
+        assert!(Arc::ptr_eq(&before, &session.snapshot()));
+        assert!(matches!(
+            session.commands.front(),
+            Some(PlayerCommand::StopUse)
+        ));
+    }
+
+    #[test]
+    fn background_save_planning_rejects_wrong_and_stale_sources() {
+        use crate::save_capture::PartialSavePlanningWorker;
+        use native_persistence::{
+            save::WorldSavePlan,
+            world::{DimensionId, WorldReader},
+        };
+        use std::sync::mpsc;
+
+        let (directory, mut reader, mut session) = locked_session_for_save();
+        let (_other_directory, mut other_reader, _other_session) = locked_session_for_save();
+        let guard = reader.session_guard().unwrap();
+        session.submit_command(PlayerCommand::StopBreak);
+        let before = session.snapshot();
+        let frozen = session.freeze_partial_save().unwrap();
+        let sources = other_reader
+            .capture_session_save_sources(frozen.source_positions().iter().copied())
+            .unwrap();
+        let (frozen, error) =
+            PartialSavePlanningWorker::start(frozen, sources, |_, _| Ok(WorldSavePlan::new()))
+                .err()
+                .unwrap()
+                .into_parts();
+        assert!(error.to_string().contains("another world session"));
+
+        let mut nether = WorldReader::open_with_session(
+            directory.path(),
+            DimensionId::parse("the_nether").unwrap(),
+            guard.clone(),
+        )
+        .unwrap();
+        let sources = nether
+            .capture_session_save_sources(frozen.source_positions().iter().copied())
+            .unwrap();
+        let (frozen, error) =
+            PartialSavePlanningWorker::start(frozen, sources, |_, _| Ok(WorldSavePlan::new()))
+                .err()
+                .unwrap()
+                .into_parts();
+        assert!(error.to_string().contains("another dimension"));
+
+        let sources = reader
+            .capture_session_save_sources(frozen.source_positions().iter().copied())
+            .unwrap();
+        drop(guard.acquire_write().unwrap());
+        let (frozen, error) =
+            PartialSavePlanningWorker::start(frozen, sources, |_, _| Ok(WorldSavePlan::new()))
+                .err()
+                .unwrap()
+                .into_parts();
+        assert!(error.to_string().contains("stale"));
+
+        let sources = reader
+            .capture_session_save_sources(frozen.source_positions().iter().copied())
+            .unwrap();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let worker = PartialSavePlanningWorker::start(frozen, sources, move |_, _| {
+            entered_tx.send(())?;
+            release_rx.recv()?;
+            Ok(WorldSavePlan::new())
+        })
+        .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(guard.acquire_write().unwrap());
+        release_tx.send(()).unwrap();
+        let (frozen, result) = wait_save_planning(worker);
+        assert!(result.err().unwrap().to_string().contains("stale"));
+        let session = frozen.resume();
+        assert!(Arc::ptr_eq(&before, &session.snapshot()));
+        assert!(matches!(
+            session.commands.front(),
+            Some(PlayerCommand::StopBreak)
+        ));
     }
 
     #[test]

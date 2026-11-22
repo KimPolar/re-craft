@@ -8,11 +8,11 @@ use std::sync::{
 
 use anyhow::{Context, Result, ensure};
 use native_persistence::{
-    save::{WorldReadStamp, WorldSessionGuard},
+    save::{WorldReadStamp, WorldSavePlan, WorldSessionGuard},
     world::{ChunkPos, DimensionId, SessionSaveSources, WorldReader},
 };
 
-use crate::loaded::{FrozenPartialSave, PartialSaveLighting};
+use crate::loaded::{FrozenPartialSave, LoadedSession, PartialSaveLighting};
 
 /// A failed lighting-worker start returns the unmodified frozen session.
 pub struct SaveLightingStartError {
@@ -371,5 +371,166 @@ impl PartialSaveCaptureWorker {
 impl Drop for PartialSaveCaptureWorker {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+/// A failed planning-worker start returns the frozen session for retry.
+pub struct SavePlanningStartError {
+    frozen: Box<FrozenPartialSave>,
+    error: anyhow::Error,
+}
+
+impl SavePlanningStartError {
+    pub fn into_parts(self) -> (FrozenPartialSave, anyhow::Error) {
+        (*self.frozen, self.error)
+    }
+}
+
+impl std::fmt::Debug for SavePlanningStartError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SavePlanningStartError")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Build a partial save plan without blocking the window thread. The worker
+/// borrows the frozen session for the entire calculation; cancellation waits
+/// for that borrow to end before returning the session. Neither a plan nor a
+/// completed worker authorizes writing a playable world.
+#[must_use]
+pub struct PartialSavePlanningWorker {
+    frozen: Arc<Mutex<Option<FrozenPartialSave>>>,
+    result: Receiver<Result<Option<WorldSavePlan>>>,
+    cancelled: Arc<AtomicBool>,
+    stamp: WorldReadStamp,
+}
+
+#[must_use]
+pub enum PartialSavePlanningPoll {
+    Pending(PartialSavePlanningWorker),
+    Ready {
+        frozen: FrozenPartialSave,
+        /// `None` means cancellation. A failed or stale plan is never returned.
+        result: Result<Option<WorldSavePlan>>,
+    },
+}
+
+impl PartialSavePlanningWorker {
+    /// `build` must only prepare a plan from the supplied frozen session and
+    /// captured sources; it must not write the world. Complete gameplay-save
+    /// coverage and the final transactional write remain caller obligations.
+    pub fn start(
+        frozen: FrozenPartialSave,
+        sources: SessionSaveSources,
+        build: impl FnOnce(&LoadedSession, &SessionSaveSources) -> Result<WorldSavePlan>
+        + Send
+        + 'static,
+    ) -> std::result::Result<Self, SavePlanningStartError> {
+        let stamp = sources.stamp().clone();
+        let valid = (|| -> Result<()> {
+            ensure!(
+                frozen.belongs_to_world(&stamp),
+                "save sources belong to another world session"
+            );
+            ensure!(
+                sources.chunks().dimension() == &DimensionId::parse(frozen.dimension())?,
+                "save sources belong to another dimension"
+            );
+            ensure!(stamp.is_current(), "save sources became stale");
+            Ok(())
+        })();
+        if let Err(error) = valid {
+            return Err(SavePlanningStartError {
+                frozen: Box::new(frozen),
+                error,
+            });
+        }
+
+        let frozen = Arc::new(Mutex::new(Some(frozen)));
+        let worker_frozen = Arc::clone(&frozen);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker_stamp = stamp.clone();
+        let (send, result) = mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("minecraft-save-planning".into())
+            .spawn(move || {
+                let locked = worker_frozen
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let planned = if worker_cancelled.load(Ordering::Acquire) {
+                    Ok(None)
+                } else {
+                    (|| {
+                        ensure!(worker_stamp.is_current(), "save sources became stale");
+                        let plan = build(
+                            locked
+                                .as_ref()
+                                .expect("worker owns frozen session")
+                                .session(),
+                            &sources,
+                        )?;
+                        ensure!(worker_stamp.is_current(), "save sources became stale");
+                        Ok(Some(plan))
+                    })()
+                };
+                drop(locked);
+                let _ = send.send(planned);
+            });
+        if let Err(error) = thread {
+            let frozen = frozen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .expect("failed worker retained frozen session");
+            return Err(SavePlanningStartError {
+                frozen: Box::new(frozen),
+                error: error.into(),
+            });
+        }
+        Ok(Self {
+            frozen,
+            result,
+            cancelled,
+            stamp,
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Poll without waiting for planning. Continue polling after cancellation
+    /// so the frozen session can be resumed when the calculation finishes.
+    pub fn poll(self) -> PartialSavePlanningPoll {
+        let result = match self.result.try_recv() {
+            Ok(_) if self.cancelled.load(Ordering::Acquire) => Some(Ok(None)),
+            Ok(Ok(Some(_))) if !self.stamp.is_current() => {
+                Some(Err(anyhow::anyhow!("save sources became stale")))
+            }
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!(
+                "save planning worker stopped unexpectedly"
+            ))),
+        };
+        let Some(result) = result else {
+            return PartialSavePlanningPoll::Pending(self);
+        };
+        let frozen = self
+            .frozen
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .expect("completed planning worker retained frozen session");
+        PartialSavePlanningPoll::Ready { frozen, result }
+    }
+}
+
+impl Drop for PartialSavePlanningWorker {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }

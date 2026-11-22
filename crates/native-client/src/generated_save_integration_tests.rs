@@ -961,6 +961,31 @@ fn existing_generated_world_saves_ticked_ore_entities() -> Result<()> {
     Ok(())
 }
 
+fn resolve_saved_play_state(
+    registry: &native_resources::block_registry::GeneratedBlockRegistry,
+    saved: &native_persistence::palette::BlockState,
+) -> Result<BlockState> {
+    let name = String::from_utf16(&saved.name.0)?;
+    let mut supplied = std::collections::BTreeMap::new();
+    for (key, value) in &saved.properties {
+        ensure!(
+            supplied
+                .insert(String::from_utf16(&key.0)?, String::from_utf16(&value.0)?)
+                .is_none(),
+            "duplicate block property"
+        );
+    }
+    let (name, properties) =
+        registry.resolve(&serde_json::json!({"id": name, "properties": supplied}))?;
+    ensure!(
+        supplied
+            .iter()
+            .all(|(key, value)| properties.get(key) == Some(value)),
+        "unsupported block property"
+    );
+    Ok(BlockState { name, properties })
+}
+
 /// Freeze a private play session and write only changes whose captured source
 /// and canonical block states are still known. Used for repeated save cycles.
 fn save_private_play_session(
@@ -969,7 +994,7 @@ fn save_private_play_session(
     session: native_session::loaded::LoadedSession,
     resources: &mut native_resources::packs::ResourceStack,
     expected: &native_session::WorldSnapshot,
-    validate_poi_type: impl FnMut(&native_persistence::nbt::JavaString) -> Result<()>,
+    validate_poi_type: impl FnMut(&native_persistence::nbt::JavaString) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let mut reader =
         WorldReader::open_with_session(path, DimensionId::parse("overworld")?, lock.clone())?;
@@ -987,54 +1012,59 @@ fn save_private_play_session(
     let sources = reader.capture_session_save_sources(frozen.source_positions().iter().copied())?;
     let block_ids = resources.vanilla_block_ids()?;
     let tags = native_resources::heightmap_tags::HeightmapTags::load(resources, &block_ids)?;
-    let registry = resources.vanilla_generated_block_registry()?;
-    let resolve = |saved: &native_persistence::palette::BlockState| -> Result<BlockState> {
-        let name = String::from_utf16(&saved.name.0)?;
-        let mut supplied = std::collections::BTreeMap::new();
-        for (key, value) in &saved.properties {
-            ensure!(
-                supplied
-                    .insert(String::from_utf16(&key.0)?, String::from_utf16(&value.0)?)
-                    .is_none(),
-                "duplicate block property"
-            );
+    let registry = std::sync::Arc::new(resources.vanilla_generated_block_registry()?);
+    let worker_registry = std::sync::Arc::clone(&registry);
+    let mut worker = native_session::save_capture::PartialSavePlanningWorker::start(
+        frozen,
+        sources,
+        move |session, sources| {
+            let resolve = |saved: &native_persistence::palette::BlockState| {
+                resolve_saved_play_state(&worker_registry, saved)
+            };
+            session.draft_captured_partial_save(
+                sources,
+                &tags,
+                |saved| {
+                    let state = resolve(saved)?;
+                    Ok((
+                        matches!(
+                            state.name.as_str(),
+                            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                        ),
+                        FluidState::from_block(&state)
+                            .map_err(anyhow::Error::msg)?
+                            .is_some(),
+                    ))
+                },
+                &resolve,
+                |state| {
+                    ensure!(
+                        worker_registry.is_canonical_state(&state.name, &state.properties),
+                        "unsupported block state"
+                    );
+                    Ok(())
+                },
+                validate_poi_type,
+                1,
+            )
+        },
+    )
+    .map_err(|error| error.into_parts().1)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (_frozen, plan) = loop {
+        use native_session::save_capture::PartialSavePlanningPoll;
+        match worker.poll() {
+            PartialSavePlanningPoll::Pending(next) => worker = next,
+            PartialSavePlanningPoll::Ready { frozen, result } => {
+                break (frozen, result?.context("save planning was cancelled")?);
+            }
         }
-        let (name, properties) =
-            registry.resolve(&serde_json::json!({"id": name, "properties": supplied}))?;
-        ensure!(
-            supplied
-                .iter()
-                .all(|(key, value)| properties.get(key) == Some(value)),
-            "unsupported block property"
-        );
-        Ok(BlockState { name, properties })
+        ensure!(Instant::now() < deadline, "save planning did not finish");
+        std::thread::sleep(Duration::from_millis(5));
     };
-    let plan = frozen.session().draft_captured_partial_save(
-        &sources,
-        &tags,
-        |saved| {
-            let state = resolve(saved)?;
-            Ok((
-                matches!(
-                    state.name.as_str(),
-                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                ),
-                FluidState::from_block(&state)
-                    .map_err(anyhow::Error::msg)?
-                    .is_some(),
-            ))
-        },
-        &resolve,
-        |state| {
-            ensure!(
-                registry.is_canonical_state(&state.name, &state.properties),
-                "unsupported block state"
-            );
-            Ok(())
-        },
-        validate_poi_type,
-        1,
-    )?;
+    let resolve = |saved: &native_persistence::palette::BlockState| -> Result<BlockState> {
+        resolve_saved_play_state(&registry, saved)
+    };
     let mut edits: std::collections::BTreeMap<_, _> = expected
         .world
         .loaded()

@@ -122,7 +122,7 @@ public class SavedItemOracle {
                 item.getItem().getItem()!=Items.STONE || item.getItem().getCount()!=3 || item.getItem().getMaxStackSize()!=99 ||
                 !input.read("Pos",net.minecraft.world.phys.Vec3.CODEC).orElseThrow().equals(new net.minecraft.world.phys.Vec3(2,63,-2)) ||
                 !input.read("Motion",net.minecraft.world.phys.Vec3.CODEC).orElseThrow().equals(new net.minecraft.world.phys.Vec3(0.25,-0.5,0)) ||
-                rotation.x!=30 || rotation.y!=-15 || input.getBooleanOr("OnGround",true) || input.getBooleanOr("NoGravity",true) ||
+                rotation.x!=30 || rotation.y!=-15 || input.getBooleanOr("OnGround",true) || input.getBooleanOr("NoGravity",false) ||
                 input.getShortOr("Fire",(short)0)!=12 || !input.getBooleanOr("Invulnerable",false) || input.getIntOr("invulnerable_time",0)!=3 ||
                 input.getDoubleOr("fall_distance",0)!=2.5 || input.getShortOr("Air",(short)0)!=280 || input.getIntOr("PortalCooldown",0)!=7)
                 throw new AssertionError("new item document differs from Java decoding");

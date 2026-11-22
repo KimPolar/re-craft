@@ -177,7 +177,6 @@ pub fn draft_created(
         ("Air".into(), Tag::Short(base.air)),
         ("PortalCooldown".into(), Tag::Int(base.portal_cooldown)),
         ("OnGround".into(), Tag::Byte(i8::from(state.on_ground))),
-        ("NoGravity".into(), Tag::Byte(i8::from(state.no_gravity))),
         ("Age".into(), Tag::Short(state.age)),
         ("PickupDelay".into(), Tag::Short(state.pickup_delay)),
         ("Health".into(), Tag::Short(state.health)),
@@ -186,12 +185,17 @@ pub fn draft_created(
             "Invulnerable".into(),
             Tag::Byte(i8::from(state.invulnerable)),
         ),
-        (
-            "invulnerable_time".into(),
-            Tag::Int(state.invulnerable_time),
-        ),
         ("Item".into(), player_data::encode_stack(state.stack, None)),
     ];
+    if state.no_gravity {
+        fields.push(("NoGravity".into(), Tag::Byte(1)));
+    }
+    if state.invulnerable_time > 0 {
+        fields.push((
+            "invulnerable_time".into(),
+            Tag::Int(state.invulnerable_time),
+        ));
+    }
     if let Some(owner) = owner {
         fields.push(("Owner".into(), Tag::IntArray(owner.to_vec())));
     }
@@ -349,19 +353,28 @@ pub fn draft(original: &NamedTag, state: ItemSaveState<'_>) -> Result<ItemDraft>
         ("Pos", vector(state.position)),
         ("Motion", vector(state.velocity)),
         ("OnGround", Tag::Byte(i8::from(state.on_ground))),
-        ("NoGravity", Tag::Byte(i8::from(state.no_gravity))),
         ("Age", Tag::Short(state.age)),
         ("PickupDelay", Tag::Short(state.pickup_delay)),
         ("Health", Tag::Short(state.health)),
         ("Fire", Tag::Short(state.fire_ticks)),
         ("Invulnerable", Tag::Byte(i8::from(state.invulnerable))),
-        ("invulnerable_time", Tag::Int(state.invulnerable_time)),
     ] {
         if let Some((_, existing)) = fields.iter_mut().find(|(key, _)| key.matches(name)) {
             *existing = value;
         } else {
             fields.push((name.into(), value));
         }
+    }
+    // Entity.saveWithoutId writes these only for a non-default value.
+    fields.retain(|(name, _)| !name.matches("NoGravity") && !name.matches("invulnerable_time"));
+    if state.no_gravity {
+        fields.push(("NoGravity".into(), Tag::Byte(1)));
+    }
+    if state.invulnerable_time > 0 {
+        fields.push((
+            "invulnerable_time".into(),
+            Tag::Int(state.invulnerable_time),
+        ));
     }
     let (_, Tag::Compound(item_fields)) = fields
         .iter_mut()
@@ -656,6 +669,57 @@ mod tests {
         let mut invalid = state();
         invalid.velocity.x = 11.0;
         assert!(draft(&original, invalid).is_err());
+    }
+
+    #[test]
+    fn item_drafts_write_optional_entity_fields_only_when_active() {
+        let mut value = item();
+        let Tag::Compound(fields) = &mut value else {
+            unreachable!()
+        };
+        fields
+            .iter_mut()
+            .find(|(key, _)| key.matches("Motion"))
+            .unwrap()
+            .1 = vector([0.125, -0.25, 0.5]);
+        fields.push(("NoGravity".into(), Tag::Byte(1)));
+        fields.push(("invulnerable_time".into(), Tag::Int(7)));
+        let original = NamedTag {
+            name: "".into(),
+            value,
+        };
+        let saved = read(&original.value).unwrap().unwrap();
+        for (no_gravity, invulnerable_time) in
+            [(false, 0), (true, 0), (false, 3), (true, 3), (false, -1)]
+        {
+            let state = ItemSaveState {
+                position: saved.position,
+                velocity: saved.velocity,
+                on_ground: saved.on_ground,
+                no_gravity,
+                age: saved.age,
+                pickup_delay: saved.pickup_delay,
+                health: saved.health,
+                fire_ticks: saved.fire_ticks,
+                invulnerable: saved.invulnerable,
+                invulnerable_time,
+                stack: &saved.stack,
+            };
+            let updated = draft(&original, state).unwrap();
+            let value = &updated.document().value;
+            assert_eq!(value.get("NoGravity"), no_gravity.then_some(&Tag::Byte(1)));
+            assert_eq!(
+                value.get("invulnerable_time"),
+                (invulnerable_time > 0).then_some(&Tag::Int(invulnerable_time))
+            );
+            assert_eq!(
+                value.get("unknown_plugin_field"),
+                Some(&Tag::Long(987654321))
+            );
+            let decoded = read(value).unwrap().unwrap();
+            assert_eq!(decoded.no_gravity, no_gravity);
+            assert_eq!(decoded.invulnerable_time, invulnerable_time.max(0));
+        }
     }
 
     #[test]

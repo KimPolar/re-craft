@@ -42,8 +42,8 @@ pub enum InitialWorldResult {
     Ready {
         generation: GenerationReady,
         world: StagedWorld,
-        /// Coverage of the player's initial 3×3 load area. This report does
-        /// not establish full world completeness or authorize publication.
+        /// Coverage of the initial block-ticking area and the FULL neighbors
+        /// needed for entity ticking. This does not authorize publication.
         player_area: Result<InitialPlayerArea>,
     },
     Cancelled {
@@ -57,8 +57,9 @@ pub enum InitialWorldResult {
     },
 }
 
-/// Chunks needed for the initial player load that are absent or still have
-/// deferred postprocessing. Coordinates are in the generated dimension.
+/// Missing FULL chunks in the player's 5×5 entity-ticking dependencies and
+/// deferred postprocessing in its 3×3 block-ticking dependencies. Coordinates
+/// are in the generated dimension; holder callbacks still need to complete.
 #[derive(Debug, Eq, PartialEq)]
 pub struct InitialPlayerArea {
     pub center: native_world::loaded::ChunkPos,
@@ -94,19 +95,19 @@ pub(crate) fn classify_initial_player_area(
     completed: &std::collections::BTreeSet<native_world::loaded::ChunkPos>,
     deferred_positions: impl IntoIterator<Item = native_world::loaded::ChunkPos>,
 ) -> Result<InitialPlayerArea> {
-    use anyhow::{Context, ensure};
+    use anyhow::ensure;
+    use native_session::ticking_preparation::{entity_ticking_dependencies, ticking_dependencies};
     use native_world::loaded::ChunkPos;
     let center = ChunkPos {
         x: spawn.x.div_euclid(16),
         z: spawn.z.div_euclid(16),
     };
-    let min_x = center.x.checked_sub(1).context("initial area X overflow")?;
-    let max_x = center.x.checked_add(1).context("initial area X overflow")?;
-    let min_z = center.z.checked_sub(1).context("initial area Z overflow")?;
-    let max_z = center.z.checked_add(1).context("initial area Z overflow")?;
+    let dependencies = entity_ticking_dependencies(center);
+    let required: BTreeSet<_> = dependencies.into_iter().collect();
+    let ticking: BTreeSet<_> = ticking_dependencies(center).into_iter().collect();
     let mut registered = std::collections::BTreeSet::new();
     for position in registered_positions {
-        if (min_x..=max_x).contains(&position.x) && (min_z..=max_z).contains(&position.z) {
+        if required.contains(&position) {
             ensure!(
                 registered.insert(position),
                 "duplicate registered initial chunk"
@@ -115,33 +116,30 @@ pub(crate) fn classify_initial_player_area(
     }
     let deferred_chunks: std::collections::BTreeSet<_> = deferred_positions
         .into_iter()
-        .filter(|position| {
-            (min_x..=max_x).contains(&position.x) && (min_z..=max_z).contains(&position.z)
-        })
+        .filter(|position| required.contains(position))
         .collect();
     let mut missing = Vec::new();
     let mut deferred = Vec::new();
-    for z in min_z..=max_z {
-        for x in min_x..=max_x {
-            let position = ChunkPos { x, z };
-            if !registered.contains(&position) {
-                ensure!(
-                    !completed.contains(&position) && !deferred_chunks.contains(&position),
-                    "unregistered initial chunk has postprocessing state"
-                );
-                missing.push(position);
-            } else if !completed.contains(&position) {
-                ensure!(
-                    deferred_chunks.contains(&position),
-                    "registered initial chunk has no postprocessing state"
-                );
+    for position in dependencies {
+        if !registered.contains(&position) {
+            ensure!(
+                !completed.contains(&position) && !deferred_chunks.contains(&position),
+                "unregistered initial chunk has postprocessing state"
+            );
+            missing.push(position);
+        } else if !completed.contains(&position) {
+            ensure!(
+                deferred_chunks.contains(&position),
+                "registered initial chunk has no postprocessing state"
+            );
+            if ticking.contains(&position) {
                 deferred.push(position);
-            } else {
-                ensure!(
-                    !deferred_chunks.contains(&position),
-                    "completed initial chunk is also deferred"
-                );
             }
+        } else {
+            ensure!(
+                !deferred_chunks.contains(&position),
+                "completed initial chunk is also deferred"
+            );
         }
     }
     Ok(InitialPlayerArea {
@@ -574,18 +572,40 @@ mod tests {
         use std::collections::BTreeSet;
         let center = ChunkPos { x: -1, z: -2 };
         let neighbor = ChunkPos { x: -2, z: -2 };
+        let outer = ChunkPos { x: -3, z: -4 };
         let complete = BTreeSet::from([center]);
         let area = classify_initial_player_area(
             glam::IVec3::new(-1, 64, -17),
-            [center, neighbor],
+            [center, neighbor, outer],
             &complete,
-            [neighbor],
+            [neighbor, outer],
         )?;
         assert_eq!(area.center, center);
         assert_eq!(area.deferred, vec![neighbor]);
-        assert_eq!(area.missing.len(), 7);
+        assert_eq!(area.missing.len(), 22);
         assert!(!area.missing.contains(&center));
         assert!(!area.missing.contains(&neighbor));
+        assert!(!area.missing.contains(&outer));
+        assert_eq!(
+            area.missing,
+            native_session::ticking_preparation::entity_ticking_dependencies(center)
+                .into_iter()
+                .filter(|position| ![center, neighbor, outer].contains(position))
+                .collect::<Vec<_>>()
+        );
+        let full = native_session::ticking_preparation::entity_ticking_dependencies(center);
+        let ticking: BTreeSet<_> =
+            native_session::ticking_preparation::ticking_dependencies(center)
+                .into_iter()
+                .collect();
+        let deferred = full.into_iter().filter(|position| !ticking.contains(position));
+        let area = classify_initial_player_area(
+            glam::IVec3::new(-1, 64, -17),
+            full,
+            &ticking,
+            deferred,
+        )?;
+        assert!(area.missing.is_empty() && area.deferred.is_empty());
         assert!(
             classify_initial_player_area(
                 glam::IVec3::ZERO,

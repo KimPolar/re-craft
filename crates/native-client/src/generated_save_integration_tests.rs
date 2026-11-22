@@ -22,6 +22,168 @@ enum MiningScenario {
     PlacedOre,
 }
 
+/// Generate the normal initial player area and exercise the actual saved
+/// holder executor. FULL neighbors alone do not complete an entity future.
+#[test]
+#[ignore = "requires Minecraft Java Edition 26.3 and long-running world generation"]
+fn generated_world_prepares_initial_entity_ticking() -> Result<()> {
+    use native_session::ticking_preparation::{
+        TickingFutureState, entity_ticking_dependencies, ticking_dependencies,
+    };
+
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/region-test-temp");
+    std::fs::create_dir_all(&root)?;
+    let parent = tempfile::Builder::new()
+        .prefix("initial-entity-ticking-")
+        .tempdir_in(root)?;
+    let mut settings = crate::world_creation::WorldCreationSettings::new("Test".into());
+    settings.seed = crate::chat_input::ChatInput::field("-1");
+    settings.game_rules.random_tick_speed = 0;
+    let mut pipeline = InitialWorldPipeline::start(
+        settings.freeze(game.clone(), None),
+        InitialWorldOptions {
+            staging_parent: parent.path().to_path_buf(),
+            border: SavedWorldBorder::default(),
+            player_random_seed: 1234,
+            ceiling_spawn_height: None,
+            mesh_revision: 1,
+            biome_blend: 0,
+            last_played_ms: 123,
+            region_timestamp: 1,
+        },
+    )?;
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(1_200);
+    let mut next_report = start + Duration::from_secs(30);
+    let (generation, world) = loop {
+        match pipeline.poll() {
+            Some(InitialWorldResult::Ready {
+                generation,
+                world,
+                player_area,
+            }) => {
+                let area = player_area?;
+                ensure!(
+                    area.missing.is_empty() && area.deferred.is_empty(),
+                    "initial player area is incomplete: {area:?}"
+                );
+                break (generation, world);
+            }
+            Some(InitialWorldResult::Failed { error, .. }) => return Err(error),
+            Some(InitialWorldResult::Cancelled { .. }) => {
+                anyhow::bail!("initial generation was cancelled")
+            }
+            None => {}
+        }
+        let now = Instant::now();
+        if now >= next_report {
+            eprintln!(
+                "initial entity area after {:?}: {:?}",
+                now - start,
+                pipeline.progress()
+            );
+            next_report = now + Duration::from_secs(30);
+        }
+        ensure!(now < deadline, "initial world generation timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let spawn = generation
+        .player_spawn
+        .context("initial player spawn missing")?;
+    let center = ChunkPos {
+        x: spawn.x.div_euclid(16),
+        z: spawn.z.div_euclid(16),
+    };
+    let processed = generation
+        .postprocessed
+        .as_ref()
+        .context("initial postprocessing missing")?;
+    for pos in entity_ticking_dependencies(center) {
+        ensure!(
+            processed.region.ticks().registration_order().contains(&pos),
+            "missing FULL dependency {pos:?}"
+        );
+    }
+    for pos in ticking_dependencies(center) {
+        ensure!(
+            processed.region.chunks.contains(&pos),
+            "initial ticking chunk is not postprocessed: {pos:?}"
+        );
+    }
+    let (initial, stage) = world.into_parts();
+    crate::generation_staging::discard_async((initial, generation));
+    let published = stage.publish(parent.path(), "Test", "New World")?;
+    let path = published.path.clone();
+    let lock = published.session().clone();
+    equip_private_ore_mining_fixture(&path)?;
+    let mut reader =
+        WorldReader::open_with_session(&path, DimensionId::parse("overworld")?, lock.clone())?;
+    for pos in entity_ticking_dependencies(center) {
+        ensure!(
+            reader
+                .read_chunk(pos.x, pos.z)?
+                .is_some_and(|chunk| chunk.is_full()),
+            "saved FULL dependency missing: {pos:?}"
+        );
+    }
+    drop(reader);
+    let crate::PreparedWorld::Play(prepared) = crate::prepare_world_with_session(
+        &path,
+        &game,
+        &[],
+        crate::ViewOptions {
+            dimension: None,
+            chunk: None,
+            radius: 2,
+            smoke_test: false,
+            block_report: None,
+            play: true,
+            video: crate::menu_settings::VideoSettings::default(),
+        },
+        None,
+        Some(lock),
+    )?
+    else {
+        anyhow::bail!("generated world did not open for play");
+    };
+    let crate::PreparedPlayWorld {
+        mut session,
+        mut streamer,
+        holder_runtime,
+        ..
+    } = *prepared;
+    let mut runtime = holder_runtime.context("saved holder runtime was not installed")?;
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+        let (_, holders) = runtime.generation_parts();
+        if holders.entity_state(center)? == TickingFutureState::Available {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "initial entity holder did not become available: {:?}",
+            holders.entity_state(center)?
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let before_xp = session.snapshot().experience.total;
+    place_and_mine_survival_ore(&mut runtime, &mut session, &mut streamer, Some(center))?;
+    let after = session.snapshot();
+    ensure!(
+        after.experience_orbs.iter().any(|orb| orb.age > 0) || after.experience.total > before_xp,
+        "newly mined experience did not receive an entity tick"
+    );
+    eprintln!(
+        "initial entity ticking became available after {:?}",
+        start.elapsed()
+    );
+    Ok(())
+}
+
 /// Keep this private test world separate from the user's actual saves.
 #[test]
 #[ignore = "requires Minecraft Java Edition 26.3 and long-running world generation"]
@@ -3481,6 +3643,7 @@ fn verify_portal_play_save_scenario(
             &mut holder_runtime,
             &mut session,
             &mut streamer,
+            None,
         )?),
         MiningScenario::None => None,
     };
@@ -4084,6 +4247,7 @@ fn place_and_mine_survival_ore(
     runtime: &mut crate::saved_holder_runtime::SavedHolderRuntime,
     session: &mut native_session::loaded::LoadedSession,
     streamer: &mut crate::chunk_stream::ChunkStreamer,
+    required_chunk: Option<ChunkPos>,
 ) -> Result<BlockPosition> {
     use native_session::{GameMode, inventory::PlayerSlot};
     use native_world::{collision, raycast::raycast_shapes};
@@ -4140,6 +4304,11 @@ fn place_and_mine_survival_ore(
                         continue;
                     }
                     let above = absolute + glam::IVec3::Y;
+                    if required_chunk.is_some_and(|chunk| {
+                        above.x.div_euclid(16) != chunk.x || above.z.div_euclid(16) != chunk.z
+                    }) {
+                        continue;
+                    }
                     if !world
                         .block(above.x, above.y, above.z)
                         .is_some_and(|state| state.name == "minecraft:air")

@@ -3,6 +3,7 @@ pub mod chest_loot;
 pub mod chunk_tickets;
 mod chest_transfer;
 pub mod edit;
+pub mod game_rules;
 pub mod generated_chunk;
 pub mod generated_section;
 pub mod generated_ticks;

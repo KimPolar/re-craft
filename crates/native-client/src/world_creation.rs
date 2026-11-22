@@ -133,6 +133,12 @@ impl FrozenWorldCreation {
     /// Reject settings mixed from different create-world selections.
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         self.level.game_rules.new_world_document()?;
+        let features = self
+            .level
+            .packs
+            .as_ref()
+            .map_or(&[][..], |packs| packs.enabled_features.as_slice());
+        self.level.game_rules.validate_features(features)?;
         anyhow::ensure!(
             self.generation.seed == self.level.session.seed,
             "session seed differs from the generation seed"
@@ -410,20 +416,62 @@ mod tests {
 
     #[test]
     fn frozen_game_rules_remain_stable_and_reject_invalid_values() {
+        use native_persistence::game_rules::RuleValue;
         let mut settings = WorldCreationSettings::new("World".into());
         settings.game_rules.spawn_mobs = false;
         settings.game_rules.advance_time = false;
         settings.game_rules.keep_inventory = true;
         settings.game_rules.respawn_radius = 4;
+        settings
+            .game_rules
+            .set_value("mob_griefing", RuleValue::Boolean(false))
+            .unwrap();
         let mut frozen = settings.freeze(PathBuf::from("game"), None);
         settings.game_rules = Default::default();
         assert!(!frozen.level.game_rules.spawn_mobs);
         assert!(!frozen.level.game_rules.advance_time);
         assert!(frozen.level.game_rules.keep_inventory);
         assert_eq!(frozen.level.game_rules.respawn_radius, 4);
+        assert_eq!(
+            frozen.level.game_rules.value("mob_griefing"),
+            Some(RuleValue::Boolean(false))
+        );
         frozen.validate().unwrap();
         frozen.level.game_rules.random_tick_speed = -1;
         assert!(frozen.validate().is_err());
+    }
+
+    #[test]
+    fn frozen_experimental_game_rule_requires_its_feature() {
+        use native_persistence::game_rules::RuleValue;
+        use native_resources::datapacks::DataPackSettings;
+
+        let mut settings = WorldCreationSettings::new("World".into());
+        settings
+            .game_rules
+            .set_value("max_minecart_speed", RuleValue::Integer(9))
+            .unwrap();
+        assert!(
+            settings
+                .freeze(PathBuf::from("game"), None)
+                .validate()
+                .is_err()
+        );
+        let packs = DataPackSettings {
+            enabled: vec!["vanilla".into()],
+            disabled: vec![],
+            enabled_features: vec![
+                "minecraft:vanilla".into(),
+                "minecraft:minecart_improvements".into(),
+            ],
+        };
+        settings
+            .freeze(
+                PathBuf::from("game"),
+                Some((PathBuf::from("source"), packs)),
+            )
+            .validate()
+            .unwrap();
     }
 
     #[test]

@@ -30,6 +30,7 @@ fn initial_game_rules_match_java_codec() -> Result<()> {
         immediate_respawn: true,
         show_death_messages: false,
         respawn_radius: 4,
+        ..Default::default()
     };
     let inputs = [FluidGameRules::default(), custom];
     for (index, rules) in inputs.into_iter().enumerate() {

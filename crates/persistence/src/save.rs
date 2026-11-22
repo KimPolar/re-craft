@@ -6370,7 +6370,7 @@ mod tests {
             clocks.clone(),
         )
         .unwrap();
-        let rules = crate::world::FluidGameRules {
+        let mut rules = crate::world::FluidGameRules {
             spawn_mobs: false,
             advance_time: false,
             water_source_conversion: false,
@@ -6378,6 +6378,15 @@ mod tests {
             random_tick_speed: 9,
             ..Default::default()
         };
+        rules
+            .set_value("mob_griefing", crate::game_rules::RuleValue::Boolean(false))
+            .unwrap();
+        rules
+            .set_value(
+                "max_snow_accumulation_height",
+                crate::game_rules::RuleValue::Integer(8),
+            )
+            .unwrap();
         draft.set_game_rules(rules).unwrap();
         let mut sequences = crate::random_sequences::RandomSequences::read(None).unwrap();
         assert!(draft.set_random_sequences(&sequences).is_err());

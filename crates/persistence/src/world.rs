@@ -976,7 +976,8 @@ pub struct DataPackSettings {
     pub enabled_features: Vec<String>,
 }
 
-/// The 26.3 game rules currently consumed by the in-memory simulation.
+/// The 26.3 game rules consumed by the in-memory simulation, plus retained
+/// values for other vanilla rules.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FluidGameRules {
     pub random_tick_speed: i32,
@@ -995,6 +996,8 @@ pub struct FluidGameRules {
     pub immediate_respawn: bool,
     pub show_death_messages: bool,
     pub respawn_radius: i32,
+    /// Other vanilla rules whose simulation behavior is not implemented yet.
+    pub additional: crate::game_rules::AdditionalRules,
 }
 
 impl Default for FluidGameRules {
@@ -1016,13 +1019,14 @@ impl Default for FluidGameRules {
             immediate_respawn: false,
             show_death_messages: true,
             respawn_radius: 10,
+            additional: Default::default(),
         }
     }
 }
 
 impl FluidGameRules {
-    /// Encode the supported initial rules for a new 26.3 world. Other rules
-    /// are absent and retain Java's defaults; this is not an existing-world edit.
+    /// Encode initial rules and other edited vanilla values for a new 26.3
+    /// world. Unchanged additional rules retain Java's defaults.
     pub fn new_world_document(self) -> Result<NamedTag> {
         ensure!(
             self.random_tick_speed >= 0,
@@ -1039,7 +1043,10 @@ impl FluidGameRules {
         let mut values = Vec::new();
         for (name, value) in [
             ("spawn_mobs", self.spawn_mobs),
-            ("spectators_generate_chunks", self.spectators_generate_chunks),
+            (
+                "spectators_generate_chunks",
+                self.spectators_generate_chunks,
+            ),
             ("advance_time", self.advance_time),
             ("advance_weather", self.advance_weather),
             ("water_source_conversion", self.water_source_conversion),
@@ -1072,6 +1079,16 @@ impl FluidGameRules {
             "minecraft:respawn_radius".into(),
             Tag::Int(self.respawn_radius),
         ));
+        for (index, rule) in crate::game_rules::RULES.iter().enumerate() {
+            if !self.additional.changed(index) {
+                continue;
+            }
+            let value = match self.additional.get(index, rule) {
+                crate::game_rules::RuleValue::Boolean(value) => Tag::Byte(i8::from(value)),
+                crate::game_rules::RuleValue::Integer(value) => Tag::Int(value),
+            };
+            values.push((format!("minecraft:{}", rule.name).as_str().into(), value));
+        }
         Ok(NamedTag {
             name: "".into(),
             value: Tag::Compound(vec![
@@ -2376,7 +2393,7 @@ impl WorldReader {
                 radius
             }
         };
-        Ok(FluidGameRules {
+        let mut rules = FluidGameRules {
             random_tick_speed,
             fire_spread_radius_around_player,
             spawn_mobs: read("spawn_mobs", true)?,
@@ -2393,7 +2410,33 @@ impl WorldReader {
             immediate_respawn: read("immediate_respawn", false)?,
             show_death_messages: read("show_death_messages", true)?,
             respawn_radius,
-        })
+            additional: Default::default(),
+        };
+        for rule in crate::game_rules::RULES {
+            let Some(value) = data
+                .get(&format!("minecraft:{}", rule.name))
+                .or_else(|| data.get(rule.name))
+            else {
+                continue;
+            };
+            let value =
+                match rule.kind {
+                    crate::game_rules::RuleKind::Boolean { .. } => {
+                        crate::game_rules::RuleValue::Boolean(nbt_bool(value).with_context(
+                            || format!("game rule {} must be a boolean", rule.name),
+                        )?)
+                    }
+                    crate::game_rules::RuleKind::Integer { .. } => {
+                        crate::game_rules::RuleValue::Integer(
+                            value.as_java_int().with_context(|| {
+                                format!("game rule {} must be a number", rule.name)
+                            })?,
+                        )
+                    }
+                };
+            rules.set_value(rule.name, value)?;
+        }
+        Ok(rules)
     }
 
     pub fn data_pack_settings(&self) -> Result<DataPackSettings> {
@@ -3931,6 +3974,29 @@ mod tests {
     }
 
     #[test]
+    fn additional_new_world_rules_are_preserved_when_read() {
+        use crate::game_rules::RuleValue;
+        let dir = tempfile::tempdir().unwrap();
+        write_gzip(&dir.path().join("level.dat"), &level(TARGET_DATA_VERSION));
+        let path = dir.path().join("data/minecraft/game_rules.dat");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut rules = FluidGameRules::default();
+        rules
+            .set_value("mob_griefing", RuleValue::Boolean(false))
+            .unwrap();
+        rules
+            .set_value("max_snow_accumulation_height", RuleValue::Integer(8))
+            .unwrap();
+        rules
+            .set_value("random_tick_speed", RuleValue::Integer(0))
+            .unwrap();
+        write_gzip(&path, &rules.new_world_document().unwrap());
+        let reader =
+            WorldReader::open(dir.path(), DimensionId::parse("overworld").unwrap()).unwrap();
+        assert_eq!(reader.fluid_game_rules().unwrap(), rules);
+    }
+
+    #[test]
     fn source_conversion_rules_use_the_26_3_saved_data_path() {
         let dir = tempfile::tempdir().unwrap();
         write_gzip(&dir.path().join("level.dat"), &level(TARGET_DATA_VERSION));
@@ -3994,6 +4060,7 @@ mod tests {
                     immediate_respawn: true,
                     show_death_messages: false,
                     respawn_radius: 7,
+                    ..Default::default()
                 }
             );
         }

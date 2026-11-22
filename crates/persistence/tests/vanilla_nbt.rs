@@ -463,6 +463,7 @@ public class FreshGameRulesOracle {
         immediate_respawn: true,
         show_death_messages: false,
         respawn_radius: 7,
+        ..Default::default()
     };
     let path = temp.path().join("game_rules.dat");
     let mut gzip = GzEncoder::new(Vec::new(), Compression::default());

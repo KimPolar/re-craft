@@ -5799,7 +5799,7 @@ impl DecorationRegion<'_> {
         ensure!(
             disk_safe_solid(&old.name).is_some()
                 || tree_oak_leaf(&old)?
-                || tree_oak_log(&old)
+                || tree_generated_log(&old)
                 || simple_plant_kind(&old).is_ok()
                 || tree_edge_plant(&old)?.is_some()
                 || matches!(
@@ -5816,7 +5816,7 @@ impl FallenFeatureWorld for DecorationRegion<'_> {
     fn fallen_sturdy_below(&mut self, pos: [i32; 3]) -> Result<bool> {
         let below_pos = [pos[0], pos[1].wrapping_sub(1), pos[2]];
         let below = OreWorld::block(self, below_pos)?;
-        if tree_oak_log(&below) {
+        if tree_generated_log(&below) {
             return Ok(true);
         }
         if tree_leaf_litter(&below)? {
@@ -5842,7 +5842,10 @@ impl FallenFeatureWorld for DecorationRegion<'_> {
         if let Some(axis) = axis {
             state = TreeWorld::trunk_axis(self, state, axis)?;
         }
-        ensure!(tree_oak_log(&state), "unsupported fallen tree log effects");
+        ensure!(
+            tree_generated_log(&state),
+            "unsupported fallen tree log effects at {pos:?}: {state:?}"
+        );
         self.set_fallen_block(pos, &state)
     }
     fn fallen_postprocess_above(&mut self, pos: [i32; 3]) -> Result<()> {
@@ -24658,8 +24661,39 @@ mod tests {
     }
 
     #[test]
+    fn fallen_tree_accepts_known_logs_and_rejects_invalid_axes() {
+        let (mut terrain, tags, _, _) = fixture();
+        let registry = [
+            "minecraft:air",
+            "minecraft:stone",
+            "minecraft:diamond_ore",
+            "minecraft:oak_log",
+            "minecraft:birch_log",
+            "minecraft:dark_oak_log",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let motion = HeightmapTags::load(&mut Data, &registry).unwrap();
+        let mut region = terrain
+            .decoration_region(&tags, &motion, BTreeSet::from([ChunkPos { x: 0, z: 0 }]))
+            .unwrap();
+        for name in ["oak_log", "birch_log", "dark_oak_log"] {
+            for axis in ["x", "y", "z"] {
+                let mut log = state(name);
+                log.properties.insert("axis".into(), axis.into());
+                region.fallen_write_log([8, 8, 8], log, None).unwrap();
+                assert!(region.fallen_sturdy_below([8, 9, 8]).unwrap());
+            }
+        }
+        let mut invalid = state("birch_log");
+        invalid.properties.insert("axis".into(), "invalid".into());
+        assert!(region.fallen_write_log([8, 8, 8], invalid, None).is_err());
+    }
+
+    #[test]
     #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
-    fn installed_fallen_oak_chunk_matches_java() {
+    fn installed_fallen_tree_chunks_match_java() {
         use std::{path::PathBuf, process::Command};
         let game = std::env::var_os("MINECRAFT_DIR")
             .map(PathBuf::from)
@@ -24741,6 +24775,35 @@ mod tests {
                 super::super::resolve_generated_terrain_state(value, &generated)
             })
             .unwrap();
+        let birch_placement =
+            PlacedFeature::decode(&json!({"feature":"minecraft:fallen_birch_tree","placement":[]}))
+                .unwrap();
+        let birch = PlacedDecorationFeature::from_placement(
+            &mut resources,
+            birch_placement,
+            &mut |value| super::super::resolve_generated_terrain_state(value, &generated),
+        )
+        .unwrap();
+        let mut dark_spec: Value = serde_json::from_slice(
+            &resources
+                .read_data("data/minecraft/worldgen/feature/fallen_birch_tree.json")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        dark_spec["trunk_provider"]["id"] = json!("minecraft:dark_oak_log");
+        let dark = PlacedDecorationFeature {
+            placement: PlacedFeature::decode(
+                &json!({"feature":"minecraft:fallen_birch_tree","placement":[]}),
+            )
+            .unwrap(),
+            feature: ConfiguredDecoration::FallenTree(
+                FallenTreeFeature::decode(&mut resources, &dark_spec, &mut |value| {
+                    super::super::resolve_generated_terrain_state(value, &generated)
+                })
+                .unwrap(),
+            ),
+        };
         // This selector eagerly loads fancy, fallen and ordinary oak branches.
         let plains_selector =
             PlacedFeature::decode(&json!({"feature":"minecraft:trees_plains","placement":[]}))
@@ -24752,64 +24815,74 @@ mod tests {
         )
         .unwrap();
         let tags = OreBlockTags::load(&mut resources, &registry, &placed.required_tags()).unwrap();
+        let birch_tags =
+            OreBlockTags::load(&mut resources, &registry, &birch.required_tags()).unwrap();
+        let dark_tags =
+            OreBlockTags::load(&mut resources, &registry, &dark.required_tags()).unwrap();
         let motion = HeightmapTags::load(&mut resources, &registry).unwrap();
         let mut expected = Vec::new();
         let mut saw_horizontal_log = false;
         let mut saw_vine = false;
         let mut saw_mushroom = false;
-        for seed in [0, 1, -1, 987654321, 11, 42, 100, 218] {
-            let (mut terrain, _, _, _) = fixture();
-            let writable = terrain.snapshot().chunks.keys().copied().collect();
-            let mut region = terrain.decoration_region(&tags, &motion, writable).unwrap();
-            let mut random = DecorationRandom::new(seed);
-            let mut env = PlacementTestEnv {
-                allow: true,
-                fail_after: None,
-                calls: 0,
-            };
-            let ok = region
-                .place_placed(&placed, &mut random, [8, 8, 8], 0, 16, &mut env)
-                .unwrap();
-            region.finish().unwrap();
-            let world = terrain.snapshot();
-            let mut blocks = Vec::new();
-            for x in 0..16 {
-                for y in 8..16 {
-                    for z in 0..16 {
-                        let block = world.block(x, y, z).unwrap();
-                        let name = block.name.strip_prefix("minecraft:").unwrap();
-                        let extra = match name {
-                            "air" => continue,
-                            "oak_log" => {
-                                saw_horizontal_log |= block.properties["axis"] != "y";
-                                format!(",{}", block.properties["axis"])
-                            }
-                            "vine" => {
-                                saw_vine = true;
-                                format!(
-                                    ",{},{},{},{},{}",
-                                    block.properties["up"],
-                                    block.properties["north"],
-                                    block.properties["south"],
-                                    block.properties["west"],
-                                    block.properties["east"]
-                                )
-                            }
-                            "red_mushroom" | "brown_mushroom" => {
-                                saw_mushroom = true;
-                                String::new()
-                            }
-                            _ => panic!("unexpected generated block {}", block.name),
-                        };
-                        blocks.push(format!("{x},{y},{z},{name}{extra}"));
+        for (prefix, feature, feature_tags) in [
+            ("C", &placed, &tags),
+            ("B", &birch, &birch_tags),
+            ("D", &dark, &dark_tags),
+        ] {
+            for seed in [0, 1, -1, 987654321, 11, 42, 100, 218] {
+                let (mut terrain, _, _, _) = fixture();
+                let writable = terrain.snapshot().chunks.keys().copied().collect();
+                let mut region = terrain.decoration_region(feature_tags, &motion, writable).unwrap();
+                let mut random = DecorationRandom::new(seed);
+                let mut env = PlacementTestEnv {
+                    allow: true,
+                    fail_after: None,
+                    calls: 0,
+                };
+                let ok = region
+                    .place_placed(feature, &mut random, [8, 8, 8], 0, 16, &mut env)
+                    .unwrap();
+                region.finish().unwrap();
+                let world = terrain.snapshot();
+                let mut blocks = Vec::new();
+                for x in 0..16 {
+                    for y in 8..16 {
+                        for z in 0..16 {
+                            let block = world.block(x, y, z).unwrap();
+                            let name = block.name.strip_prefix("minecraft:").unwrap();
+                            let extra = match name {
+                                "air" => continue,
+                                "oak_log" | "birch_log" | "dark_oak_log" => {
+                                    saw_horizontal_log |= block.properties["axis"] != "y";
+                                    format!(",{}", block.properties["axis"])
+                                }
+                                "vine" => {
+                                    saw_vine = true;
+                                    format!(
+                                        ",{},{},{},{},{}",
+                                        block.properties["up"],
+                                        block.properties["north"],
+                                        block.properties["south"],
+                                        block.properties["west"],
+                                        block.properties["east"]
+                                    )
+                                }
+                                "red_mushroom" | "brown_mushroom" => {
+                                    saw_mushroom = true;
+                                    String::new()
+                                }
+                                _ => panic!("unexpected generated block {}", block.name),
+                            };
+                            blocks.push(format!("{x},{y},{z},{name}{extra}"));
+                        }
                     }
                 }
+                expected.push(format!(
+                    "{prefix} {seed} {ok} B {} R {}",
+                    blocks.join(";"),
+                    random.next_long()
+                ));
             }
-            expected.push(format!(
-                "C {seed} {ok} B {} R {}",
-                blocks.join(";"),
-                random.next_long()
-            ));
         }
         assert!(
             saw_horizontal_log && saw_vine && saw_mushroom,
@@ -24817,7 +24890,9 @@ mod tests {
         );
         let actual: Vec<_> = actual
             .lines()
-            .filter(|line| line.starts_with("C "))
+            .filter(|line| {
+                line.starts_with("C ") || line.starts_with("B ") || line.starts_with("D ")
+            })
             .collect();
         assert_eq!(actual.len(), expected.len());
         for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {

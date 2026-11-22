@@ -21,7 +21,7 @@ import net.minecraft.world.level.levelgen.feature.treedecorators.*;
 public class FallenTreeChunkOracle {
  @SuppressWarnings("unchecked") public static void main(String[] args) throws Exception {
   var out=System.out;SharedConstants.tryDetectVersion();Bootstrap.bootStrap();
-  for(long seed:new long[]{0,1,-1,987654321,11,42,100,218}){
+  for(String species:List.of("oak","birch","dark_oak")) for(long seed:new long[]{0,1,-1,987654321,11,42,100,218}){
    var blocks=new HashMap<BlockPos,BlockState>();
    var world=(WorldGenLevel)Proxy.newProxyInstance(WorldGenLevel.class.getClassLoader(),new Class[]{WorldGenLevel.class},(proxy,m,v)->{
     if(m.getName().equals("isStateAtPosition")||m.getName().equals("getBlockState")){
@@ -32,16 +32,17 @@ public class FallenTreeChunkOracle {
     throw new UnsupportedOperationException(m.toString());
    });
    var mushroom=new WeightedStateProvider(WeightedList.<BlockState>builder().add(Blocks.RED_MUSHROOM.defaultBlockState(),2).add(Blocks.BROWN_MUSHROOM.defaultBlockState(),1));
-   var feature=new FallenTreeFeature(BlockStateProvider.holderOf(Blocks.OAK_LOG),UniformInt.of(4,7),List.of(TrunkVineDecorator.INSTANCE),List.of(new AttachedToLogsDecorator(0.1f,Holder.direct(mushroom),List.of(Direction.UP))));
+   var trunk=switch(species){case "oak" -> Blocks.OAK_LOG; case "birch" -> Blocks.BIRCH_LOG; default -> Blocks.DARK_OAK_LOG;};
+   var feature=new FallenTreeFeature(BlockStateProvider.holderOf(trunk),species.equals("oak") ? UniformInt.of(4,7) : UniformInt.of(5,8),species.equals("oak") ? List.of(TrunkVineDecorator.INSTANCE) : List.of(),List.of(new AttachedToLogsDecorator(0.1f,Holder.direct(mushroom),List.of(Direction.UP))));
    var random=new WorldgenRandom(new XoroshiroRandomSource(seed));boolean ok=feature.place(world,null,random,new BlockPos(8,8,8));
    var result=new ArrayList<String>();
    for(int x=0;x<16;x++)for(int y=8;y<16;y++)for(int z=0;z<16;z++){
     var p=new BlockPos(x,y,z);var s=blocks.get(p);if(s==null||s.is(Blocks.AIR))continue;
-    String name=s.is(Blocks.OAK_LOG)?"oak_log":s.is(Blocks.VINE)?"vine":s.is(Blocks.RED_MUSHROOM)?"red_mushroom":s.is(Blocks.BROWN_MUSHROOM)?"brown_mushroom":"unexpected";
-    String extra=s.is(Blocks.OAK_LOG)?","+s.getValue(BlockStateProperties.AXIS):s.is(Blocks.VINE)?","+s.getValue(BlockStateProperties.UP)+","+s.getValue(BlockStateProperties.NORTH)+","+s.getValue(BlockStateProperties.SOUTH)+","+s.getValue(BlockStateProperties.WEST)+","+s.getValue(BlockStateProperties.EAST):"";
+    String name=s.is(trunk)?species+"_log":s.is(Blocks.VINE)?"vine":s.is(Blocks.RED_MUSHROOM)?"red_mushroom":s.is(Blocks.BROWN_MUSHROOM)?"brown_mushroom":"unexpected";
+    String extra=s.is(trunk)?","+s.getValue(BlockStateProperties.AXIS):s.is(Blocks.VINE)?","+s.getValue(BlockStateProperties.UP)+","+s.getValue(BlockStateProperties.NORTH)+","+s.getValue(BlockStateProperties.SOUTH)+","+s.getValue(BlockStateProperties.WEST)+","+s.getValue(BlockStateProperties.EAST):"";
     result.add(x+","+y+","+z+","+name+extra);
    }
-   out.printf("C %d %s B %s R %d%n",seed,ok,String.join(";",result),random.nextLong());
+   out.printf("%s %d %s B %s R %d%n",species.equals("oak")?"C":species.equals("birch")?"B":"D",seed,ok,String.join(";",result),random.nextLong());
   }
   var support=FallenTreeFeature.class.getDeclaredMethod("isOverSolidGround",LevelAccessor.class,BlockPos.class);
   support.setAccessible(true);

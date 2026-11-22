@@ -275,6 +275,29 @@ fn saved_light_streaming_matches_java_for_observed_drains() {
 #[test]
 #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25"]
 fn saved_neighbor_arrival_matches_java_with_active_sky_sources() {
+    use crate::{
+        GameSession,
+        loaded::{LoadedSession, SavedEntityData, SavedPoiData},
+        observed_terrain::{TerrainChange, TerrainObservation},
+    };
+
+    fn accept_load(
+        session: &mut LoadedSession,
+        observation: &mut TerrainObservation,
+        shadow: &mut Arc<World>,
+        expected: ChunkPos,
+    ) {
+        let batch = session.take_terrain_events(observation).unwrap();
+        assert_eq!(batch.events().len(), 1);
+        let TerrainChange::Loaded { position, chunk } = &batch.events()[0].change else {
+            panic!("expected a session chunk load");
+        };
+        assert_eq!(*position, expected);
+        let world = Arc::make_mut(shadow);
+        assert!(world.adopt_registries_snapshot(batch.registries()));
+        assert!(world.chunks.insert(*position, Arc::clone(chunk)).is_none());
+    }
+
     let output = run_java_oracle(
         "StreamedSavedLightOracle",
         &[
@@ -372,19 +395,28 @@ fn saved_neighbor_arrival_matches_java_with_active_sky_sources() {
             surface_postprocessing: None,
             carver_postprocessing: None,
         });
-        let mut before = full.clone();
-        Arc::make_mut(&mut before.world).chunks.remove(&east);
-        let mut empty = before.world.clone();
-        Arc::make_mut(&mut empty).chunks.clear();
+        let mut empty = full.world.as_ref().clone();
+        empty.chunks.clear();
+        let bounds = crate::loaded::BuildBounds {
+            min_y: 0,
+            max_y: 32,
+        };
+        let player = crate::PlayerState {
+            position: glam::Vec3::new(8.5, 10.0, 8.5),
+            yaw: 0.0,
+            pitch: 0.0,
+            vertical_velocity: 0.0,
+            on_ground: false,
+            pose: crate::PlayerPose::Standing,
+        };
+        let mut session = LoadedSession::new(empty, glam::IVec3::ZERO, bounds, player).unwrap();
+        let (mut observation, mut shadow) = session.begin_terrain_observation().unwrap();
         let covered = (-2..=2).flat_map(|x| (-2..=2).map(move |z| ChunkPos { x, z }));
         let tracker = QueuedSectionLightTracker::fresh(true, has_sky, covered).unwrap();
         let mut engine = QueuedGenerationLightEngine::new_from_world(
-            empty,
+            Arc::clone(&shadow),
             42,
-            crate::loaded::BuildBounds {
-                min_y: 0,
-                max_y: 32,
-            },
+            bounds,
             tracker,
             [],
             BTreeMap::new(),
@@ -392,23 +424,61 @@ fn saved_neighbor_arrival_matches_java_with_active_sky_sources() {
             is_air,
         )
         .unwrap();
+        session
+            .import_initial_spawn_chunk(
+                center,
+                full.world.as_ref().clone(),
+                SavedEntityData::Empty,
+                SavedPoiData::Missing,
+                None,
+            )
+            .unwrap();
+        accept_load(&mut session, &mut observation, &mut shadow, center);
         engine
-            .load_saved_world_chunk(&before.world, center, order, is_air)
+            .load_saved_world_chunk(&shadow, center, order, is_air)
             .unwrap();
         compare_capture(&mut lines, &format!("{index}_before"), engine.tracker());
+        session
+            .import_initial_spawn_chunk(
+                east,
+                full.world.as_ref().clone(),
+                SavedEntityData::Empty,
+                SavedPoiData::Missing,
+                None,
+            )
+            .unwrap();
+        accept_load(&mut session, &mut observation, &mut shadow, east);
         engine
-            .load_saved_world_chunk(&full.world, east, order, is_air)
+            .load_saved_world_chunk(&shadow, east, order, is_air)
             .unwrap();
         compare_capture(&mut lines, &format!("{index}_after"), engine.tracker());
+
+        session.queue_chunk_window(center, 0);
+        session.update(crate::TICK);
+        let before_unload = Arc::clone(&shadow);
+        let batch = session.take_terrain_events(&mut observation).unwrap();
+        assert_eq!(batch.events().len(), 1);
+        assert!(
+            matches!(batch.events()[0].change, TerrainChange::Unloaded { position } if position == east)
+        );
+        let world = Arc::make_mut(&mut shadow);
+        assert!(world.adopt_registries_snapshot(batch.registries()));
+        assert!(world.chunks.remove(&east).is_some());
         engine
-            .unload_world_chunk(&full.world, &before.world, east)
+            .unload_world_chunk(&before_unload, &shadow, east)
             .unwrap();
-        engine.verify_world(&before.world).unwrap();
+        engine.verify_world(&shadow).unwrap();
         compare_capture(&mut lines, &format!("{index}_unloaded"), engine.tracker());
+
+        session.queue_chunk_window(center, 1);
+        session.queue_loaded_chunk(east, full.world.as_ref().clone());
+        session.update(crate::TICK);
+        accept_load(&mut session, &mut observation, &mut shadow, east);
         engine
-            .load_saved_world_chunk(&full.world, east, order, is_air)
+            .load_saved_world_chunk(&shadow, east, order, is_air)
             .unwrap();
         compare_capture(&mut lines, &format!("{index}_reloaded"), engine.tracker());
+        session.end_terrain_observation(&observation).unwrap();
     }
     assert!(lines.next().is_none());
 }
@@ -833,4 +903,77 @@ fn observed_live_edits_match_java_for_ordered_drains() {
         }
     }
     assert!(lines.next().is_none());
+}
+
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25"]
+fn session_recorded_edits_replay_into_java_compared_light_engine() {
+    let output = run_java_oracle(
+        "ObservedLiveLightOracle",
+        &[
+            (
+                "QueuedSectionLightOracle.java",
+                include_str!("../../../world/tests/java/QueuedSectionLightOracle.java"),
+            ),
+            (
+                "SavedLiveLightOracle.java",
+                include_str!("../../../world/tests/java/SavedLiveLightOracle.java"),
+            ),
+            (
+                "ObservedLiveLightOracle.java",
+                include_str!("../../tests/java/ObservedLiveLightOracle.java"),
+            ),
+        ],
+        None,
+    );
+    let mut lines = output
+        .lines()
+        .filter(|line| line.starts_with("H ") || line.starts_with("L "))
+        .peekable();
+    let (terrain, mut engine) = live_edit_fixture(true);
+    let player = crate::PlayerState {
+        position: glam::Vec3::new(8.5, 2.0, 8.5),
+        yaw: 0.0,
+        pitch: 0.0,
+        vertical_velocity: 0.0,
+        on_ground: false,
+        pose: crate::PlayerPose::Standing,
+    };
+    let mut session = crate::loaded::LoadedSession::new(
+        terrain.world.as_ref().clone(),
+        glam::IVec3::ZERO,
+        crate::loaded::BuildBounds {
+            min_y: 0,
+            max_y: 32,
+        },
+        player,
+    )
+    .unwrap();
+    let (mut observation, mut shadow) = session.begin_terrain_observation().unwrap();
+    engine.verify_world(&shadow).unwrap();
+    compare_capture(&mut lines, "sky_0", engine.tracker());
+    for (index, name) in ["glass", "air"].into_iter().enumerate() {
+        let state = BlockState {
+            name: format!("minecraft:{name}"),
+            properties: BTreeMap::new(),
+        };
+        assert!(session.set_block_for_postprocessing_test(glam::IVec3::new(8, 20, 8), state));
+        let batch = session.take_terrain_events(&mut observation).unwrap();
+        let edits = batch.light_edits(0..batch.events().len()).unwrap();
+        assert_eq!(edits.len(), 1);
+        for edit in &edits {
+            let [x, y, z] = edit.position;
+            let world = Arc::make_mut(&mut shadow);
+            assert_eq!(world.block(x, y, z), Some(&edit.before));
+            let id = world.intern_state(edit.after.clone());
+            assert!(world.set_block_id(x, y, z, id).unwrap());
+        }
+        // This test explicitly chooses the same one-write drain boundaries as
+        // the Java oracle; the session event log does not infer those boundaries.
+        engine
+            .apply_observed_world_edits(&shadow, &edits, live_is_air)
+            .unwrap();
+        compare_capture(&mut lines, &format!("sky_{}", index + 1), engine.tracker());
+    }
+    session.end_terrain_observation(&observation).unwrap();
 }

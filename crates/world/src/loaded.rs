@@ -24,6 +24,31 @@ pub struct BlockStateId(pub u32);
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct BiomeId(pub u32);
 
+/// A small shared view of registry entries without retaining terrain chunks.
+#[derive(Clone, Debug)]
+pub struct WorldRegistriesSnapshot {
+    states: Registry<BlockState>,
+    biomes: Registry<String>,
+}
+
+impl WorldRegistriesSnapshot {
+    pub fn state(&self, id: BlockStateId) -> Option<&BlockState> {
+        self.states.get(id.0)
+    }
+
+    pub fn biome_by_id(&self, id: BiomeId) -> Option<&str> {
+        self.biomes.get(id.0).map(String::as_str)
+    }
+
+    /// Existing IDs keep their meaning when both registries only grow.
+    pub fn extends(&self, previous: &Self) -> bool {
+        (Arc::ptr_eq(&self.states.entries, &previous.states.entries)
+            || self.states.entries.starts_with(&previous.states.entries))
+            && (Arc::ptr_eq(&self.biomes.entries, &previous.biomes.entries)
+                || self.biomes.entries.starts_with(&previous.biomes.entries))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlockEditError {
     UnknownState,
@@ -294,6 +319,25 @@ impl World {
     }
     pub fn state_count(&self) -> usize {
         self.states.entries.len()
+    }
+
+    /// Share the state and biome tables without retaining any chunk data.
+    pub fn registries_snapshot(&self) -> WorldRegistriesSnapshot {
+        WorldRegistriesSnapshot {
+            states: self.states.clone(),
+            biomes: self.biomes.clone(),
+        }
+    }
+
+    /// Adopt a later append-only registry revision without remapping chunk IDs.
+    /// A conflicting or truncated revision leaves both tables unchanged.
+    pub fn adopt_registries_snapshot(&mut self, snapshot: &WorldRegistriesSnapshot) -> bool {
+        if !snapshot.extends(&self.registries_snapshot()) {
+            return false;
+        }
+        self.states = snapshot.states.clone();
+        self.biomes = snapshot.biomes.clone();
+        true
     }
 
     /// Whether existing block-state IDs from `previous` retain their meaning.
@@ -872,6 +916,56 @@ mod tests {
         reordered.intern_state(state("minecraft:air"));
         assert!(!reordered.state_registry_extends(&snapshot));
         assert!(!reordered.state_registry_extends(&world));
+    }
+
+    #[test]
+    fn registry_snapshot_preserves_ids_without_pinning_chunks() {
+        let state = |name: &str| BlockState {
+            name: name.into(),
+            properties: BTreeMap::new(),
+        };
+        let mut world = World::new("minecraft:overworld");
+        let air = world.intern_state(state("minecraft:air"));
+        let plains = world.intern_biome("minecraft:plains".into());
+        let position = ChunkPos { x: 1, z: 2 };
+        let chunk = Arc::new(Chunk {
+            position,
+            status: Some("minecraft:full".into()),
+            block_light_correct: true,
+            sections: BTreeMap::new(),
+        });
+        let weak = Arc::downgrade(&chunk);
+        world.chunks.insert(position, chunk);
+        let old = world.registries_snapshot();
+        world.chunks.clear();
+        assert!(weak.upgrade().is_none());
+
+        let stone = world.intern_state(state("minecraft:stone"));
+        let forest = world.intern_biome("minecraft:forest".into());
+        let updated = world.registries_snapshot();
+        assert!(updated.extends(&old));
+        assert!(!old.extends(&updated));
+        assert_eq!(old.state(air).unwrap().name, "minecraft:air");
+        assert_eq!(old.biome_by_id(plains), Some("minecraft:plains"));
+        assert!(old.state(stone).is_none());
+        assert!(old.biome_by_id(forest).is_none());
+        assert_eq!(updated.state(stone).unwrap().name, "minecraft:stone");
+        assert_eq!(updated.biome_by_id(forest), Some("minecraft:forest"));
+
+        let mut reordered = World::new("minecraft:overworld");
+        reordered.intern_state(state("minecraft:air"));
+        reordered.intern_biome("minecraft:forest".into());
+        assert!(!reordered.registries_snapshot().extends(&old));
+
+        let mut replay = World::new("minecraft:overworld");
+        replay.intern_state(state("minecraft:air"));
+        replay.intern_biome("minecraft:plains".into());
+        assert!(replay.adopt_registries_snapshot(&updated));
+        assert_eq!(replay.intern_state(state("minecraft:stone")), stone);
+        assert_eq!(replay.intern_biome("minecraft:forest".into()), forest);
+        assert!(!replay.adopt_registries_snapshot(&reordered.registries_snapshot()));
+        assert_eq!(replay.state(stone).unwrap().name, "minecraft:stone");
+        assert_eq!(replay.biome_by_id(forest), Some("minecraft:forest"));
     }
 
     #[test]

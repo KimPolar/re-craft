@@ -1830,6 +1830,7 @@ mod tests {
         let old_state_count = session.world.state_count();
         let previous_world = Arc::clone(&session.world);
         let previous_ticks = session.capture_saved_tick_queues()?;
+        let (mut terrain_observation, _) = session.begin_terrain_observation()?;
         assert!(
             session
                 .apply_generated_tick_transfer(&replay, &transfer)
@@ -1932,6 +1933,12 @@ mod tests {
         );
         assert!(Arc::ptr_eq(&session.world, &previous_world));
         session.verify_saved_tick_queues(&previous_ticks)?;
+        assert!(
+            session
+                .take_terrain_events(&mut terrain_observation)?
+                .events()
+                .is_empty()
+        );
         session.apply_generated_tick_transfer_with_terrain(
             &source,
             &[neighbor],
@@ -1940,6 +1947,16 @@ mod tests {
             &replay,
             &transfer,
         )?;
+        let changes = session.take_terrain_events(&mut terrain_observation)?;
+        assert!(matches!(
+            &changes.events()[0].change,
+            crate::observed_terrain::TerrainChange::Installed { chunks }
+                if chunks.len() == 1
+                    && chunks[0].position == neighbor
+                    && chunks[0].before.is_none()
+                    && Arc::ptr_eq(&chunks[0].after, &session.world.chunks[&neighbor])
+        ));
+        assert_eq!(changes.events().len(), 1);
         assert!(!previous_world.chunks.contains_key(&neighbor));
         assert!(session.world.chunks.contains_key(&neighbor));
         assert_eq!(

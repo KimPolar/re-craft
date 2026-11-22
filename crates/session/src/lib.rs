@@ -56,6 +56,7 @@ pub mod lodestone;
 pub mod mining;
 mod movement;
 mod movement_events;
+pub mod observed_terrain;
 pub mod orbs;
 pub mod physics;
 pub mod player_data;

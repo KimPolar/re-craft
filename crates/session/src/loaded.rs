@@ -1812,6 +1812,7 @@ impl LiveGenerationEnvironment {
 pub struct LoadedSession {
     generation_identity: Arc<()>,
     world: Arc<World>,
+    terrain_journal: Option<crate::observed_terrain::TerrainJournal>,
     shapes: Vec<Option<Vec<Aabb>>>,
     stair_octants: Vec<Option<u8>>,
     outlines: Vec<Option<Vec<Aabb>>>,
@@ -8924,6 +8925,77 @@ impl LoadedSession {
         Ok(pending)
     }
 
+    /// Begin recording actual session terrain changes in their execution order.
+    /// Parked chunks are included in the initial snapshot and are not treated
+    /// as unloaded. The caller owns that snapshot and may release it when it
+    /// is no longer needed. Light-engine drains need separate evidence.
+    pub fn begin_terrain_observation(
+        &mut self,
+    ) -> anyhow::Result<(crate::observed_terrain::TerrainObservation, Arc<World>)> {
+        self.discard_abandoned_terrain_observation();
+        anyhow::ensure!(
+            self.terrain_journal.is_none(),
+            "terrain observation already active"
+        );
+        let initial = if self.parked_chunks.is_empty() {
+            Arc::clone(&self.world)
+        } else {
+            let mut world = self.world.as_ref().clone();
+            for (&position, chunk) in &self.parked_chunks {
+                anyhow::ensure!(
+                    world.chunks.insert(position, Arc::clone(chunk)).is_none(),
+                    "terrain chunk is both resident and parked"
+                );
+                world.missing_chunks.remove(&position);
+            }
+            Arc::new(world)
+        };
+        let (journal, observation) = crate::observed_terrain::TerrainJournal::new(
+            self.tick,
+            self.world.registries_snapshot(),
+        );
+        self.terrain_journal = Some(journal);
+        Ok((observation, initial))
+    }
+
+    /// Take the next complete ordered batch. Overflow requires a new starting
+    /// snapshot; no partial history is returned as if it were continuous. The
+    /// caller owns each returned batch and must process them in sequence.
+    pub fn take_terrain_events(
+        &mut self,
+        observation: &mut crate::observed_terrain::TerrainObservation,
+    ) -> anyhow::Result<crate::observed_terrain::TerrainEventBatch> {
+        let registries = self.world.registries_snapshot();
+        self.terrain_journal
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("terrain observation is not active"))?
+            .take(observation, registries)
+    }
+
+    pub fn end_terrain_observation(
+        &mut self,
+        observation: &crate::observed_terrain::TerrainObservation,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.terrain_journal
+                .as_ref()
+                .is_some_and(|journal| journal.matches(observation)),
+            "terrain observation belongs to another session or is no longer active"
+        );
+        self.terrain_journal = None;
+        Ok(())
+    }
+
+    fn discard_abandoned_terrain_observation(&mut self) {
+        if self
+            .terrain_journal
+            .as_ref()
+            .is_some_and(crate::observed_terrain::TerrainJournal::is_abandoned)
+        {
+            self.terrain_journal = None;
+        }
+    }
+
     /// Capture block and biome inputs for intermediate generation, retaining
     /// exact pending light, shape and saved-chunk preparation work on the live
     /// session. This cannot authorize publication, ticking or saving.
@@ -10900,6 +10972,7 @@ impl LoadedSession {
         let mut session = Self {
             generation_identity: Arc::new(()),
             world,
+            terrain_journal: None,
             shapes,
             stair_octants,
             outlines,
@@ -12170,6 +12243,15 @@ impl LoadedSession {
                 )
             })?;
         anyhow::ensure!(imported, "initial spawn chunk is already loaded");
+        if let Some(journal) = &mut self.terrain_journal {
+            journal.record(
+                self.tick,
+                crate::observed_terrain::TerrainChange::Loaded {
+                    position: pos,
+                    chunk: Arc::clone(self.world.chunks.get(&pos).expect("imported chunk exists")),
+                },
+            );
+        }
         for (_, state) in self.world.states().skip(old_count) {
             let shape = loaded_block_shape(state);
             self.unsupported_states += usize::from(
@@ -16509,6 +16591,12 @@ impl LoadedSession {
                                 .is_some_and(|order| order.parked.contains_key(&pos))
                         });
                     if let Some(proof) = releasable.get(&pos).filter(|_| parked_ticks) {
+                        if let Some(journal) = &mut self.terrain_journal {
+                            journal.record(
+                                self.tick,
+                                crate::observed_terrain::TerrainChange::Unloaded { position: pos },
+                            );
+                        }
                         self.released_tick_terrain.insert(pos, *proof);
                         release_budget -= 1;
                         respawn_changed = true;
@@ -16525,6 +16613,12 @@ impl LoadedSession {
                         self.parked_chunks.insert(pos, chunk);
                         respawn_changed = true;
                     } else {
+                        if let Some(journal) = &mut self.terrain_journal {
+                            journal.record(
+                                self.tick,
+                                crate::observed_terrain::TerrainChange::Unloaded { position: pos },
+                            );
+                        }
                         if let Some(fingerprint) = retirable.get(&pos) {
                             self.deferred_saved_postprocessing
                                 .remove(&(pos, *fingerprint));
@@ -16627,6 +16721,12 @@ impl LoadedSession {
                 .collect();
             for (pos, proof) in releasable {
                 self.parked_chunks.remove(&pos);
+                if let Some(journal) = &mut self.terrain_journal {
+                    journal.record(
+                        self.tick,
+                        crate::observed_terrain::TerrainChange::Unloaded { position: pos },
+                    );
+                }
                 self.released_tick_terrain.insert(pos, proof);
                 respawn_changed = true;
             }
@@ -16660,6 +16760,12 @@ impl LoadedSession {
                     .remove(&(pos, *fingerprint));
             }
             self.parked_chunks.remove(&pos);
+            if let Some(journal) = &mut self.terrain_journal {
+                journal.record(
+                    self.tick,
+                    crate::observed_terrain::TerrainChange::Unloaded { position: pos },
+                );
+            }
             self.forget_clean_streamed_ticks(pos);
             Arc::make_mut(&mut self.world).forget_saved_chunk_source(pos);
             self.registered_sculk_chunks.remove(&pos);
@@ -16878,6 +16984,20 @@ impl LoadedSession {
                     });
                     match Arc::make_mut(&mut self.world).import_chunk(&source, pos) {
                         Ok(true) => {
+                            if let Some(journal) = &mut self.terrain_journal {
+                                journal.record(
+                                    self.tick,
+                                    crate::observed_terrain::TerrainChange::Loaded {
+                                        position: pos,
+                                        chunk: Arc::clone(
+                                            self.world
+                                                .chunks
+                                                .get(&pos)
+                                                .expect("imported chunk exists"),
+                                        ),
+                                    },
+                                );
+                            }
                             self.released_tick_terrain.remove(&pos);
                             if let Some(data) = poi
                                 && let Err(error) = self.attach_poi_chunk(pos, data)
@@ -22034,6 +22154,16 @@ impl LoadedSession {
             .blocks
             .get_or_insert_with(|| Box::new([self.states[0]; BLOCK_COUNT]));
         blocks[index] = id;
+        if let Some(journal) = &mut self.terrain_journal {
+            journal.record(
+                self.tick,
+                crate::observed_terrain::TerrainChange::Block {
+                    position: pos.to_array(),
+                    before: original,
+                    after: id,
+                },
+            );
+        }
         world.record_block_edit(
             BlockPosition {
                 x: pos.x,
@@ -23438,7 +23568,9 @@ impl LoadedSession {
             self.speleothem_ticks
                 .first_key_value()
                 .map(|(order, _)| order.0),
-            self.inert_block_ticks.first_key_value().map(|(order, _)| order.0),
+            self.inert_block_ticks
+                .first_key_value()
+                .map(|(order, _)| order.0),
         ];
         if next
             .into_iter()
@@ -23626,7 +23758,8 @@ impl LoadedSession {
             self.speleothem_ticks.append(&mut self.speleothem_deferred);
         }
         if process_leaves && self.inert_block_deferred_revision != Some(revision) {
-            self.inert_block_ticks.append(&mut self.inert_block_deferred);
+            self.inert_block_ticks
+                .append(&mut self.inert_block_deferred);
         }
         let mut deferred_sand = Vec::new();
         let mut deferred_buttons = Vec::new();
@@ -23688,7 +23821,11 @@ impl LoadedSession {
                 })
                 .flatten();
             let inert_block_order = process_leaves
-                .then(|| self.inert_block_ticks.first_key_value().map(|(order, _)| *order))
+                .then(|| {
+                    self.inert_block_ticks
+                        .first_key_value()
+                        .map(|(order, _)| *order)
+                })
                 .flatten();
             let Some((order, kind)) = [
                 (sand_order, 0),
@@ -27753,6 +27890,7 @@ impl LoadedSession {
     }
 
     fn advance_tick_inner(&mut self) -> Vec<ChunkPos> {
+        self.discard_abandoned_terrain_observation();
         self.game_time = self.game_time.wrapping_add(1);
         // MinecraftServer advances shared clocks before ticking its levels.
         for clock in self.world_clocks.values_mut() {
@@ -36349,6 +36487,194 @@ pub(crate) mod tests {
             ),
         ));
         session
+    }
+
+    #[test]
+    fn observed_terrain_preserves_reverted_edits_and_loaded_chunk_order() {
+        use crate::observed_terrain::TerrainChange;
+
+        let mut session = session();
+        let home = session.player_chunk().unwrap();
+        let east = ChunkPos {
+            x: home.x + 1,
+            z: home.z,
+        };
+        let (mut observation, initial) = session.begin_terrain_observation().unwrap();
+        assert!(session.begin_terrain_observation().is_err());
+        let at = IVec3::new(3, 2, 3);
+        let stone = session.states[3];
+        let air = session.states[0];
+        assert!(session.set(at, stone));
+        assert!(session.set(at, air));
+        stream_full_ticking_neighbor(&mut session, home, east);
+        assert!(session.set(IVec3::new(19, 2, 3), stone));
+
+        let batch = session.take_terrain_events(&mut observation).unwrap();
+        assert!(batch.belongs_to(&observation));
+        assert_eq!(batch.sequence(), 0..4);
+        assert_eq!(batch.events().len(), 4);
+        let absolute = (session.origin + at).to_array();
+        assert!(
+            matches!(batch.events()[0].change, TerrainChange::Block { position, before: Some(old), after } if position == absolute && old == air && after == stone)
+        );
+        assert!(
+            matches!(batch.events()[1].change, TerrainChange::Block { position, before: Some(old), after } if position == absolute && old == stone && after == air)
+        );
+        assert!(
+            matches!(&batch.events()[2].change, TerrainChange::Loaded { position, chunk } if *position == east && chunk.position == east)
+        );
+        assert!(
+            matches!(batch.events()[3].change, TerrainChange::Block { before: Some(old), after, .. } if old == air && after == stone)
+        );
+        assert!(!initial.chunks.contains_key(&east));
+        assert!(batch.registries().extends(&initial.registries_snapshot()));
+        let edits = batch.light_edits(0..2).unwrap();
+        assert_eq!(edits[0].before.name, "minecraft:air");
+        assert_eq!(edits[0].after.name, "minecraft:stone");
+        assert_eq!(edits[1].before, edits[0].after);
+        assert_eq!(edits[1].after, edits[0].before);
+        assert!(batch.light_edits(0..4).is_err());
+
+        // Moving a dirty chunk out of the render window parks it; restoring it
+        // does not manufacture a light-engine unload or a second disk load.
+        session.queue_chunk_window(home, 0);
+        session.apply_streaming();
+        assert!(session.parked_chunks.contains_key(&east));
+        session.queue_chunk_window(home, 1);
+        session.apply_streaming();
+        assert!(session.world.chunks.contains_key(&east));
+        let empty = session.take_terrain_events(&mut observation).unwrap();
+        assert_eq!(empty.sequence(), 4..4);
+        assert!(empty.events().is_empty());
+        session.end_terrain_observation(&observation).unwrap();
+    }
+
+    #[test]
+    fn observed_terrain_records_real_eviction_and_missing_section_source() {
+        use crate::observed_terrain::TerrainChange;
+
+        let mut session = session();
+        let home = session.player_chunk().unwrap();
+        let east = ChunkPos {
+            x: home.x + 1,
+            z: home.z,
+        };
+        let (mut observation, _) = session.begin_terrain_observation().unwrap();
+        stream_full_ticking_neighbor(&mut session, home, east);
+        session.queue_chunk_window(home, 0);
+        session.apply_streaming();
+        assert!(!session.world.chunks.contains_key(&east));
+        assert!(!session.parked_chunks.contains_key(&east));
+        let stone = session.states[3];
+        assert!(session.set(IVec3::new(3, 20, 3), stone));
+        let batch = session.take_terrain_events(&mut observation).unwrap();
+        assert_eq!(batch.sequence(), 0..3);
+        assert!(
+            matches!(&batch.events()[0].change, TerrainChange::Loaded { position, .. } if *position == east)
+        );
+        assert!(
+            matches!(batch.events()[1].change, TerrainChange::Unloaded { position } if position == east)
+        );
+        assert!(
+            matches!(batch.events()[2].change, TerrainChange::Block { before: None, after, .. } if after == stone)
+        );
+        assert!(batch.light_edits(2..3).is_err());
+    }
+
+    #[test]
+    fn terrain_observation_includes_parked_chunks_and_rejects_other_sessions() {
+        let mut first = session();
+        let home = first.player_chunk().unwrap();
+        let east = ChunkPos {
+            x: home.x + 1,
+            z: home.z,
+        };
+        stream_full_ticking_neighbor(&mut first, home, east);
+        let stone = first.states[3];
+        assert!(first.set(IVec3::new(19, 2, 3), stone));
+        first.queue_chunk_window(home, 0);
+        first.apply_streaming();
+        assert!(first.parked_chunks.contains_key(&east));
+        let (mut first_observation, initial) = first.begin_terrain_observation().unwrap();
+        assert!(initial.chunks.contains_key(&east));
+        let mut second = session();
+        let (second_observation, _) = second.begin_terrain_observation().unwrap();
+        assert!(second.take_terrain_events(&mut first_observation).is_err());
+        assert!(first.end_terrain_observation(&second_observation).is_err());
+        first.queue_chunk_window(home, 1);
+        first.apply_streaming();
+        assert!(
+            first
+                .take_terrain_events(&mut first_observation)
+                .unwrap()
+                .events()
+                .is_empty()
+        );
+        first.end_terrain_observation(&first_observation).unwrap();
+        second.end_terrain_observation(&second_observation).unwrap();
+    }
+
+    #[test]
+    fn terrain_observation_tracks_initial_spawn_import_and_parked_eviction() {
+        use crate::observed_terrain::TerrainChange;
+
+        let mut session = session();
+        let home = session.player_chunk().unwrap();
+        let east = ChunkPos {
+            x: home.x + 1,
+            z: home.z,
+        };
+        let mut source = session.world.as_ref().clone();
+        let mut chunk = source.chunks[&home].as_ref().clone();
+        chunk.position = east;
+        source.chunks.insert(east, Arc::new(chunk));
+        let (mut observation, _) = session.begin_terrain_observation().unwrap();
+        session
+            .import_initial_spawn_chunk(
+                east,
+                source,
+                SavedEntityData::Empty,
+                SavedPoiData::Missing,
+                None,
+            )
+            .unwrap();
+        let loaded = session.take_terrain_events(&mut observation).unwrap();
+        assert_eq!(loaded.events().len(), 1);
+        assert!(matches!(
+            &loaded.events()[0].change,
+            TerrainChange::Loaded { position, .. } if *position == east
+        ));
+        session.end_terrain_observation(&observation).unwrap();
+
+        let parked = Arc::make_mut(&mut session.world)
+            .chunks
+            .remove(&east)
+            .unwrap();
+        session.parked_chunks.insert(east, parked);
+        let (mut observation, initial) = session.begin_terrain_observation().unwrap();
+        assert!(initial.chunks.contains_key(&east));
+        session.queue_chunk_window(home, 0);
+        session.apply_streaming();
+        assert!(!session.parked_chunks.contains_key(&east));
+        let evicted = session.take_terrain_events(&mut observation).unwrap();
+        assert_eq!(evicted.events().len(), 1);
+        assert!(matches!(
+            evicted.events()[0].change,
+            TerrainChange::Unloaded { position } if position == east
+        ));
+    }
+
+    #[test]
+    fn abandoned_terrain_observation_is_released_on_the_next_tick() {
+        let mut session = session();
+        let (mut observation, _) = session.begin_terrain_observation().unwrap();
+        let batch = session.take_terrain_events(&mut observation).unwrap();
+        drop(observation);
+        session.update(crate::TICK);
+        assert!(session.terrain_journal.is_none());
+        let (replacement, _) = session.begin_terrain_observation().unwrap();
+        assert!(!batch.belongs_to(&replacement));
+        session.end_terrain_observation(&replacement).unwrap();
     }
 
     pub(super) fn locked_session_for_save() -> (

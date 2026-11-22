@@ -408,7 +408,27 @@ impl LoadedSession {
                 .map(|tags| crate::spawn_heightmaps::classify(state, tags).ok());
             states.push((shape, stairs, outline, fluid, heightmap, unsupported));
         }
+        let observed_install = self.terrain_journal.as_ref().map(|_| {
+            positions
+                .iter()
+                .map(|&position| crate::observed_terrain::InstalledTerrainChunk {
+                    position,
+                    before: self.world.chunks.get(&position).cloned(),
+                    after: Arc::clone(
+                        next.chunks
+                            .get(&position)
+                            .expect("generated chunk was imported"),
+                    ),
+                })
+                .collect()
+        });
         self.world = Arc::new(next);
+        if let (Some(journal), Some(chunks)) = (&mut self.terrain_journal, observed_install) {
+            journal.record(
+                self.tick,
+                crate::observed_terrain::TerrainChange::Installed { chunks },
+            );
+        }
         for (shape, stairs, outline, fluid, heightmap, unsupported) in states {
             self.shapes.push(shape);
             self.stair_octants.push(stairs);

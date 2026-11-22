@@ -3764,13 +3764,16 @@ impl GameUi {
                     },
                     true,
                     hover == Some(PauseButton::Quit) || self.pause_focus == Some(PauseButton::Quit),
-                    "Quit to Title",
+                    assets.translate("gui.toTitle", "Back to Title Screen"),
                 );
                 canvas.text_centered(
                     Some(assets),
                     w / 2,
                     h - 11,
-                    "Changes are not saved",
+                    assets.translate(
+                        "minecraft_native.unsaved.pause_warning",
+                        "Changes are not saved",
+                    ),
                     [255, 220, 140],
                 );
             } else if self.pause_page == PausePage::Options {

@@ -3496,7 +3496,12 @@ impl<'a> Menu<'a> {
                     assets,
                     lw / 2,
                     lh - 88,
-                    "Experimental: changes are not saved",
+                    assets.map_or("Experimental: changes are not saved", |a| {
+                        a.translate(
+                            "minecraft_native.unsaved.world_warning",
+                            "Experimental: changes are not saved",
+                        )
+                    }),
                     [255, 220, 140],
                 );
             }

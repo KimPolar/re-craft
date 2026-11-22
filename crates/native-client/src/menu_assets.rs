@@ -1026,6 +1026,10 @@ fn native_translation(locale: &str, key: &str) -> Option<&'static str> {
         "minecraft_native.recovery.message" => Some("중단된 저장을 복구해야 합니다."),
         "minecraft_native.recovery.backup" => Some("원본 백업은 보존됩니다."),
         "minecraft_native.recovery.working" => Some("월드 복구 중..."),
+        "minecraft_native.unsaved.pause_warning" => Some("변경 사항은 저장되지 않습니다"),
+        "minecraft_native.unsaved.world_warning" => {
+            Some("실험적 기능: 변경 사항은 저장되지 않습니다")
+        }
         _ => None,
     }
 }
@@ -1631,18 +1635,19 @@ mod tests {
 
     #[test]
     #[ignore = "requires the locally installed Minecraft 26.3 assets"]
-    fn korean_recovery_strings_fit_and_resource_pack_translation_takes_priority() {
+    fn korean_native_strings_fit_and_resource_pack_translation_takes_priority() {
         let directory = std::env::var_os("MINECRAFT_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
-        let mut assets = MenuAssets::load(&directory, &[]).unwrap();
-        assets.locale = "ko_kr".into();
+        let mut assets = MenuAssets::load_with_language(&directory, &[], Some("ko_kr")).unwrap();
         let canvas = crate::menu_draw::Canvas::new(320, 240);
         for key in [
             "minecraft_native.recovery.title",
             "minecraft_native.recovery.message",
             "minecraft_native.recovery.backup",
             "minecraft_native.recovery.working",
+            "minecraft_native.unsaved.pause_warning",
+            "minecraft_native.unsaved.world_warning",
         ] {
             assets.language.remove(key);
             let text = assets.translate(key, "fallback");
@@ -1658,19 +1663,27 @@ mod tests {
                 assert!(assets.unicode.contains_key(&c), "missing glyph {c}");
             }
         }
-        assets.language.insert(
-            "minecraft_native.recovery.title".into(),
-            "pack override".into(),
-        );
         assert_eq!(
-            assets.translate("minecraft_native.recovery.title", "fallback"),
-            "pack override"
+            assets.translate("gui.toTitle", "fallback"),
+            "타이틀 화면으로 돌아가기"
         );
+        for key in [
+            "minecraft_native.recovery.title",
+            "minecraft_native.unsaved.pause_warning",
+            "minecraft_native.unsaved.world_warning",
+        ] {
+            assets.language.insert(key.into(), "pack override".into());
+            assert_eq!(assets.translate(key, "fallback"), "pack override");
+        }
         assets.locale = "en_us".into();
-        assert_eq!(
-            assets.translate("minecraft_native.recovery.message", "fallback"),
-            "fallback"
-        );
+        for key in [
+            "minecraft_native.recovery.message",
+            "minecraft_native.unsaved.pause_warning",
+            "minecraft_native.unsaved.world_warning",
+        ] {
+            assets.language.remove(key);
+            assert_eq!(assets.translate(key, "fallback"), "fallback");
+        }
     }
 
     #[test]

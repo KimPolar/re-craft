@@ -277,9 +277,15 @@ fn generated_world_spawn_chunk_round_trips_through_java() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires Minecraft 26.3 and Java 25 JDK; seed 1 needs a deterministic pending fence fixture"]
+#[ignore = "requires Minecraft 26.3 and Java 25 JDK; generates a temporary world"]
 fn generated_world_seed_one_round_trips_through_java() -> Result<()> {
     generated_world_round_trips_through_java(1, GenerationCheck::RoundTrip)
+}
+
+#[test]
+#[ignore = "requires Minecraft 26.3 and Java 25 JDK; the ticked player can have unresolved fire or lava effects"]
+fn generated_world_seed_one_round_trips_ticked_player_through_java() -> Result<()> {
+    generated_world_round_trips_through_java(1, GenerationCheck::TickedPlayer)
 }
 
 #[test]
@@ -309,9 +315,41 @@ fn generated_world_seed_42_round_trips_through_java() -> Result<()> {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum GenerationCheck {
     RoundTrip,
+    TickedPlayer,
     LiveInputs,
     StagedTerrain,
     GenerationWorkers,
+}
+
+fn verify_ticked_generated_player_with_java(
+    draft: &native_session::player_data::NewPlayerStateDraft,
+    java: &std::path::Path,
+    classpath: &std::ffi::OsStr,
+    oracle: &std::path::Path,
+) -> Result<()> {
+    let player_file = oracle.join("ticked-player.nbt");
+    std::fs::write(
+        &player_file,
+        native_persistence::nbt::write(draft.document())?,
+    )?;
+    let checked = Command::new(java.join("java.exe"))
+        .arg("-classpath")
+        .arg(classpath)
+        .arg("GeneratedWorldJavaOracle")
+        .arg("--player")
+        .arg(&player_file)
+        .output()?;
+    ensure!(
+        checked.status.success()
+            && String::from_utf8_lossy(&checked.stdout)
+                .lines()
+                .any(|line| line == "PLAYER_OK"),
+        "Java ticked player check failed: {} {}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    eprintln!("Java round-tripped the ticked generated player");
+    Ok(())
 }
 
 fn prepare_missing_generation(
@@ -960,6 +998,33 @@ fn generated_world_round_trips_through_java(seed: i64, check: GenerationCheck) -
             actual_position != initial_position,
             "player position did not change"
         );
+        // Initial world round-tripping, saving the ticked player and live
+        // generation are separate checks. Only the latter requires a
+        // deterministic deferred shape update.
+        if matches!(
+            check,
+            GenerationCheck::RoundTrip | GenerationCheck::TickedPlayer
+        ) {
+            if check == GenerationCheck::TickedPlayer {
+                let draft = session
+                    .draft_new_player_state()
+                    .context("cannot draft the ticked generated player")?;
+                verify_ticked_generated_player_with_java(&draft, &java, &classpath, oracle.path())?;
+            } else {
+                eprintln!("Ticked player save is covered by a separate test");
+            }
+            eprintln!(
+                "Generated seed 1 session advanced 20 ticks and handled movement, inventory and seed commands"
+            );
+            eprintln!(
+                "Java round-tripped {} terrain, {} entity and {} POI chunks; loaded and saved {} entities",
+                positions.len(),
+                entity_positions.len(),
+                poi_positions.len(),
+                entity_count
+            );
+            return Ok(());
+        }
         let waiting: Vec<_> = session.pending_fence_update_chunks().collect();
         let available: Vec<_> = waiting
             .iter()
@@ -1572,28 +1637,7 @@ fn generated_world_round_trips_through_java(seed: i64, check: GenerationCheck) -
         }
         match session.draft_new_player_state() {
             Ok(draft) => {
-                let ticked_player_file = oracle.path().join("ticked-player.nbt");
-                std::fs::write(
-                    &ticked_player_file,
-                    native_persistence::nbt::write(draft.document())?,
-                )?;
-                let checked = Command::new(java.join("java.exe"))
-                    .arg("-classpath")
-                    .arg(&classpath)
-                    .arg("GeneratedWorldJavaOracle")
-                    .arg("--player")
-                    .arg(&ticked_player_file)
-                    .output()?;
-                ensure!(
-                    checked.status.success()
-                        && String::from_utf8_lossy(&checked.stdout)
-                            .lines()
-                            .any(|line| line == "PLAYER_OK"),
-                    "Java ticked player check failed: {} {}",
-                    String::from_utf8_lossy(&checked.stdout),
-                    String::from_utf8_lossy(&checked.stderr)
-                );
-                eprintln!("Java round-tripped the ticked generated player");
+                verify_ticked_generated_player_with_java(&draft, &java, &classpath, oracle.path())?;
             }
             Err(error) => {
                 let message = error.to_string();

@@ -283,7 +283,7 @@ fn generated_world_seed_one_round_trips_through_java() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires Minecraft 26.3 and Java 25 JDK; currently fails on unsettled live light"]
+#[ignore = "requires Minecraft 26.3 and Java 25 JDK; random ticks may need missing neighbors"]
 fn generated_world_seed_one_captures_live_inputs_for_missing_shape_chunk() -> Result<()> {
     generated_world_round_trips_through_java(1, GenerationCheck::LiveInputs)
 }

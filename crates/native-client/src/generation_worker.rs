@@ -742,6 +742,9 @@ impl GenerationReady {
         }
         let mut session = self.start_session_inner(player)?;
         self.install_spawn_heightmaps(&mut session, tags)?;
+        session
+            .publish_initial_weather_terrain()
+            .map_err(anyhow::Error::msg)?;
         Ok(session)
     }
 
@@ -804,6 +807,9 @@ impl GenerationReady {
             let tags = Arc::clone(&initial.height_tags);
             self.install_spawn_heightmaps(&mut session, tags)?;
         }
+        session
+            .publish_initial_weather_terrain()
+            .map_err(anyhow::Error::msg)?;
         Ok(session)
     }
 
@@ -1214,6 +1220,13 @@ impl GenerationReady {
             if let Some(markers) = &initial.command_data.markers {
                 session.set_time_markers(Arc::clone(markers));
             }
+            if let Some(level) = &self.level_settings {
+                initial.simulation_environment.apply(
+                    &mut session,
+                    level.game_rules.advance_weather,
+                    self.batch.sea_level(),
+                )?;
+            }
         }
         Ok(session)
     }
@@ -1472,6 +1485,10 @@ impl GenerationWorker {
                 options.spawn_mobs,
                 disabled,
                 options.advance_time,
+                ready
+                    .worldgen_settings_draft
+                    .as_ref()
+                    .context("world generation settings are missing")?,
             )?;
             if let Some(hut) = &ready.hut_generation {
                 ensure!(

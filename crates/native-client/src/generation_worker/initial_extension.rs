@@ -150,6 +150,10 @@ impl GenerationWorker {
                 rules.spawn_mobs,
                 disabled,
                 rules.advance_time,
+                ready
+                    .worldgen_settings_draft
+                    .as_ref()
+                    .context("world generation settings are missing")?,
             )?;
             ensure!(
                 context.clocks.ticks == clocks.ticks,

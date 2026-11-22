@@ -164,6 +164,48 @@ pub enum SavedDimensionType {
     Inline(Tag),
 }
 
+/// Decode dimension/type mappings from a 26.3 world-generation document.
+/// Active data-pack dimension definitions must still be applied by the caller.
+pub fn parse_saved_dimension_types(
+    document: &NamedTag,
+) -> Result<BTreeMap<DimensionId, SavedDimensionType>> {
+    let dimensions = document
+        .value
+        .get("data")
+        .and_then(|data| data.get("dimensions"))
+        .context("world generation data is missing dimensions")?;
+    let Tag::Compound(entries) = dimensions else {
+        bail!("world generation dimensions must be a compound");
+    };
+    let mut result = BTreeMap::new();
+    for (name, stem) in entries {
+        let id = String::from_utf16(&name.0).context("invalid dimension identifier")?;
+        let id = DimensionId::parse(&id)?;
+        ensure!(
+            matches!(stem, Tag::Compound(_)),
+            "dimension definition must be a compound"
+        );
+        ensure!(
+            matches!(stem.get("generator"), Some(Tag::Compound(_))),
+            "dimension generator is missing or invalid"
+        );
+        let dimension_type = match stem.get("type") {
+            Some(Tag::String(name)) => {
+                let name =
+                    String::from_utf16(&name.0).context("invalid dimension type identifier")?;
+                SavedDimensionType::Named(DimensionId::parse(&name)?)
+            }
+            Some(value @ Tag::Compound(_)) => SavedDimensionType::Inline(value.clone()),
+            _ => bail!("dimension type is missing or invalid"),
+        };
+        ensure!(
+            result.insert(id, dimension_type).is_none(),
+            "duplicate dimension identifier"
+        );
+    }
+    Ok(result)
+}
+
 /// The per-dimension world border saved by Java 26.3. Lerp time is measured
 /// in server ticks and starts from `size` when the dimension is loaded.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1853,41 +1895,7 @@ impl WorldReader {
         let Some(document) = self.saved_world_gen_document()? else {
             return Ok(None);
         };
-        let dimensions = document
-            .value
-            .get("data")
-            .and_then(|data| data.get("dimensions"))
-            .context("world generation data is missing dimensions")?;
-        let Tag::Compound(entries) = dimensions else {
-            bail!("world generation dimensions must be a compound");
-        };
-        let mut result = BTreeMap::new();
-        for (name, stem) in entries {
-            let id = String::from_utf16(&name.0).context("invalid dimension identifier")?;
-            let id = DimensionId::parse(&id)?;
-            ensure!(
-                matches!(stem, Tag::Compound(_)),
-                "dimension definition must be a compound"
-            );
-            ensure!(
-                matches!(stem.get("generator"), Some(Tag::Compound(_))),
-                "dimension generator is missing or invalid"
-            );
-            let dimension_type = match stem.get("type") {
-                Some(Tag::String(name)) => {
-                    let name =
-                        String::from_utf16(&name.0).context("invalid dimension type identifier")?;
-                    SavedDimensionType::Named(DimensionId::parse(&name)?)
-                }
-                Some(value @ Tag::Compound(_)) => SavedDimensionType::Inline(value.clone()),
-                _ => bail!("dimension type is missing or invalid"),
-            };
-            ensure!(
-                result.insert(id, dimension_type).is_none(),
-                "duplicate dimension identifier"
-            );
-        }
-        Ok(Some(result))
+        Ok(Some(parse_saved_dimension_types(&document)?))
     }
 
     /// Default legacy game type used when a saved player has no own game type.

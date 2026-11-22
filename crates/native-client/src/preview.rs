@@ -3822,6 +3822,7 @@ mod tests {
             spawn_mobs: true,
             command_data: Default::default(),
             fluid_environment: Default::default(),
+            simulation_environment: Default::default(),
         });
         let session_settings = crate::world_creation::InitialSessionSettings {
             seed: 42,
@@ -4222,6 +4223,7 @@ mod tests {
             spawn_mobs: initial_clocks.spawn_mobs,
             command_data: Default::default(),
             fluid_environment: Default::default(),
+            simulation_environment: Default::default(),
         }));
         expanded
             .level_settings

@@ -169,6 +169,7 @@ pub struct InitialWorldClocks {
     pub command_data: InitialClockCommandData,
     /// Dimension attributes evaluated against these same world clocks.
     pub fluid_environment: InitialFluidEnvironment,
+    pub simulation_environment: InitialSimulationEnvironment,
 }
 
 /// Data-pack inputs and immutable time-zero clocks for initial generation.
@@ -392,6 +393,129 @@ impl InitialFluidEnvironment {
     }
 }
 
+/// Fresh-session sky and weather inputs from the same selected pack stack.
+#[derive(Default)]
+pub struct InitialSimulationEnvironment {
+    sky_level: Option<Arc<native_resources::sky_light::SkyLevel>>,
+    can_have_weather: Option<bool>,
+    weather_order: Option<Vec<bool>>,
+    climates: Option<Arc<BTreeMap<String, native_resources::biome_climate::BiomeClimate>>>,
+}
+
+impl InitialSimulationEnvironment {
+    fn load(
+        resources: &mut impl ResourceProvider,
+        lighting: &GeneratedDimensionLighting,
+        definition: &Value,
+        worldgen: &native_persistence::nbt::NamedTag,
+    ) -> Self {
+        use native_persistence::world::{DimensionId, parse_saved_dimension_types};
+
+        let sky_level =
+            match native_resources::sky_light::SkyLevel::from_definition(resources, definition) {
+                Ok(level) => Some(Arc::new(level)),
+                Err(error) => {
+                    eprintln!("Gameplay sky light is unavailable: {error:#}");
+                    None
+                }
+            };
+        let dimension = DimensionId {
+            namespace: lighting.dimension.namespace.clone(),
+            path: lighting.dimension.path.clone(),
+        };
+        let profile = serde_json::to_vec(definition)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| crate::preview_lighting::PreviewLighting::from_json(&bytes));
+        let can_have_weather = match profile {
+            Ok(profile) => crate::preview_lighting::can_have_weather(&dimension, &profile),
+            Err(error) => {
+                eprintln!("Dimension weather is unavailable: {error:#}");
+                None
+            }
+        };
+        let weather_order = (|| -> Result<Option<Vec<bool>>> {
+            let dimensions = parse_saved_dimension_types(worldgen)?;
+            let Some(order) = crate::preview_lighting::weather_tick_order(
+                resources,
+                &dimension,
+                Some(&dimensions),
+            )?
+            else {
+                return Ok(None);
+            };
+            // The overworld ticks first; the order of two or more other
+            // weather levels is not yet known from Java's level map.
+            let overworld = DimensionId::parse("minecraft:overworld")?;
+            let order_known =
+                order.len() <= 1 || (order.len() == 2 && order.first() == Some(&overworld));
+            if !order_known || can_have_weather != Some(order.contains(&dimension)) {
+                return Ok(None);
+            }
+            Ok(Some(order.iter().map(|id| id == &dimension).collect()))
+        })()
+        .unwrap_or_else(|error| {
+            eprintln!("Weather dimension topology is unavailable: {error:#}");
+            None
+        });
+        let climates = if can_have_weather == Some(true) {
+            match native_resources::biome_climate::load_world_climates(resources) {
+                Ok(climates) => Some(Arc::new(climates)),
+                Err(error) => {
+                    eprintln!("Precipitation environment is unavailable: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Self {
+            sky_level,
+            can_have_weather,
+            weather_order,
+            climates,
+        }
+    }
+
+    pub fn apply(
+        &self,
+        session: &mut native_session::loaded::LoadedSession,
+        advance_weather: bool,
+        sea_level: i32,
+    ) -> Result<()> {
+        if let Some(level) = &self.sky_level {
+            session.set_gameplay_sky_level(Arc::clone(level));
+        }
+        let weather_known =
+            self.can_have_weather.is_some() && (!advance_weather || self.weather_order.is_some());
+        if weather_known {
+            session.set_weather(
+                self.can_have_weather,
+                Some(native_persistence::world::SavedWeather::default()),
+                advance_weather,
+            );
+            if let Some(order) = &self.weather_order {
+                session
+                    .set_weather_tick_order(order)
+                    .map_err(anyhow::Error::msg)?;
+            }
+            session.capture_weather_source(None)?;
+        } else {
+            // A weather-free current dimension can still use its local sky;
+            // the unknown shared weather state is not eligible for saving.
+            session.set_weather(
+                self.can_have_weather
+                    .filter(|can_have_weather| !can_have_weather),
+                None,
+                advance_weather,
+            );
+        }
+        if let Some(climates) = &self.climates {
+            session.set_precipitation_environment(Arc::clone(climates), Some(sea_level));
+        }
+        Ok(())
+    }
+}
+
 /// Command registries are optional independently, matching existing-world
 /// loading when one unsupported data-pack definition cannot be decoded.
 #[derive(Default)]
@@ -583,6 +707,7 @@ pub(crate) fn structured_initial_context(
     spawn_mobs: bool,
     generator_disables_mobs: bool,
     advance_time: bool,
+    worldgen: &native_persistence::nbt::NamedTag,
 ) -> Result<StructuredInitialContext> {
     let (lighting, _, definition) =
         GeneratedDimensionLighting::load_preset_with_definition(resources, preset, dimension)?;
@@ -596,6 +721,12 @@ pub(crate) fn structured_initial_context(
         spawn_mobs,
         command_data: InitialClockCommandData::load(resources, &lighting, &definition),
         fluid_environment: InitialFluidEnvironment::load(resources, &definition),
+        simulation_environment: InitialSimulationEnvironment::load(
+            resources,
+            &lighting,
+            &definition,
+            worldgen,
+        ),
     });
     let collision_registry = match resources.vanilla_entity_collision_registry() {
         Ok(registry) => Some(Arc::new(registry)),
@@ -658,6 +789,12 @@ impl PreparedFreshGeneration {
             fluid_environment: InitialFluidEnvironment::load(
                 &mut self.resources,
                 &self.dimension_definition,
+            ),
+            simulation_environment: InitialSimulationEnvironment::load(
+                &mut self.resources,
+                &self.lighting,
+                &self.dimension_definition,
+                &self.worldgen_settings,
             ),
         });
         let entity_collision_registry = match self.resources.vanilla_entity_collision_registry() {
@@ -935,6 +1072,210 @@ mod tests {
     use super::*;
     use anyhow::Context;
     use serde_json::json;
+
+    #[test]
+    fn fresh_sky_and_weather_use_selected_dimensions_and_time() -> Result<()> {
+        use native_persistence::nbt::{NamedTag, Tag};
+        use native_session::{GameSession, PlayerPose, PlayerState, loaded::BuildBounds};
+
+        struct TestResources {
+            data: BTreeMap<String, Vec<u8>>,
+            dimensions: Vec<ResourceId>,
+        }
+        impl ResourceProvider for TestResources {
+            fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+                Ok(self.data.get(path).cloned())
+            }
+            fn list_data(&mut self, folder: &str) -> Result<Vec<ResourceId>> {
+                Ok(if folder == "dimension" {
+                    self.dimensions.clone()
+                } else {
+                    Vec::new()
+                })
+            }
+        }
+        let overworld = json!({
+            "has_skylight": true, "has_ceiling": false,
+            "attributes": {"minecraft:gameplay/sky_light_level": 12},
+            "timelines": ["example:day"]
+        });
+        let timeline = json!({
+            "clock": "example:clock", "period_ticks": 20,
+            "tracks": {"minecraft:gameplay/sky_light_level": {
+                "modifier": "override", "keyframes": [
+                    {"ticks": 0, "value": 12}, {"ticks": 10, "value": 4}
+                ]
+            }}
+        });
+        let nether = json!({"has_skylight": false, "has_ceiling": true});
+        let end = json!({"has_skylight": true, "has_ceiling": false});
+        let stem = |name: &str| {
+            Tag::Compound(vec![
+                ("type".into(), Tag::String(name.into())),
+                ("generator".into(), Tag::Compound(vec![])),
+            ])
+        };
+        let worldgen = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![(
+                "data".into(),
+                Tag::Compound(vec![(
+                    "dimensions".into(),
+                    Tag::Compound(vec![
+                        ("minecraft:overworld".into(), stem("minecraft:overworld")),
+                        ("minecraft:the_nether".into(), stem("minecraft:the_nether")),
+                        ("minecraft:the_end".into(), stem("minecraft:the_end")),
+                    ]),
+                )]),
+            )]),
+        };
+        let mut resources = TestResources {
+            data: BTreeMap::from([
+                (
+                    "data/minecraft/dimension_type/overworld.json".into(),
+                    serde_json::to_vec(&overworld)?,
+                ),
+                (
+                    "data/minecraft/dimension_type/the_nether.json".into(),
+                    serde_json::to_vec(&nether)?,
+                ),
+                (
+                    "data/minecraft/dimension_type/the_end.json".into(),
+                    serde_json::to_vec(&end)?,
+                ),
+                (
+                    "data/example/timeline/day.json".into(),
+                    serde_json::to_vec(&timeline)?,
+                ),
+            ]),
+            dimensions: Vec::new(),
+        };
+        let lighting = GeneratedDimensionLighting {
+            dimension: ResourceId::parse("minecraft:overworld")?,
+            dimension_type: Some(ResourceId::parse("minecraft:overworld")?),
+            inline_dimension_type: None,
+            min_y: 0,
+            height: 16,
+            has_skylight: true,
+            ambient_light: Some(0.0),
+        };
+        let environment =
+            InitialSimulationEnvironment::load(&mut resources, &lighting, &overworld, &worldgen);
+        assert_eq!(environment.can_have_weather, Some(true));
+        assert_eq!(environment.weather_order.as_deref(), Some(&[true][..]));
+        let sky = environment
+            .sky_level
+            .as_ref()
+            .context("sky level missing")?;
+        assert_eq!(sky.sample(|_| Some(0), 0.0, 0.0), Some(12.0));
+        assert_eq!(sky.sample(|_| Some(10), 0.0, 0.0), Some(4.0));
+        assert_eq!(sky.sample(|_| None, 0.0, 0.0), None);
+
+        let make_session = || {
+            native_session::loaded::LoadedSession::new(
+                native_world::loaded::World::new("minecraft:overworld"),
+                glam::IVec3::ZERO,
+                BuildBounds {
+                    min_y: 0,
+                    max_y: 16,
+                },
+                PlayerState {
+                    position: glam::Vec3::new(0.0, 1.0, 0.0),
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    vertical_velocity: 0.0,
+                    on_ground: false,
+                    pose: PlayerPose::Standing,
+                },
+            )
+            .map_err(anyhow::Error::msg)
+        };
+        let mut session = make_session()?;
+        environment.apply(&mut session, true, 63)?;
+        assert_eq!(session.snapshot().weather, Some(Default::default()));
+
+        resources.dimensions.push(ResourceId::parse("example:sky")?);
+        resources.data.insert(
+            "data/example/dimension/sky.json".into(),
+            serde_json::to_vec(&json!({"type": "minecraft:overworld", "generator": {}}))?,
+        );
+        let two_levels =
+            InitialSimulationEnvironment::load(&mut resources, &lighting, &overworld, &worldgen);
+        assert_eq!(
+            two_levels.weather_order.as_deref(),
+            Some(&[true, false][..])
+        );
+        resources
+            .dimensions
+            .push(ResourceId::parse("example:sky2")?);
+        resources.data.insert(
+            "data/example/dimension/sky2.json".into(),
+            serde_json::to_vec(&json!({"type": "minecraft:overworld", "generator": {}}))?,
+        );
+        let ambiguous =
+            InitialSimulationEnvironment::load(&mut resources, &lighting, &overworld, &worldgen);
+        assert_eq!(ambiguous.can_have_weather, Some(true));
+        assert!(ambiguous.weather_order.is_none());
+        let mut advancing = make_session()?;
+        ambiguous.apply(&mut advancing, true, 63)?;
+        assert!(advancing.snapshot().weather.is_none());
+        let mut frozen = make_session()?;
+        ambiguous.apply(&mut frozen, false, 63)?;
+        assert_eq!(frozen.snapshot().weather, Some(Default::default()));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed Minecraft Java Edition 26.3"]
+    fn installed_fresh_environment_resolves_vanilla_dimensions() -> Result<()> {
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let mut resources = ResourceStack::open(&game)?;
+        let worldgen = native_persistence::worldgen_settings::draft_baked_worldgen_settings(
+            &mut resources,
+            "minecraft:normal",
+            native_persistence::worldgen_settings::NewWorldOptions {
+                seed: 1,
+                generate_structures: true,
+                bonus_chest: false,
+            },
+        )?;
+        for (name, can_weather, order) in [
+            ("minecraft:overworld", true, &[true][..]),
+            ("minecraft:the_nether", false, &[false][..]),
+            ("minecraft:the_end", false, &[false][..]),
+        ] {
+            let (lighting, _, definition) =
+                GeneratedDimensionLighting::load_preset_with_definition(
+                    &mut resources,
+                    "minecraft:normal",
+                    name,
+                )?;
+            let environment = InitialSimulationEnvironment::load(
+                &mut resources,
+                &lighting,
+                &definition,
+                &worldgen,
+            );
+            assert_eq!(environment.can_have_weather, Some(can_weather), "{name}");
+            assert_eq!(environment.weather_order.as_deref(), Some(order), "{name}");
+            let sky = environment
+                .sky_level
+                .context("installed sky level missing")?;
+            for time in [0, 6000, 12000, 18000] {
+                assert!(
+                    sky.sample(|_| Some(time), 0.0, 0.0).is_some(),
+                    "{name} at {time}"
+                );
+            }
+            assert_eq!(environment.climates.is_some(), can_weather, "{name}");
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires installed Minecraft Java Edition 26.3"]

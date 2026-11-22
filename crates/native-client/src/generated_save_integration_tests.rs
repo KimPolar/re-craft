@@ -290,106 +290,7 @@ fn existing_generated_world_saves_ticked_ore_entities() -> Result<()> {
     drop(runtime);
     drop(streamer);
 
-    let mut reader =
-        WorldReader::open_with_session(&path, DimensionId::parse("overworld")?, lock.clone())?;
-    let mut frozen = session
-        .freeze_partial_save()
-        .map_err(|error| error.into_parts().1)?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !frozen.poll_lighting().is_settled() {
-        ensure!(
-            Instant::now() < deadline,
-            "saved-world lighting did not settle"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let sources = reader.capture_session_save_sources(frozen.source_positions().iter().copied())?;
-    let block_ids = resources.vanilla_block_ids()?;
-    let tags = native_resources::heightmap_tags::HeightmapTags::load(&mut resources, &block_ids)?;
-    let registry = resources.vanilla_generated_block_registry()?;
-    let resolve = |saved: &native_persistence::palette::BlockState| -> Result<BlockState> {
-        let name = String::from_utf16(&saved.name.0)?;
-        let mut supplied = std::collections::BTreeMap::new();
-        for (key, value) in &saved.properties {
-            ensure!(
-                supplied
-                    .insert(String::from_utf16(&key.0)?, String::from_utf16(&value.0)?)
-                    .is_none(),
-                "duplicate block property"
-            );
-        }
-        let (name, properties) =
-            registry.resolve(&serde_json::json!({"id": name, "properties": supplied}))?;
-        ensure!(
-            supplied
-                .iter()
-                .all(|(key, value)| properties.get(key) == Some(value)),
-            "unsupported block property"
-        );
-        Ok(BlockState { name, properties })
-    };
-    let plan = frozen.session().draft_captured_partial_save(
-        &sources,
-        &tags,
-        |saved| {
-            let state = resolve(saved)?;
-            Ok((
-                matches!(
-                    state.name.as_str(),
-                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                ),
-                FluidState::from_block(&state)
-                    .map_err(anyhow::Error::msg)?
-                    .is_some(),
-            ))
-        },
-        &resolve,
-        |state| {
-            ensure!(
-                registry.is_canonical_state(&state.name, &state.properties),
-                "unsupported block state"
-            );
-            Ok(())
-        },
-        |_| anyhow::bail!("unexpected POI change"),
-        1,
-    )?;
-    let mut edits: std::collections::BTreeMap<_, _> = expected
-        .world
-        .loaded()
-        .context("loaded world missing")?
-        .block_edits()
-        .map(|edit| (edit.position, edit.clone()))
-        .collect();
-    drop(reader);
-    let mut writer = lock.acquire_write()?;
-    let written = writer.write_plan(plan, |dimension, change| {
-        ensure!(
-            *dimension == DimensionId::parse("overworld")?,
-            "wrong dimension"
-        );
-        let position = BlockPosition {
-            x: change.x,
-            y: change.y,
-            z: change.z,
-        };
-        let edit = edits
-            .remove(&position)
-            .context("unexpected saved block edit")?;
-        ensure!(
-            edit.original.as_ref() == Some(&resolve(&change.expected)?),
-            "original block changed"
-        );
-        ensure!(
-            edit.replacement == resolve(&change.replacement)?,
-            "saved block changed"
-        );
-        Ok(())
-    })?;
-    ensure!(written.backup_directory.exists(), "save backup is missing");
-    ensure!(edits.is_empty(), "saved plan omitted block edits");
-    drop(writer);
-    drop(frozen);
+    save_private_play_session(&path, &lock, session, &mut resources, &expected)?;
 
     let mut reader =
         WorldReader::open_with_session(&path, DimensionId::parse("overworld")?, lock.clone())?;
@@ -469,13 +370,14 @@ fn existing_generated_world_saves_ticked_ore_entities() -> Result<()> {
             video: crate::menu_settings::VideoSettings::default(),
         },
         None,
-        Some(lock),
+        Some(lock.clone()),
     )?
     else {
         anyhow::bail!("saved world did not reopen for play");
     };
     let crate::PreparedPlayWorld {
         mut session,
+        mut resources,
         mut streamer,
         holder_runtime,
         ..
@@ -562,11 +464,329 @@ fn existing_generated_world_saves_ticked_ore_entities() -> Result<()> {
         unmatched.swap_remove(index);
     }
     ensure!(unmatched.is_empty(), "unexpected restored diamond item");
+
+    // Resume the restored world until its holder really ticks entities, then
+    // walk to the mined drops and persist the resulting pickup and XP changes.
+    let saved_items: Vec<_> = checked_items
+        .iter()
+        .map(|entry| native_session::saved_item::read(entry)?.context("saved item missing"))
+        .collect::<Result<_>>()?;
+    let saved_orbs: Vec<_> = checked_orbs
+        .iter()
+        .map(|entry| native_session::saved_orb::read(entry)?.context("saved orb missing"))
+        .collect::<Result<_>>()?;
+    let item_uuids: BTreeSet<_> = saved_items
+        .iter()
+        .map(|item| item.uuid.context("saved item UUID missing"))
+        .collect::<Result<_>>()?;
+    let orb_uuids: BTreeSet<_> = saved_orbs
+        .iter()
+        .map(|orb| orb.uuid.context("saved orb UUID missing"))
+        .collect::<Result<_>>()?;
+    let diamond_count = |snapshot: &native_session::WorldSnapshot| -> u32 {
+        (0..36)
+            .filter_map(|index| snapshot.inventory.slot(PlayerSlot::Storage(index)))
+            .filter(|stack| stack.id() == "minecraft:diamond")
+            .map(|stack| stack.count())
+            .sum()
+    };
+    let expected_diamonds = diamond_count(&reopened)
+        + saved_items
+            .iter()
+            .map(|item| item.stack.count())
+            .sum::<u32>();
+    let expected_experience = reopened.experience.total
+        + saved_orbs
+            .iter()
+            .map(|orb| orb.value * orb.count)
+            .sum::<i32>();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+        if runtime.generation_parts().1.entity_state(center)? == TickingFutureState::Available {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "reopened entity holder did not become available"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..200 {
+        let current = session.snapshot();
+        if diamond_count(&current) == expected_diamonds
+            && current.experience.total == expected_experience
+        {
+            break;
+        }
+        let target = if diamond_count(&current) < expected_diamonds {
+            current
+                .dropped_items
+                .iter()
+                .find(|item| item.stack.id() == "minecraft:diamond")
+                .map(|item| item.position)
+        } else {
+            current.experience_orbs.first().map(|orb| orb.position)
+        }
+        .context("pickup target disappeared before its value reached the player")?;
+        let position = current.origin.as_dvec3() + current.player.position.as_dvec3();
+        let delta = target - position;
+        let distance = (delta.x * delta.x + delta.z * delta.z).sqrt();
+        session.submit_command(PlayerCommand::Look {
+            yaw: (delta.x as f32).atan2(-(delta.z as f32)) - current.player.yaw,
+            pitch: 0.0,
+        });
+        session.submit_command(PlayerCommand::Move {
+            forward: if distance > 0.6 { 1.0 } else { 0.0 },
+            strafe: 0.0,
+            jump: delta.y > 1.0,
+        });
+        advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+    }
+    session.submit_command(PlayerCommand::Move {
+        forward: 0.0,
+        strafe: 0.0,
+        jump: false,
+    });
+    advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+    let current = session.snapshot();
+    ensure!(
+        diamond_count(&current) == expected_diamonds,
+        "diamond pickup did not complete: player {:?}, drops {:?}",
+        current.player,
+        current.dropped_items
+    );
+    ensure!(
+        current.experience.total == expected_experience,
+        "experience pickup did not complete: player {:?}, orbs {:?}",
+        current.player,
+        current.experience_orbs
+    );
+    ensure!(
+        current.experience_orbs.is_empty(),
+        "collected orbs remain live"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut next_tick = Instant::now() + Duration::from_millis(50);
+    while !session.required_shape_update_chunks().is_empty() {
+        ensure!(
+            Instant::now() < deadline,
+            "pickup shape updates did not settle: {:?}",
+            session.required_shape_update_chunks()
+        );
+        runtime.update(&mut session, &mut streamer, Duration::ZERO)?;
+        if Instant::now() >= next_tick {
+            advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+            next_tick += Duration::from_millis(50);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !runtime.service_with_limit(&mut session, &mut streamer, 64)? {
+        ensure!(
+            Instant::now() < deadline,
+            "reopened holder executor did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let collected = session.snapshot();
+    drop(runtime);
+    drop(streamer);
+    save_private_play_session(&path, &lock, session, &mut resources, &collected)?;
+
+    let mut reader =
+        WorldReader::open_with_session(&path, DimensionId::parse("overworld")?, lock.clone())?;
+    let player = reader
+        .read_player()?
+        .context("saved pickup player missing")?;
+    let inventory = native_session::player_data::read_saved_player(&player)?;
+    for index in 0..36 {
+        let slot = PlayerSlot::Storage(index);
+        assert_eq!(inventory.slot(slot), collected.inventory.slot(slot));
+    }
+    assert_eq!(
+        native_session::player_data::read_saved_experience(&player),
+        collected.experience
+    );
+    for position in reader.saved_chunk_positions(RegionStore::Entities)? {
+        if let Some(chunk) = reader.read_entity_chunk(position.x, position.z)? {
+            for entity in chunk.entities() {
+                if let Some(item) = native_session::saved_item::read(entity)? {
+                    ensure!(
+                        !item.uuid.is_some_and(|uuid| item_uuids.contains(&uuid)),
+                        "collected item was saved again"
+                    );
+                }
+                if let Some(orb) = native_session::saved_orb::read(entity)? {
+                    ensure!(
+                        !orb.uuid.is_some_and(|uuid| orb_uuids.contains(&uuid)),
+                        "collected orb was saved again"
+                    );
+                }
+            }
+        }
+    }
+    let chunk = reader
+        .read_chunk(mined.x.div_euclid(16), mined.z.div_euclid(16))?
+        .context("mined block chunk missing after pickup")?;
+    verify_mined_data_with_java(&game, &chunk, mined, &checked_items, &checked_orbs, &player)?;
+    drop(reader);
+    let crate::PreparedWorld::Play(reopened) = crate::prepare_world_with_session(
+        &path,
+        &game,
+        &[],
+        crate::ViewOptions {
+            dimension: None,
+            chunk: None,
+            radius: 2,
+            smoke_test: false,
+            block_report: None,
+            play: true,
+            video: crate::menu_settings::VideoSettings::default(),
+        },
+        None,
+        Some(lock),
+    )?
+    else {
+        anyhow::bail!("pickup world did not reopen for play");
+    };
+    let crate::PreparedPlayWorld {
+        mut session,
+        mut streamer,
+        holder_runtime,
+        ..
+    } = *reopened;
+    let mut runtime = holder_runtime.context("pickup holder runtime missing")?;
+    advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+    let reopened = session.snapshot();
+    assert_eq!(diamond_count(&reopened), expected_diamonds);
+    assert_eq!(reopened.experience, collected.experience);
+    ensure!(
+        reopened.experience_orbs.is_empty(),
+        "collected orbs were restored"
+    );
+    ensure!(
+        reopened
+            .dropped_items
+            .iter()
+            .all(|item| item.stack.id() != "minecraft:diamond"),
+        "collected diamond was restored"
+    );
     assert_eq!(
         private_world_files(&fixture)?,
         original,
         "source fixture was changed"
     );
+    Ok(())
+}
+
+/// Freeze a private play session and write only changes whose captured source
+/// and canonical block states are still known. Used for repeated save cycles.
+fn save_private_play_session(
+    path: &std::path::Path,
+    lock: &native_persistence::save::WorldSessionGuard,
+    session: native_session::loaded::LoadedSession,
+    resources: &mut native_resources::packs::ResourceStack,
+    expected: &native_session::WorldSnapshot,
+) -> Result<()> {
+    let mut reader =
+        WorldReader::open_with_session(path, DimensionId::parse("overworld")?, lock.clone())?;
+    let mut frozen = session
+        .freeze_partial_save()
+        .map_err(|error| error.into_parts().1)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !frozen.poll_lighting().is_settled() {
+        ensure!(
+            Instant::now() < deadline,
+            "saved-world lighting did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let sources = reader.capture_session_save_sources(frozen.source_positions().iter().copied())?;
+    let block_ids = resources.vanilla_block_ids()?;
+    let tags = native_resources::heightmap_tags::HeightmapTags::load(resources, &block_ids)?;
+    let registry = resources.vanilla_generated_block_registry()?;
+    let resolve = |saved: &native_persistence::palette::BlockState| -> Result<BlockState> {
+        let name = String::from_utf16(&saved.name.0)?;
+        let mut supplied = std::collections::BTreeMap::new();
+        for (key, value) in &saved.properties {
+            ensure!(
+                supplied
+                    .insert(String::from_utf16(&key.0)?, String::from_utf16(&value.0)?)
+                    .is_none(),
+                "duplicate block property"
+            );
+        }
+        let (name, properties) =
+            registry.resolve(&serde_json::json!({"id": name, "properties": supplied}))?;
+        ensure!(
+            supplied
+                .iter()
+                .all(|(key, value)| properties.get(key) == Some(value)),
+            "unsupported block property"
+        );
+        Ok(BlockState { name, properties })
+    };
+    let plan = frozen.session().draft_captured_partial_save(
+        &sources,
+        &tags,
+        |saved| {
+            let state = resolve(saved)?;
+            Ok((
+                matches!(
+                    state.name.as_str(),
+                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                ),
+                FluidState::from_block(&state)
+                    .map_err(anyhow::Error::msg)?
+                    .is_some(),
+            ))
+        },
+        &resolve,
+        |state| {
+            ensure!(
+                registry.is_canonical_state(&state.name, &state.properties),
+                "unsupported block state"
+            );
+            Ok(())
+        },
+        |_| anyhow::bail!("unexpected POI change"),
+        1,
+    )?;
+    let mut edits: std::collections::BTreeMap<_, _> = expected
+        .world
+        .loaded()
+        .context("loaded world missing")?
+        .block_edits()
+        .map(|edit| (edit.position, edit.clone()))
+        .collect();
+    drop(reader);
+    let mut writer = lock.acquire_write()?;
+    let written = writer.write_plan(plan, |dimension, change| {
+        ensure!(
+            *dimension == DimensionId::parse("overworld")?,
+            "wrong dimension"
+        );
+        let position = BlockPosition {
+            x: change.x,
+            y: change.y,
+            z: change.z,
+        };
+        let edit = edits
+            .remove(&position)
+            .context("unexpected saved block edit")?;
+        ensure!(
+            edit.original.as_ref() == Some(&resolve(&change.expected)?),
+            "original block changed"
+        );
+        ensure!(
+            edit.replacement == resolve(&change.replacement)?,
+            "saved block changed"
+        );
+        Ok(())
+    })?;
+    ensure!(written.backup_directory.exists(), "save backup is missing");
+    ensure!(edits.is_empty(), "saved plan omitted block edits");
     Ok(())
 }
 

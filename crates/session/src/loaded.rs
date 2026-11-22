@@ -3914,6 +3914,52 @@ impl LoadedSession {
             .collect()
     }
 
+    /// Produce an ordinary block change and its neighbor notifications for a
+    /// private generated-world integration fixture. This does not model drops.
+    #[cfg(debug_assertions)]
+    pub fn debug_remove_generated_fixture_block(
+        &mut self,
+        position: BlockPosition,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.require_resident_ticking_neighbors && self.saved_world_session.is_none(),
+            "fixture edits require a transient generated session"
+        );
+        anyhow::ensure!(
+            !self.advancing_tick && self.commands.is_empty(),
+            "fixture edits require a tick boundary"
+        );
+        let absolute = IVec3::new(position.x, position.y, position.z);
+        let relative = subtract(absolute, self.origin)
+            .ok_or_else(|| anyhow::anyhow!("fixture block position is out of range"))?;
+        let Cell::State(current) = cell(
+            &self.world,
+            self.origin,
+            self.bounds,
+            relative,
+            self.states[0],
+        ) else {
+            anyhow::bail!("fixture block is not in a resident FULL chunk")
+        };
+        let state = self
+            .world
+            .state(current)
+            .ok_or_else(|| anyhow::anyhow!("fixture block state is unavailable"))?;
+        anyhow::ensure!(
+            state.properties.is_empty()
+                && matches!(
+                    state.name.as_str(),
+                    "minecraft:stone" | "minecraft:deepslate"
+                ),
+            "fixture block is not ordinary stone"
+        );
+        anyhow::ensure!(
+            self.set(relative, self.states[0]),
+            "fixture block could not be removed"
+        );
+        Ok(())
+    }
+
     pub fn set_fire_spread_radius_around_player(&mut self, radius: i32) -> anyhow::Result<()> {
         anyhow::ensure!(radius >= -1, "fire spread radius must be at least -1");
         self.fire_spread_radius_around_player = radius;
@@ -86734,6 +86780,51 @@ pub(crate) mod tests {
             .block(session.origin.x + 16, 3, session.origin.z + 8)
             .unwrap();
         assert_eq!(block.properties["west"], "true");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn generated_fixture_block_change_queues_real_boundary_update() {
+        let mut session = session();
+        session.set_fence_connection_tags(fixture_fence_tags(false));
+        let relative = IVec3::new(15, 3, 8);
+        let stone = session.intern_block(state("minecraft:stone", &[]));
+        assert!(session.set_with_notify(relative, stone, false));
+        let absolute = session.origin + relative;
+        let position = BlockPosition {
+            x: absolute.x,
+            y: absolute.y,
+            z: absolute.z,
+        };
+        assert!(
+            session
+                .debug_remove_generated_fixture_block(position)
+                .is_err()
+        );
+        session.require_resident_ticking_neighbors().unwrap();
+        session
+            .debug_remove_generated_fixture_block(position)
+            .unwrap();
+        assert_eq!(
+            session
+                .world
+                .block(position.x, position.y, position.z)
+                .unwrap()
+                .name,
+            "minecraft:air"
+        );
+        assert_eq!(
+            session.pending_fence_update_chunks().collect::<Vec<_>>(),
+            vec![ChunkPos {
+                x: position.x.div_euclid(16) + 1,
+                z: position.z.div_euclid(16),
+            }]
+        );
+        assert!(
+            session
+                .debug_remove_generated_fixture_block(position)
+                .is_err()
+        );
     }
 
     #[test]

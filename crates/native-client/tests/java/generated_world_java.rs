@@ -296,13 +296,13 @@ fn generated_world_seed_one_captures_live_inputs_for_missing_shape_chunk() -> Re
 }
 
 #[test]
-#[ignore = "requires Minecraft 26.3 and Java 25 JDK; seed 1 needs a deterministic pending fence fixture"]
+#[ignore = "requires Minecraft 26.3 and Java 25 JDK; generates a temporary world"]
 fn generated_world_seed_one_stages_dirty_terrain() -> Result<()> {
     generated_world_round_trips_through_java(1, GenerationCheck::StagedTerrain)
 }
 
 #[test]
-#[ignore = "requires Minecraft 26.3 and Java 25 JDK; seed 1 needs a deterministic pending fence fixture"]
+#[ignore = "requires Minecraft 26.3 and Java 25 JDK; generates a temporary world"]
 fn generated_world_seed_one_runs_missing_chunk_generation_workers() -> Result<()> {
     generated_world_round_trips_through_java(1, GenerationCheck::GenerationWorkers)
 }
@@ -320,6 +320,87 @@ enum GenerationCheck {
     LiveInputs,
     StagedTerrain,
     GenerationWorkers,
+}
+
+/// Find a natural stone block on a resident boundary whose adjacent chunk is
+/// either present or absent in the staged world. Removing it uses the actual
+/// session neighbor-update path rather than inserting a synthetic queue entry.
+#[cfg(debug_assertions)]
+fn generation_fixture_boundary(
+    session: &native_session::loaded::LoadedSession,
+    staged: &BTreeSet<ChunkPos>,
+    staged_neighbor: bool,
+) -> Option<(
+    native_world::loaded::BlockPosition,
+    native_world::loaded::ChunkPos,
+)> {
+    use native_world::loaded::{BlockPosition, ChunkPos as LiveChunkPos};
+
+    let snapshot = session.snapshot();
+    let world = snapshot.world.loaded()?;
+    let ordinary_stone = |x, y, z| {
+        world.block(x, y, z).is_some_and(|state| {
+            state.properties.is_empty()
+                && matches!(
+                    state.name.as_str(),
+                    "minecraft:stone" | "minecraft:deepslate"
+                )
+        })
+    };
+    for (&position, chunk) in &world.chunks {
+        if chunk.status.as_deref() != Some("minecraft:full") {
+            continue;
+        }
+        for (dx, dz) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            let neighbor = LiveChunkPos {
+                x: position.x.checked_add(dx)?,
+                z: position.z.checked_add(dz)?,
+            };
+            if session.has_resident_or_parked_chunk(neighbor)
+                || staged.contains(&ChunkPos {
+                    x: neighbor.x,
+                    z: neighbor.z,
+                }) != staged_neighbor
+            {
+                continue;
+            }
+            let base_x = position.x.checked_mul(16)?;
+            let base_z = position.z.checked_mul(16)?;
+            for tangent in 2..14 {
+                let x = base_x.checked_add(if dx > 0 {
+                    15
+                } else if dx < 0 {
+                    0
+                } else {
+                    tangent
+                })?;
+                let z = base_z.checked_add(if dz > 0 {
+                    15
+                } else if dz < 0 {
+                    0
+                } else {
+                    tangent
+                })?;
+                for y in -48..48 {
+                    let neighbors = [
+                        (x, y - 1, z),
+                        (x, y + 1, z),
+                        (x - dx, y, z - dz),
+                        (x - dz, y, z - dx),
+                        (x + dz, y, z + dx),
+                    ];
+                    if ordinary_stone(x, y, z)
+                        && neighbors
+                            .into_iter()
+                            .all(|(x, y, z)| ordinary_stone(x, y, z))
+                    {
+                        return Some((BlockPosition { x, y, z }, neighbor));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn verify_ticked_generated_player_with_java(
@@ -983,7 +1064,12 @@ fn generated_world_round_trips_through_java(seed: i64, check: GenerationCheck) -
         let initial_position = native_session::player_data::read_saved_position(&player)?
             .context("initial player position missing")?;
         #[cfg(debug_assertions)]
-        if check == GenerationCheck::TickedPlayer {
+        if matches!(
+            check,
+            GenerationCheck::TickedPlayer
+                | GenerationCheck::StagedTerrain
+                | GenerationCheck::GenerationWorkers
+        ) {
             session.debug_seed_random_ticks(0x1234_5678, 42);
         }
         session.submit_command(PlayerCommand::QueryWorldSeed);
@@ -1050,6 +1136,24 @@ fn generated_world_round_trips_through_java(seed: i64, check: GenerationCheck) -
             );
             return Ok(());
         }
+        let dirty_fixture = matches!(
+            check,
+            GenerationCheck::StagedTerrain | GenerationCheck::GenerationWorkers
+        );
+        #[cfg(debug_assertions)]
+        if dirty_fixture {
+            let (block, neighbor) = generation_fixture_boundary(session, &positions, true)
+                .context("no resident boundary adjacent to a staged chunk")?;
+            session.debug_remove_generated_fixture_block(block)?;
+            ensure!(
+                session
+                    .pending_fence_update_chunks()
+                    .any(|pos| pos == neighbor),
+                "the staged-neighbor update was not queued"
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        ensure!(!dirty_fixture, "this fixture requires a debug build");
         let waiting: Vec<_> = session.pending_fence_update_chunks().collect();
         let available: Vec<_> = waiting
             .iter()
@@ -1087,6 +1191,31 @@ fn generated_world_round_trips_through_java(seed: i64, check: GenerationCheck) -
                 });
             settled_ticks = if saved_pending { 0 } else { settled_ticks + 1 };
             std::thread::sleep(Duration::from_millis(10));
+        }
+        #[cfg(debug_assertions)]
+        if dirty_fixture {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let (block, neighbor) = loop {
+                if let Some(edge) = generation_fixture_boundary(session, &positions, false) {
+                    break edge;
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "no resident boundary adjacent to a missing chunk"
+                );
+                streamer.service(session)?;
+                session.update(Duration::from_millis(50));
+                let errors = session.take_stream_errors();
+                ensure!(errors.is_empty(), "fixture streaming errors: {errors:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            session.debug_remove_generated_fixture_block(block)?;
+            ensure!(
+                session
+                    .pending_fence_update_chunks()
+                    .any(|pos| pos == neighbor),
+                "the missing-neighbor update was not queued"
+            );
         }
         let missing_dependencies: Vec<_> = session
             .required_shape_update_chunks()
@@ -1147,7 +1276,10 @@ fn generated_world_round_trips_through_java(seed: i64, check: GenerationCheck) -
                 &stream_guard,
                 &game,
             )?;
-            if check == GenerationCheck::GenerationWorkers {
+            if matches!(
+                check,
+                GenerationCheck::StagedTerrain | GenerationCheck::GenerationWorkers
+            ) {
                 use native_session::worldgen::schedule::GenerationStage;
 
                 ensure!(
@@ -1231,6 +1363,54 @@ fn generated_world_round_trips_through_java(seed: i64, check: GenerationCheck) -
                     std::thread::sleep(Duration::from_millis(2));
                 };
                 ensure!(biomed.targets() == [target], "biome targets changed");
+                if check == GenerationCheck::StagedTerrain {
+                    let (_, generator, restored, stage, _, observed) =
+                        biomed.into_checked_parts(&streamer, session)?;
+                    ensure!(
+                        generator.capture_live_terrain(session, &restored).is_err(),
+                        "seed 1 fixture did not exercise the strict live guard"
+                    );
+                    generator.verify_live_terrain_stage(session, &stage)?;
+                    ensure!(
+                        observed.is_current(&streamer, session),
+                        "generation observation changed"
+                    );
+                    let live = session.snapshot();
+                    let world = live
+                        .world
+                        .loaded()
+                        .context("loaded world snapshot missing")?;
+                    let edited = world
+                        .block_edits()
+                        .find(|edit| {
+                            stage
+                                .block(edit.position.x, edit.position.y, edit.position.z)
+                                .is_some()
+                                && world
+                                    .block(edit.position.x, edit.position.y, edit.position.z)
+                                    .is_some()
+                        })
+                        .context("no live block edit was included in staged terrain")?;
+                    ensure!(
+                        stage.block(edited.position.x, edited.position.y, edited.position.z)
+                            == Some(&edited.replacement),
+                        "staged terrain does not include the live block edit"
+                    );
+                    let biome = world
+                        .biome(edited.position.x, edited.position.y, edited.position.z)
+                        .context("edited block biome is unavailable")?;
+                    ensure!(
+                        stage.biome(edited.position.x, edited.position.y, edited.position.z)
+                            == Some(biome),
+                        "staged terrain biome differs from the live world"
+                    );
+                    eprintln!(
+                        "Staged dirty chunks: {:?}; missing sky chunks: {:?}",
+                        session.dirty_chunk_positions(),
+                        session.missing_sky_chunks()
+                    );
+                    return Ok(());
+                }
                 let mut terrain = crate::chunk_stream::MissingGenerationTerrainWorker::start(
                     biomed,
                     &streamer,
@@ -1574,61 +1754,8 @@ fn generated_world_round_trips_through_java(seed: i64, check: GenerationCheck) -
                 );
                 return Ok(());
             }
-            let (schedule, generator, restored, observed) =
+            let (_schedule, generator, restored, observed) =
                 prepared.into_checked_parts(&streamer, session)?;
-            if check == GenerationCheck::StagedTerrain {
-                ensure!(
-                    !session.dirty_chunk_positions().is_empty(),
-                    "seed 1 fixture has no live dirty chunks"
-                );
-                ensure!(
-                    generator.capture_live_terrain(session, &restored).is_err(),
-                    "seed 1 fixture did not exercise the strict live guard"
-                );
-                let stage = generator
-                    .capture_live_terrain_stage(session, &restored, &schedule)
-                    .context("cannot stage seed 1 live terrain")?;
-                generator.verify_live_terrain_stage(session, &stage)?;
-                ensure!(
-                    observed.is_current(&streamer, session),
-                    "generation observation changed"
-                );
-                let live = session.snapshot();
-                let world = live
-                    .world
-                    .loaded()
-                    .context("loaded world snapshot missing")?;
-                let edited = world
-                    .block_edits()
-                    .find(|edit| {
-                        stage
-                            .block(edit.position.x, edit.position.y, edit.position.z)
-                            .is_some()
-                            && world
-                                .block(edit.position.x, edit.position.y, edit.position.z)
-                                .is_some()
-                    })
-                    .context("no live block edit was included in staged terrain")?;
-                ensure!(
-                    stage.block(edited.position.x, edited.position.y, edited.position.z)
-                        == Some(&edited.replacement),
-                    "staged terrain does not include the live block edit"
-                );
-                let biome = world
-                    .biome(edited.position.x, edited.position.y, edited.position.z)
-                    .context("edited block biome is unavailable")?;
-                ensure!(
-                    stage.biome(edited.position.x, edited.position.y, edited.position.z)
-                        == Some(biome),
-                    "staged terrain biome differs from the live world"
-                );
-                eprintln!(
-                    "Staged dirty chunks: {:?}; missing sky chunks: {:?}",
-                    session.dirty_chunk_positions(),
-                    session.missing_sky_chunks()
-                );
-                return Ok(());
-            }
             let deadline = std::time::Instant::now() + Duration::from_secs(15);
             let live_inputs = loop {
                 match generator.capture_live_inputs_with_deferred_shapes(session, &restored) {

@@ -33,6 +33,12 @@ use crate::{
     world::{DimensionId, TARGET_DATA_VERSION},
 };
 
+mod publication;
+pub use publication::{
+    FreshWorldPublishOutcome, FreshWorldPublishPhase, FreshWorldPublishStartError,
+    FreshWorldPublishWorker,
+};
+
 const SECTOR_SIZE: u64 = 4096;
 const HEADER_SIZE: u64 = 2 * SECTOR_SIZE;
 const REGION_SIDE: i32 = 32;
@@ -220,6 +226,15 @@ pub enum FreshWorldPublishError {
     },
 }
 
+/// Safe cancellation points before a new world reserves its destination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FreshWorldPublishCheckpoint {
+    /// Stage validation, including each chunk of file hashing.
+    Verifying,
+    /// Validation has finished; the next operation may reserve a folder.
+    BeforeReservation,
+}
+
 impl FreshWorldPublishError {
     pub fn error(&self) -> &anyhow::Error {
         match self {
@@ -281,6 +296,7 @@ impl FreshWorldStage {
         Ok(())
     }
 
+    #[cfg(test)]
     fn verify(&self) -> Result<()> {
         ensure!(
             staged_world_manifest(&self.root, false)? == self.manifest,
@@ -295,8 +311,21 @@ impl FreshWorldStage {
         verify_enabled_file_packs(&self.manifest, &self.enabled_file_packs)
     }
 
+    #[cfg(test)]
     fn verify_ready(&self) -> Result<()> {
         self.verify()?;
+        self.verify_enabled_file_packs()
+    }
+
+    #[cfg(windows)]
+    fn verify_ready_with_checkpoint(
+        &self,
+        checkpoint: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            staged_world_manifest_with(&self.root, false, checkpoint)? == self.manifest,
+            "staged world changed before publication"
+        );
         self.verify_enabled_file_packs()
     }
 
@@ -322,9 +351,23 @@ impl FreshWorldStage {
         name: &str,
         default_name: &str,
     ) -> std::result::Result<PublishedFreshWorld, FreshWorldPublishError> {
+        self.publish_recoverable_with_checkpoint(saves, name, default_name, |_| Ok(()))
+    }
+
+    /// Check for cancellation while validating the stage and immediately
+    /// before reserving a destination. A checkpoint failure retains the stage
+    /// and creates no destination. After the final checkpoint, publication
+    /// runs to completion or reports paths requiring recovery.
+    pub fn publish_recoverable_with_checkpoint(
+        self,
+        saves: &Path,
+        name: &str,
+        default_name: &str,
+        mut checkpoint: impl FnMut(FreshWorldPublishCheckpoint) -> Result<()>,
+    ) -> std::result::Result<PublishedFreshWorld, FreshWorldPublishError> {
         #[cfg(not(windows))]
         {
-            let _ = (saves, name, default_name);
+            let _ = (saves, name, default_name, &mut checkpoint);
             Err(FreshWorldPublishError::Retryable {
                 error: anyhow::anyhow!("world writing is currently supported only on Windows"),
                 stage: self,
@@ -333,7 +376,10 @@ impl FreshWorldStage {
         #[cfg(windows)]
         {
             let preflight = (|| -> Result<_> {
-                self.verify_ready()?;
+                checkpoint(FreshWorldPublishCheckpoint::Verifying)?;
+                self.verify_ready_with_checkpoint(&mut || {
+                    checkpoint(FreshWorldPublishCheckpoint::Verifying)
+                })?;
                 let saves = saves
                     .canonicalize()
                     .context("cannot resolve saves directory")?;
@@ -348,6 +394,7 @@ impl FreshWorldStage {
                     root.parent() == Some(staging.as_path()),
                     "staged world moved outside its staging directory"
                 );
+                checkpoint(FreshWorldPublishCheckpoint::BeforeReservation)?;
                 Ok((saves, staging, root))
             })();
             let (saves, staging, root) = match preflight {
@@ -7319,6 +7366,200 @@ mod tests {
             .unwrap();
         assert!(published.path.join("level.dat").is_file());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn publication_cancellation_before_reservation_retains_a_retryable_stage() {
+        for cancel_at in [
+            FreshWorldPublishCheckpoint::Verifying,
+            FreshWorldPublishCheckpoint::BeforeReservation,
+        ] {
+            let saves = test_world();
+            let stage = publishable_stage(saves.path());
+            let staged_path = stage.path().to_owned();
+            let original = fs::read(staged_path.join("level.dat")).unwrap();
+            let mut verification_checks = 0;
+            let stage = match stage.publish_recoverable_with_checkpoint(
+                saves.path(),
+                "World",
+                "New World",
+                |checkpoint| {
+                    if checkpoint == FreshWorldPublishCheckpoint::Verifying {
+                        verification_checks += 1;
+                    }
+                    if checkpoint == cancel_at
+                        && (checkpoint != FreshWorldPublishCheckpoint::Verifying
+                            || verification_checks == 4)
+                    {
+                        anyhow::bail!("requested cancellation");
+                    }
+                    Ok(())
+                },
+            ) {
+                Err(FreshWorldPublishError::Retryable { error, stage }) => {
+                    assert!(format!("{error:#}").contains("requested cancellation"));
+                    stage
+                }
+                _ => panic!("cancellation before reservation must retain the stage"),
+            };
+            assert!(verification_checks >= 4);
+            assert_eq!(fs::read(staged_path.join("level.dat")).unwrap(), original);
+            assert!(!saves.path().join("World").exists());
+            stage.verify_ready().unwrap();
+            let published = stage.publish(saves.path(), "World", "New World").unwrap();
+            assert!(published.path.join("level.dat").is_file());
+            assert!(!staged_path.exists());
+        }
+    }
+
+    #[test]
+    fn publication_worker_retains_cancelled_stage_and_publishes_on_retry() {
+        use std::time::{Duration, Instant};
+
+        let saves = test_world();
+        let stage = publishable_stage(saves.path());
+        let staged_path = stage.path().to_owned();
+        let stage = match FreshWorldPublishWorker::start_with_spawner(
+            stage,
+            saves.path().to_path_buf(),
+            "World".into(),
+            "New World".into(),
+            |_| Err(std::io::Error::other("thread unavailable")),
+        ) {
+            Err(error) => {
+                assert_eq!(error.error.to_string(), "thread unavailable");
+                error.stage
+            }
+            Ok(_) => panic!("failed launch must retain the stage"),
+        };
+        assert!(staged_path.join("level.dat").is_file());
+        let stage = match FreshWorldPublishWorker::start_with_spawner(
+            stage,
+            saves.path().to_path_buf(),
+            "World".into(),
+            "New World".into(),
+            |task| {
+                drop(task);
+                Ok(())
+            },
+        ) {
+            Err(error) => {
+                assert!(error.error.to_string().contains("before accepting stage"));
+                error.stage
+            }
+            Ok(_) => panic!("a stopped worker must return the stage"),
+        };
+
+        let (resume, gate) = std::sync::mpsc::sync_channel::<()>(1);
+        let mut worker = FreshWorldPublishWorker::start_with_spawner(
+            stage,
+            saves.path().to_path_buf(),
+            "World".into(),
+            "New World".into(),
+            |task| {
+                std::thread::Builder::new()
+                    .spawn(move || {
+                        gate.recv().unwrap();
+                        task();
+                    })
+                    .map(|_| ())
+            },
+        )
+        .unwrap();
+        assert_eq!(worker.phase(), FreshWorldPublishPhase::Verifying);
+        assert!(worker.cancel());
+        resume.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let stage = loop {
+            match worker.try_result().unwrap() {
+                Some(FreshWorldPublishOutcome::Cancelled(stage)) => break stage,
+                Some(_) => panic!("cancellation should return the staged world"),
+                None => {}
+            }
+            assert!(
+                Instant::now() < deadline,
+                "publication cancellation timed out"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(worker.phase(), FreshWorldPublishPhase::Cancelled);
+        assert!(!worker.cancel());
+        assert!(worker.try_result().unwrap().is_none());
+        assert!(!saves.path().join("World").exists());
+        assert!(staged_path.join("level.dat").is_file());
+
+        let mut retry = FreshWorldPublishWorker::start(
+            stage,
+            saves.path().to_path_buf(),
+            "World".into(),
+            "New World".into(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let published = loop {
+            match retry.try_result().unwrap() {
+                Some(FreshWorldPublishOutcome::Published(world)) => break world,
+                Some(_) => panic!("retry should publish the staged world"),
+                None => {}
+            }
+            assert!(Instant::now() < deadline, "publication retry timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(retry.phase(), FreshWorldPublishPhase::Published);
+        assert!(!retry.cancel());
+        assert!(retry.try_result().unwrap().is_none());
+        assert!(published.path.join("level.dat").is_file());
+        assert!(!staged_path.exists());
+        assert!(WorldWriteGuard::acquire(&published.path).is_err());
+        let path = published.path.clone();
+        drop(published);
+        assert!(WorldWriteGuard::acquire(&path).is_ok());
+    }
+
+    #[test]
+    fn publication_worker_reports_recovery_paths_after_reservation() {
+        use std::time::{Duration, Instant};
+
+        let saves = test_world();
+        let stage = publishable_stage(saves.path());
+        let staging = stage._directory.path().to_owned();
+        fs::write(staging.join(FRESH_CREATION_JOURNAL), b"existing").unwrap();
+        let mut worker = FreshWorldPublishWorker::start(
+            stage,
+            saves.path().to_path_buf(),
+            "World".into(),
+            "New World".into(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match worker.try_result().unwrap() {
+                Some(FreshWorldPublishOutcome::Failed(
+                    FreshWorldPublishError::RecoveryRequired {
+                        error,
+                        staging: retained,
+                        destination,
+                    },
+                )) => {
+                    assert!(format!("{error:#}").contains("staging files remain"));
+                    assert_eq!(retained, staging);
+                    assert_eq!(
+                        destination,
+                        saves.path().canonicalize().unwrap().join("World")
+                    );
+                    assert!(retained.join("world/level.dat").is_file());
+                    assert!(!destination.join("level.dat").exists());
+                    break;
+                }
+                Some(_) => panic!("copy failure must return both recovery paths"),
+                None => {}
+            }
+            assert!(Instant::now() < deadline, "publication failure timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(worker.phase(), FreshWorldPublishPhase::Failed);
+        assert!(!worker.cancel());
+        assert!(worker.try_result().unwrap().is_none());
     }
 
     #[test]

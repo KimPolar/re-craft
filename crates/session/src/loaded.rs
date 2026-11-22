@@ -91998,6 +91998,50 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn targeting_aquatic_plants_respects_their_visible_shape() {
+        let (mut world, origin, mut player) = fixture();
+        let grass = world.intern_state(state("minecraft:seagrass", &[]));
+        let kelp = world.intern_state(state("minecraft:kelp", &[("age", "25")]));
+        let make = |world, player| {
+            LoadedSession::new(
+                world,
+                origin,
+                BuildBounds {
+                    min_y: 0,
+                    max_y: 32,
+                },
+                player,
+            )
+            .unwrap()
+        };
+        world
+            .set_block_id(origin.x + 8, 2, origin.z + 7, grass)
+            .unwrap();
+        assert_eq!(
+            make(world.clone(), player).ray_hit().unwrap().position,
+            IVec3::new(8, 2, 7)
+        );
+        player.position.x = 8.05;
+        assert_eq!(
+            make(world.clone(), player).ray_hit().unwrap().position,
+            IVec3::new(8, 2, 6)
+        );
+        world
+            .set_block_id(origin.x + 8, 2, origin.z + 7, kelp)
+            .unwrap();
+        player.position.x = 8.5;
+        assert_eq!(
+            make(world.clone(), player).ray_hit().unwrap().position,
+            IVec3::new(8, 2, 6)
+        );
+        player.position.y = 0.8;
+        assert_eq!(
+            make(world, player).ray_hit().unwrap().position,
+            IVec3::new(8, 2, 7)
+        );
+    }
+
+    #[test]
     fn missing_chunks_are_barriers_but_omitted_full_chunk_sections_are_air() {
         let mut session = session();
         assert!(matches!(

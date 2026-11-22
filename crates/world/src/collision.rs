@@ -1313,6 +1313,92 @@ mod face_tests {
             assert!(block_outline(&state).is_none());
         }
     }
+
+    #[test]
+    fn aquatic_plants_have_targetable_outlines_without_collision() {
+        let grass = BlockState {
+            name: "minecraft:seagrass".into(),
+            properties: Default::default(),
+        };
+        assert_eq!(block_shape(&grass), Some(vec![]));
+        assert_eq!(
+            block_outline(&grass),
+            Some(vec![pixel_box(2.0, 0.0, 2.0, 14.0, 12.0, 14.0)])
+        );
+        for half in ["upper", "lower"] {
+            let tall = BlockState {
+                name: "minecraft:tall_seagrass".into(),
+                properties: [("half".into(), half.into())].into(),
+            };
+            assert_eq!(block_shape(&tall), Some(vec![]));
+            assert_eq!(
+                block_outline(&tall),
+                Some(vec![pixel_box(2.0, 0.0, 2.0, 14.0, 16.0, 14.0)])
+            );
+        }
+        let body = BlockState {
+            name: "minecraft:kelp_plant".into(),
+            properties: Default::default(),
+        };
+        assert_eq!(block_shape(&body), Some(vec![]));
+        assert_eq!(block_outline(&body), Some(FULL.to_vec()));
+        for age in 0..=25 {
+            let head = BlockState {
+                name: "minecraft:kelp".into(),
+                properties: [("age".into(), age.to_string())].into(),
+            };
+            assert_eq!(block_shape(&head), Some(vec![]));
+            assert_eq!(
+                block_outline(&head),
+                Some(vec![pixel_box(0.0, 0.0, 0.0, 16.0, 9.0, 16.0)])
+            );
+        }
+        for invalid in [
+            BlockState {
+                name: "minecraft:seagrass".into(),
+                properties: [("half".into(), "lower".into())].into(),
+            },
+            BlockState {
+                name: "minecraft:tall_seagrass".into(),
+                properties: [("half".into(), "middle".into())].into(),
+            },
+            BlockState {
+                name: "minecraft:kelp_plant".into(),
+                properties: [("age".into(), "0".into())].into(),
+            },
+            BlockState {
+                name: "minecraft:kelp".into(),
+                properties: [("age".into(), "26".into())].into(),
+            },
+            BlockState {
+                name: "minecraft:kelp".into(),
+                properties: [("age".into(), "01".into())].into(),
+            },
+        ] {
+            assert!(block_shape(&invalid).is_none());
+            assert!(block_outline(&invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn ruined_portal_full_blocks_have_complete_shapes() {
+        for id in [
+            "cracked_stone_bricks",
+            "chiseled_stone_bricks",
+            "mossy_stone_bricks",
+            "crying_obsidian",
+        ] {
+            let mut state = BlockState {
+                name: format!("minecraft:{id}"),
+                properties: Default::default(),
+            };
+            assert_eq!(block_shape(&state), Some(FULL.to_vec()), "{id}");
+            assert_eq!(block_outline(&state), Some(FULL.to_vec()), "{id}");
+            state.properties.insert("unknown".into(), "true".into());
+            assert!(block_shape(&state).is_none(), "{id}");
+            assert!(block_outline(&state).is_none(), "{id}");
+        }
+    }
 }
 
 pub(crate) fn valid_leaf_litter(state: &BlockState) -> bool {
@@ -2115,6 +2201,9 @@ pub fn block_shape(state: &BlockState) -> Option<Vec<Aabb>> {
     if flower_pot(state) {
         return Some(FLOWER_POT.to_vec());
     }
+    if matches!(id, "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass") {
+        return aquatic_plant_outline(state).map(|_| EMPTY.to_vec());
+    }
     if matches!(
         id,
         "air"
@@ -2124,10 +2213,6 @@ pub fn block_shape(state: &BlockState) -> Option<Vec<Aabb>> {
             | "lava"
             | "fire"
             | "soul_fire"
-            | "kelp"
-            | "kelp_plant"
-            | "seagrass"
-            | "tall_seagrass"
             | "short_grass"
             | "tall_grass"
             | "fern"
@@ -2182,6 +2267,12 @@ pub fn block_shape(state: &BlockState) -> Option<Vec<Aabb>> {
         return connected(state, 7.0 / 16.0, 9.0 / 16.0, 1.0);
     }
     if matches!(id, "raw_iron_block" | "raw_copper_block" | "raw_gold_block") {
+        return state.properties.is_empty().then(|| FULL.to_vec());
+    }
+    if matches!(
+        id,
+        "cracked_stone_bricks" | "chiseled_stone_bricks" | "mossy_stone_bricks" | "crying_obsidian"
+    ) {
         return state.properties.is_empty().then(|| FULL.to_vec());
     }
     if matches!(
@@ -2323,6 +2414,35 @@ pub fn spawn_collision_shape(state: &BlockState) -> Option<Vec<Aabb>> {
     }
 }
 
+fn aquatic_plant_outline(state: &BlockState) -> Option<Aabb> {
+    match state.name.as_str() {
+        "minecraft:seagrass" if state.properties.is_empty() => {
+            Some(pixel_box(2.0, 0.0, 2.0, 14.0, 12.0, 14.0))
+        }
+        "minecraft:tall_seagrass"
+            if state.properties.len() == 1
+                && matches!(
+                    state.properties.get("half").map(String::as_str),
+                    Some("lower" | "upper")
+                ) =>
+        {
+            Some(pixel_box(2.0, 0.0, 2.0, 14.0, 16.0, 14.0))
+        }
+        "minecraft:kelp_plant" if state.properties.is_empty() => Some(FULL[0]),
+        "minecraft:kelp"
+            if state.properties.len() == 1
+                && state.properties.get("age").is_some_and(|value| {
+                    value
+                        .parse::<u8>()
+                        .is_ok_and(|age| age <= 25 && age.to_string() == *value)
+                }) =>
+        {
+            Some(pixel_box(0.0, 0.0, 0.0, 16.0, 9.0, 16.0))
+        }
+        _ => None,
+    }
+}
+
 /// Shape used for block targeting. `None` leaves unsupported outlines explicit.
 pub fn block_outline(state: &BlockState) -> Option<Vec<Aabb>> {
     if let Some(ascending) = rail_ascending(state) {
@@ -2390,6 +2510,9 @@ pub fn block_outline(state: &BlockState) -> Option<Vec<Aabb>> {
         return Some(vec![cuboid(0.0, 0.0, 0.0, 1.0, height, 1.0)]);
     }
     let id = state.name.strip_prefix("minecraft:")?;
+    if matches!(id, "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass") {
+        return aquatic_plant_outline(state).map(|shape| vec![shape]);
+    }
     if id == "cobweb" {
         return state.properties.is_empty().then(|| FULL.to_vec());
     }

@@ -7,10 +7,14 @@ import net.minecraft.nbt.*;
 import net.minecraft.util.ExtraCodecs;
 import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.level.storage.TagValueInput;
+import net.minecraft.world.level.storage.TagValueOutput;
 import net.minecraft.world.level.storage.ValueInput;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.world.entity.ExperienceOrb;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityProcessor;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.item.ItemStack;
@@ -20,6 +24,9 @@ public class SavedOrbOracle {
     TestLevel() { super(null,null,null,null,0,0,null,false,0L,0); }
     @Override public int getNextEntityId() { return 1; }
     @Override public boolean noCollision(net.minecraft.world.phys.AABB box) { return true; }
+    @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() {
+      return net.minecraft.world.flag.FeatureFlags.VANILLA_SET;
+    }
   }
   static class TestOrb extends ExperienceOrb {
     TestOrb(TestLevel level) { super(level,0,0,0,7); }
@@ -35,6 +42,25 @@ public class SavedOrbOracle {
   public static void main(String[] args) throws Exception {
     SharedConstants.tryDetectVersion(); Bootstrap.bootStrap();
     var registry = VanillaRegistries.createWorldLookup();
+    if (args.length > 2 && args[2].equals("--roundtrip")) {
+      var unsafeField=sun.misc.Unsafe.class.getDeclaredField("theUnsafe"); unsafeField.setAccessible(true);
+      var level=(TestLevel)((sun.misc.Unsafe)unsafeField.get(null)).allocateInstance(TestLevel.class);
+      var entities=NbtIo.read(Path.of(args[1])).getListOrEmpty("entities");
+      if (entities.isEmpty()) throw new AssertionError("orb drafts missing");
+      for (int i=0; i<entities.size(); i++) {
+        var source=(CompoundTag)entities.get(i);
+        var problems=new ProblemReporter.Collector();
+        var orb=EntityType.loadEntityRecursive(TagValueInput.create(problems,registry,source),
+            level,EntitySpawnReason.LOAD,EntityProcessor.NOP);
+        var output=TagValueOutput.createWithContext(problems,registry);
+        if (orb == null || !orb.save(output) || !problems.isEmpty())
+          throw new AssertionError("cannot load or save orb " + i + ": " + problems.getReport());
+        var saved=output.buildResult();
+        if (!source.equals(saved))
+          throw new AssertionError("orb " + i + " changed on Java load/save: " + source + " != " + saved);
+      }
+      return;
+    }
     if (args.length > 1 && args[1].equals("--pickup")) {
       var unsafeField=sun.misc.Unsafe.class.getDeclaredField("theUnsafe"); unsafeField.setAccessible(true);
       var unsafe=(sun.misc.Unsafe)unsafeField.get(null);
@@ -95,7 +121,7 @@ public class SavedOrbOracle {
           input.read("Count",ExtraCodecs.POSITIVE_INT).orElse(1)!=5 ||
           !input.read("Pos",net.minecraft.world.phys.Vec3.CODEC).orElseThrow().equals(new net.minecraft.world.phys.Vec3(2,63,-2)) ||
           !input.read("Motion",net.minecraft.world.phys.Vec3.CODEC).orElseThrow().equals(new net.minecraft.world.phys.Vec3(0.1,-0.2,0.3)) ||
-          !input.getBooleanOr("OnGround",false) || input.getBooleanOr("NoGravity",true) ||
+          !input.getBooleanOr("OnGround",false) || input.getBooleanOr("NoGravity",false) ||
           !LongTag.valueOf(987654321L).equals(tag.get("unknown_plugin_field")))
         throw new AssertionError("Rust orb draft differs from Java decoding");
       var partial = NbtIo.read(Path.of(args[0], "partial-orb-chunk.nbt"));

@@ -89,39 +89,44 @@ pub fn draft_created(
         element_type: TagType::Double,
         values: v.to_array().into_iter().map(Tag::Double).collect(),
     };
+    let mut fields = vec![
+        ("id".into(), Tag::String("minecraft:experience_orb".into())),
+        ("UUID".into(), Tag::IntArray(uuid.to_vec())),
+        ("Pos".into(), vector(state.position)),
+        ("Motion".into(), vector(state.velocity)),
+        (
+            "Rotation".into(),
+            Tag::List {
+                element_type: TagType::Float,
+                values: vec![Tag::Float(yaw), Tag::Float(0.0)],
+            },
+        ),
+        ("fall_distance".into(), Tag::Double(fall_distance)),
+        ("Air".into(), Tag::Short(300)),
+        ("PortalCooldown".into(), Tag::Int(0)),
+        ("OnGround".into(), Tag::Byte(i8::from(state.on_ground))),
+        ("Age".into(), Tag::Short(age)),
+        ("Value".into(), Tag::Short(value)),
+        ("Count".into(), Tag::Int(state.count)),
+        ("Health".into(), Tag::Short(health)),
+        ("Fire".into(), Tag::Short(fire)),
+        (
+            "Invulnerable".into(),
+            Tag::Byte(i8::from(state.invulnerable)),
+        ),
+    ];
+    if state.no_gravity {
+        fields.push(("NoGravity".into(), Tag::Byte(1)));
+    }
+    if state.invulnerable_time > 0 {
+        fields.push((
+            "invulnerable_time".into(),
+            Tag::Int(state.invulnerable_time),
+        ));
+    }
     let document = NamedTag {
         name: "".into(),
-        value: Tag::Compound(vec![
-            ("id".into(), Tag::String("minecraft:experience_orb".into())),
-            ("UUID".into(), Tag::IntArray(uuid.to_vec())),
-            ("Pos".into(), vector(state.position)),
-            ("Motion".into(), vector(state.velocity)),
-            (
-                "Rotation".into(),
-                Tag::List {
-                    element_type: TagType::Float,
-                    values: vec![Tag::Float(yaw), Tag::Float(0.0)],
-                },
-            ),
-            ("fall_distance".into(), Tag::Double(fall_distance)),
-            ("Air".into(), Tag::Short(300)),
-            ("PortalCooldown".into(), Tag::Int(0)),
-            ("OnGround".into(), Tag::Byte(i8::from(state.on_ground))),
-            ("NoGravity".into(), Tag::Byte(i8::from(state.no_gravity))),
-            ("Age".into(), Tag::Short(age)),
-            ("Value".into(), Tag::Short(value)),
-            ("Count".into(), Tag::Int(state.count)),
-            ("Health".into(), Tag::Short(health)),
-            ("Fire".into(), Tag::Short(fire)),
-            (
-                "Invulnerable".into(),
-                Tag::Byte(i8::from(state.invulnerable)),
-            ),
-            (
-                "invulnerable_time".into(),
-                Tag::Int(state.invulnerable_time),
-            ),
-        ]),
+        value: Tag::Compound(fields),
     };
     ensure!(read(&document.value)?.is_some(), "cannot decode new orb");
     native_persistence::nbt::write(&document)?;
@@ -248,20 +253,29 @@ pub fn draft(original: &NamedTag, state: OrbSaveState) -> Result<OrbDraft> {
         ("Pos", vector(state.position)),
         ("Motion", vector(state.velocity)),
         ("OnGround", Tag::Byte(i8::from(state.on_ground))),
-        ("NoGravity", Tag::Byte(i8::from(state.no_gravity))),
         ("Age", Tag::Short(age)),
         ("Value", Tag::Short(saved.value as i16)),
         ("Count", Tag::Int(state.count)),
         ("Health", Tag::Short(health)),
         ("Fire", Tag::Short(fire)),
         ("Invulnerable", Tag::Byte(i8::from(state.invulnerable))),
-        ("invulnerable_time", Tag::Int(state.invulnerable_time)),
     ] {
         if let Some((_, existing)) = fields.iter_mut().find(|(key, _)| key.matches(name)) {
             *existing = value;
         } else {
             fields.push((name.into(), value));
         }
+    }
+    // Entity.saveWithoutId omits both fields for their default values.
+    fields.retain(|(name, _)| !name.matches("NoGravity") && !name.matches("invulnerable_time"));
+    if state.no_gravity {
+        fields.push(("NoGravity".into(), Tag::Byte(1)));
+    }
+    if state.invulnerable_time > 0 {
+        fields.push((
+            "invulnerable_time".into(),
+            Tag::Int(state.invulnerable_time),
+        ));
     }
     Ok(OrbDraft {
         source_nbt,
@@ -412,6 +426,48 @@ mod tests {
         }
         assert!(draft(&changed, state()).is_err());
         assert!(!result.matches_source(&changed).unwrap());
+    }
+
+    #[test]
+    fn orb_drafts_write_optional_entity_fields_only_when_active() {
+        let mut original = original();
+        let Tag::Compound(fields) = &mut original.value else {
+            unreachable!()
+        };
+        fields.push(("NoGravity".into(), Tag::Byte(1)));
+        fields.push(("invulnerable_time".into(), Tag::Int(7)));
+        for (no_gravity, invulnerable_time) in
+            [(false, 0), (true, 0), (false, 3), (true, 3), (false, -1)]
+        {
+            let next = OrbSaveState {
+                no_gravity,
+                invulnerable_time,
+                ..state()
+            };
+            let updated = draft(&original, next).unwrap();
+            let value = &updated.document().value;
+            assert_eq!(value.get("NoGravity"), no_gravity.then_some(&Tag::Byte(1)));
+            assert_eq!(
+                value.get("invulnerable_time"),
+                (invulnerable_time > 0).then_some(&Tag::Int(invulnerable_time))
+            );
+            assert_eq!(
+                value.get("unknown_plugin_field"),
+                Some(&Tag::Long(987654321))
+            );
+            let decoded = read(value).unwrap().unwrap();
+            assert_eq!(decoded.no_gravity, no_gravity);
+            assert_eq!(decoded.invulnerable_time, invulnerable_time.max(0));
+            if invulnerable_time >= 0 {
+                let created = draft_created([9, 8, 7, 6], 123.5, 0.75, next).unwrap();
+                let value = &created.document().value;
+                assert_eq!(value.get("NoGravity"), no_gravity.then_some(&Tag::Byte(1)));
+                assert_eq!(
+                    value.get("invulnerable_time"),
+                    (invulnerable_time > 0).then_some(&Tag::Int(invulnerable_time))
+                );
+            }
+        }
     }
 
     #[test]
@@ -784,5 +840,58 @@ mod tests {
             assert_eq!(saved.uuid, Some([1, 2, 3, 4]));
             assert_eq!(*saved.source, original.value);
         }
+        // Compare whole created and updated entities after real Java load/save,
+        // including transitions that remove previously non-default fields.
+        let mut entities = Vec::new();
+        for (no_gravity, invulnerable_time) in [(false, 0), (true, 0), (false, 3), (true, 3)] {
+            let next = OrbSaveState {
+                no_gravity,
+                invulnerable_time,
+                ..state()
+            };
+            let created = draft_created([9, 8, 7, 6], 123.5, 0.75, next).unwrap();
+            entities.push(created.document().value.clone());
+            let source = draft_created(
+                [9, 8, 7, 6],
+                123.5,
+                0.75,
+                OrbSaveState {
+                    no_gravity: !no_gravity,
+                    invulnerable_time: if invulnerable_time == 0 { 7 } else { 0 },
+                    ..next
+                },
+            )
+            .unwrap();
+            entities.push(
+                super::draft(source.document(), next)
+                    .unwrap()
+                    .document()
+                    .value
+                    .clone(),
+            );
+        }
+        let matrix = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![(
+                "entities".into(),
+                Tag::List {
+                    element_type: TagType::Compound,
+                    values: entities,
+                },
+            )]),
+        };
+        let matrix_path = temp.path().join("orb-roundtrip.nbt");
+        std::fs::write(
+            &matrix_path,
+            native_persistence::nbt::write(&matrix).unwrap(),
+        )
+        .unwrap();
+        run(Command::new(java.join("java.exe"))
+            .arg("-classpath")
+            .arg(&classpath)
+            .arg("SavedOrbOracle")
+            .arg(temp.path())
+            .arg(matrix_path)
+            .arg("--roundtrip"));
     }
 }

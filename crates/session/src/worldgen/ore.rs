@@ -8934,7 +8934,11 @@ impl OreVeinWorld for DecorationRegion<'_> {
                         && state.name == "minecraft:cave_air"
                         && state.properties.is_empty();
                     let geode_light_update = self.geode_block_write
-                        && (((lake_source || generated_ore_state(&old)?)
+                        && (((lake_source
+                            || generated_ore_state(&old)?
+                            || (disk_safe_solid(&old.name) == Some(true)
+                                && native_world::block_light::same_light_behavior(&old, state)
+                                    == Some(false)))
                             && state.name == "minecraft:air"
                             && state.properties.is_empty())
                             || ((old_air
@@ -14163,6 +14167,39 @@ mod tests {
 
     #[test]
     #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn staged_geode_soil_carving_matches_java_light() {
+        check_staged_light_modes(&[
+            "vine_active_geode_dirt_to_air",
+            "vine_active_self_geode_dirt_to_air",
+            "vine_active_geode_coarse_dirt_to_air",
+            "vine_active_self_geode_rooted_dirt_to_air",
+            "vine_active_geode_grass_block_to_air",
+            "vine_active_self_geode_podzol_to_air",
+            "vine_active_geode_mycelium_to_air",
+            "vine_active_self_geode_mud_to_air",
+            "vine_active_geode_clay_to_air",
+            "vine_active_self_geode_gravel_to_air",
+            "vine_active_geode_sand_to_air",
+            "vine_active_self_geode_red_sand_to_air",
+            "vine_active_geode_sandstone_to_air",
+            "vine_active_self_geode_moss_block_to_air",
+        ]);
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn queued_geode_soil_carving_matches_java_light() {
+        check_generation_light_modes(
+            &[
+                "vine_active_geode_dirt_to_air",
+                "vine_active_self_geode_dirt_to_air",
+            ],
+            true,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
     fn staged_mineshaft_replaces_crystals_like_java_light() {
         check_staged_light_modes(&[
             "vine_active_mineshaft_small_amethyst_bud_to_cave_air",
@@ -14857,6 +14894,9 @@ mod tests {
                 };
                 if name == "redstone_ore" {
                     source.properties.insert("lit".into(), "true".into());
+                }
+                if matches!(name, "grass_block" | "podzol" | "mycelium") {
+                    source.properties.insert("snowy".into(), "false".into());
                 }
                 if name == "oak_fence" {
                     source.properties = BTreeMap::from([

@@ -645,7 +645,7 @@ fn existing_generated_world_saves_ticked_ore_entities() -> Result<()> {
             video: crate::menu_settings::VideoSettings::default(),
         },
         None,
-        Some(lock),
+        Some(lock.clone()),
     )?
     else {
         anyhow::bail!("pickup world did not reopen for play");
@@ -672,6 +672,197 @@ fn existing_generated_world_saves_ticked_ore_entities() -> Result<()> {
             .all(|item| item.stack.id() != "minecraft:diamond"),
         "collected diamond was restored"
     );
+
+    let position = (reopened.origin.as_vec3() + reopened.player.position)
+        .floor()
+        .as_ivec3();
+    let center = ChunkPos {
+        x: position.x.div_euclid(16),
+        z: position.z.div_euclid(16),
+    };
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while runtime.generation_parts().1.entity_state(center)? != TickingFutureState::Available {
+        ensure!(
+            Instant::now() < deadline,
+            "landing entity holder did not become available"
+        );
+        advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Make a persistent terrain edit, then drop the collected diamond and
+    // wait for it to land before saving in the same play session.
+    let mined_ground = mine_survival_ground(&mut runtime, &mut session, &mut streamer)?;
+    ensure!(
+        session
+            .snapshot()
+            .world
+            .loaded()
+            .context("loaded world missing")?
+            .block_edits()
+            .any(|edit| edit.position == mined_ground),
+        "mined ground is not a pending block edit"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut next_tick = Instant::now() + Duration::from_millis(50);
+    while !session.required_shape_update_chunks().is_empty() {
+        ensure!(
+            Instant::now() < deadline,
+            "ground shape updates did not settle"
+        );
+        runtime.update(&mut session, &mut streamer, Duration::ZERO)?;
+        if Instant::now() >= next_tick {
+            advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+            next_tick += Duration::from_millis(50);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !runtime.service_with_limit(&mut session, &mut streamer, 64)? {
+        ensure!(
+            Instant::now() < deadline,
+            "ground holder executor did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let before_drop = session.snapshot();
+    let diamond_slot = (0..9)
+        .find(|&index| {
+            before_drop
+                .inventory
+                .slot(PlayerSlot::Storage(index))
+                .is_some_and(|stack| stack.id() == "minecraft:diamond")
+        })
+        .context("collected diamond is not in the hotbar")?;
+    session.submit_command(PlayerCommand::SelectSlot(diamond_slot));
+    session.submit_command(PlayerCommand::Look {
+        yaw: 0.0,
+        pitch: -before_drop.player.pitch,
+    });
+    session.submit_command(PlayerCommand::DropSelected { all: false });
+    let mut descending = false;
+    let mut landed = false;
+    let mut motion = Vec::new();
+    for _ in 0..35 {
+        advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+        let snapshot = session.snapshot();
+        let item = snapshot
+            .dropped_items
+            .iter()
+            .find(|item| item.stack.id() == "minecraft:diamond")
+            .context("dropped diamond disappeared before landing")?;
+        let vertical_motion = item.position.y - item.previous_position.y;
+        motion.push((item.age, item.position, vertical_motion));
+        if descending && vertical_motion >= -1e-9 {
+            landed = true;
+            break;
+        }
+        descending |= vertical_motion < -1e-9;
+    }
+    ensure!(
+        landed,
+        "dropped diamond did not land while terrain was edited: {motion:?}"
+    );
+    let landed_snapshot = session.snapshot();
+    let diamond = landed_snapshot
+        .dropped_items
+        .iter()
+        .find(|item| item.stack.id() == "minecraft:diamond")
+        .context("landed diamond missing")?
+        .clone();
+    drop(runtime);
+    drop(streamer);
+    save_private_play_session(&path, &lock, session, &mut resources, &landed_snapshot)?;
+
+    let mut reader =
+        WorldReader::open_with_session(&path, DimensionId::parse("overworld")?, lock.clone())?;
+    let player = reader
+        .read_player()?
+        .context("saved landing player missing")?;
+    let inventory = native_session::player_data::read_saved_player(&player)?;
+    for index in 0..36 {
+        let slot = PlayerSlot::Storage(index);
+        assert_eq!(inventory.slot(slot), landed_snapshot.inventory.slot(slot));
+    }
+    let at = diamond.position.floor().as_ivec3();
+    let entities = reader
+        .read_entity_chunk(at.x.div_euclid(16), at.z.div_euclid(16))?
+        .context("landed item entity chunk missing")?;
+    let saved_diamond = entities
+        .entities()
+        .iter()
+        .find_map(|entry| match native_session::saved_item::read(entry) {
+            Ok(Some(saved))
+                if saved.position == diamond.position && saved.stack == diamond.stack =>
+            {
+                Some(Ok(entry.clone()))
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .transpose()?
+        .context("landed diamond was not saved")?;
+    ensure!(
+        native_session::saved_item::read(&saved_diamond)?
+            .context("saved diamond is invalid")?
+            .on_ground,
+        "saved diamond was not on the ground"
+    );
+    let chunk = reader
+        .read_chunk(mined_ground.x.div_euclid(16), mined_ground.z.div_euclid(16))?
+        .context("mined ground chunk missing")?;
+    verify_mined_data_with_java(&game, &chunk, mined_ground, &[saved_diamond], &[], &player)?;
+    drop(reader);
+    let crate::PreparedWorld::Play(reopened) = crate::prepare_world_with_session(
+        &path,
+        &game,
+        &[],
+        crate::ViewOptions {
+            dimension: None,
+            chunk: None,
+            radius: 2,
+            smoke_test: false,
+            block_report: None,
+            play: true,
+            video: crate::menu_settings::VideoSettings::default(),
+        },
+        None,
+        Some(lock),
+    )?
+    else {
+        anyhow::bail!("landed-item world did not reopen for play");
+    };
+    let crate::PreparedPlayWorld {
+        mut session,
+        mut streamer,
+        holder_runtime,
+        ..
+    } = *reopened;
+    let mut runtime = holder_runtime.context("landed-item holder runtime missing")?;
+    advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+    let reopened = session.snapshot();
+    ensure!(
+        reopened
+            .world
+            .loaded()
+            .and_then(|world| world.block(mined_ground.x, mined_ground.y, mined_ground.z))
+            .is_some_and(|state| state.name == "minecraft:air"),
+        "mined ground was not restored"
+    );
+    ensure!(
+        reopened
+            .dropped_items
+            .iter()
+            .any(|item| { item.position == diamond.position && item.stack == diamond.stack }),
+        "landed diamond was not restored"
+    );
+    for index in 0..36 {
+        let slot = PlayerSlot::Storage(index);
+        assert_eq!(
+            reopened.inventory.slot(slot),
+            landed_snapshot.inventory.slot(slot)
+        );
+    }
     assert_eq!(
         private_world_files(&fixture)?,
         original,

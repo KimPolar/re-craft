@@ -13273,7 +13273,6 @@ impl LoadedSession {
             .checked_sub(1)
             .context("invalid build height")?
             .div_euclid(16);
-        let edited_chunks = self.world.dirty_chunk_positions();
         let mut dependencies = Vec::with_capacity(9);
         for dx in -1_i32..=1 {
             for dz in -1_i32..=1 {
@@ -13291,14 +13290,12 @@ impl LoadedSession {
                     chunk.status.as_deref() == Some("minecraft:full"),
                     "landing terrain is not full"
                 );
-                ensure!(
-                    !edited_chunks.contains(&pos),
-                    "landing terrain has unsaved block edits"
-                );
                 let terrain = self
                     .world
                     .saved_chunk_source(pos)
                     .context("landing terrain source is missing")?;
+                // Sections contain live edits; the save plan separately checks
+                // their original terrain and preserves the tracked changes.
                 if !self
                     .landing_terrain_cache
                     .get(&pos)
@@ -56282,8 +56279,31 @@ pub(crate) mod tests {
             .unwrap()
             .entities = None;
 
-        let original = Arc::clone(&session.world.chunks[&home]);
+        // Chunk sections contain the live block states even when edits are
+        // pending. A safe edit must invalidate a cached proof, and adding a
+        // listener in that edited chunk must still prevent saving.
+        let edited = session.origin + IVec3::new(8, 1, 8);
+        let stone = session.intern_block(state("minecraft:stone", &[]));
         let sensor = session.intern_block(state("minecraft:sculk_sensor", &[]));
+        Arc::make_mut(&mut session.world)
+            .set_block_id(edited.x, edited.y, edited.z, stone)
+            .unwrap();
+        assert!(session.world.dirty_chunk_positions().contains(&home));
+        assert!(session.no_landing_listeners(event).is_ok());
+        Arc::make_mut(&mut session.world)
+            .set_block_id(edited.x, edited.y, edited.z, sensor)
+            .unwrap();
+        assert!(
+            session.no_landing_listeners(event).is_err(),
+            "an edited chunk containing a listener was accepted"
+        );
+        Arc::make_mut(&mut session.world)
+            .set_block_id(edited.x, edited.y, edited.z, air)
+            .unwrap();
+        assert!(!session.world.dirty_chunk_positions().contains(&home));
+        assert!(session.no_landing_listeners(event).is_ok());
+
+        let original = Arc::clone(&session.world.chunks[&home]);
         let world = Arc::make_mut(&mut session.world);
         let chunk = Arc::make_mut(world.chunks.get_mut(&home).unwrap());
         Arc::make_mut(chunk.sections.get_mut(&0).unwrap())

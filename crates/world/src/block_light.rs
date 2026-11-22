@@ -942,6 +942,12 @@ pub fn skips_light_check_for_edit(a: &BlockState, b: &BlockState) -> Option<bool
                 | "minecraft:suspicious_sand"
                 | "minecraft:suspicious_gravel"
                 | "minecraft:iron_chain"
+                | "minecraft:torch"
+                | "minecraft:wall_torch"
+                | "minecraft:soul_torch"
+                | "minecraft:soul_wall_torch"
+                | "minecraft:redstone_torch"
+                | "minecraft:redstone_wall_torch"
         ) || crate::collision::full_glass(state)
             || native_core::leaf::LeafKind::from_id(&state.name).is_some()
     }
@@ -2304,6 +2310,20 @@ mod tests {
         }
         assert_eq!(
             skips_light_check_for_edit(&state("stone", None), &state("torch", None)),
+            Some(false)
+        );
+        assert_eq!(
+            skips_light_check_for_edit(&state("air", None), &state("soul_torch", None)),
+            Some(false)
+        );
+        assert_eq!(
+            skips_light_check_for_edit(&state("torch", None), &state("soul_torch", None)),
+            Some(false)
+        );
+        let mut invalid_torch = state("torch", None);
+        invalid_torch.properties.insert("lit".into(), "true".into());
+        assert_eq!(
+            skips_light_check_for_edit(&state("air", None), &invalid_torch),
             None
         );
         assert_eq!(

@@ -58,6 +58,7 @@ mod generated_vault;
 mod generated_village_villager;
 mod generated_zombie_nautilus;
 pub mod jigsaw;
+mod live_light;
 mod local_difficulty;
 pub mod mineshaft;
 mod mob_collision;
@@ -94,6 +95,7 @@ pub use captured_postprocessing::{
     CapturedConvertedChunkData, CapturedConvertedChunkPreview, CapturedPostprocessedChunkData,
 };
 pub use carving::CarverBlockState;
+pub use live_light::ObservedLightEdit;
 pub use generated_barrel::GeneratedBarrel;
 pub use generated_beehive::GeneratedBeeNest;
 pub use generated_brushable::GeneratedBrushable;

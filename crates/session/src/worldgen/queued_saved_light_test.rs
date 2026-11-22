@@ -1,8 +1,10 @@
 use super::{
-    CarvedTerrainWorld, MaterializedTerrain, QueuedGenerationLightEngine, SavedLightLoadOrder,
+    CarvedTerrainWorld, MaterializedTerrain, ObservedLightEdit, QueuedGenerationLightEngine,
+    SavedLightLoadOrder,
 };
 use native_world::{
-    generation_light::{LightChannel, QueuedSectionLightTracker},
+    block_light::LightBounds,
+    generation_light::{LightChannel, QueuedLightEvent, QueuedSectionLightTracker},
     loaded::{BLOCK_COUNT, BlockState, Chunk, ChunkPos, LIGHT_BYTES, Section, World},
 };
 use std::{
@@ -389,6 +391,324 @@ fn saved_neighbor_arrival_matches_java_with_active_sky_sources() {
         compare_capture(&mut lines, &format!("{index}_before"), engine.tracker());
         engine.load_saved_chunk(&full, east, order, is_air).unwrap();
         compare_capture(&mut lines, &format!("{index}_after"), engine.tracker());
+    }
+    assert!(lines.next().is_none());
+}
+
+fn live_edit_fixture(has_sky: bool) -> (CarvedTerrainWorld, QueuedGenerationLightEngine) {
+    let center = ChunkPos { x: 0, z: 0 };
+    let mut world = World::new("minecraft:overworld");
+    let state = |name: &str| BlockState {
+        name: format!("minecraft:{name}"),
+        properties: BTreeMap::new(),
+    };
+    let air = world.intern_state(state("air"));
+    let stone = world.intern_state(state("stone"));
+    world.intern_state(state("glass"));
+    world.intern_state(BlockState {
+        name: "minecraft:cave_vines_plant".into(),
+        properties: BTreeMap::from([("berries".into(), "true".into())]),
+    });
+    for x in -3..=3 {
+        for z in -3..=3 {
+            let position = ChunkPos { x, z };
+            let mut sections = BTreeMap::new();
+            for y in 0..2 {
+                let mut blocks = Box::new([air; BLOCK_COUNT]);
+                if y == 0 {
+                    blocks[256] = stone;
+                }
+                sections.insert(
+                    y,
+                    Arc::new(Section {
+                        blocks: Some(blocks),
+                        biomes: None,
+                        block_light: None,
+                        sky_light: None,
+                    }),
+                );
+            }
+            world.chunks.insert(
+                position,
+                Arc::new(Chunk {
+                    position,
+                    status: Some("minecraft:full".into()),
+                    block_light_correct: true,
+                    sections,
+                }),
+            );
+        }
+    }
+    let terrain = CarvedTerrainWorld::new(MaterializedTerrain {
+        world,
+        position: center,
+        seed: 42,
+        min_y: 0,
+        height: 32,
+        postprocessing: Arc::from([]),
+        noise_postprocessing: None,
+        surface_postprocessing: None,
+        carver_postprocessing: None,
+    });
+    let covered = (-3..=3).flat_map(|x| (-3..=3).map(move |z| ChunkPos { x, z }));
+    let mut tracker = QueuedSectionLightTracker::fresh(true, has_sky, covered).unwrap();
+    let queue = |channel, section_y, bytes| QueuedLightEvent::Queue {
+        channel,
+        position: center,
+        section_y,
+        bytes: Some(Arc::new(bytes)),
+    };
+    let mut events = vec![
+        QueuedLightEvent::Retain {
+            position: center,
+            retain: true,
+        },
+        QueuedLightEvent::Retain {
+            position: ChunkPos { x: -1, z: 0 },
+            retain: true,
+        },
+        queue(LightChannel::Block, 0, [0; LIGHT_BYTES]),
+    ];
+    if has_sky {
+        events.push(queue(LightChannel::Sky, 0, [0xff; LIGHT_BYTES]));
+        events.push(queue(
+            LightChannel::Sky,
+            2,
+            std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11)),
+        ));
+    }
+    let registered: Vec<_> = (-2..=2)
+        .flat_map(|x| (-2..=2).map(move |z| ChunkPos { x, z }))
+        .collect();
+    for &position in &registered {
+        events.push(QueuedLightEvent::SectionStatus {
+            position,
+            section_y: 0,
+            nonempty: true,
+        });
+    }
+    tracker.apply_events(&events).unwrap();
+    tracker
+        .apply_events(&[QueuedLightEvent::Enable {
+            position: center,
+            enabled: true,
+            highest_source_y: has_sky.then_some(2),
+        }])
+        .unwrap();
+    let mut sources = BTreeMap::new();
+    if has_sky {
+        for &position in &registered {
+            sources.insert(
+                position,
+                Arc::from(
+                    native_world::sky_light::generated_chunk_sky_sources(
+                        &terrain.world,
+                        LightBounds::new(0, 32).unwrap(),
+                        position,
+                    )
+                    .unwrap(),
+                ),
+            );
+        }
+    }
+    let engine = QueuedGenerationLightEngine::new(
+        &terrain,
+        tracker,
+        registered,
+        sources,
+        has_sky,
+        live_is_air,
+    )
+    .unwrap();
+    (terrain, engine)
+}
+
+fn live_is_air(state: &BlockState) -> Option<bool> {
+    match state.name.as_str() {
+        "minecraft:air" => Some(true),
+        "minecraft:stone"
+        | "minecraft:glass"
+        | "minecraft:cave_vines_plant"
+        | "minecraft:torch"
+        | "minecraft:wall_torch"
+        | "minecraft:soul_torch"
+        | "minecraft:redstone_torch" => Some(false),
+        _ => None,
+    }
+}
+
+fn mutate_live(
+    terrain: &mut CarvedTerrainWorld,
+    position: [i32; 3],
+    after: BlockState,
+) -> ObservedLightEdit {
+    let [x, y, z] = position;
+    let world = Arc::make_mut(&mut terrain.world);
+    let before = world.block(x, y, z).unwrap().clone();
+    let id = world.intern_state(after.clone());
+    assert!(world.set_block_id(x, y, z, id).unwrap());
+    ObservedLightEdit {
+        position,
+        before,
+        after,
+    }
+}
+
+#[test]
+fn observed_light_edits_reject_missing_history_without_mutating_engine() {
+    let (original, mut engine) = live_edit_fixture(true);
+    let mut changed = original.clone();
+    let glass = BlockState {
+        name: "minecraft:glass".into(),
+        properties: BTreeMap::new(),
+    };
+    let edit = mutate_live(&mut changed, [8, 20, 8], glass.clone());
+    let second = mutate_live(&mut changed, [9, 20, 8], glass);
+    assert!(
+        engine
+            .apply_observed_edits(&changed, std::slice::from_ref(&edit), live_is_air)
+            .is_err()
+    );
+    engine.verify_terrain(&original).unwrap();
+    assert!(
+        !engine
+            .tracker()
+            .data_sections()
+            .contains(&(ChunkPos { x: 0, z: 0 }, 1))
+    );
+
+    // The same engine can accept the complete drain after the failed attempt.
+    engine
+        .apply_observed_edits(&changed, &[edit, second], live_is_air)
+        .unwrap();
+    engine.verify_terrain(&changed).unwrap();
+    assert!(
+        engine
+            .tracker()
+            .data_sections()
+            .contains(&(ChunkPos { x: 0, z: 0 }, 1))
+    );
+
+    let (original, mut engine) = live_edit_fixture(true);
+    let mut changed = original.clone();
+    let unsupported = BlockState {
+        name: "minecraft:lantern".into(),
+        properties: BTreeMap::new(),
+    };
+    let edit = mutate_live(&mut changed, [8, 20, 8], unsupported);
+    assert!(
+        engine
+            .apply_observed_edits(&changed, &[edit], live_is_air)
+            .is_err()
+    );
+    engine.verify_terrain(&original).unwrap();
+
+    // A separate light-layer update cannot be inferred from block edits.
+    let mut changed = original.clone();
+    let glass = BlockState {
+        name: "minecraft:glass".into(),
+        properties: BTreeMap::new(),
+    };
+    let edit = mutate_live(&mut changed, [8, 20, 8], glass);
+    let world = Arc::make_mut(&mut changed.world);
+    let chunk = Arc::make_mut(world.chunks.get_mut(&ChunkPos { x: 0, z: 0 }).unwrap());
+    Arc::make_mut(chunk.sections.get_mut(&0).unwrap()).block_light =
+        Some(Box::new([1; LIGHT_BYTES]));
+    assert!(
+        engine
+            .apply_observed_edits(&changed, &[edit], live_is_air)
+            .is_err()
+    );
+    engine.verify_terrain(&original).unwrap();
+}
+
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25"]
+fn observed_live_edits_match_java_for_ordered_drains() {
+    let output = run_java_oracle(
+        "ObservedLiveLightOracle",
+        &[
+            (
+                "QueuedSectionLightOracle.java",
+                include_str!("../../../world/tests/java/QueuedSectionLightOracle.java"),
+            ),
+            (
+                "SavedLiveLightOracle.java",
+                include_str!("../../../world/tests/java/SavedLiveLightOracle.java"),
+            ),
+            (
+                "ObservedLiveLightOracle.java",
+                include_str!("../../tests/java/ObservedLiveLightOracle.java"),
+            ),
+        ],
+        None,
+    );
+    let mut lines = output
+        .lines()
+        .filter(|line| line.starts_with("H ") || line.starts_with("L "))
+        .peekable();
+    for has_sky in [true, false] {
+        let (mut terrain, mut engine) = live_edit_fixture(has_sky);
+        let name = if has_sky { "sky_" } else { "block_" };
+        compare_capture(&mut lines, &format!("{name}0"), engine.tracker());
+        let state = |name: &str| BlockState {
+            name: format!("minecraft:{name}"),
+            properties: BTreeMap::new(),
+        };
+        let air = state("air");
+        let glass = state("glass");
+        let stone = state("stone");
+        let torch = state("torch");
+        let wall_torch = BlockState {
+            name: "minecraft:wall_torch".into(),
+            properties: BTreeMap::from([("facing".into(), "east".into())]),
+        };
+        let soul_torch = state("soul_torch");
+        let unlit_redstone_torch = BlockState {
+            name: "minecraft:redstone_torch".into(),
+            properties: BTreeMap::from([("lit".into(), "false".into())]),
+        };
+        let berries = BlockState {
+            name: "minecraft:cave_vines_plant".into(),
+            properties: BTreeMap::from([("berries".into(), "true".into())]),
+        };
+        let batches = [
+            vec![glass.clone()],
+            vec![air.clone()],
+            vec![berries.clone()],
+            vec![air.clone()],
+            vec![stone.clone()],
+            vec![air.clone()],
+            vec![
+                glass.clone(),
+                air.clone(),
+                stone,
+                berries,
+                air.clone(),
+                glass,
+            ],
+            vec![air.clone()],
+            vec![torch],
+            vec![wall_torch],
+            vec![soul_torch],
+            vec![unlit_redstone_torch],
+            vec![air],
+        ];
+        for (index, batch) in batches.into_iter().enumerate() {
+            let edits: Vec<_> = batch
+                .into_iter()
+                .map(|state| mutate_live(&mut terrain, [8, 20, 8], state))
+                .collect();
+            engine
+                .apply_observed_edits(&terrain, &edits, live_is_air)
+                .unwrap();
+            engine.verify_terrain(&terrain).unwrap();
+            compare_capture(
+                &mut lines,
+                &format!("{name}{}", index + 1),
+                engine.tracker(),
+            );
+        }
     }
     assert!(lines.next().is_none());
 }

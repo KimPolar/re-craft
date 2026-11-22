@@ -6,6 +6,10 @@
 mod frosted_ice_save_tests;
 
 #[cfg(test)]
+#[path = "loaded_hurt_time_tests.rs"]
+mod hurt_time_save_tests;
+
+#[cfg(test)]
 #[path = "loaded_bubble_save_tests.rs"]
 mod bubble_save_tests;
 
@@ -1931,6 +1935,8 @@ pub struct LoadedSession {
     effect_save_invalid: bool,
     unresolved_player_damage: bool,
     unresolved_player_fire_contact: bool,
+    player_hurt_time: i32,
+    initial_player_hurt_time: i16,
     player_fire_ticks: i32,
     player_visual_on_fire: bool,
     player_silent: bool,
@@ -3575,6 +3581,9 @@ impl LoadedSession {
             return;
         }
         if outcome.fresh_hit {
+            // LivingEntity resets the saved hurt animation only for a fresh
+            // hit; a stronger hit during the cooldown keeps its current time.
+            self.player_hurt_time = 10;
             match self.fall.blocks_damage_knockback(source) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -6376,6 +6385,11 @@ impl LoadedSession {
                 // counter, so never accept a different or uncaptured source.
                 self.validate_player_draft_source(original)?;
             }
+            let hurt = crate::player_data::read_saved_hurt_time_for_preservation(original)?;
+            anyhow::ensure!(
+                hurt == self.initial_player_hurt_time,
+                "saved player HurtTime does not match the initial session state"
+            );
         }
         anyhow::ensure!(
             self.commands.is_empty(),
@@ -6531,6 +6545,7 @@ impl LoadedSession {
         let mut draft = crate::player_data::draft_player_state(original, &state, &self.inventory)?;
         if self.tick > 0 {
             draft.set_fire(original, self.player_fire_ticks)?;
+            draft.set_hurt_time(original, self.player_hurt_time)?;
         }
         if self.last_death_dirty {
             let crate::LastDeathLocation::At(target) = &self.snapshot.last_death else {
@@ -10841,6 +10856,7 @@ impl LoadedSession {
         );
         let inventory = crate::player_data::read_saved_player(source)?;
         let saved_fire = crate::player_data::read_saved_fire(source);
+        let saved_hurt_time = crate::player_data::read_saved_hurt_time(source);
         let burning_time = crate::player_data::read_saved_burning_time_attribute(source)?;
         let knockback_resistance =
             crate::player_data::read_saved_knockback_resistance_attribute(source)?;
@@ -10862,6 +10878,8 @@ impl LoadedSession {
         let encoded = native_persistence::nbt::write(source)?;
         self.set_player_inventory(inventory);
         self.player_fire_ticks = i32::from(saved_fire);
+        self.player_hurt_time = i32::from(saved_hurt_time);
+        self.initial_player_hurt_time = saved_hurt_time;
         self.burning_time_attribute = burning_time;
         self.knockback_resistance_attribute = knockback_resistance;
         self.knockback_resistance = Some(initial_knockback_resistance);
@@ -11110,6 +11128,8 @@ impl LoadedSession {
             effect_save_invalid: false,
             unresolved_player_damage: false,
             unresolved_player_fire_contact: false,
+            player_hurt_time: 0,
+            initial_player_hurt_time: 0,
             player_fire_ticks: 0,
             player_visual_on_fire: false,
             player_silent: false,
@@ -16060,6 +16080,7 @@ impl LoadedSession {
         self.water_vision = crate::survival::WaterVision::default();
         self.swimming = false;
         self.fall_distance = 0.0;
+        self.player_hurt_time = 0;
         self.player_fire_ticks = 0;
         self.player_visual_on_fire = false;
         self.burning_time_attribute.clear_modifiers();
@@ -28131,6 +28152,9 @@ impl LoadedSession {
                 },
             );
             self.tick_experience_orbs(false);
+            if self.player_hurt_time > 0 {
+                self.player_hurt_time -= 1;
+            }
             self.tick += 1;
             self.mark_advanced_saved_tick_chunks_dirty();
             return exposed;
@@ -28980,6 +29004,11 @@ impl LoadedSession {
                     self.sprint = crate::physics::SprintState::default();
                 }
             }
+        }
+        // LivingEntity.baseTick decrements HurtTime after fire and drowning,
+        // but before status effects and the movement's block contacts.
+        if self.player_hurt_time > 0 {
+            self.player_hurt_time -= 1;
         }
         let location_position = add(self.origin, self.motion.position.floor().as_ivec3());
         if self.location_last_position != location_position {

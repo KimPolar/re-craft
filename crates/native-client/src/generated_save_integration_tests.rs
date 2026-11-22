@@ -1354,7 +1354,7 @@ fn equip_private_items(path: &std::path::Path, items: &[(u8, &str)]) -> Result<(
 pub(crate) fn play_and_save_lodestone(
     path: &std::path::Path,
     game: &std::path::Path,
-) -> Result<glam::IVec3> {
+) -> Result<(glam::IVec3, u64)> {
     let fixture = private_play_save_world()?;
     let root = std::fs::canonicalize(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/region-test-temp"),
@@ -1465,7 +1465,7 @@ pub(crate) fn play_and_save_lodestone(
         }),
         "saved lodestone POI record is missing"
     );
-    Ok(target)
+    Ok((target, snapshot.tick))
 }
 
 /// Run the same play/save path with the vanilla random-tick speed. The game

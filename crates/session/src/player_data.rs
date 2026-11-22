@@ -945,6 +945,24 @@ pub(crate) fn read_saved_fire(player: &NamedTag) -> i16 {
         .map_or(0, |value| value as i16)
 }
 
+/// A lossless draft cannot replace an ambiguous or non-short hurt counter.
+pub(crate) fn read_saved_hurt_time_for_preservation(player: &NamedTag) -> Result<i16> {
+    match unique_field(&player.value, "HurtTime")? {
+        None => Ok(0),
+        Some(Tag::Short(value)) => Ok(*value),
+        Some(_) => bail!("saved player HurtTime cannot be preserved safely"),
+    }
+}
+
+/// Java loads numeric hurt counters as shorts, even for other NBT types.
+pub(crate) fn read_saved_hurt_time(player: &NamedTag) -> i16 {
+    player
+        .value
+        .get("HurtTime")
+        .and_then(numeric_int)
+        .map_or(0, |value| value as i16)
+}
+
 /// ServerPlayer falls back to the world's default if this field is absent.
 pub fn saved_game_mode(player: &NamedTag) -> Option<GameMode> {
     player
@@ -1220,6 +1238,17 @@ impl PlayerStateDraft {
         read_saved_fire_for_preservation(original)?;
         let ticks = i16::try_from(ticks).context("player Fire cannot be saved as a short")?;
         set_field(&mut self.0.document.value, "Fire", Some(Tag::Short(ticks)))?;
+        Ok(())
+    }
+
+    pub(crate) fn set_hurt_time(&mut self, original: &NamedTag, ticks: i32) -> Result<()> {
+        read_saved_hurt_time_for_preservation(original)?;
+        let ticks = i16::try_from(ticks).context("player HurtTime cannot be saved as a short")?;
+        set_field(
+            &mut self.0.document.value,
+            "HurtTime",
+            Some(Tag::Short(ticks)),
+        )?;
         Ok(())
     }
 

@@ -262,6 +262,8 @@ public class GeneratedWorldJavaOracle {
             if (saved.get(key) == null || !Objects.equals(saved.get(key), restored.get(key)))
                 throw new AssertionError("generated player field changed on Java load/save: " + key + ": " + saved.get(key) + " != " + restored.get(key));
         }
+        if (saved.get("HurtTime") != null && !Objects.equals(saved.get("HurtTime"), restored.get("HurtTime")))
+            throw new AssertionError("generated player hurt time changed on Java load/save");
         if (saved.getIntOr("XpSeed", 0) != 0 && !Objects.equals(saved.get("XpSeed"), restored.get("XpSeed")))
             throw new AssertionError("generated player enchantment seed changed");
         if (!saved.getListOrEmpty("Inventory").isEmpty()) {

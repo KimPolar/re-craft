@@ -83,10 +83,11 @@ fn played_portal_world_round_trips_through_java() -> Result<()> {
 #[ignore = "requires a private generated 26.3 world, Minecraft 26.3 and Java 25 JDK"]
 fn played_lodestone_poi_round_trips_through_java() -> Result<()> {
     let (temp, world_path) = private_fixture_copy()?;
+    set_private_player_hurt_time(&world_path, 30_000)?;
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
-    let target =
+    let (target, ticks) =
         crate::generated_save_integration_tests::play_and_save_lodestone(&world_path, &game)?;
     round_trip_world(&world_path, temp.path(), &game, true)?;
     let mut reader = native_persistence::world::WorldReader::open(
@@ -107,6 +108,63 @@ fn played_lodestone_poi_round_trips_through_java() -> Result<()> {
                 })),
         "Java did not preserve the lodestone POI"
     );
+    let player = reader.read_player()?.context("saved player is missing")?;
+    let expected_hurt = 30_000_i16
+        .checked_sub(i16::try_from(ticks)?)
+        .context("too many test ticks")?;
+    ensure!(
+        player.value.get("HurtTime") == Some(&native_persistence::nbt::Tag::Short(expected_hurt)),
+        "saved player hurt time did not advance and survive Java reload"
+    );
+    Ok(())
+}
+
+/// Set an initial counter only in a private copy, before opening its session.
+fn set_private_player_hurt_time(world: &Path, hurt: i16) -> Result<()> {
+    use flate2::{Compression, write::GzEncoder};
+    use native_persistence::nbt::{self, Tag};
+    use std::io::Write;
+
+    let root = std::fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/region-test-temp"),
+    )?;
+    let source = std::fs::canonicalize(PathBuf::from(
+        std::env::var_os("RECRAFT_PLAY_SAVE_TEST_WORLD")
+            .context("RECRAFT_PLAY_SAVE_TEST_WORLD is not set")?,
+    ))?;
+    let world = std::fs::canonicalize(world)?;
+    ensure!(
+        world != root && world != source && world.starts_with(&root),
+        "not a private test copy"
+    );
+    let players = std::fs::read_dir(world.join("players/data"))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|extension| extension == "dat"))
+        .collect::<Vec<_>>();
+    ensure!(players.len() == 1, "expected one private test player");
+    let mut player = nbt::read_gzip(std::fs::File::open(&players[0])?)?;
+    let Tag::Compound(fields) = &mut player.value else {
+        anyhow::bail!("test player is not a compound");
+    };
+    ensure!(
+        fields
+            .iter()
+            .filter(|(key, _)| key.matches("HurtTime"))
+            .count()
+            <= 1,
+        "duplicate hurt time"
+    );
+    if let Some((_, value)) = fields.iter_mut().find(|(key, _)| key.matches("HurtTime")) {
+        ensure!(matches!(value, Tag::Short(_)), "invalid saved hurt time");
+        *value = Tag::Short(hurt);
+    } else {
+        fields.push(("HurtTime".into(), Tag::Short(hurt)));
+    }
+    let mut compressed = GzEncoder::new(Vec::new(), Compression::default());
+    compressed.write_all(&nbt::write(&player)?)?;
+    std::fs::write(&players[0], compressed.finish()?)?;
     Ok(())
 }
 

@@ -29,7 +29,14 @@ public class KelpEdgeOracle {
         var supports = List.of(Blocks.STONE.defaultBlockState(), Blocks.WATER.defaultBlockState(),
             Blocks.AIR.defaultBlockState(), kelp, body,
             Blocks.STONE_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.BOTTOM),
-            Blocks.STONE_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.TOP));
+            Blocks.STONE_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.TOP),
+            Blocks.MOSSY_STONE_BRICK_WALL.defaultBlockState()
+                .setValue(WallBlock.NORTH, WallSide.LOW)
+                .setValue(WallBlock.EAST, WallSide.TALL)
+                .setValue(WallBlock.SOUTH, WallSide.NONE)
+                .setValue(WallBlock.WEST, WallSide.LOW)
+                .setValue(WallBlock.UP, true).setValue(WallBlock.WATERLOGGED, true),
+            Blocks.STONE_BRICK_WALL.defaultBlockState().setValue(WallBlock.UP, false));
         var aboveStates = List.of(Blocks.AIR.defaultBlockState(), kelp, body);
         var neighbors = List.of(Blocks.AIR.defaultBlockState(), Blocks.STONE.defaultBlockState(), kelp, body);
         var pos = new BlockPos(8, 8, 8);

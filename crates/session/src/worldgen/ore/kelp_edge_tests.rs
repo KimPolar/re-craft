@@ -57,6 +57,37 @@ fn support(index: usize) -> BlockState {
                 ("waterlogged".into(), "false".into()),
             ]),
         },
+        7 | 8 => BlockState {
+            name: if index == 7 {
+                "minecraft:mossy_stone_brick_wall"
+            } else {
+                "minecraft:stone_brick_wall"
+            }
+            .into(),
+            properties: BTreeMap::from([
+                (
+                    "north".into(),
+                    if index == 7 { "low" } else { "none" }.into(),
+                ),
+                (
+                    "east".into(),
+                    if index == 7 { "tall" } else { "none" }.into(),
+                ),
+                ("south".into(), "none".into()),
+                (
+                    "west".into(),
+                    if index == 7 { "low" } else { "none" }.into(),
+                ),
+                (
+                    "up".into(),
+                    if index == 7 { "true" } else { "false" }.into(),
+                ),
+                (
+                    "waterlogged".into(),
+                    if index == 7 { "true" } else { "false" }.into(),
+                ),
+            ]),
+        },
         _ => panic!("invalid support"),
     }
 }
@@ -84,6 +115,8 @@ fn tags(mask: u8) -> Result<OreBlockTags> {
         "minecraft:kelp_plant".into(),
         "minecraft:water".into(),
         "minecraft:stone_slab".into(),
+        "minecraft:stone_brick_wall".into(),
+        "minecraft:mossy_stone_brick_wall".into(),
     ]);
     OreBlockTags::load(
         &mut Tags(mask),
@@ -101,6 +134,38 @@ fn describe(state: &BlockState) -> String {
             .map(String::as_str)
             .unwrap_or("-")
     )
+}
+
+#[test]
+fn kelp_above_portal_wall_schedules_block_and_water_ticks() -> Result<()> {
+    let (mut terrain, _, motion, _) = tests::fixture();
+    let tags = tags(0)?;
+    let center = ChunkPos { x: 0, z: 0 };
+    let mut region = terrain.decoration_region(&tags, &motion, BTreeSet::from([center]))?;
+    let pos = [8, 8, 8];
+    let wall = support(7);
+    region.set_section_block([8, 7, 8], &wall)?;
+    region.set_section_block(pos, &head())?;
+    let result = region.update_generated_kelp_shape(pos, &head(), [0, -1, 0], &wall, None)?;
+    assert_eq!(result, head());
+    assert_eq!(region.world.saved_block_ticks[&center].len(), 1);
+    assert_eq!(
+        region.world.saved_block_ticks[&center][0].block,
+        "minecraft:kelp"
+    );
+    assert_eq!(region.world.saved_fluid_ticks[&center].len(), 1);
+    assert_eq!(
+        region.world.saved_fluid_ticks[&center][0].fluid,
+        "minecraft:water"
+    );
+
+    let mut malformed = wall;
+    malformed
+        .properties
+        .insert("north".into(), "invalid".into());
+    assert!(generation_face_sturdy(&malformed, [0, 1, 0]).is_err());
+    assert!(tree_solid_render(&malformed).is_err());
+    Ok(())
 }
 
 #[test]
@@ -279,6 +344,6 @@ fn kelp_edges_match_java_state_ticks_and_region_random() -> Result<()> {
         assert_eq!(random.next_int(), fields[13].parse::<i32>()?, "{line}");
         count += 1;
     }
-    assert_eq!(count, 2848);
+    assert_eq!(count, 3616);
     Ok(())
 }

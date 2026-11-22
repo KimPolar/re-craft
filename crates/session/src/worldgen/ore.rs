@@ -5016,6 +5016,7 @@ fn generation_non_sturdy_structure(state: &BlockState) -> bool {
         || native_world::collision::fence_waterlogged(state).is_some()
         || native_world::collision::fence_gate_open(state).is_some()
         || native_world::collision::pane_waterlogged(state).is_some()
+        || native_world::wall::Wall::from_state(state).is_some()
         || native_world::collision::bed_leg_end(state).is_some()
         || (state.name == "minecraft:cobweb" && state.properties.is_empty())
         || (matches!(
@@ -9900,6 +9901,44 @@ mod tests {
                 );
             }
         }
+        let mut walls = BTreeMap::<String, usize>::new();
+        for line in text.lines().filter_map(|line| line.strip_prefix("W ")) {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            assert_eq!(fields.len(), 9, "{line}");
+            let mut block = BlockState {
+                name: fields[0].into(),
+                properties: BTreeMap::new(),
+            };
+            for property in fields[1].split(',') {
+                let (name, value) = property.split_once('=').unwrap();
+                assert!(block.properties.insert(name.into(), value.into()).is_none());
+            }
+            assert_eq!(
+                tree_solid_render(&block).unwrap(),
+                fields[2].parse::<bool>().unwrap(),
+                "{line}"
+            );
+            for (direction, expected) in [
+                [0, -1, 0],
+                [0, 1, 0],
+                [0, 0, -1],
+                [0, 0, 1],
+                [-1, 0, 0],
+                [1, 0, 0],
+            ]
+            .into_iter()
+            .zip(&fields[3..])
+            {
+                assert_eq!(
+                    generation_face_sturdy(&block, direction).unwrap(),
+                    expected.parse::<bool>().unwrap(),
+                    "{line} {direction:?}"
+                );
+            }
+            *walls.entry(block.name).or_default() += 1;
+        }
+        assert!(walls.len() >= 30, "wall registry was incomplete");
+        assert!(walls.values().all(|&count| count == 324));
         let mut invalid = state("cave_vines");
         invalid.properties.insert("berries".into(), "true".into());
         invalid.properties.insert("age".into(), "26".into());

@@ -5,6 +5,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.block.WallBlock;
 import net.minecraft.world.level.block.state.properties.BooleanProperty;
 import net.minecraft.world.level.block.state.properties.IntegerProperty;
 import java.util.Set;
@@ -81,6 +82,20 @@ public class TreeGroundSolidityOracle {
           for(var direction:Direction.values())out.printf(" %s",variant.isFaceSturdy(EmptyBlockGetter.INSTANCE,BlockPos.ZERO,direction));
           out.println();
         }
+      }
+    }
+    for (var id : BuiltInRegistries.BLOCK.keySet()) {
+      var block = BuiltInRegistries.BLOCK.getValue(id);
+      if (!(block instanceof WallBlock)) continue;
+      for (var state : block.getStateDefinition().getPossibleStates()) {
+        var properties = new java.util.TreeMap<String, String>();
+        state.getValues().forEach(v -> properties.put(v.property().getName(), v.valueName()));
+        var pairs = new java.util.ArrayList<String>();
+        properties.forEach((k, v) -> pairs.add(k + "=" + v));
+        out.printf("W %s %s %s", id, String.join(",", pairs), state.isSolidRender());
+        for (var direction : Direction.values())
+          out.printf(" %s", state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, direction));
+        out.println();
       }
     }
     for (var name : java.util.List.of("stone_brick_stairs", "mossy_stone_brick_stairs", "stone_slab", "stone_brick_slab", "mossy_stone_brick_slab")) {

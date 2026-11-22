@@ -8941,6 +8941,12 @@ impl OreVeinWorld for DecorationRegion<'_> {
                                     == Some(false)))
                             && state.name == "minecraft:air"
                             && state.properties.is_empty())
+                            || (matches!(old.name.as_str(), "minecraft:water" | "minecraft:lava")
+                                && ((state.name == "minecraft:calcite"
+                                    && state.properties.is_empty())
+                                    || geode_full_cube(state)?)
+                                && native_world::block_light::same_light_behavior(&old, state)
+                                    == Some(false))
                             || ((old_air
                                 || (old.name == "minecraft:oak_fence"
                                     && native_world::collision::fence_waterlogged(&old)
@@ -14200,6 +14206,32 @@ mod tests {
 
     #[test]
     #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn staged_geode_fluid_replacement_matches_java_light() {
+        check_staged_light_modes(&[
+            "vine_active_geode_water_to_smooth_basalt",
+            "vine_active_self_geode_water_to_smooth_basalt",
+            "vine_active_geode_water_to_calcite",
+            "vine_active_self_geode_water_to_amethyst_block",
+            "vine_active_geode_water_to_budding_amethyst",
+            "vine_active_geode_lava_to_smooth_basalt",
+            "vine_active_self_geode_lava_to_calcite",
+        ]);
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn queued_geode_fluid_replacement_matches_java_light() {
+        check_generation_light_modes(
+            &[
+                "vine_active_geode_water_to_smooth_basalt",
+                "vine_active_self_geode_lava_to_calcite",
+            ],
+            true,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
     fn staged_mineshaft_replaces_crystals_like_java_light() {
         check_staged_light_modes(&[
             "vine_active_mineshaft_small_amethyst_bud_to_cave_air",
@@ -14894,6 +14926,9 @@ mod tests {
                 };
                 if name == "redstone_ore" {
                     source.properties.insert("lit".into(), "true".into());
+                }
+                if matches!(name, "water" | "lava") {
+                    source.properties.insert("level".into(), "0".into());
                 }
                 if matches!(name, "grass_block" | "podzol" | "mycelium") {
                     source.properties.insert("snowy".into(), "false".into());

@@ -3921,8 +3921,9 @@ impl LoadedSession {
     }
 
     /// Defer ticks in a transient generated session until the FULL chunks
-    /// required by the ticking holder are resident. This necessary condition
-    /// does not establish holder readiness or Java's tick order.
+    /// required by the ticking holder are resident. Subsequently imported
+    /// chunks also retain their saved ticks until preparation is confirmed.
+    /// These conditions do not establish holder readiness or Java's tick order.
     pub fn require_resident_ticking_neighbors(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.tick == 0 && self.accumulated == Duration::ZERO,
@@ -4057,11 +4058,18 @@ impl LoadedSession {
     fn simulation_allows_block_ticks(&self, pos: ChunkPos) -> bool {
         self.saved_chunk_preparation_verified(pos)
             && (!self.holder_managed_saved_ticks || self.holder_block_ticking.contains(&pos))
+            && !self.transient_generated_tick_pending(pos)
             && self
                 .player_simulation
                 .as_ref()
                 .is_none_or(|state| state.player.tracker().in_block_ticking_range(pos))
             && self.ticking_neighbors_resident(pos)
+    }
+
+    fn transient_generated_tick_pending(&self, pos: ChunkPos) -> bool {
+        self.require_resident_ticking_neighbors
+            && self.saved_world_session.is_none()
+            && self.pending_saved_tick_activation.contains_key(&pos)
     }
 
     /// This is only a necessary condition for ticking. Resident
@@ -8741,7 +8749,10 @@ impl LoadedSession {
                 self.ready_shape_update_chunks().is_empty(),
                 "a queued shape update became ready during generation"
             );
-            let pending = self.generation_non_shape_pending();
+            let mut pending = self.generation_non_shape_pending();
+            if self.require_resident_ticking_neighbors && self.saved_world_session.is_none() {
+                pending.extend(self.pending_saved_tick_activation.keys().copied());
+            }
             anyhow::ensure!(
                 self.generation_shape_positions()
                     .all(|position| !pending.contains(&position)),
@@ -8749,7 +8760,11 @@ impl LoadedSession {
             );
             Ok(pending)
         } else {
-            Ok(self.generation_terrain_pending())
+            let mut pending = self.generation_terrain_pending();
+            if self.require_resident_ticking_neighbors && self.saved_world_session.is_none() {
+                pending.extend(self.pending_saved_tick_activation.keys().copied());
+            }
+            Ok(pending)
         }
     }
 
@@ -14462,6 +14477,10 @@ impl LoadedSession {
         let Some(pending) = self.pending_saved_tick_activation.get(&pos) else {
             return Ok(None);
         };
+        anyhow::ensure!(
+            !self.transient_generated_tick_pending(pos),
+            "generated session has not activated saved ticks at {pos:?}"
+        );
         if !self.holder_managed_saved_ticks {
             anyhow::ensure!(
                 pending.source.is_none(),
@@ -19337,6 +19356,7 @@ impl LoadedSession {
                 || !self.saved_chunk_preparation_verified(chunk_pos)
                 || (self.holder_managed_saved_ticks
                     && !self.holder_block_ticking.contains(&chunk_pos))
+                || self.transient_generated_tick_pending(chunk_pos)
                 || !self.ticking_neighbors_resident(chunk_pos)
             {
                 continue;
@@ -22307,7 +22327,8 @@ impl LoadedSession {
         blocks: &[SavedBlockTick],
     ) {
         use crate::worldgen::chunk_ticks::SavedTick;
-        let pending = self.require_saved_chunk_sources;
+        let pending = self.require_saved_chunk_sources
+            || (self.require_resident_ticking_neighbors && self.saved_world_session.is_none());
         if pending {
             let registered_at = self.scheduled_tick();
             self.pending_saved_tick_activation
@@ -36582,6 +36603,273 @@ pub(crate) mod tests {
         session.accumulated = Duration::from_millis(1);
         assert!(session.require_resident_ticking_neighbors().is_err());
         assert!(!session.require_resident_ticking_neighbors);
+    }
+
+    #[test]
+    fn generated_session_defers_imported_ticks_until_preparation() {
+        use crate::worldgen::chunk_ticks::{
+            ChunkTicks, ConvertedChunkTicks, RegionTicks, SavedTick, TickRegistry,
+        };
+        use native_world::loaded::{SavedBlockEntities, SavedChunkActivation};
+
+        for (indexed, initial_import, has_saved_ticks) in [
+            (false, false, false),
+            (false, false, true),
+            (false, true, false),
+            (false, true, true),
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            let mut session = session();
+            let home = session.player_chunk().unwrap();
+            let incoming = ChunkPos {
+                x: home.x + 1,
+                z: home.z,
+            };
+            let template = session.world.chunks[&home].as_ref().clone();
+            let lit = session.intern_block(state("minecraft:redstone_ore", &[("lit", "true")]));
+            {
+                let world = Arc::make_mut(&mut session.world);
+                for dx in -1..=2 {
+                    for dz in -1..=1 {
+                        let position = ChunkPos {
+                            x: home.x + dx,
+                            z: home.z + dz,
+                        };
+                        if position == home || position == incoming {
+                            continue;
+                        }
+                        let mut chunk = template.clone();
+                        chunk.position = position;
+                        world.chunks.insert(position, Arc::new(chunk));
+                    }
+                }
+                let chunk = Arc::make_mut(world.chunks.get_mut(&home).unwrap());
+                Arc::make_mut(chunk.sections.get_mut(&0).unwrap())
+                    .blocks
+                    .as_mut()
+                    .unwrap()[1 + 16 + 2 * 256] = lit;
+            }
+            session.require_resident_ticking_neighbors().unwrap();
+            let registration: Vec<_> = session.world.chunks.keys().copied().collect();
+            let chunks = registration
+                .iter()
+                .copied()
+                .map(|position| {
+                    let ticks = |kind: &str| {
+                        (position == home)
+                            .then(|| SavedTick {
+                                kind: kind.into(),
+                                position: (session.origin + IVec3::new(2, 2, 2)).to_array(),
+                                delay: 0,
+                                priority: 0,
+                            })
+                            .into_iter()
+                            .collect()
+                    };
+                    (
+                        position,
+                        ConvertedChunkTicks {
+                            blocks: ChunkTicks::from_saved(position, ticks("minecraft:sand"))
+                                .unwrap(),
+                            fluids: ChunkTicks::from_saved(position, ticks("minecraft:water"))
+                                .unwrap(),
+                        },
+                    )
+                })
+                .collect();
+            let region = RegionTicks::new_ordered(chunks, 42, 0, &registration).unwrap();
+            let snapshot = region.activated_snapshot();
+            session.install_generated_ticks(&snapshot).unwrap();
+            if indexed {
+                session
+                    .install_generated_block_order(
+                        &snapshot,
+                        region
+                            .captured_indexed_queue(TickRegistry::Block, &registration)
+                            .unwrap(),
+                    )
+                    .unwrap();
+                session
+                    .install_generated_fluid_order(
+                        &snapshot,
+                        region
+                            .captured_indexed_queue(TickRegistry::Fluid, &registration)
+                            .unwrap(),
+                    )
+                    .unwrap();
+            }
+
+            let mut source = (*session.world).clone();
+            let mut chunk = template;
+            chunk.position = incoming;
+            Arc::make_mut(chunk.sections.get_mut(&0).unwrap())
+                .blocks
+                .as_mut()
+                .unwrap()[1 + 16 + 2 * 256] = lit;
+            source.chunks.insert(incoming, Arc::new(chunk));
+            let position = (session.origin + IVec3::new(18, 2, 2)).to_array();
+            source.saved_block_ticks.insert(
+                incoming,
+                has_saved_ticks
+                    .then(|| SavedBlockTick {
+                        block: "minecraft:sand".into(),
+                        position,
+                        delay: 2,
+                        priority: 0,
+                    })
+                    .into_iter()
+                    .collect(),
+            );
+            source.saved_fluid_ticks.insert(
+                incoming,
+                has_saved_ticks
+                    .then(|| SavedFluidTick {
+                        fluid: "minecraft:water".into(),
+                        position,
+                        delay: 2,
+                        priority: 0,
+                    })
+                    .into_iter()
+                    .collect(),
+            );
+            source
+                .saved_block_entities
+                .insert(incoming, SavedBlockEntities::Empty);
+            let activation = native_persistence::nbt::NamedTag {
+                name: "".into(),
+                value: native_persistence::nbt::Tag::Compound(vec![
+                    (
+                        "block_ticks".into(),
+                        native_persistence::generated_ticks::encode_level_block_ticks(
+                            incoming,
+                            &source.saved_block_ticks[&incoming],
+                            |_| true,
+                        )
+                        .unwrap(),
+                    ),
+                    (
+                        "fluid_ticks".into(),
+                        native_persistence::generated_ticks::encode_level_fluid_ticks(
+                            incoming,
+                            &source.saved_fluid_ticks[&incoming],
+                        )
+                        .unwrap(),
+                    ),
+                ]),
+            };
+            source.remember_saved_chunk_source_with_activation(
+                incoming,
+                [5; 32],
+                SavedChunkActivation::Encoded(
+                    native_persistence::nbt::write(&activation).unwrap().into(),
+                ),
+            );
+            if initial_import {
+                session
+                    .import_initial_spawn_chunk(
+                        incoming,
+                        source,
+                        SavedEntityData::Empty,
+                        SavedPoiData::Missing,
+                        None,
+                    )
+                    .unwrap();
+            } else {
+                session.queue_loaded_chunk(incoming, source);
+                session.apply_streaming();
+            }
+            assert!(session.ticking_neighbors_resident(incoming));
+            assert!(session.simulation_allows_block_ticks(home));
+            assert!(!session.simulation_allows_block_ticks(incoming));
+            let pending = &session.pending_saved_tick_activation[&incoming];
+            assert_eq!(
+                pending.blocks.first().map(|tick| tick.delay),
+                has_saved_ticks.then_some(2)
+            );
+            assert_eq!(
+                pending.fluids.first().map(|tick| tick.delay),
+                has_saved_ticks.then_some(2)
+            );
+            assert!(
+                session
+                    .generation_guard_pending(None)
+                    .unwrap()
+                    .contains(&incoming)
+            );
+            assert!(session.draft_block_ticks(incoming).is_err());
+            assert!(session.draft_fluid_ticks(incoming).is_err());
+            session.set_random_tick_speed(1);
+            session.refresh_random_tick_sections();
+            assert_eq!(session.active_random_tick_sections.len(), 1);
+            assert_eq!(session.active_random_tick_sections[0].0, home);
+            let mut expected = native_core::random::BlockRandomPosition::new(123);
+            expected.next_section_offset();
+            session.random_block_position = native_core::random::BlockRandomPosition::new(123);
+            session.advance_random_block_ticks();
+            assert_eq!(
+                session.random_block_position.next_section_offset(),
+                expected.next_section_offset()
+            );
+
+            session.tick = 3;
+            session.mark_advanced_saved_tick_chunks_dirty();
+            assert_eq!(
+                session.tick_chunks_needing_dirty.contains(&incoming),
+                has_saved_ticks
+            );
+            assert!(!session.tick_dirty_chunks.contains(&incoming));
+            session.advance_block_ticks();
+            let fluids = session.collect_due_fluid_ticks();
+            assert_eq!(fluids.len(), 1);
+            assert_eq!(fluids[0].1.key.x.div_euclid(16), home.x);
+            assert_eq!(session.sand_ticks.len(), usize::from(has_saved_ticks));
+            assert!(
+                session
+                    .pending_saved_tick_activation
+                    .contains_key(&incoming)
+            );
+            assert!(session.collect_due_fluid_ticks().is_empty());
+
+            // Model completion of the callback; the separate holder runtime is
+            // responsible for establishing that it actually ran.
+            session.tick = 10;
+            session.activate_pending_saved_ticks(incoming).unwrap();
+            assert!(session.simulation_allows_block_ticks(incoming));
+            session.refresh_random_tick_sections();
+            assert!(
+                session
+                    .active_random_tick_sections
+                    .iter()
+                    .any(|entry| entry.0 == incoming)
+            );
+            assert_eq!(
+                session
+                    .sand_ticks
+                    .first_key_value()
+                    .map(|(order, _)| order.0),
+                has_saved_ticks.then_some(12)
+            );
+            assert_eq!(
+                session
+                    .fluid_ticks
+                    .first_key_value()
+                    .map(|(order, _)| order.0),
+                has_saved_ticks.then_some(12)
+            );
+            session.tick = 11;
+            session.advance_block_ticks();
+            assert!(session.collect_due_fluid_ticks().is_empty());
+            session.tick = 12;
+            session.advance_block_ticks();
+            assert!(session.sand_ticks.is_empty());
+            assert_eq!(
+                session.collect_due_fluid_ticks().len(),
+                usize::from(has_saved_ticks)
+            );
+        }
     }
 
     #[test]

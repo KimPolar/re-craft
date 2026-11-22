@@ -3817,6 +3817,7 @@ impl LoadedSession {
             .expect("validated saved fluid container");
         }
         self.pending_saved_tick_activation.remove(&pos);
+        self.random_tick_revision = None;
         Ok(())
     }
 }

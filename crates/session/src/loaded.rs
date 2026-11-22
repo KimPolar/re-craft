@@ -13193,6 +13193,22 @@ impl LoadedSession {
         );
     }
 
+    fn dispatch_entity_landing(&mut self, event: crate::saved_entity::LandingEvent) {
+        let Some(affected) = add(self.origin, event.support)
+            .and_then(|position| self.world.block(position.x, position.y, position.z))
+            .map(|state| state.name.clone())
+        else {
+            return;
+        };
+        self.dispatch_vibration(
+            "minecraft:hit_ground",
+            event.position,
+            event.source,
+            Some(crate::vibration::VibrationSource::default()),
+            Some(&affected),
+        );
+    }
+
     /// Deliver a game event with its source and optional affected block.
     fn dispatch_vibration(
         &mut self,
@@ -27372,10 +27388,15 @@ impl LoadedSession {
         for vibration in vibrations {
             match vibration {
                 crate::items::ItemVibration::Splash(entry) => self.dispatch_item_splash(entry),
+                crate::items::ItemVibration::Landing(event) => self.dispatch_entity_landing(event),
                 crate::items::ItemVibration::CactusDamage(position) => {
                     self.dispatch_vibration("minecraft:entity_damage", position, None, None, None)
                 }
             }
+        }
+        let landings: Vec<_> = self.experience_orbs.drain_landing_events().collect();
+        for event in landings {
+            self.dispatch_entity_landing(event);
         }
         let entries: Vec<_> = self.dropped_items.drain_water_entries().collect();
         for mut entry in entries {
@@ -55761,6 +55782,115 @@ pub(crate) mod tests {
                 event.is_some(),
                 expected,
                 "{dampens} {listening} {height} {distance}"
+            );
+            if let Some((_, event)) = event {
+                assert_eq!(event.event, "minecraft:hit_ground");
+                assert_eq!(event.source, Some(uuid));
+                assert_eq!(
+                    event.position,
+                    session.origin.as_dvec3() + DVec3::new(6.5, 1.0, 6.5)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn item_and_orb_landings_reach_sculk_listeners() {
+        use native_persistence::nbt::Tag;
+
+        for (orb, dampens, listening) in [
+            (false, false, true),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+            (false, false, false),
+            (true, false, false),
+        ] {
+            let (mut session, sensor) =
+                splash_test_session(false, crate::sculk_sensor::Phase::Inactive, 0, false);
+            let registry = BTreeSet::from([
+                "minecraft:air".into(),
+                "minecraft:stone".into(),
+                "minecraft:sculk_sensor".into(),
+            ]);
+            let blocks = native_resources::game_event_tags::VibrationBlockTags::load(
+                &mut BlockEventPacks {
+                    dampens,
+                    occludes: false,
+                },
+                &registry,
+            )
+            .unwrap();
+            let events = native_resources::game_event_tags::GameEventTags::new(
+                if listening {
+                    BTreeSet::from(["minecraft:hit_ground".into()])
+                } else {
+                    BTreeSet::new()
+                },
+                BTreeSet::new(),
+            );
+            session.set_vibration_tags(Arc::new(events), Arc::new(blocks));
+            session.set_random_tick_speed(0);
+            session.game_mode = GameMode::Spectator;
+            let position = session.origin.as_dvec3() + DVec3::new(6.5, 1.1, 6.5);
+            let uuid = [1, 2, 3, 4];
+            let source = Arc::new(Tag::Compound(vec![
+                ("UUID".into(), Tag::IntArray(uuid.to_vec())),
+                ("fall_distance".into(), Tag::Double(2.0)),
+            ]));
+            if orb {
+                session
+                    .experience_orbs
+                    .spawn_saved(crate::saved_orb::SavedOrb {
+                        source,
+                        uuid: Some(uuid),
+                        position,
+                        velocity: DVec3::new(0.0, -0.2, 0.0),
+                        on_ground: false,
+                        no_gravity: true,
+                        age: 0,
+                        value: 1,
+                        count: 1,
+                        health: 5,
+                        fire_ticks: 0,
+                        invulnerable: false,
+                        invulnerable_time: 0,
+                    });
+            } else {
+                session
+                    .dropped_items
+                    .spawn_saved(crate::saved_item::SavedItemState {
+                        source,
+                        uuid: Some(uuid),
+                        position,
+                        velocity: DVec3::new(0.0, -0.2, 0.0),
+                        on_ground: false,
+                        no_gravity: true,
+                        age: 0,
+                        pickup_delay: 0,
+                        health: 5,
+                        fire_ticks: 0,
+                        invulnerable: false,
+                        invulnerable_time: 0,
+                        owner: None,
+                        thrower: None,
+                        stack: ItemStack::new(
+                            "minecraft:stone".into(),
+                            1,
+                            64,
+                            Tag::Compound(vec![]),
+                        )
+                        .unwrap(),
+                    });
+            }
+            session.update(TICK);
+            let event = session.sculk_listeners[&sensor.to_array()]
+                .vibration
+                .pending();
+            assert_eq!(
+                event.is_some(),
+                listening && !dampens,
+                "{orb} {dampens} {listening}"
             );
             if let Some((_, event)) = event {
                 assert_eq!(event.event, "minecraft:hit_ground");

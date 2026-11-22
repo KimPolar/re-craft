@@ -341,6 +341,7 @@ struct ItemEntity {
     owner: Option<[i32; 4]>,
     _saved_source: Option<Arc<Tag>>,
     saved_fall_distance: Option<f64>,
+    saved_path_verified: bool,
     created: Option<CreatedItemIdentity>,
     id: u32,
     section_sequence: u64,
@@ -555,6 +556,7 @@ struct ItemDamageState {
 
 pub(crate) enum ItemVibration {
     Splash(crate::ItemWaterEntry),
+    Landing(crate::saved_entity::LandingEvent),
     CactusDamage(DVec3),
 }
 
@@ -830,6 +832,7 @@ pub(crate) struct ItemEntities {
     water_entry_sounds: VecDeque<crate::ConsumeSound>,
     water_entries: VecDeque<crate::ItemWaterEntry>,
     vibrations: VecDeque<ItemVibration>,
+    unresolved_landing_effect: bool,
     removed_created_chunks: BTreeSet<native_world::loaded::ChunkPos>,
     invalid_removed_created_position: bool,
     saved_merges: Vec<SavedItemMerge>,
@@ -862,6 +865,7 @@ impl Default for ItemEntities {
             water_entry_sounds: VecDeque::new(),
             water_entries: VecDeque::new(),
             vibrations: VecDeque::new(),
+            unresolved_landing_effect: false,
             removed_created_chunks: BTreeSet::new(),
             invalid_removed_created_position: false,
             saved_merges: Vec::new(),
@@ -962,6 +966,7 @@ impl ItemEntities {
                 .context("missing generated identity")?
                 .fall_distance,
         );
+        entity.saved_path_verified = true;
         entity.created = None;
         entity._saved_source = Some(Arc::new(record.clone()));
         Ok(GeneratedItem { entity })
@@ -989,6 +994,7 @@ impl ItemEntities {
             && self.removed_created.is_empty()
             && self.created_pickups.is_empty()
             && self.saved_merges.is_empty()
+            && !self.unresolved_landing_effect
             && !self.entity_seed_checked
             && self.next_id == 0
             && self.next_section_sequence == 0
@@ -1006,6 +1012,10 @@ impl ItemEntities {
         anyhow::ensure!(
             !self.unresolved_item_destruction,
             "destroyed item contents cannot yet be safely saved"
+        );
+        anyhow::ensure!(
+            !self.unresolved_landing_effect,
+            "item landing events cannot yet be safely saved"
         );
         Ok(())
     }
@@ -1449,6 +1459,7 @@ impl ItemEntities {
             ._saved_source
             .as_ref()
             .context("item has no saved source")?;
+        ensure!(entity.saved_path_verified, "item movement is not verified");
         let saved = crate::saved_item::read(source)?.context("source is not an item")?;
         ensure!(entity.owner == saved.owner, "item owner changed");
         let original = native_persistence::nbt::NamedTag {
@@ -1791,6 +1802,7 @@ impl ItemEntities {
     pub fn spawn_saved(&mut self, saved: crate::saved_item::SavedItemState) {
         let position = saved.position;
         let saved_fall_distance = crate::saved_entity::fall_distance(&saved.source).ok();
+        let saved_path_verified = saved_fall_distance.is_some();
         let (_, bob_offset, _, entity_random) = self.item_visuals();
         self.entities.push(ItemEntity {
             item: DroppedItem {
@@ -1811,6 +1823,7 @@ impl ItemEntities {
             owner: saved.owner,
             _saved_source: Some(saved.source),
             saved_fall_distance,
+            saved_path_verified,
             created: None,
             id: self.next_id,
             section_sequence: self.next_section_sequence,
@@ -1862,6 +1875,7 @@ impl ItemEntities {
             owner: None,
             _saved_source: None,
             saved_fall_distance: None,
+            saved_path_verified: false,
             created: Some(CreatedItemIdentity::new(
                 position,
                 CreatedThrower::Known(None),
@@ -1961,6 +1975,7 @@ impl ItemEntities {
                     owner: None,
                     _saved_source: None,
                     saved_fall_distance: None,
+                    saved_path_verified: false,
                     created: Some(CreatedItemIdentity::new(
                         location,
                         CreatedThrower::Known(None),
@@ -2018,6 +2033,7 @@ impl ItemEntities {
             owner: None,
             _saved_source: None,
             saved_fall_distance: None,
+            saved_path_verified: false,
             created: Some(CreatedItemIdentity::new(
                 position,
                 CreatedThrower::Known(None),
@@ -2086,6 +2102,7 @@ impl ItemEntities {
             owner: None,
             _saved_source: None,
             saved_fall_distance: None,
+            saved_path_verified: false,
             created: Some(CreatedItemIdentity::new(
                 position,
                 match drop_origin {
@@ -2399,6 +2416,7 @@ impl ItemEntities {
                     owner: None,
                     _saved_source: None,
                     saved_fall_distance: None,
+                    saved_path_verified: false,
                     created: Some(CreatedItemIdentity::new(
                         location,
                         CreatedThrower::Known(None),
@@ -2534,6 +2552,7 @@ impl ItemEntities {
                     owner: None,
                     _saved_source: None,
                     saved_fall_distance: None,
+                    saved_path_verified: false,
                     created: Some(CreatedItemIdentity::new(
                         location,
                         CreatedThrower::Known(None),
@@ -2864,17 +2883,17 @@ impl ItemEntities {
                 let hit_z = (requested.z - actual.z).abs() >= f64::from(1.0e-5_f32);
                 let hit_y = requested.y != actual.y;
                 entity.on_ground = hit_y && requested.y < 0.0;
-                if entity.saved_fall_distance.is_some_and(|fall| {
-                    crate::saved_entity::landing_emits_event(
-                        fall,
-                        actual.y,
-                        entity.on_ground,
-                        contacts.water.depth > 0.0,
-                    )
-                }) {
-                    // Positive fall distance emits HIT_GROUND, which is not yet saved.
-                    entity.saved_fall_distance = None;
-                }
+                let emits_landing = entity
+                    .saved_fall_distance
+                    .or_else(|| entity.created.as_ref().map(|created| created.fall_distance))
+                    .is_some_and(|fall| {
+                        crate::saved_entity::landing_emits_event(
+                            fall,
+                            actual.y,
+                            entity.on_ground,
+                            contacts.water.depth > 0.0,
+                        )
+                    });
                 let relative_position = entity.item.position - origin.as_dvec3();
                 let support = if entity.on_ground {
                     let found = movement::supporting_box(
@@ -2890,6 +2909,26 @@ impl ItemEntities {
                     entity.ground_without_support = false;
                     None
                 };
+                if emits_landing {
+                    self.unresolved_landing_effect = true;
+                    let legacy = movement::legacy_on_block(relative_position, support, |_| false);
+                    let source = entity
+                        ._saved_source
+                        .as_ref()
+                        .and_then(|source| {
+                            crate::saved_item::optional_uuid(source, "UUID")
+                                .ok()
+                                .flatten()
+                        })
+                        .or_else(|| entity.created.as_ref().and_then(|created| created.uuid));
+                    self.vibrations.push_back(ItemVibration::Landing(
+                        crate::saved_entity::LandingEvent {
+                            position: entity.item.position,
+                            support: support.unwrap_or(legacy),
+                            source,
+                        },
+                    ));
+                }
                 let below = movement::movement_on_block(
                     relative_position,
                     support,
@@ -3043,14 +3082,14 @@ impl ItemEntities {
                     supported,
                 );
             }
-            if entity._saved_source.is_some() && entity.saved_fall_distance.is_some() {
+            if entity._saved_source.is_some() && entity.saved_path_verified {
                 let supported = contacts.water.depth <= 0.0
                     && contacts.lava.depth <= 0.0
                     && entity._damage_state.fire_ticks == 0
                     && !bubble_unresolved
                     && safe(bounds, actual);
                 if !supported {
-                    entity.saved_fall_distance = None;
+                    entity.saved_path_verified = false;
                 }
             }
             let moved_block = entity.item.previous_position.floor() != entity.item.position.floor();
@@ -4919,6 +4958,7 @@ mod tests {
             owner: None,
             _saved_source: None,
             saved_fall_distance: None,
+            saved_path_verified: false,
             created: None,
             id: 0,
             section_sequence: 0,
@@ -5793,33 +5833,60 @@ mod tests {
         assert!(items.draft_saved_item(uuid).is_err());
         let mut landing = ItemEntities::default();
         landing.spawn_saved(saved);
-        landing.tick_with_fluid_and_proof(
-            IVec3::ZERO,
-            DVec3::splat(100.0),
-            PlayerPose::Standing,
-            GameMode::Spectator,
-            &mut Arc::new(PlayerInventory::default()),
-            |pos| {
-                if pos.y == 9 {
-                    native_world::collision::unknown_barrier()
-                } else {
-                    &[]
-                }
-            },
-            |_| 0.6,
-            |_| 0.0,
-            |_| false,
-            |_| Default::default(),
-            false,
-            |_, _, _| Some(Vec::new()),
-            |_, _| true,
-            |_| Some(false),
-        );
+        let tick_landing = |landing: &mut ItemEntities| {
+            landing.tick_with_fluid_and_proof(
+                IVec3::ZERO,
+                DVec3::splat(100.0),
+                PlayerPose::Standing,
+                GameMode::Spectator,
+                &mut Arc::new(PlayerInventory::default()),
+                |pos| {
+                    if pos.y == 9 {
+                        native_world::collision::unknown_barrier()
+                    } else {
+                        &[]
+                    }
+                },
+                |_| 0.6,
+                |_| 0.0,
+                |_| false,
+                |_| Default::default(),
+                false,
+                |_, _, _| Some(Vec::new()),
+                |_, _| true,
+                |_| Some(false),
+            )
+        };
+        tick_landing(&mut landing);
         assert!(landing.entities[0].on_ground);
+        let events: Vec<_> = landing.drain_vibrations().collect();
+        let [ItemVibration::Landing(event)] = events.as_slice() else {
+            panic!("expected one item landing vibration");
+        };
+        assert_eq!(event.position, landing.entities[0].item.position);
+        assert_eq!(event.support.y, 9);
+        assert_eq!(event.source, Some(uuid));
+        assert_eq!(landing.entities[0].saved_fall_distance, Some(0.0));
         assert!(
             landing.draft_saved_item(uuid).is_err(),
             "HIT_GROUND is not preserved yet"
         );
+        // An unresolved earlier event must not prevent later gameplay events.
+        landing.entities[0].velocity.y = 0.15;
+        landing.entities[0].on_ground = false;
+        let mut landed_again = false;
+        for _ in 0..30 {
+            tick_landing(&mut landing);
+            if landing
+                .drain_vibrations()
+                .any(|event| matches!(event, ItemVibration::Landing(_)))
+            {
+                landed_again = true;
+                break;
+            }
+        }
+        assert!(landed_again, "second item landing was not emitted");
+        assert!(landing.draft_saved_item(uuid).is_err());
     }
 
     #[test]
@@ -6439,6 +6506,7 @@ mod tests {
                             owner: None,
                             _saved_source: None,
                             saved_fall_distance: None,
+                            saved_path_verified: false,
                             created: None,
                             id: index as u32,
                             section_sequence: 0,
@@ -6531,6 +6599,7 @@ mod tests {
                 owner: None,
                 _saved_source: None,
                 saved_fall_distance: None,
+                saved_path_verified: false,
                 created: None,
                 id: index as u32,
                 section_sequence: 0,
@@ -6607,6 +6676,7 @@ mod tests {
                 owner: None,
                 _saved_source: None,
                 saved_fall_distance: None,
+                saved_path_verified: false,
                 created: None,
                 id: index as u32,
                 section_sequence: 0,
@@ -6696,6 +6766,7 @@ mod tests {
                 owner: None,
                 _saved_source: None,
                 saved_fall_distance: None,
+                saved_path_verified: false,
                 created: None,
                 id: count,
                 section_sequence: 0,
@@ -6757,6 +6828,7 @@ mod tests {
                 owner: None,
                 _saved_source: None,
                 saved_fall_distance: None,
+                saved_path_verified: false,
                 created: None,
                 id: 0,
                 section_sequence: 0,
@@ -6821,6 +6893,7 @@ mod tests {
                 owner: None,
                 _saved_source: None,
                 saved_fall_distance: None,
+                saved_path_verified: false,
                 created: None,
                 id: index as u32,
                 section_sequence: index as u64,
@@ -6873,6 +6946,7 @@ mod tests {
             owner: None,
             _saved_source: None,
             saved_fall_distance: None,
+            saved_path_verified: false,
             created: None,
             id: 0,
             section_sequence: 4,
@@ -6916,6 +6990,7 @@ mod tests {
             owner: None,
             _saved_source: None,
             saved_fall_distance: None,
+            saved_path_verified: false,
             created: None,
             id: 0,
             section_sequence: 0,
@@ -6980,6 +7055,7 @@ mod tests {
             owner: Some([1, 2, 3, 4]),
             _saved_source: None,
             saved_fall_distance: None,
+            saved_path_verified: false,
             created: None,
             id: 0,
             section_sequence: 0,
@@ -8424,6 +8500,7 @@ public class ItemMotionOracle {
                         owner: None,
                         _saved_source: None,
                         saved_fall_distance: None,
+                        saved_path_verified: false,
                         created: None,
                         id: 0,
                         section_sequence: 0,
@@ -8494,6 +8571,7 @@ public class ItemMotionOracle {
                             owner: None,
                             _saved_source: None,
                             saved_fall_distance: None,
+                            saved_path_verified: false,
                             created: None,
                             id: i as u32,
                             section_sequence: 0,
@@ -8637,6 +8715,7 @@ public class ItemMotionOracle {
                 owner: None,
                 _saved_source: None,
                 saved_fall_distance: None,
+                saved_path_verified: false,
                 created: Some(CreatedItemIdentity {
                     uuid: Some([1, 2, 3, 4]),
                     origin: vec(&case["p"]),

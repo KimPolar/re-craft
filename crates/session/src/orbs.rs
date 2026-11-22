@@ -49,6 +49,7 @@ struct Orb {
     random: LegacyRandom,
     source: Option<Arc<native_persistence::nbt::Tag>>,
     saved_fall_distance: Option<f64>,
+    saved_path_verified: bool,
     created: Option<CreatedOrb>,
     save_unresolved: bool,
     damage: OrbDamageState,
@@ -187,6 +188,8 @@ pub(crate) struct Orbs {
     pickup_delay: u8,
     pickup_sounds: VecDeque<DVec3>,
     extinguish_sounds: VecDeque<crate::ExtinguishSound>,
+    landing_events: VecDeque<crate::saved_entity::LandingEvent>,
+    unresolved_landing_effect: bool,
     next_entity_id: i32,
     next_section_sequence: u64,
     active_chunks: Option<BTreeSet<native_world::loaded::ChunkPos>>,
@@ -213,6 +216,8 @@ impl Default for Orbs {
             pickup_delay: 0,
             pickup_sounds: VecDeque::new(),
             extinguish_sounds: VecDeque::new(),
+            landing_events: VecDeque::new(),
+            unresolved_landing_effect: false,
             next_entity_id: 1,
             next_section_sequence: 0,
             active_chunks: None,
@@ -231,12 +236,21 @@ impl Default for Orbs {
 }
 
 impl Orbs {
+    fn ensure_landing_resolved(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.unresolved_landing_effect,
+            "experience-orb landing events cannot yet be safely saved"
+        );
+        Ok(())
+    }
+
     /// Affected chunks for tracked saved orbs. Untracked lifecycle effects
     /// still prevent a world save.
     pub(crate) fn affected_orb_chunks(
         &self,
         saved_uuids: &std::collections::BTreeMap<[i32; 4], native_world::loaded::ChunkPos>,
     ) -> anyhow::Result<BTreeSet<native_world::loaded::ChunkPos>> {
+        self.ensure_landing_resolved()?;
         anyhow::ensure!(
             !self.uncoordinated_lifecycle,
             "experience-orb lifecycle effects need coordinated saving"
@@ -333,6 +347,12 @@ impl Orbs {
         self.extinguish_sounds.drain(..)
     }
 
+    pub(crate) fn drain_landing_events(
+        &mut self,
+    ) -> impl Iterator<Item = crate::saved_entity::LandingEvent> + '_ {
+        self.landing_events.drain(..)
+    }
+
     #[cfg(test)]
     fn take_pickup_sounds(&mut self) -> Vec<DVec3> {
         self.drain_pickup_sounds().collect()
@@ -399,6 +419,7 @@ impl Orbs {
         let section_sequence = self.next_section_sequence;
         self.next_section_sequence = self.next_section_sequence.wrapping_add(1);
         let saved_fall_distance = crate::saved_entity::fall_distance(&saved.source).ok();
+        let saved_path_verified = saved_fall_distance.is_some();
         self.entities.push(Orb {
             id,
             section_sequence,
@@ -417,6 +438,7 @@ impl Orbs {
             random: LegacyRandom::new(self.entity_seeder.next_long()),
             source: Some(saved.source),
             saved_fall_distance,
+            saved_path_verified,
             created: None,
             save_unresolved: false,
             damage: OrbDamageState {
@@ -457,6 +479,7 @@ impl Orbs {
         &self,
         uuid: [i32; 4],
     ) -> anyhow::Result<Option<crate::saved_orb::OrbDraft>> {
+        self.ensure_landing_resolved()?;
         for orb in &self.entities {
             let Some(source) = &orb.source else {
                 continue;
@@ -473,6 +496,7 @@ impl Orbs {
         &self,
         uuid: [i32; 4],
     ) -> anyhow::Result<Option<crate::saved_orb::OrbDraft>> {
+        self.ensure_landing_resolved()?;
         for orb in &self.removed_saved {
             if orb
                 .source
@@ -494,6 +518,7 @@ impl Orbs {
         saved_uuids: &std::collections::BTreeMap<[i32; 4], native_world::loaded::ChunkPos>,
     ) -> anyhow::Result<()> {
         use anyhow::{Context, ensure};
+        self.ensure_landing_resolved()?;
         ensure!(
             !self.uncoordinated_lifecycle,
             "experience-orb lifecycle effects need coordinated saving"
@@ -672,6 +697,7 @@ impl Orbs {
         positions: &BTreeSet<native_world::loaded::ChunkPos>,
     ) -> anyhow::Result<Vec<crate::saved_orb::CreatedOrbDraft>> {
         use anyhow::{Context, ensure};
+        self.ensure_landing_resolved()?;
         let mut result = Vec::new();
         for orb in &self.entities {
             let Some(created) = &orb.created else {
@@ -783,6 +809,7 @@ impl Orbs {
                 random: LegacyRandom::new(self.entity_seeder.next_long()),
                 source: None,
                 saved_fall_distance: None,
+                saved_path_verified: false,
                 created: Some(CreatedOrb::new(position, yaw, velocity)),
                 save_unresolved: false,
                 damage: OrbDamageState::default(),
@@ -1101,17 +1128,50 @@ impl Orbs {
             }
             let hit_y = requested.y != actual.y;
             entity.on_ground = hit_y && requested.y < 0.0;
-            // Java emits HIT_GROUND when a positive fall reaches the floor.
-            // That game event is not yet included in coordinated saves.
-            if entity.saved_fall_distance.is_some_and(|fall| {
-                crate::saved_entity::landing_emits_event(
-                    fall,
-                    actual.y,
-                    entity.on_ground,
-                    contacts.water.depth > 0.0,
-                )
-            }) {
-                entity.saved_fall_distance = None;
+            let emits_landing = entity
+                .saved_fall_distance
+                .or_else(|| entity.created.as_ref().map(|created| created.fall_distance))
+                .is_some_and(|fall| {
+                    crate::saved_entity::landing_emits_event(
+                        fall,
+                        actual.y,
+                        entity.on_ground,
+                        contacts.water.depth > 0.0,
+                    )
+                });
+            let relative_position = entity.visual.position - origin.as_dvec3();
+            let support = if entity.on_ground {
+                let found = movement::supporting_box(
+                    relative_position,
+                    0.25,
+                    actual,
+                    entity.ground_without_support,
+                    &mut shape,
+                );
+                entity.ground_without_support = found.is_none();
+                found
+            } else {
+                entity.ground_without_support = false;
+                None
+            };
+            if emits_landing {
+                self.unresolved_landing_effect = true;
+                let legacy = movement::legacy_on_block(relative_position, support, |_| false);
+                let source = entity
+                    .source
+                    .as_ref()
+                    .and_then(|source| {
+                        crate::saved_item::optional_uuid(source, "UUID")
+                            .ok()
+                            .flatten()
+                    })
+                    .or_else(|| entity.created.as_ref().and_then(|created| created.uuid));
+                self.landing_events
+                    .push_back(crate::saved_entity::LandingEvent {
+                        position: entity.visual.position,
+                        support: support.unwrap_or(legacy),
+                        source,
+                    });
             }
             if let Some(fall) = &mut entity.saved_fall_distance {
                 advance_fall_distance(fall, actual.y, entity.on_ground, contacts.water.depth > 0.0);
@@ -1237,7 +1297,7 @@ impl Orbs {
                     supported,
                 );
             }
-            if entity.source.is_some() && entity.saved_fall_distance.is_some() {
+            if entity.source.is_some() && entity.saved_path_verified {
                 let supported = contacts.water.depth <= 0.0
                     && contacts.lava.depth <= 0.0
                     && !lava_at_position
@@ -1245,24 +1305,9 @@ impl Orbs {
                     && !entity.save_unresolved
                     && safe(bounds, actual);
                 if !supported {
-                    entity.saved_fall_distance = None;
+                    entity.saved_path_verified = false;
                 }
             }
-            let relative_position = entity.visual.position - origin.as_dvec3();
-            let support = if entity.on_ground {
-                let found = movement::supporting_box(
-                    relative_position,
-                    0.25,
-                    actual,
-                    entity.ground_without_support,
-                    &mut shape,
-                );
-                entity.ground_without_support = found.is_none();
-                found
-            } else {
-                entity.ground_without_support = false;
-                None
-            };
             let mut drag = 0.98_f32;
             if entity.on_ground {
                 let below = movement::movement_on_block(
@@ -1436,6 +1481,10 @@ fn orb_chunk(position: DVec3) -> anyhow::Result<native_world::loaded::ChunkPos> 
 
 fn draft_orb(orb: &Orb) -> anyhow::Result<crate::saved_orb::OrbDraft> {
     use anyhow::Context;
+    anyhow::ensure!(
+        orb.saved_path_verified,
+        "experience-orb movement is not verified"
+    );
     anyhow::ensure!(
         !orb.save_unresolved,
         "experience-orb damage effects are not simulated"
@@ -1979,6 +2028,7 @@ mod tests {
             random: LegacyRandom::new(0),
             source: None,
             saved_fall_distance: Some(0.0),
+            saved_path_verified: true,
             created: None,
             save_unresolved: false,
             damage: OrbDamageState::default(),
@@ -2153,36 +2203,55 @@ mod tests {
         }
         let mut landing = Orbs::default();
         landing.spawn_saved(crate::saved_orb::read(&original).unwrap().unwrap());
-        landing.tick_with_fluid_and_proof(
-            IVec3::ZERO,
-            DVec3::splat(100.0),
-            PlayerPose::Standing,
-            GameMode::Spectator,
-            true,
-            &mut Arc::new(PlayerInventory::default()),
-            &mut LegacyRandom::new(0),
-            &mut Experience::default(),
-            &mut 0,
-            |pos| {
-                if pos.y == 9 {
-                    native_world::collision::unknown_barrier()
-                } else {
-                    &[]
-                }
-            },
-            |_| 0.6,
-            |_| false,
-            |_, _| (Default::default(), false),
-            false,
-            |_, _, _| Some(Vec::new()),
-            |_, _| true,
-            |_| Some(false),
-        );
+        let tick_landing = |landing: &mut Orbs| {
+            landing.tick_with_fluid_and_proof(
+                IVec3::ZERO,
+                DVec3::splat(100.0),
+                PlayerPose::Standing,
+                GameMode::Spectator,
+                true,
+                &mut Arc::new(PlayerInventory::default()),
+                &mut LegacyRandom::new(0),
+                &mut Experience::default(),
+                &mut 0,
+                |pos| {
+                    if pos.y == 9 {
+                        native_world::collision::unknown_barrier()
+                    } else {
+                        &[]
+                    }
+                },
+                |_| 0.6,
+                |_| false,
+                |_, _| (Default::default(), false),
+                false,
+                |_, _, _| Some(Vec::new()),
+                |_, _| true,
+                |_| Some(false),
+            )
+        };
+        tick_landing(&mut landing);
         assert!(landing.entities[0].on_ground);
+        let events: Vec<_> = landing.drain_landing_events().collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].position, landing.entities[0].visual.position);
+        assert_eq!(events[0].support.y, 9);
+        assert_eq!(events[0].source, Some(uuid));
+        assert_eq!(landing.entities[0].saved_fall_distance, Some(0.0));
         assert!(
             landing.draft_saved(uuid).is_err(),
             "HIT_GROUND is not preserved yet"
         );
+        let mut landed_again = false;
+        for _ in 0..30 {
+            tick_landing(&mut landing);
+            if landing.drain_landing_events().next().is_some() {
+                landed_again = true;
+                break;
+            }
+        }
+        assert!(landed_again, "second orb landing was not emitted");
+        assert!(landing.draft_saved(uuid).is_err());
         let mut duplicate = original.clone();
         if let Tag::Compound(fields) = &mut duplicate {
             fields.push(("fall_distance".into(), Tag::Double(1.0)));

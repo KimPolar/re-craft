@@ -2,6 +2,15 @@
 use anyhow::{Result, bail, ensure};
 use native_persistence::nbt::Tag;
 
+/// Landing events carry a relative supporting block so the session can use
+/// its current block state when dispatching the event to listeners.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LandingEvent {
+    pub position: glam::DVec3,
+    pub support: glam::IVec3,
+    pub source: Option<[i32; 4]>,
+}
+
 pub(crate) fn fall_distance(entity: &Tag) -> Result<f64> {
     let Tag::Compound(fields) = entity else {
         bail!("entity must be a compound")

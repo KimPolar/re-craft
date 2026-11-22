@@ -2515,6 +2515,8 @@ impl GameSession for LocalSession {
                 &mut self.experience_orbs,
             );
             collect_water_entry_sounds(&mut self.consume_sounds, &mut self.dropped_items);
+            // The temporary demo has no sculk listeners.
+            self.experience_orbs.drain_landing_events().for_each(drop);
             collect_item_water_entries(
                 &mut self.item_water_entries,
                 &mut self.dropped_items,

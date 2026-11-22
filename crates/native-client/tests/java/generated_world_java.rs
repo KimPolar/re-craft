@@ -277,25 +277,25 @@ fn generated_world_spawn_chunk_round_trips_through_java() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires Minecraft 26.3 and Java 25 JDK; generates a temporary world"]
+#[ignore = "requires Minecraft 26.3 and Java 25 JDK; seed 1 needs a deterministic pending fence fixture"]
 fn generated_world_seed_one_round_trips_through_java() -> Result<()> {
     generated_world_round_trips_through_java(1, GenerationCheck::RoundTrip)
 }
 
 #[test]
-#[ignore = "requires Minecraft 26.3 and Java 25 JDK; random ticks may need missing neighbors"]
+#[ignore = "requires Minecraft 26.3 and Java 25 JDK; seed 1 needs a deterministic pending fence fixture"]
 fn generated_world_seed_one_captures_live_inputs_for_missing_shape_chunk() -> Result<()> {
     generated_world_round_trips_through_java(1, GenerationCheck::LiveInputs)
 }
 
 #[test]
-#[ignore = "requires Minecraft 26.3 and Java 25 JDK; generates a temporary world"]
+#[ignore = "requires Minecraft 26.3 and Java 25 JDK; seed 1 needs a deterministic pending fence fixture"]
 fn generated_world_seed_one_stages_dirty_terrain() -> Result<()> {
     generated_world_round_trips_through_java(1, GenerationCheck::StagedTerrain)
 }
 
 #[test]
-#[ignore = "requires Minecraft 26.3 and Java 25 JDK; generates a temporary world"]
+#[ignore = "requires Minecraft 26.3 and Java 25 JDK; seed 1 needs a deterministic pending fence fixture"]
 fn generated_world_seed_one_runs_missing_chunk_generation_workers() -> Result<()> {
     generated_world_round_trips_through_java(1, GenerationCheck::GenerationWorkers)
 }

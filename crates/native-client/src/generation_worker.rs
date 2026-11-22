@@ -1024,6 +1024,7 @@ impl GenerationReady {
             LoadedSession::new(world, mesh.origin, BuildBounds { min_y, max_y }, player)
         }
         .map_err(anyhow::Error::msg)?;
+        session.require_resident_ticking_neighbors()?;
         session.set_player_inventory(PlayerInventory::default());
         self.batch.apply_session_block_support(&mut session);
         self.batch.apply_session_content(&mut session)?;

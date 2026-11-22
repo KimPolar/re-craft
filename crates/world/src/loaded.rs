@@ -295,6 +295,14 @@ impl World {
     pub fn state_count(&self) -> usize {
         self.states.entries.len()
     }
+
+    /// Whether existing block-state IDs from `previous` retain their meaning.
+    /// Snapshots normally share the registry and can be checked without a scan.
+    pub fn state_registry_extends(&self, previous: &World) -> bool {
+        Arc::ptr_eq(&self.states.entries, &previous.states.entries)
+            || self.states.entries.starts_with(&previous.states.entries)
+    }
+
     pub fn states(&self) -> impl Iterator<Item = (BlockStateId, &BlockState)> {
         self.states
             .entries
@@ -843,6 +851,27 @@ mod tests {
         assert_eq!(snapshot.biome_by_id(forest), None);
         assert_eq!(world.state(dirt).unwrap().name, "minecraft:dirt");
         assert_eq!(world.biome_by_id(forest), Some("minecraft:forest"));
+    }
+
+    #[test]
+    fn state_registry_extension_preserves_existing_ids() {
+        let state = |name: &str| BlockState {
+            name: name.into(),
+            properties: BTreeMap::new(),
+        };
+        let mut world = World::new("minecraft:overworld");
+        world.intern_state(state("minecraft:air"));
+        let snapshot = world.clone();
+        assert!(world.state_registry_extends(&snapshot));
+        world.intern_state(state("minecraft:stone"));
+        assert!(world.state_registry_extends(&snapshot));
+        assert!(!snapshot.state_registry_extends(&world));
+
+        let mut reordered = World::new("minecraft:overworld");
+        reordered.intern_state(state("minecraft:stone"));
+        reordered.intern_state(state("minecraft:air"));
+        assert!(!reordered.state_registry_extends(&snapshot));
+        assert!(!reordered.state_registry_extends(&world));
     }
 
     #[test]

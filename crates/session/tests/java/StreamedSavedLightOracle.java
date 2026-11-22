@@ -32,6 +32,20 @@ public class StreamedSavedLightOracle extends SavedLiveLightOracle {
         engine.runLightUpdates();
     }
 
+    static void unload(StreamedSavedLightOracle world, LevelLightEngine engine, int x) {
+        var pos = new ChunkPos(x, 0);
+        engine.retainData(pos, false);
+        engine.setLightEnabled(pos, false);
+        for (int y = engine.getMinLightSection(); y < engine.getMaxLightSection(); y++) {
+            engine.queueSectionData(LightLayer.BLOCK, SectionPos.of(x, y, 0), null);
+            engine.queueSectionData(LightLayer.SKY, SectionPos.of(x, y, 0), null);
+        }
+        for (int y = 0; y < 2; y++) engine.updateSectionStatus(SectionPos.of(x, y, 0), true);
+        world.chunks.remove(pos);
+        world.blocks.remove(new BlockPos(x * 16, 1, 0));
+        engine.runLightUpdates();
+    }
+
     public static void main(String[] args) throws Exception {
         QueuedSectionLightOracle.OUT.flush();
         SharedConstants.tryDetectVersion();
@@ -45,6 +59,10 @@ public class StreamedSavedLightOracle extends SavedLiveLightOracle {
                 QueuedSectionLightOracle.capture(engine, true, sky, index + "_before");
                 load(world, engine, 1, sky, separate, 3);
                 QueuedSectionLightOracle.capture(engine, true, sky, index + "_after");
+                unload(world, engine, 1);
+                QueuedSectionLightOracle.capture(engine, true, sky, index + "_unloaded");
+                load(world, engine, 1, sky, separate, 3);
+                QueuedSectionLightOracle.capture(engine, true, sky, index + "_reloaded");
                 index++;
             }
         }

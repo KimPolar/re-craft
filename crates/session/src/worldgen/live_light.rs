@@ -44,23 +44,35 @@ impl QueuedGenerationLightEngine {
         &mut self,
         terrain: &CarvedTerrainWorld,
         edits: &[ObservedLightEdit],
-        mut is_air: impl FnMut(&BlockState) -> Option<bool>,
+        is_air: impl FnMut(&BlockState) -> Option<bool>,
     ) -> Result<()> {
         ensure!(
             terrain.seed == self.seed
                 && terrain.min_y == self.min_y
-                && terrain.height == self.height
-                && terrain.world.dimension == self.dimension,
+                && terrain.height == self.height,
             "observed light terrain differs"
+        );
+        self.apply_observed_world_edits(&terrain.world, edits, is_air)
+    }
+
+    /// Replay one fully observed drain against a live world snapshot. The
+    /// complete ordered history of prior loads, edits and drains is required.
+    pub fn apply_observed_world_edits(
+        &mut self,
+        current: &Arc<World>,
+        edits: &[ObservedLightEdit],
+        mut is_air: impl FnMut(&BlockState) -> Option<bool>,
+    ) -> Result<()> {
+        ensure!(
+            current.dimension == self.dimension,
+            "observed light world differs"
         );
         // Shared chunks use IDs from the original append-only registry. Check
         // that lineage before comparing shared sections by pointer.
-        for (id, state) in self.observed_world.states() {
-            ensure!(
-                terrain.world.state(id) == Some(state),
-                "observed light block registry changed"
-            );
-        }
+        ensure!(
+            current.state_registry_extends(&self.observed_world),
+            "observed light block registry changed"
+        );
         let max_y = self
             .min_y
             .checked_add(self.height)
@@ -161,22 +173,14 @@ impl QueuedGenerationLightEngine {
             extend_coverage(&mut relevant, position, 1)?;
         }
         for position in relevant {
-            match (
-                world.chunks.get(&position),
-                terrain.world.chunks.get(&position),
-            ) {
+            match (world.chunks.get(&position), current.chunks.get(&position)) {
                 (None, None) => {}
                 (Some(expected), Some(actual)) => {
                     ensure!(
                         Arc::ptr_eq(expected, actual)
                             || (unchanged_chunk_light_storage(expected, actual)
                                 && same_blocks(
-                                    &world,
-                                    &terrain.world,
-                                    expected,
-                                    actual,
-                                    self.min_y,
-                                    max_y
+                                    &world, current, expected, actual, self.min_y, max_y
                                 )?),
                         "unobserved light input change at {position:?}"
                     );
@@ -194,11 +198,10 @@ impl QueuedGenerationLightEngine {
             .context("observed light drain is incomplete or unsupported")?;
         self.tracker = tracker;
         self.sky_sources = sources;
-        self.observed_world = Arc::clone(&terrain.world);
+        self.observed_world = Arc::clone(current);
         for (position, chunk) in &mut self.registered {
             *chunk = Arc::clone(
-                terrain
-                    .world
+                current
                     .chunks
                     .get(position)
                     .expect("registered chunk was checked"),

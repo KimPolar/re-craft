@@ -95,7 +95,6 @@ pub use captured_postprocessing::{
     CapturedConvertedChunkData, CapturedConvertedChunkPreview, CapturedPostprocessedChunkData,
 };
 pub use carving::CarverBlockState;
-pub use live_light::ObservedLightEdit;
 pub use generated_barrel::GeneratedBarrel;
 pub use generated_beehive::GeneratedBeeNest;
 pub use generated_brushable::GeneratedBrushable;
@@ -119,6 +118,7 @@ pub use generated_trial_spawner::GeneratedTrialSpawner;
 pub use generated_turtle::draft_fresh_turtle;
 pub use generated_vault::GeneratedVault;
 pub use generated_zombie_nautilus::draft_fresh_structure_zombie_nautilus;
+pub use live_light::ObservedLightEdit;
 pub use local_difficulty::LocalDifficulty;
 pub use mob_placement::{
     GeneratedCreatureCollisionProgress, GeneratedCreatureInstanceRuleProgress,
@@ -893,6 +893,37 @@ impl QueuedGenerationLightEngine {
         has_skylight: bool,
         is_air: impl FnMut(&native_world::loaded::BlockState) -> Option<bool>,
     ) -> Result<Self> {
+        let max_y = terrain
+            .min_y
+            .checked_add(terrain.height)
+            .context("light height overflow")?;
+        Self::new_from_world(
+            Arc::clone(&terrain.world),
+            terrain.seed,
+            crate::loaded::BuildBounds {
+                min_y: terrain.min_y,
+                max_y,
+            },
+            tracker,
+            registered,
+            sky_sources,
+            has_skylight,
+            is_air,
+        )
+    }
+
+    /// Bind an observed engine to a saved or live session snapshot. The
+    /// caller must establish its complete load, edit and drain history.
+    pub fn new_from_world(
+        world: Arc<native_world::loaded::World>,
+        seed: i64,
+        bounds: crate::loaded::BuildBounds,
+        tracker: native_world::generation_light::QueuedSectionLightTracker,
+        registered: impl IntoIterator<Item = native_world::loaded::ChunkPos>,
+        sky_sources: BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>>,
+        has_skylight: bool,
+        is_air: impl FnMut(&native_world::loaded::BlockState) -> Option<bool>,
+    ) -> Result<Self> {
         use native_world::{
             block_light::LightBounds, generation_light::initialized_nonempty_sections,
         };
@@ -902,15 +933,14 @@ impl QueuedGenerationLightEngine {
                 && tracker.snapshot().has_sky_channel() == has_skylight,
             "light channels differ from dimension"
         );
-        let max_y = terrain
-            .min_y
-            .checked_add(terrain.height)
+        let height = bounds
+            .max_y
+            .checked_sub(bounds.min_y)
             .context("light height overflow")?;
-        LightBounds::new(terrain.min_y, max_y).context("unsupported light height")?;
+        LightBounds::new(bounds.min_y, bounds.max_y).context("unsupported light height")?;
         let mut chunks = BTreeMap::new();
         for position in registered {
-            let chunk = terrain
-                .world
+            let chunk = world
                 .chunks
                 .get(&position)
                 .context("registered light chunk is missing")?;
@@ -935,8 +965,8 @@ impl QueuedGenerationLightEngine {
             "active light chunk is not registered"
         );
         let sections = initialized_nonempty_sections(
-            &terrain.world,
-            terrain.min_y.div_euclid(16)..max_y.div_euclid(16),
+            &world,
+            bounds.min_y.div_euclid(16)..bounds.max_y.div_euclid(16),
             chunks.keys().copied(),
             is_air,
         )
@@ -958,21 +988,51 @@ impl QueuedGenerationLightEngine {
                 .values()
                 .all(|heights| heights.iter().all(|&height| {
                     height == native_world::sky_light::UNBOUNDED_SKY_SOURCE
-                        || (terrain.min_y..=max_y).contains(&height)
+                        || (bounds.min_y..=bounds.max_y).contains(&height)
                 })),
             "sky source height is invalid"
         );
         Ok(Self {
-            dimension: terrain.world.dimension.clone(),
-            seed: terrain.seed,
-            min_y: terrain.min_y,
-            height: terrain.height,
+            dimension: world.dimension.clone(),
+            seed,
+            min_y: bounds.min_y,
+            height,
             has_skylight,
             tracker,
-            observed_world: Arc::clone(&terrain.world),
+            observed_world: world,
             registered: chunks,
             sky_sources,
         })
+    }
+
+    /// Start before any chunk has entered this light engine. Chunk loads must
+    /// then be delivered in their real order and at their real drain boundaries.
+    pub fn fresh_from_world(
+        world: Arc<native_world::loaded::World>,
+        seed: i64,
+        bounds: crate::loaded::BuildBounds,
+        has_skylight: bool,
+    ) -> Result<Self> {
+        ensure!(
+            world.chunks.is_empty(),
+            "fresh light world already contains chunks"
+        );
+        let tracker = native_world::generation_light::QueuedSectionLightTracker::fresh(
+            true,
+            has_skylight,
+            [],
+        )
+        .context("cannot initialize a fresh light engine")?;
+        Self::new_from_world(
+            world,
+            seed,
+            bounds,
+            tracker,
+            [],
+            BTreeMap::new(),
+            has_skylight,
+            |_| None,
+        )
     }
 
     pub fn tracker(&self) -> &native_world::generation_light::QueuedSectionLightTracker {
@@ -982,6 +1042,17 @@ impl QueuedGenerationLightEngine {
     /// Whether the observed engine still owns this chunk's registration.
     pub fn is_registered(&self, position: native_world::loaded::ChunkPos) -> bool {
         self.registered.contains_key(&position)
+    }
+
+    /// Registrations and source heights at the same drained engine revision.
+    pub fn registered_positions(
+        &self,
+    ) -> impl Iterator<Item = native_world::loaded::ChunkPos> + '_ {
+        self.registered.keys().copied()
+    }
+
+    pub fn sky_sources(&self) -> &BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>> {
+        &self.sky_sources
     }
 
     /// Check that the terrain still matches every registered light input.
@@ -1005,9 +1076,37 @@ impl QueuedGenerationLightEngine {
                 && terrain.world.dimension == self.dimension,
             "light terrain differs"
         );
+        self.validate_world_transition(&terrain.world, arriving, None)
+    }
+
+    /// Check a live snapshot without requiring a generation-stage wrapper.
+    pub fn verify_world(&self, world: &Arc<native_world::loaded::World>) -> Result<()> {
+        self.validate_world_transition(world, None, None)
+    }
+
+    fn validate_world_transition(
+        &self,
+        world: &Arc<native_world::loaded::World>,
+        arriving: Option<native_world::loaded::ChunkPos>,
+        departing: Option<native_world::loaded::ChunkPos>,
+    ) -> Result<()> {
+        ensure!(world.dimension == self.dimension, "light world differs");
+        ensure!(
+            world.state_registry_extends(&self.observed_world),
+            "light block registry changed"
+        );
         for (position, before) in &self.registered {
-            let now = terrain
-                .world
+            if departing == Some(*position) {
+                ensure!(
+                    world
+                        .chunks
+                        .get(position)
+                        .is_none_or(|now| Arc::ptr_eq(before, now)),
+                    "departing light chunk changed"
+                );
+                continue;
+            }
+            let now = world
                 .chunks
                 .get(position)
                 .context("registered light chunk is missing")?;
@@ -1016,14 +1115,15 @@ impl QueuedGenerationLightEngine {
                 "registered light chunk changed at {position:?}"
             );
         }
-        StagedGenerationLightEngine::validate_active_world_parts_with_arrival(
+        StagedGenerationLightEngine::validate_active_world_parts_with_transition(
             Some(&self.observed_world),
             self.tracker.active_chunks(),
             self.min_y,
             self.height,
-            &terrain.world,
+            world,
             true,
             arriving,
+            departing,
         )?;
         Ok(())
     }
@@ -1035,13 +1135,32 @@ impl QueuedGenerationLightEngine {
         terrain: &CarvedTerrainWorld,
         position: native_world::loaded::ChunkPos,
     ) -> Result<()> {
+        ensure!(
+            terrain.seed == self.seed
+                && terrain.min_y == self.min_y
+                && terrain.height == self.height,
+            "light terrain differs"
+        );
+        self.unload_world_chunk(&terrain.world, &terrain.world, position)
+    }
+
+    /// Apply an observed isolated unload and adopt the snapshot after the
+    /// chunk leaves. A retained render copy may remain, but it must be the
+    /// same chunk; other registrations and active halos must stay unchanged.
+    pub fn unload_world_chunk(
+        &mut self,
+        before: &Arc<native_world::loaded::World>,
+        after: &Arc<native_world::loaded::World>,
+        position: native_world::loaded::ChunkPos,
+    ) -> Result<()> {
         use native_world::{block_light::LightBounds, generation_light::QueuedSectionLightTracker};
 
-        self.validate_terrain(terrain)?;
+        self.verify_world(before)?;
         ensure!(
             self.registered.contains_key(&position),
             "light chunk is not registered"
         );
+        self.validate_world_transition(after, None, Some(position))?;
         let max_y = self
             .min_y
             .checked_add(self.height)
@@ -1057,7 +1176,7 @@ impl QueuedGenerationLightEngine {
             .apply_events(&events)
             .context("unloaded light state is incomplete")?;
         self.tracker = tracker;
-        self.observed_world = Arc::clone(&terrain.world);
+        self.observed_world = Arc::clone(after);
         self.registered.remove(&position);
         self.sky_sources.remove(&position);
         Ok(())
@@ -1077,18 +1196,35 @@ impl QueuedGenerationLightEngine {
         order: SavedLightLoadOrder,
         is_air: impl FnMut(&native_world::loaded::BlockState) -> Option<bool>,
     ) -> Result<()> {
+        ensure!(
+            terrain.seed == self.seed
+                && terrain.min_y == self.min_y
+                && terrain.height == self.height,
+            "light terrain differs"
+        );
+        self.load_saved_world_chunk(&terrain.world, position, order, is_air)
+    }
+
+    /// Load a saved chunk into the observed engine from the live world's
+    /// corresponding snapshot, preserving the supplied drain ordering.
+    pub fn load_saved_world_chunk(
+        &mut self,
+        world: &Arc<native_world::loaded::World>,
+        position: native_world::loaded::ChunkPos,
+        order: SavedLightLoadOrder,
+        is_air: impl FnMut(&native_world::loaded::BlockState) -> Option<bool>,
+    ) -> Result<()> {
         use native_world::{
             block_light::LightBounds,
             generation_light::{QueuedLightEvent, QueuedSectionLightTracker},
         };
 
-        self.validate_terrain_with_arrival(terrain, Some(position))?;
+        self.validate_world_transition(world, Some(position), None)?;
         ensure!(
             !self.registered.contains_key(&position),
             "saved light chunk is already registered"
         );
-        let chunk = terrain
-            .world
+        let chunk = world
             .chunks
             .get(&position)
             .context("saved light chunk is missing")?;
@@ -1104,27 +1240,19 @@ impl QueuedGenerationLightEngine {
             .context("light height overflow")?;
         let bounds = LightBounds::new(self.min_y, max_y).context("unsupported light bounds")?;
         let saved = QueuedSectionLightTracker::saved_chunk_events(
-            &terrain.world,
+            world,
             position,
             bounds,
             self.has_skylight,
         )
         .context("saved light data is incomplete or unsupported")?;
-        let statuses = QueuedSectionLightTracker::initialization_events(
-            &terrain.world,
-            position,
-            bounds,
-            is_air,
-        )
-        .context("saved light sections are incomplete or unsupported")?;
+        let statuses =
+            QueuedSectionLightTracker::initialization_events(world, position, bounds, is_air)
+                .context("saved light sections are incomplete or unsupported")?;
         let sources = if self.has_skylight {
             Some(Arc::<[i32; 256]>::from(
-                native_world::sky_light::generated_chunk_sky_sources(
-                    &terrain.world,
-                    bounds,
-                    position,
-                )
-                .context("saved sky sources are incomplete or unsupported")?,
+                native_world::sky_light::generated_chunk_sky_sources(world, bounds, position)
+                    .context("saved sky sources are incomplete or unsupported")?,
             ))
         } else {
             None
@@ -1175,7 +1303,7 @@ impl QueuedGenerationLightEngine {
             ])
             .context("saved light activation could not be drained")?;
         self.tracker = tracker;
-        self.observed_world = Arc::clone(&terrain.world);
+        self.observed_world = Arc::clone(world);
         self.registered.insert(position, Arc::clone(chunk));
         if let Some(sources) = sources {
             self.sky_sources.insert(position, sources);
@@ -1467,6 +1595,28 @@ impl StagedGenerationLightEngine {
         check_stored_light: bool,
         arriving: Option<native_world::loaded::ChunkPos>,
     ) -> Result<()> {
+        Self::validate_active_world_parts_with_transition(
+            frozen,
+            active,
+            min_y,
+            height,
+            world,
+            check_stored_light,
+            arriving,
+            None,
+        )
+    }
+
+    fn validate_active_world_parts_with_transition(
+        frozen: Option<&Arc<native_world::loaded::World>>,
+        active: &BTreeSet<native_world::loaded::ChunkPos>,
+        min_y: i32,
+        height: i32,
+        world: &native_world::loaded::World,
+        check_stored_light: bool,
+        arriving: Option<native_world::loaded::ChunkPos>,
+        departing: Option<native_world::loaded::ChunkPos>,
+    ) -> Result<()> {
         if let Some(frozen) = frozen {
             if !std::ptr::eq(frozen.as_ref(), world) {
                 for active in active {
@@ -1488,6 +1638,7 @@ impl StagedGenerationLightEngine {
                                     }
                                     (None, None) => true,
                                     (None, Some(_)) if arriving == Some(neighbor) => true,
+                                    (Some(_), None) if departing == Some(neighbor) => true,
                                     _ => false,
                                 };
                             ensure!(unchanged, "active light neighborhood changed");

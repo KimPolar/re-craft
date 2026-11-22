@@ -374,10 +374,17 @@ fn saved_neighbor_arrival_matches_java_with_active_sky_sources() {
         });
         let mut before = full.clone();
         Arc::make_mut(&mut before.world).chunks.remove(&east);
+        let mut empty = before.world.clone();
+        Arc::make_mut(&mut empty).chunks.clear();
         let covered = (-2..=2).flat_map(|x| (-2..=2).map(move |z| ChunkPos { x, z }));
         let tracker = QueuedSectionLightTracker::fresh(true, has_sky, covered).unwrap();
-        let mut engine = QueuedGenerationLightEngine::new(
-            &before,
+        let mut engine = QueuedGenerationLightEngine::new_from_world(
+            empty,
+            42,
+            crate::loaded::BuildBounds {
+                min_y: 0,
+                max_y: 32,
+            },
             tracker,
             [],
             BTreeMap::new(),
@@ -386,13 +393,122 @@ fn saved_neighbor_arrival_matches_java_with_active_sky_sources() {
         )
         .unwrap();
         engine
-            .load_saved_chunk(&before, center, order, is_air)
+            .load_saved_world_chunk(&before.world, center, order, is_air)
             .unwrap();
         compare_capture(&mut lines, &format!("{index}_before"), engine.tracker());
-        engine.load_saved_chunk(&full, east, order, is_air).unwrap();
+        engine
+            .load_saved_world_chunk(&full.world, east, order, is_air)
+            .unwrap();
         compare_capture(&mut lines, &format!("{index}_after"), engine.tracker());
+        engine
+            .unload_world_chunk(&full.world, &before.world, east)
+            .unwrap();
+        engine.verify_world(&before.world).unwrap();
+        compare_capture(&mut lines, &format!("{index}_unloaded"), engine.tracker());
+        engine
+            .load_saved_world_chunk(&full.world, east, order, is_air)
+            .unwrap();
+        compare_capture(&mut lines, &format!("{index}_reloaded"), engine.tracker());
     }
     assert!(lines.next().is_none());
+}
+
+#[test]
+fn live_snapshot_streaming_checks_history_and_accepts_observed_removal() {
+    let terrain = fixture(true);
+    let center = ChunkPos { x: 0, z: 0 };
+    let east = ChunkPos { x: 1, z: 0 };
+    let bounds = crate::loaded::BuildBounds {
+        min_y: 0,
+        max_y: 80,
+    };
+    let mut full = terrain.world.clone();
+    let mut east_chunk = full.chunks[&center].as_ref().clone();
+    east_chunk.position = east;
+    Arc::make_mut(&mut full)
+        .chunks
+        .insert(east, Arc::new(east_chunk));
+    let mut before = full.clone();
+    Arc::make_mut(&mut before).chunks.remove(&east);
+    let mut empty = before.clone();
+    Arc::make_mut(&mut empty).chunks.clear();
+
+    assert!(QueuedGenerationLightEngine::fresh_from_world(full.clone(), 42, bounds, true).is_err());
+    assert!(
+        QueuedGenerationLightEngine::fresh_from_world(
+            empty.clone(),
+            42,
+            crate::loaded::BuildBounds {
+                min_y: 1,
+                max_y: 80
+            },
+            true
+        )
+        .is_err()
+    );
+    let mut engine =
+        QueuedGenerationLightEngine::fresh_from_world(empty, 42, bounds, true).unwrap();
+    let order = SavedLightLoadOrder::SeparateDrains;
+    engine
+        .load_saved_world_chunk(&before, center, order, is_air)
+        .unwrap();
+    engine
+        .load_saved_world_chunk(&full, east, order, is_air)
+        .unwrap();
+    assert_eq!(
+        engine.registered_positions().collect::<Vec<_>>(),
+        vec![center, east]
+    );
+    assert_eq!(engine.sky_sources().len(), 2);
+
+    // A light unload cannot absorb a simultaneous unobserved block change.
+    let mut invalid_after = before.clone();
+    let changed = Arc::make_mut(&mut invalid_after);
+    let air = changed.intern_state(BlockState {
+        name: "minecraft:air".into(),
+        properties: BTreeMap::new(),
+    });
+    assert!(changed.set_block_id(0, 32, 0, air).unwrap());
+    assert!(
+        engine
+            .unload_world_chunk(&full, &invalid_after, east)
+            .is_err()
+    );
+    engine.verify_world(&full).unwrap();
+    assert!(engine.is_registered(east));
+    assert_eq!(engine.sky_sources().len(), 2);
+
+    // Shared sections must not be interpreted through a reordered registry.
+    let mut reordered = World::new("minecraft:overworld");
+    reordered.intern_state(BlockState {
+        name: "minecraft:torch".into(),
+        properties: BTreeMap::new(),
+    });
+    reordered.intern_state(BlockState {
+        name: "minecraft:air".into(),
+        properties: BTreeMap::new(),
+    });
+    reordered.chunks = full.chunks.clone();
+    assert!(engine.verify_world(&Arc::new(reordered)).is_err());
+
+    // The removed chunk was in the active center's input halo; the explicitly
+    // observed removal is valid and a later load can restore it.
+    engine.unload_world_chunk(&full, &before, east).unwrap();
+    engine.verify_world(&before).unwrap();
+    assert!(!engine.is_registered(east));
+    assert_eq!(engine.sky_sources().len(), 1);
+    engine
+        .load_saved_world_chunk(&full, east, order, is_air)
+        .unwrap();
+
+    // A separately retained render copy may remain after a real light unload.
+    engine.unload_world_chunk(&full, &full, east).unwrap();
+    engine.verify_world(&full).unwrap();
+    assert!(!engine.is_registered(east));
+    engine
+        .load_saved_world_chunk(&full, east, order, is_air)
+        .unwrap();
+    engine.verify_world(&full).unwrap();
 }
 
 fn live_edit_fixture(has_sky: bool) -> (CarvedTerrainWorld, QueuedGenerationLightEngine) {
@@ -566,7 +682,7 @@ fn observed_light_edits_reject_missing_history_without_mutating_engine() {
     let second = mutate_live(&mut changed, [9, 20, 8], glass);
     assert!(
         engine
-            .apply_observed_edits(&changed, std::slice::from_ref(&edit), live_is_air)
+            .apply_observed_world_edits(&changed.world, std::slice::from_ref(&edit), live_is_air)
             .is_err()
     );
     engine.verify_terrain(&original).unwrap();
@@ -699,9 +815,15 @@ fn observed_live_edits_match_java_for_ordered_drains() {
                 .into_iter()
                 .map(|state| mutate_live(&mut terrain, [8, 20, 8], state))
                 .collect();
-            engine
-                .apply_observed_edits(&terrain, &edits, live_is_air)
-                .unwrap();
+            if has_sky {
+                engine
+                    .apply_observed_world_edits(&terrain.world, &edits, live_is_air)
+                    .unwrap();
+            } else {
+                engine
+                    .apply_observed_edits(&terrain, &edits, live_is_air)
+                    .unwrap();
+            }
             engine.verify_terrain(&terrain).unwrap();
             compare_capture(
                 &mut lines,

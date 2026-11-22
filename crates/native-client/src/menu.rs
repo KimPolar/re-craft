@@ -53,6 +53,7 @@ enum Screen {
     Title,
     Worlds,
     CreateWorld,
+    GameRules,
     Options,
     Language,
     Font,
@@ -131,6 +132,11 @@ enum ButtonId {
     CreationStructures,
     CreationBonusChest,
     CreationConfirm,
+    CreationGameRules,
+    GameRuleSearch,
+    GameRule(usize),
+    GameRuleDone,
+    GameRuleCancel,
     Demo,
     BrowseWorld,
     #[cfg(debug_assertions)]
@@ -1153,6 +1159,7 @@ struct Menu<'a> {
     last_world_click: Option<(usize, Instant)>,
     last_language_click: Option<(String, Instant)>,
     language_ui: Option<crate::language_ui::LanguageUi>,
+    game_rules_ui: Option<crate::game_rules_ui::GameRulesUi>,
     size: (u32, u32),
     scale: u32,
     video_ui: VideoUi,
@@ -1169,6 +1176,36 @@ struct Menu<'a> {
 }
 
 impl<'a> Menu<'a> {
+    fn open_game_rules(&mut self) {
+        self.game_rules_ui = Some(crate::game_rules_ui::GameRulesUi::new(
+            self.state.creation.game_rules,
+            self.state.assets.as_deref(),
+            &[],
+        ));
+        self.state.screen = Screen::GameRules;
+        self.focused = Some(ButtonId::GameRuleSearch);
+    }
+
+    fn accept_game_rules(&mut self) -> bool {
+        let Some(rules) = self.game_rules_ui.as_ref().and_then(|ui| ui.result()) else {
+            return false;
+        };
+        self.state.creation.game_rules = rules;
+        self.game_rules_ui = None;
+        self.state.screen = Screen::CreateWorld;
+        self.focused = None;
+        true
+    }
+
+    fn cancel_game_rules(&mut self) {
+        self.game_rules_ui = None;
+        self.state.screen = Screen::CreateWorld;
+        self.focused = None;
+        if let Some(window) = &self.window {
+            window.set_ime_allowed(false);
+        }
+    }
+
     fn cancel_language(&mut self) {
         self.language_ui = None;
         self.state.screen = Screen::Options;
@@ -1233,6 +1270,7 @@ impl<'a> Menu<'a> {
             last_world_click: None,
             last_language_click: None,
             language_ui: None,
+            game_rules_ui: None,
             size: (0, 0),
             scale: 1,
             video_ui,
@@ -1509,6 +1547,19 @@ impl<'a> Menu<'a> {
             (Screen::Language, _, Some(ButtonId::LanguageSearch)) if self.language_ui.is_some() => {
                 Some(ButtonId::LanguageSearch)
             }
+            (Screen::GameRules, _, Some(ButtonId::GameRuleSearch))
+                if self.game_rules_ui.is_some() =>
+            {
+                Some(ButtonId::GameRuleSearch)
+            }
+            (Screen::GameRules, _, Some(ButtonId::GameRule(index)))
+                if self
+                    .game_rules_ui
+                    .as_ref()
+                    .is_some_and(|ui| ui.is_integer(index)) =>
+            {
+                Some(ButtonId::GameRule(index))
+            }
             _ => None,
         };
         if owner != self.caret_owner {
@@ -1523,6 +1574,20 @@ impl<'a> Menu<'a> {
                         ui.search.reset_focus_at(now);
                     }
                 }
+                Some(ButtonId::GameRuleSearch) => {
+                    if let Some(ui) = &mut self.game_rules_ui {
+                        ui.search.reset_focus_at(now);
+                    }
+                }
+                Some(ButtonId::GameRule(index)) => {
+                    if let Some(input) = self
+                        .game_rules_ui
+                        .as_mut()
+                        .and_then(|ui| ui.input_mut(index))
+                    {
+                        input.reset_focus_at(now);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1530,6 +1595,10 @@ impl<'a> Menu<'a> {
             Some(ButtonId::CreationName) => Some(&self.state.creation.name),
             Some(ButtonId::CreationSeed) => Some(&self.state.creation.seed),
             Some(ButtonId::LanguageSearch) => self.language_ui.as_ref().map(|ui| &ui.search),
+            Some(ButtonId::GameRuleSearch) => self.game_rules_ui.as_ref().map(|ui| &ui.search),
+            Some(ButtonId::GameRule(index)) => {
+                self.game_rules_ui.as_ref().and_then(|ui| ui.input(index))
+            }
             _ => None,
         };
         let current = owner
@@ -1580,6 +1649,14 @@ impl<'a> Menu<'a> {
             .iter()
             .find(|button| button.active && self.button_contains(button, cursor))
             .map(|button| button.id);
+        if self.state.screen == Screen::GameRules {
+            let (w, h) = self.logical_size();
+            let rule = self
+                .game_rules_ui
+                .as_ref()
+                .and_then(|ui| ui.hovered_rule(w, h, cursor));
+            return (button, rule.map(|index| (false, index)));
+        }
         if self.state.screen != Screen::Packs || cursor.1 < 43 {
             return (button, None);
         }
@@ -1987,12 +2064,12 @@ impl<'a> Menu<'a> {
                     }
                     CreationTab::More => {
                         add(
-                            ButtonId::Unavailable,
+                            ButtonId::CreationGameRules,
                             w / 2 - 105,
                             top + 20,
                             210,
                             tr("selectWorld.gameRules", "Game Rules"),
-                            false,
+                            true,
                         );
                         add(
                             ButtonId::Unavailable,
@@ -2020,6 +2097,45 @@ impl<'a> Menu<'a> {
                     tr("gui.cancel", "Cancel"),
                     true,
                 );
+            }
+            Screen::GameRules => {
+                if let Some(ui) = &self.game_rules_ui {
+                    let search = crate::game_rules_ui::GameRulesUi::search_rect(w);
+                    add(
+                        ButtonId::GameRuleSearch,
+                        search.x,
+                        search.y,
+                        search.w,
+                        String::new(),
+                        true,
+                    );
+                    for (index, rect, label) in ui.controls(w, h, self.state.assets.as_deref()) {
+                        add(
+                            ButtonId::GameRule(index),
+                            rect.x,
+                            rect.y,
+                            rect.w,
+                            label,
+                            true,
+                        );
+                    }
+                    add(
+                        ButtonId::GameRuleDone,
+                        w / 2 - 154,
+                        h - 27,
+                        150,
+                        tr("gui.done", "Done"),
+                        ui.result().is_some(),
+                    );
+                    add(
+                        ButtonId::GameRuleCancel,
+                        w / 2 + 4,
+                        h - 27,
+                        150,
+                        tr("gui.cancel", "Cancel"),
+                        true,
+                    );
+                }
             }
             Screen::Options => {
                 for (row, (left, right)) in [
@@ -2377,10 +2493,12 @@ impl<'a> Menu<'a> {
                 add(ButtonId::Done, x, h - 28, 200, tr("gui.done", "Done"), true);
             }
         }
-        if let Some(search) = result
-            .iter_mut()
-            .find(|button| button.id == ButtonId::LanguageSearch)
-        {
+        if let Some(search) = result.iter_mut().find(|button| {
+            matches!(
+                button.id,
+                ButtonId::LanguageSearch | ButtonId::GameRuleSearch
+            )
+        }) {
             search.rect.h = 15;
         }
         if self.state.asset_load.is_some() {
@@ -2543,6 +2661,18 @@ impl<'a> Menu<'a> {
                 }
             }
             ButtonId::CreationConfirm => {}
+            ButtonId::CreationGameRules => self.open_game_rules(),
+            ButtonId::GameRuleSearch => self.focused = Some(id),
+            ButtonId::GameRule(index) => {
+                if let Some(ui) = &mut self.game_rules_ui {
+                    ui.toggle(index);
+                    self.focused = Some(id);
+                }
+            }
+            ButtonId::GameRuleDone => {
+                self.accept_game_rules();
+            }
+            ButtonId::GameRuleCancel => self.cancel_game_rules(),
             ButtonId::Options => self.state.screen = Screen::Options,
             ButtonId::SoundSettings => {
                 self.sound_ui = SoundUi::default();
@@ -2879,6 +3009,9 @@ impl<'a> Menu<'a> {
                 | ButtonId::CreationSeed
                 | ButtonId::Language
                 | ButtonId::LanguageSearch
+                | ButtonId::CreationGameRules
+                | ButtonId::GameRuleSearch
+                | ButtonId::GameRule(_)
         );
         #[cfg(not(debug_assertions))]
         let keep_focus = matches!(
@@ -2887,6 +3020,9 @@ impl<'a> Menu<'a> {
                 | ButtonId::CreationSeed
                 | ButtonId::Language
                 | ButtonId::LanguageSearch
+                | ButtonId::CreationGameRules
+                | ButtonId::GameRuleSearch
+                | ButtonId::GameRule(_)
         );
         if !keep_focus
             && id.accessibility_control().is_none()
@@ -2926,7 +3062,10 @@ impl<'a> Menu<'a> {
                         && matches!(
                             self.focused,
                             Some(ButtonId::CreationName | ButtonId::CreationSeed)
-                        ),
+                        )
+                    || self.state.screen == Screen::GameRules
+                        && (self.focused == Some(ButtonId::GameRuleSearch)
+                            || matches!(self.focused, Some(ButtonId::GameRule(index)) if self.game_rules_ui.as_ref().is_some_and(|ui| ui.is_integer(index)))),
             );
         }
         self.invalidate();
@@ -3009,12 +3148,15 @@ impl<'a> Menu<'a> {
     }
 
     fn creation_field(&mut self) -> Option<&mut crate::chat_input::ChatInput> {
-        if self.state.screen != Screen::CreateWorld {
-            return None;
-        }
-        match self.focused? {
-            ButtonId::CreationName => Some(&mut self.state.creation.name),
-            ButtonId::CreationSeed => Some(&mut self.state.creation.seed),
+        match (self.state.screen, self.focused?) {
+            (Screen::CreateWorld, ButtonId::CreationName) => Some(&mut self.state.creation.name),
+            (Screen::CreateWorld, ButtonId::CreationSeed) => Some(&mut self.state.creation.seed),
+            (Screen::GameRules, ButtonId::GameRuleSearch) => {
+                Some(&mut self.game_rules_ui.as_mut()?.search)
+            }
+            (Screen::GameRules, ButtonId::GameRule(index)) => {
+                self.game_rules_ui.as_mut()?.input_mut(index)
+            }
             _ => None,
         }
     }
@@ -3389,6 +3531,20 @@ impl<'a> Menu<'a> {
                     [180, 180, 180],
                 );
             }
+            Screen::GameRules => {
+                if let (Some(assets), Some(ui)) = (assets, &self.game_rules_ui) {
+                    ui.draw(
+                        &mut canvas,
+                        assets,
+                        self.focused == Some(ButtonId::GameRuleSearch),
+                        match self.focused {
+                            Some(ButtonId::GameRule(index)) => Some(index),
+                            _ => None,
+                        },
+                        caret.is_some_and(|(_, visible)| visible),
+                    );
+                }
+            }
             Screen::Options => canvas.text_centered(
                 assets,
                 lw / 2,
@@ -3624,7 +3780,11 @@ impl<'a> Menu<'a> {
             }
         }
         for button in self.buttons() {
-            if button.id == ButtonId::LanguageSearch {
+            if matches!(
+                button.id,
+                ButtonId::LanguageSearch | ButtonId::GameRuleSearch
+            ) || matches!(button.id, ButtonId::GameRule(index) if self.game_rules_ui.as_ref().is_some_and(|ui| ui.is_integer(index)))
+            {
                 continue;
             }
             if matches!(button.id, ButtonId::CreationName | ButtonId::CreationSeed) {
@@ -3701,6 +3861,11 @@ impl<'a> Menu<'a> {
                 highlighted,
                 &button.label,
             );
+        }
+        if self.state.screen == Screen::GameRules
+            && let (Some(assets), Some(ui)) = (assets, &self.game_rules_ui)
+        {
+            ui.draw_tooltip(&mut canvas, assets, self.cursor);
         }
         if self.state.screen == Screen::CreateWorld
             && self.state.creation_tab == CreationTab::Game
@@ -3886,6 +4051,13 @@ impl ApplicationHandler for Menu<'_> {
                 self.next_frame = now;
             }
         }
+        let rules_edit = (self.state.screen == Screen::GameRules
+            && matches!(
+                &event,
+                WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
+            ))
+        .then_some(self.focused)
+        .flatten();
         let mut request_redraw = !matches!(event, WindowEvent::RedrawRequested);
         let mut hover_only = false;
         match event {
@@ -3911,12 +4083,21 @@ impl ApplicationHandler for Menu<'_> {
                 // twice for each high-frequency pointer event is unnecessary.
                 let buttons = self.hover_buttons();
                 let previous = self.hover_target(&buttons, self.cursor);
+                let previous_cursor = self.cursor;
                 self.cursor_raw = Some((position.x, position.y));
                 self.cursor = gui_cursor(self.size, self.scale, (position.x, position.y));
                 let (dragged, changed) = if self.state.screen == Screen::Language {
                     let (w, h) = self.logical_size();
                     (
                         self.language_ui
+                            .as_mut()
+                            .is_some_and(|ui| ui.drag_scrollbar(w, h, self.cursor.1)),
+                        false,
+                    )
+                } else if self.state.screen == Screen::GameRules {
+                    let (w, h) = self.logical_size();
+                    (
+                        self.game_rules_ui
                             .as_mut()
                             .is_some_and(|ui| ui.drag_scrollbar(w, h, self.cursor.1)),
                         false,
@@ -3966,7 +4147,10 @@ impl ApplicationHandler for Menu<'_> {
                             Some(button.id) == self.focused
                                 && matches!(
                                     button.id,
-                                    ButtonId::CreationName | ButtonId::CreationSeed
+                                    ButtonId::CreationName
+                                        | ButtonId::CreationSeed
+                                        | ButtonId::GameRuleSearch
+                                        | ButtonId::GameRule(_)
                                 )
                         })
                         .map(|button| button.rect);
@@ -3980,8 +4164,11 @@ impl ApplicationHandler for Menu<'_> {
                 } else {
                     false
                 };
-                request_redraw =
-                    dragged || edit_dragged || previous != self.hover_target(&buttons, self.cursor);
+                let current = self.hover_target(&buttons, self.cursor);
+                let tooltip_moved = self.state.screen == Screen::GameRules
+                    && previous_cursor != self.cursor
+                    && (previous.1.is_some() || current.1.is_some());
+                request_redraw = dragged || edit_dragged || tooltip_moved || previous != current;
                 hover_only = !dragged && !edit_dragged;
             }
             WindowEvent::CursorLeft { .. } => {
@@ -4014,6 +4201,12 @@ impl ApplicationHandler for Menu<'_> {
                         .language_ui
                         .as_mut()
                         .is_some_and(|ui| ui.start_scrollbar(w, h, self.cursor))
+                    || self.state.screen == Screen::GameRules
+                        && self.state.asset_load.is_none()
+                        && self
+                            .game_rules_ui
+                            .as_mut()
+                            .is_some_and(|ui| ui.start_scrollbar(w, h, self.cursor))
                     || self.state.screen == Screen::Video
                         && self.state.asset_load.is_none()
                         && self.video_ui.start_scrollbar(w, h, self.cursor)
@@ -4050,7 +4243,11 @@ impl ApplicationHandler for Menu<'_> {
                                 | ButtonId::PanoramaSpeed
                                 | ButtonId::MenuBlur
                         );
-                    if !self.slider_mouse_pressed && button.id != ButtonId::LanguageSearch {
+                    let edit_button = matches!(
+                        button.id,
+                        ButtonId::LanguageSearch | ButtonId::GameRuleSearch
+                    ) || matches!(button.id, ButtonId::GameRule(index) if self.game_rules_ui.as_ref().is_some_and(|ui| ui.is_integer(index)));
+                    if !self.slider_mouse_pressed && !edit_button {
                         self.play_button_sound();
                     }
                     if matches!(button.id, ButtonId::SoundSlider(_))
@@ -4096,8 +4293,13 @@ impl ApplicationHandler for Menu<'_> {
                             self.modifiers.shift_key(),
                         );
                     }
-                    if matches!(button.id, ButtonId::CreationName | ButtonId::CreationSeed)
-                        && let Some(assets) = self.state.assets.clone()
+                    if matches!(
+                        button.id,
+                        ButtonId::CreationName
+                            | ButtonId::CreationSeed
+                            | ButtonId::GameRuleSearch
+                            | ButtonId::GameRule(_)
+                    ) && let Some(assets) = self.state.assets.clone()
                     {
                         let x = self.cursor.0 - button.rect.x;
                         let shift = self.modifiers.shift_key();
@@ -4175,7 +4377,7 @@ impl ApplicationHandler for Menu<'_> {
                             field.end_drag();
                         }
                         self.focused = None;
-                        if self.state.screen == Screen::CreateWorld
+                        if matches!(self.state.screen, Screen::CreateWorld | Screen::GameRules)
                             && let Some(window) = &self.window
                         {
                             window.set_ime_allowed(false);
@@ -4189,6 +4391,9 @@ impl ApplicationHandler for Menu<'_> {
                 ..
             } => {
                 if let Some(ui) = &mut self.language_ui {
+                    ui.release();
+                }
+                if let Some(ui) = &mut self.game_rules_ui {
                     ui.release();
                 }
                 if let Some(field) = self.creation_field() {
@@ -4217,6 +4422,16 @@ impl ApplicationHandler for Menu<'_> {
                 self.sound_ui.release();
                 self.mouse_ui.release();
                 self.sprint_window_ui.release();
+            }
+            WindowEvent::MouseWheel { delta, .. }
+                if self.state.screen == Screen::GameRules && self.state.asset_load.is_none() =>
+            {
+                let amount =
+                    crate::mouse_scroll::scaled_delta(crate::scroll_lines(delta), self.state.video);
+                let (_, h) = self.logical_size();
+                if let Some(ui) = &mut self.game_rules_ui {
+                    ui.scroll_by(amount, h);
+                }
             }
             WindowEvent::MouseWheel { delta, .. }
                 if self.state.screen == Screen::CreateWorld
@@ -4347,14 +4562,16 @@ impl ApplicationHandler for Menu<'_> {
                 }
             }
             WindowEvent::Ime(winit::event::Ime::Preedit(text, _))
-                if self.state.screen == Screen::CreateWorld && self.creation_field().is_some() =>
+                if matches!(self.state.screen, Screen::CreateWorld | Screen::GameRules)
+                    && self.creation_field().is_some() =>
             {
                 if let Some(field) = self.creation_field() {
                     field.set_preedit(text);
                 }
             }
             WindowEvent::Ime(winit::event::Ime::Commit(text))
-                if self.state.screen == Screen::CreateWorld && self.creation_field().is_some() =>
+                if matches!(self.state.screen, Screen::CreateWorld | Screen::GameRules)
+                    && self.creation_field().is_some() =>
             {
                 if let Some(field) = self.creation_field() {
                     field.insert_limited(&text, 32);
@@ -4387,7 +4604,11 @@ impl ApplicationHandler for Menu<'_> {
                     PhysicalKey::Code(code) => Some(code),
                     _ => None,
                 };
-                if self.state.screen == Screen::Language
+                if self.state.screen == Screen::GameRules
+                    && self.creation_field().is_some_and(|field| field.composing())
+                {
+                    // IME composition is handled by the preedit and commit events.
+                } else if self.state.screen == Screen::Language
                     && self.focused == Some(ButtonId::LanguageSearch)
                     && self
                         .language_ui
@@ -4472,7 +4693,7 @@ impl ApplicationHandler for Menu<'_> {
                         ui.search.insert_limited(text, 32);
                         ui.changed_search(h);
                     }
-                } else if self.state.screen == Screen::CreateWorld
+                } else if matches!(self.state.screen, Screen::CreateWorld | Screen::GameRules)
                     && self.creation_field().is_some()
                     && self.modifiers.control_key()
                     && matches!(code, Some(KeyCode::KeyC | KeyCode::KeyX | KeyCode::KeyV))
@@ -4493,6 +4714,8 @@ impl ApplicationHandler for Menu<'_> {
                     } else if let Ok(text) = clipboard.read() {
                         self.creation_field().unwrap().insert_limited(&text, 32);
                     }
+                } else if self.state.screen == Screen::GameRules && code == Some(KeyCode::Escape) {
+                    self.cancel_game_rules();
                 } else if code == Some(KeyCode::Escape) {
                     if self.field().is_some() {
                         self.focused = None;
@@ -4501,7 +4724,7 @@ impl ApplicationHandler for Menu<'_> {
                     {
                         self.do_button(ButtonId::Done, event_loop);
                     }
-                } else if self.state.screen == Screen::CreateWorld
+                } else if matches!(self.state.screen, Screen::CreateWorld | Screen::GameRules)
                     && self.creation_field().is_some()
                     && (matches!(
                         code,
@@ -4660,12 +4883,21 @@ impl ApplicationHandler for Menu<'_> {
                         field.set_preedit(String::new());
                         field.end_drag();
                     }
-                    let buttons: Vec<_> = self
-                        .buttons()
-                        .into_iter()
-                        .filter(|b| b.active)
-                        .map(|b| b.id)
-                        .collect();
+                    let buttons: Vec<_> = if self.state.screen == Screen::GameRules {
+                        self.game_rules_ui.as_ref().map_or_else(Vec::new, |ui| {
+                            std::iter::once(ButtonId::GameRuleSearch)
+                                .chain(ui.rule_indices().map(ButtonId::GameRule))
+                                .chain(ui.result().is_some().then_some(ButtonId::GameRuleDone))
+                                .chain(std::iter::once(ButtonId::GameRuleCancel))
+                                .collect()
+                        })
+                    } else {
+                        self.buttons()
+                            .into_iter()
+                            .filter(|b| b.active)
+                            .map(|b| b.id)
+                            .collect()
+                    };
                     if !buttons.is_empty() {
                         let next = self
                             .focused
@@ -4687,6 +4919,12 @@ impl ApplicationHandler for Menu<'_> {
                                 },
                             );
                         self.focused = Some(buttons[next]);
+                        if let Some(ButtonId::GameRule(index)) = self.focused {
+                            let (_, h) = self.logical_size();
+                            if let Some(ui) = &mut self.game_rules_ui {
+                                ui.ensure_visible(index, h);
+                            }
+                        }
                         if let Some(window) = &self.window {
                             window.set_ime_allowed(
                                 (self.state.screen == Screen::Language
@@ -4695,7 +4933,10 @@ impl ApplicationHandler for Menu<'_> {
                                         && matches!(
                                             self.focused,
                                             Some(ButtonId::CreationName | ButtonId::CreationSeed)
-                                        ),
+                                        )
+                                    || self.state.screen == Screen::GameRules
+                                        && (self.focused == Some(ButtonId::GameRuleSearch)
+                                            || matches!(self.focused, Some(ButtonId::GameRule(index)) if self.game_rules_ui.as_ref().is_some_and(|ui| ui.is_integer(index)))),
                             );
                         }
                         if self.state.screen == Screen::Video
@@ -4784,7 +5025,7 @@ impl ApplicationHandler for Menu<'_> {
                         field.pop();
                     }
                 } else if code == Some(KeyCode::Space)
-                    && self.state.screen == Screen::CreateWorld
+                    && matches!(self.state.screen, Screen::CreateWorld | Screen::GameRules)
                     && self.creation_field().is_some()
                 {
                     if let Some(field) = self.creation_field() {
@@ -4892,6 +5133,18 @@ impl ApplicationHandler for Menu<'_> {
                 }
             }
             _ => {}
+        }
+        if self.state.screen == Screen::GameRules {
+            let (_, h) = self.logical_size();
+            if let Some(ui) = &mut self.game_rules_ui {
+                match rules_edit {
+                    Some(ButtonId::GameRuleSearch) => ui.changed_search(h),
+                    Some(ButtonId::GameRule(index)) if ui.is_integer(index) => {
+                        ui.changed_integer(index)
+                    }
+                    _ => {}
+                }
+            }
         }
         if request_redraw {
             if hover_only {
@@ -5350,6 +5603,11 @@ mod tests {
         assert!(!world.iter().any(|b| b.id == ButtonId::CreationName));
         menu.state.creation_tab = CreationTab::More;
         assert!(
+            menu.buttons()
+                .iter()
+                .any(|b| b.id == ButtonId::CreationGameRules && b.active)
+        );
+        assert!(
             !menu
                 .buttons()
                 .iter()
@@ -5383,6 +5641,79 @@ mod tests {
                 .iter()
                 .any(|b| b.id == ButtonId::CreationBonusChest && !b.active)
         );
+    }
+
+    #[test]
+    fn game_rule_editor_commits_valid_changes_and_cancel_discards_them() {
+        use native_persistence::game_rules::{RULES, RuleValue};
+        let mut state = State::new(PathBuf::new(), Vec::new());
+        state.asset_load = None;
+        state.screen = Screen::CreateWorld;
+        state.creation_tab = CreationTab::More;
+        let mut menu = Menu::new(&mut state);
+        menu.size = (800, 600);
+        menu.open_game_rules();
+        assert_eq!(menu.state.screen, Screen::GameRules);
+        assert_eq!(menu.focused, Some(ButtonId::GameRuleSearch));
+        assert!(
+            menu.buttons()
+                .iter()
+                .any(|b| b.id == ButtonId::GameRuleDone && b.active)
+        );
+        let keep = RULES
+            .iter()
+            .position(|rule| rule.name == "keep_inventory")
+            .unwrap();
+        menu.game_rules_ui.as_mut().unwrap().toggle(keep);
+        assert_eq!(
+            menu.state.creation.game_rules.value("keep_inventory"),
+            Some(RuleValue::Boolean(false))
+        );
+        menu.cancel_game_rules();
+        assert_eq!(
+            menu.state.creation.game_rules.value("keep_inventory"),
+            Some(RuleValue::Boolean(false))
+        );
+        menu.open_game_rules();
+        menu.game_rules_ui.as_mut().unwrap().toggle(keep);
+        let snow = RULES
+            .iter()
+            .position(|rule| rule.name == "max_snow_accumulation_height")
+            .unwrap();
+        let ui = menu.game_rules_ui.as_mut().unwrap();
+        let input = ui.input_mut(snow).unwrap();
+        input.key(KeyCode::KeyA, true, false);
+        input.insert("9");
+        ui.changed_integer(snow);
+        assert!(
+            !menu
+                .buttons()
+                .iter()
+                .find(|b| b.id == ButtonId::GameRuleDone)
+                .unwrap()
+                .active
+        );
+        assert!(!menu.accept_game_rules());
+        let ui = menu.game_rules_ui.as_mut().unwrap();
+        let input = ui.input_mut(snow).unwrap();
+        input.key(KeyCode::KeyA, true, false);
+        input.insert("8");
+        ui.changed_integer(snow);
+        assert!(menu.accept_game_rules());
+        assert_eq!(menu.state.screen, Screen::CreateWorld);
+        assert_eq!(
+            menu.state.creation.game_rules.value("keep_inventory"),
+            Some(RuleValue::Boolean(true))
+        );
+        let frozen = menu.state.creation.freeze(PathBuf::new(), None);
+        assert_eq!(
+            frozen
+                .level
+                .game_rules
+                .value("max_snow_accumulation_height"),
+            Some(RuleValue::Integer(8))
+        );
+        assert!(frozen.validate().is_ok());
     }
 
     #[test]

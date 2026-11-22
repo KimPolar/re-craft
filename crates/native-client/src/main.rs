@@ -32,6 +32,7 @@ mod font_ui;
 mod fov_ui;
 mod frame_pacer;
 mod fresh_generation;
+mod game_rules_ui;
 mod game_ui;
 mod generated_item;
 #[cfg(all(test, target_os = "windows"))]

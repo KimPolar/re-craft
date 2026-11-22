@@ -392,6 +392,28 @@ impl ChatInput {
         cursor_visible: bool,
         hint: &str,
     ) {
+        self.draw_field_colored(
+            canvas,
+            assets,
+            rect,
+            focused,
+            cursor_visible,
+            hint,
+            [224, 224, 224],
+        );
+    }
+
+    /// Draw an edit box with a custom value color, such as an invalid number.
+    pub fn draw_field_colored(
+        &self,
+        canvas: &mut Canvas,
+        assets: &MenuAssets,
+        rect: Rect,
+        focused: bool,
+        cursor_visible: bool,
+        hint: &str,
+        color: [u8; 3],
+    ) {
         canvas.fill(
             rect,
             if focused {
@@ -429,13 +451,7 @@ impl ChatInput {
         if self.text.is_empty() && self.preedit.is_empty() && !focused {
             edit.text(Some(assets), 0, 0, hint, [128, 128, 128]);
         } else if !self.text.is_empty() || !self.preedit.is_empty() {
-            edit.text(
-                Some(assets),
-                0,
-                0,
-                &self.text[start..self.caret],
-                [224, 224, 224],
-            );
+            edit.text(Some(assets), 0, 0, &self.text[start..self.caret], color);
             edit.text(Some(assets), cursor, 0, &self.preedit, [255, 255, 255]);
             let preedit_width = edit.text_width(Some(assets), &self.preedit);
             edit.text(
@@ -443,7 +459,7 @@ impl ChatInput {
                 cursor + preedit_width,
                 0,
                 &self.text[self.caret..],
-                [224, 224, 224],
+                color,
             );
             if !self.preedit.is_empty() {
                 edit.fill(

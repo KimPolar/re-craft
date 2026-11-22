@@ -764,7 +764,11 @@ impl ChunkDraft {
             ]));
         }
         let replacement = Tag::List {
-            element_type: TagType::Compound,
+            element_type: if entries.is_empty() {
+                TagType::End
+            } else {
+                TagType::Compound
+            },
             values: entries,
         };
         match unique_field_mut(&mut self.document.value, "block_ticks")? {
@@ -882,7 +886,11 @@ impl ChunkDraft {
             ]));
         }
         let replacement = Tag::List {
-            element_type: TagType::Compound,
+            element_type: if entries.is_empty() {
+                TagType::End
+            } else {
+                TagType::Compound
+            },
             values: entries,
         };
         match unique_field_mut(&mut self.document.value, "fluid_ticks")? {
@@ -2126,6 +2134,51 @@ mod tests {
         entry.push(("unknown".into(), Tag::Int(1)));
         let mut draft = draft_chunk_blocks(&original, pos, &[]).unwrap();
         assert!(draft.replace_fluid_ticks(&[]).is_err());
+    }
+
+    #[test]
+    fn replaced_tick_lists_use_java_empty_and_nonempty_encodings() {
+        let position = ChunkPos { x: -1, z: 2 };
+        let original = fixture(1, false);
+        let mut draft = draft_chunk_blocks(&original, position, &[]).unwrap();
+        draft.replace_block_ticks(&[]).unwrap();
+        draft.replace_fluid_ticks(&[]).unwrap();
+        let encoded = crate::nbt::write(draft.document()).unwrap();
+        let decoded = crate::nbt::read(&encoded).unwrap();
+        for field in ["block_ticks", "fluid_ticks"] {
+            assert!(matches!(
+                decoded.value.get(field),
+                Some(Tag::List { element_type: TagType::End, values }) if values.is_empty()
+            ));
+        }
+        assert_eq!(
+            decoded.value.get("unknown_chunk"),
+            original.value.get("unknown_chunk")
+        );
+
+        draft
+            .replace_block_ticks(&[native_world::loaded::SavedBlockTick {
+                block: "minecraft:sand".into(),
+                position: [-15, 0, 33],
+                delay: 2,
+                priority: 0,
+            }])
+            .unwrap();
+        draft
+            .replace_fluid_ticks(&[native_world::loaded::SavedFluidTick {
+                fluid: "minecraft:water".into(),
+                position: [-15, 0, 33],
+                delay: 5,
+                priority: 0,
+            }])
+            .unwrap();
+        for field in ["block_ticks", "fluid_ticks"] {
+            assert!(matches!(
+                draft.document().value.get(field),
+                Some(Tag::List { element_type: TagType::Compound, values }) if values.len() == 1
+            ));
+        }
+        assert!(draft.matches_source(&original).unwrap());
     }
 
     fn fixture(palette_size: usize, padding_bit: bool) -> NamedTag {

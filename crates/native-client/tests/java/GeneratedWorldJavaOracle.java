@@ -379,6 +379,9 @@ public class GeneratedWorldJavaOracle {
         long seed = Long.parseLong(args[1]);
         var worldSpawn = new BlockPos(Integer.parseInt(args[2]), Integer.parseInt(args[3]), Integer.parseInt(args[4]));
         var playerSpawn = new BlockPos(Integer.parseInt(args[5]), Integer.parseInt(args[6]), Integer.parseInt(args[7]));
+        boolean played = args.length == 17 && args[12].equals("--played");
+        if (args.length > 12 && !played) throw new IllegalArgumentException("invalid played-world arguments");
+        long expectedGameTime = played ? Long.parseLong(args[13]) : 0L;
         var lookup = VanillaRegistries.createWorldLookup();
         var ops = lookup.createSerializationContext(NbtOps.INSTANCE);
 
@@ -387,7 +390,7 @@ public class GeneratedWorldJavaOracle {
         var settings = LevelSettings.parse(new Dynamic<>(NbtOps.INSTANCE, level), config);
         var loaded = PrimaryLevelData.parse(new Dynamic<>(NbtOps.INSTANCE, level), settings,
             PrimaryLevelData.SpecialWorldProperty.NONE, Lifecycle.stable());
-        if (loaded.getGameType() != GameType.SURVIVAL || loaded.getGameTime() != 0 ||
+        if (loaded.getGameType() != GameType.SURVIVAL || loaded.getGameTime() != expectedGameTime ||
             !loaded.getRespawnData().dimension().equals(Level.OVERWORLD) || !loaded.getRespawnData().pos().equals(worldSpawn))
             throw new AssertionError("level settings or world spawn differ");
         var generationFile = NbtIo.readCompressed(world.resolve("data/minecraft/world_gen_settings.dat"), NbtAccounter.unlimitedHeap());
@@ -430,8 +433,11 @@ public class GeneratedWorldJavaOracle {
         if (!Arrays.equals(player.getIntArray("UUID").orElseThrow(), level.getIntArray("singleplayer_uuid").orElseThrow()))
             throw new AssertionError("player identity differs");
         var pos = player.getListOrEmpty("Pos");
-        if (pos.size() != 3 || pos.getDoubleOr(0, Double.NaN) != playerSpawn.getX() + 0.5 ||
-            pos.getDoubleOr(1, Double.NaN) != playerSpawn.getY() || pos.getDoubleOr(2, Double.NaN) != playerSpawn.getZ() + 0.5)
+        double playerX = played ? Double.parseDouble(args[14]) : playerSpawn.getX() + 0.5;
+        double playerY = played ? Double.parseDouble(args[15]) : playerSpawn.getY();
+        double playerZ = played ? Double.parseDouble(args[16]) : playerSpawn.getZ() + 0.5;
+        if (pos.size() != 3 || pos.getDoubleOr(0, Double.NaN) != playerX ||
+            pos.getDoubleOr(1, Double.NaN) != playerY || pos.getDoubleOr(2, Double.NaN) != playerZ)
             throw new AssertionError("player spawn differs: " + pos);
         if (!player.getStringOr("Dimension", "").equals("minecraft:overworld")) throw new AssertionError("player dimension differs");
         verifyPlayerRoundTrip(player);

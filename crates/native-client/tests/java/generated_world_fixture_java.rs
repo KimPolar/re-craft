@@ -18,11 +18,8 @@ fn copy_world(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Exercise actual stored structures, blocks, light and entities with the
-/// installed Java serializers. This fixture remains private to target/.
-#[test]
-#[ignore = "requires a private generated 26.3 world, Minecraft 26.3 and Java 25 JDK"]
-fn generated_portal_fixture_round_trips_through_java() -> Result<()> {
+/// A private copy is essential: the Java serializer rewrites region files.
+fn private_fixture_copy() -> Result<(tempfile::TempDir, PathBuf)> {
     let test_root = std::fs::canonicalize(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/region-test-temp"),
     )?;
@@ -39,9 +36,48 @@ fn generated_portal_fixture_round_trips_through_java() -> Result<()> {
         .tempdir_in(&test_root)?;
     let world_path = temp.path().join("world");
     copy_world(&source, &world_path)?;
+    Ok((temp, world_path))
+}
+
+/// Exercise actual stored structures, blocks, light and entities with the
+/// installed Java serializers. This fixture remains private to target/.
+#[test]
+#[ignore = "requires a private generated 26.3 world, Minecraft 26.3 and Java 25 JDK"]
+fn generated_portal_fixture_round_trips_through_java() -> Result<()> {
+    let (temp, world_path) = private_fixture_copy()?;
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    round_trip_world(&world_path, temp.path(), &game, false)
+}
+
+/// Save a played private copy with vanilla random ticks, then let Java rewrite
+/// every saved chunk and compare it with the state immediately before Java.
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "requires a private generated 26.3 world, Minecraft 26.3 and Java 25 JDK"]
+fn played_portal_world_round_trips_through_java() -> Result<()> {
+    use crate::generated_save_integration_tests::{
+        enable_default_random_ticks, verify_portal_play_save_with_random_seed,
+    };
+
+    let (temp, world_path) = private_fixture_copy()?;
+    enable_default_random_ticks(&world_path)?;
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let reader = native_persistence::world::WorldReader::open_for_session(
+        &world_path,
+        native_persistence::world::DimensionId::parse("overworld")?,
+    )?;
+    ensure!(reader.saved_world_seed()? == Some(-1), "wrong test seed");
+    let lock = reader.session_guard().context("test world lock missing")?;
+    drop(reader);
+    verify_portal_play_save_with_random_seed(&world_path, &game, lock, 40, Some((42, 1234)))?;
+    round_trip_world(&world_path, temp.path(), &game, true)
+}
+
+fn round_trip_world(world_path: &Path, temp: &Path, game: &Path, played: bool) -> Result<()> {
     let dimension = native_persistence::world::DimensionId::parse("overworld")?;
     let sidecars = world_path.join("dimensions/minecraft/overworld");
     let positions = saved_terrain_positions(&sidecars.join("region"))?;
@@ -58,10 +94,13 @@ fn generated_portal_fixture_round_trips_through_java() -> Result<()> {
     let player_position = native_session::player_data::read_saved_position(&player)?
         .context("player position missing")?;
     let player_block = player_position.floor().as_ivec3();
-    ensure!(
-        player_position == player_block.as_dvec3() + glam::DVec3::new(0.5, 0.0, 0.5),
-        "fixture is not at its initial player spawn"
-    );
+    if !played {
+        ensure!(
+            player_position == player_block.as_dvec3() + glam::DVec3::new(0.5, 0.0, 0.5),
+            "fixture is not at its initial player spawn"
+        );
+    }
+    let game_time = reader.game_time()?;
     let clocks = reader.world_clocks()?;
     let rules = reader.fluid_game_rules()?;
     let mut chunks = BTreeMap::new();
@@ -89,7 +128,7 @@ fn generated_portal_fixture_round_trips_through_java() -> Result<()> {
     let version = game.join("versions/26.3");
     let manifest: Value = serde_json::from_slice(&std::fs::read(version.join("26.3.json"))?)?;
     ensure!(manifest["id"] == "26.3", "wrong Minecraft version");
-    let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+    let mut paths = vec![version.join("26.3.jar"), temp.to_path_buf()];
     for library in manifest["libraries"]
         .as_array()
         .context("libraries missing")?
@@ -111,7 +150,7 @@ fn generated_portal_fixture_round_trips_through_java() -> Result<()> {
             )
         })
         .join("bin");
-    let java_source = temp.path().join("GeneratedWorldJavaOracle.java");
+    let java_source = temp.join("GeneratedWorldJavaOracle.java");
     std::fs::write(&java_source, include_str!("GeneratedWorldJavaOracle.java"))?;
     let compiled = Command::new(java.join("javac.exe"))
         .arg("-classpath")
@@ -123,7 +162,7 @@ fn generated_portal_fixture_round_trips_through_java() -> Result<()> {
         "Java compilation failed: {}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    let files = ["terrain.txt", "entities.txt", "poi.txt"].map(|name| temp.path().join(name));
+    let files = ["terrain.txt", "entities.txt", "poi.txt"].map(|name| temp.join(name));
     for (file, positions) in files
         .iter()
         .zip([&positions, &entity_positions, &poi_positions])
@@ -136,17 +175,24 @@ fn generated_portal_fixture_round_trips_through_java() -> Result<()> {
                 .collect::<String>(),
         )?;
     }
-    let checked = Command::new(java.join("java.exe"))
+    let mut command = Command::new(java.join("java.exe"));
+    command
         .arg("-classpath")
         .arg(classpath)
         .arg("GeneratedWorldJavaOracle")
-        .arg(&world_path)
+        .arg(world_path)
         .arg(seed.to_string())
         .args(spawn.position.map(|value| value.to_string()))
         .args(player_block.to_array().map(|value| value.to_string()))
         .args(&files)
-        .arg(rules.random_tick_speed.to_string())
-        .output()?;
+        .arg(rules.random_tick_speed.to_string());
+    if played {
+        command
+            .arg("--played")
+            .arg(game_time.to_string())
+            .args(player_position.to_array().map(|value| value.to_string()));
+    }
+    let checked = command.output()?;
     ensure!(
         checked.status.success(),
         "Java world check failed: {} {}",
@@ -225,6 +271,36 @@ fn generated_portal_fixture_round_trips_through_java() -> Result<()> {
         let after = reader
             .read_chunk(pos.x, pos.z)?
             .context("rewritten chunk missing")?;
+        if !same_chunk_metadata(&before.document.value, &after.document.value)
+            && let (
+                native_persistence::nbt::Tag::Compound(original),
+                native_persistence::nbt::Tag::Compound(rewritten),
+            ) = (&before.document.value, &after.document.value)
+        {
+            let mut reported = Vec::new();
+            for (name, _) in original.iter().chain(rewritten) {
+                if name.matches("sections") || reported.contains(name) {
+                    continue;
+                }
+                reported.push(name.clone());
+                let first = original
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value);
+                let second = rewritten
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value);
+                if !same_optional_nbt(first, second) {
+                    let first: String = format!("{first:?}").chars().take(800).collect();
+                    let second: String = format!("{second:?}").chars().take(800).collect();
+                    eprintln!(
+                        "chunk {pos:?} field {} changed: {first} -> {second}",
+                        name.to_string_lossy()
+                    );
+                }
+            }
+        }
         ensure!(
             before.status == after.status
                 && before.document.name == after.document.name

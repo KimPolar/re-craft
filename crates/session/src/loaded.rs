@@ -15217,6 +15217,13 @@ impl LoadedSession {
             .collect()
     }
 
+    /// Every streamed result still awaiting a tick boundary, including an
+    /// absent-chunk marker. Generation captures must wait for those markers as
+    /// well as terrain and sidecar data to be applied or discarded.
+    pub fn pending_stream_positions(&self) -> BTreeSet<ChunkPos> {
+        self.incoming.iter().map(|pending| pending.pos).collect()
+    }
+
     /// Chunks whose arrival is needed before queued fence neighbor updates can
     /// be resolved. Their absence does not imply that they exist on disk.
     pub fn pending_fence_update_chunks(&self) -> impl Iterator<Item = ChunkPos> + '_ {

@@ -4990,7 +4990,7 @@ impl MissingGenerationTargets {
                     && streamer.holder_required.contains(&position)
                     && streamer.generation_target_is_missing(
                         session,
-                        &session.pending_stream_data_positions(),
+                        &session.pending_stream_positions(),
                         position,
                     )
             }
@@ -5078,15 +5078,15 @@ impl ChunkStreamer {
     fn generation_target_is_missing(
         &self,
         session: &LoadedSession,
-        pending_data: &BTreeSet<ChunkPos>,
+        pending_stream: &BTreeSet<ChunkPos>,
         pos: ChunkPos,
     ) -> bool {
         self.missing.contains(&pos)
             && !self.pending.contains(&pos)
             && !self.awaiting_attachment.contains(&pos)
             && !self.awaiting_competing_attachment.contains(&pos)
-            && !pending_data.contains(&pos)
-            && !session.has_chunk_or_pending(pos)
+            && !pending_stream.contains(&pos)
+            && !session.has_resident_or_parked_chunk(pos)
     }
 
     /// Prioritize absent chunks needed by deferred shape or sky-light updates,
@@ -5111,7 +5111,7 @@ impl ChunkStreamer {
     }
 
     fn prioritized_missing_targets(&self, session: &LoadedSession, limit: usize) -> Vec<ChunkPos> {
-        let pending_data = session.pending_stream_data_positions();
+        let pending_stream = session.pending_stream_positions();
         let required: BTreeSet<_> = self
             .simulation_required
             .union(&self.holder_required)
@@ -5123,7 +5123,7 @@ impl ChunkStreamer {
             &self.targets,
             &required,
             limit,
-            |pos| self.generation_target_is_missing(session, &pending_data, pos),
+            |pos| self.generation_target_is_missing(session, &pending_stream, pos),
         )
     }
 
@@ -5135,10 +5135,10 @@ impl ChunkStreamer {
         candidates: impl IntoIterator<Item = ChunkPos>,
     ) -> Option<MissingGenerationTargets> {
         let stamp = self.generation_observation_stamp(session)?;
-        let pending_data = session.pending_stream_data_positions();
+        let pending_stream = session.pending_stream_positions();
         let position = candidates.into_iter().find(|&position| {
             self.holder_required.contains(&position)
-                && self.generation_target_is_missing(session, &pending_data, position)
+                && self.generation_target_is_missing(session, &pending_stream, position)
         })?;
         if !stamp.is_current() {
             return None;
@@ -6566,6 +6566,119 @@ mod tests {
         assert!(!session.has_resident_or_parked_chunk(halo));
         streamer.service(&mut session).unwrap();
         assert!(!streamer.holder_required.contains(&halo));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_generation_waits_for_empty_stream_results() -> Result<()> {
+        use native_persistence::world::DimensionId;
+
+        let (_world, reader) = locked_world_fixture();
+        let guard = reader.session_guard().context("session guard missing")?;
+        let stamp = guard.read_stamp()?;
+        let dimension = DimensionId::parse("overworld")?;
+        let home = ChunkPos { x: 0, z: 0 };
+        let first = ChunkPos { x: 1, z: 0 };
+        let second = ChunkPos { x: 0, z: 1 };
+        let player = PlayerState {
+            position: Vec3::new(8.5, 1.0, 8.5),
+            yaw: 0.0,
+            pitch: 0.0,
+            vertical_velocity: 0.0,
+            on_ground: false,
+            pose: native_session::PlayerPose::Standing,
+        };
+        let mut session = LoadedSession::new(
+            chunk_world(home),
+            IVec3::ZERO,
+            BuildBounds {
+                min_y: 0,
+                max_y: 32,
+            },
+            player,
+        )
+        .map_err(anyhow::Error::msg)?;
+        session.bind_saved_world_session(guard.clone())?;
+        session.set_holder_dependencies(
+            &stamp,
+            &dimension,
+            Arc::new(BTreeSet::from([first, second])),
+        )?;
+        let mut streamer = ChunkStreamer::with_source(1, BTreeSet::new(), |_| Ok(None))?;
+        streamer.center = session.player_chunk();
+        streamer.respawn = session.requested_respawn_window();
+        streamer.shape_required = session.required_shape_update_chunks();
+        streamer.light_required = session.missing_sky_chunks().clone();
+        streamer.simulation_required = Arc::clone(session.simulation_dependencies());
+        streamer.holder_required = Arc::clone(session.holder_dependencies());
+        streamer.targets = vec![first, second];
+        streamer.missing.extend([first, second]);
+        streamer.observed_epoch = Some(stamp.epoch());
+        streamer._world_guard = Some(guard);
+
+        let original = streamer
+            .missing_generation_targets(&session, 2)
+            .context("generation observation unavailable")?;
+        assert_eq!(original.targets(), &[first, second]);
+        let holder = streamer
+            .first_missing_holder_generation_target(&session, [first, second])
+            .context("holder observation unavailable")?;
+        assert_eq!(holder.targets(), &[first]);
+
+        // An empty disk response is still queued for the simulation tick even
+        // though it carries no terrain or sidecars.
+        session.queue_streamed_chunk(first, None, None, None, None, Some(stamp));
+        assert!(!session.pending_stream_data_positions().contains(&first));
+        assert!(session.pending_stream_positions().contains(&first));
+        assert!(!original.is_current(&streamer, &session));
+        assert!(!holder.is_current(&streamer, &session));
+        assert_eq!(
+            streamer
+                .missing_generation_targets(&session, 2)
+                .context("generation observation unavailable")?
+                .targets(),
+            &[second]
+        );
+        assert_eq!(
+            streamer
+                .first_missing_holder_generation_target(&session, [first, second])
+                .context("holder observation unavailable")?
+                .targets(),
+            &[second]
+        );
+
+        session.update(Duration::from_millis(50));
+        assert!(!session.pending_stream_positions().contains(&first));
+        assert!(
+            session
+                .snapshot()
+                .world
+                .loaded()
+                .context("world missing")?
+                .missing_chunks
+                .contains(&first)
+        );
+        streamer.center = session.player_chunk();
+        streamer.respawn = session.requested_respawn_window();
+        streamer.shape_required = session.required_shape_update_chunks();
+        streamer.light_required = session.missing_sky_chunks().clone();
+        streamer.simulation_required = Arc::clone(session.simulation_dependencies());
+        streamer.holder_required = Arc::clone(session.holder_dependencies());
+        assert!(
+            streamer
+                .missing_generation_targets(&session, 2)
+                .context("generation observation unavailable")?
+                .targets()
+                .contains(&first)
+        );
+        assert_eq!(
+            streamer
+                .first_missing_holder_generation_target(&session, [first, second])
+                .context("holder observation unavailable")?
+                .targets(),
+            &[first]
+        );
+        Ok(())
     }
 
     #[cfg(windows)]

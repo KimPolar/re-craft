@@ -3472,8 +3472,56 @@ fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<
         );
         std::thread::sleep(Duration::from_millis(2));
     };
-    let mut biomes = MissingGenerationBiomeWorker::start(prepared, &streamer, &session)
-        .map_err(|failure| failure.error)?;
+    // A nearby streamed miss can arrive after the target was selected. Keep
+    // the prepared inputs, let the tick consume it, and retry the same job.
+    let pending_neighbor = {
+        use native_session::worldgen::schedule::GenerationStage;
+        let snapshot = session.snapshot();
+        let world = snapshot.world.loaded().context("world missing")?;
+        world
+            .chunks
+            .keys()
+            .copied()
+            .find(|pos| {
+                let distance = (i64::from(pos.x) - i64::from(target.x))
+                    .abs()
+                    .max((i64::from(pos.z) - i64::from(target.z)).abs());
+                distance != 0
+                    && usize::try_from(distance)
+                        .ok()
+                        .and_then(|radius| GenerationStage::Full.accumulated().get(radius))
+                        .is_some_and(|stage| *stage >= GenerationStage::Biomes)
+            })
+            .context("no resident biome dependency for pending-stream test")?
+    };
+    session.queue_missing_chunk(pending_neighbor);
+    let mut prepared = prepared;
+    let mut pending_retries = 0;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut biomes = loop {
+        match MissingGenerationBiomeWorker::start(prepared, &streamer, &session) {
+            Ok(worker) => break worker,
+            Err(failure) if failure.pending().is_some() => {
+                ensure!(
+                    Instant::now() < deadline,
+                    "streamed terrain did not settle: {:#}",
+                    failure.error
+                );
+                prepared = failure.prepared;
+                pending_retries += 1;
+                session.update(Duration::from_millis(50));
+                streamer.service(&mut session)?;
+            }
+            Err(failure) => return Err(failure.error),
+        }
+    };
+    if pending_retries > 0 {
+        eprintln!("retried biome capture after {pending_retries} pending tick(s)");
+    }
+    ensure!(
+        pending_retries > 0,
+        "pending streamed dependency was not retried"
+    );
     let deadline = Instant::now() + Duration::from_secs(120);
     let biomed = loop {
         if let Some(result) = biomes.try_result(&streamer, &session)? {

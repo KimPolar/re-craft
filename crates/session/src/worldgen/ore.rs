@@ -8615,6 +8615,7 @@ impl LakeWorld for DecorationRegion<'_> {
             ensure!(
                 disk_safe_solid(&old.name).is_some()
                     || simple_plant_kind(&old).is_ok()
+                    || jigsaw::jigsaw_speleothem(&old)
                     || generated_ore_state(&old)?,
                 "unsupported lake source effects at {pos:?}: {old:?} -> {state:?}"
             );
@@ -8937,13 +8938,28 @@ impl OreVeinWorld for DecorationRegion<'_> {
                                 Some("x" | "y" | "z")
                             ));
                     let lake_light_update = self.lake_block_write
-                        && (lake_source || generated_ore_state(&old)?)
-                        && ((state.name == "minecraft:cave_air" && state.properties.is_empty())
-                            || (matches!(
-                                state.name.as_str(),
-                                "minecraft:lava" | "minecraft:water"
-                            ) && state.properties.len() == 1
-                                && state.properties.get("level").map(String::as_str) == Some("0")));
+                        && (((lake_source || generated_ore_state(&old)?)
+                            && ((state.name == "minecraft:cave_air"
+                                && state.properties.is_empty())
+                                || (matches!(
+                                    state.name.as_str(),
+                                    "minecraft:lava" | "minecraft:water"
+                                ) && state.properties.len() == 1
+                                    && state.properties.get("level").map(String::as_str)
+                                        == Some("0"))))
+                            || (jigsaw::jigsaw_speleothem(&old)
+                                && matches!(
+                                    state.name.as_str(),
+                                    "minecraft:air"
+                                        | "minecraft:cave_air"
+                                        | "minecraft:stone"
+                                        | "minecraft:ice"
+                                        | "minecraft:sulfur"
+                                        | "minecraft:water"
+                                        | "minecraft:lava"
+                                )
+                                && native_world::block_light::same_light_behavior(&old, state)
+                                    == Some(false)));
                     let room_light_update = self.monster_room_block_write
                         && (lake_source || generated_ore_state(&old)?)
                         && state.name == "minecraft:cave_air"
@@ -14297,6 +14313,34 @@ mod tests {
 
     #[test]
     #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn staged_lake_replaces_speleothem_like_java_light() {
+        check_staged_light_modes(&[
+            "vine_active_lake_spike_dry_air",
+            "vine_active_self_lake_spike_wet_air",
+            "vine_active_lake_dripstone_dry_water",
+            "vine_active_self_lake_dripstone_wet_water",
+            "vine_active_lake_spike_dry_ice",
+            "vine_active_self_lake_dripstone_wet_ice",
+            "vine_active_lake_spike_dry_sulfur",
+            "vine_active_self_lake_spike_wet_lava",
+        ]);
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn queued_lake_replaces_speleothem_like_java_light() {
+        check_generation_light_modes(
+            &[
+                "vine_active_lake_spike_dry_air",
+                "vine_active_self_lake_spike_wet_air",
+                "vine_active_lake_spike_dry_sulfur",
+            ],
+            true,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
     fn staged_mineshaft_replaces_crystals_like_java_light() {
         check_staged_light_modes(&[
             "vine_active_mineshaft_small_amethyst_bud_to_cave_air",
@@ -15059,7 +15103,11 @@ mod tests {
                 world.set_block_id(16, 10, 8, id).unwrap();
             }
             if mode.contains("_lake_") {
-                let mut source = state(if let Some((_, rest)) = mode.split_once("_lake_genore_") {
+                let mut source = state(if mode.contains("_lake_spike_") {
+                    "sulfur_spike"
+                } else if mode.contains("_lake_dripstone_") {
+                    "pointed_dripstone"
+                } else if let Some((_, rest)) = mode.split_once("_lake_genore_") {
                     rest.rsplit_once('_').unwrap().0
                 } else if mode.contains("_deepslate_redstone_ore_") {
                     "deepslate_redstone_ore"
@@ -15086,7 +15134,13 @@ mod tests {
                 } else {
                     "stone"
                 });
-                if mode.contains("_redstone_ore_") {
+                if mode.contains("_lake_spike_") || mode.contains("_lake_dripstone_") {
+                    source.properties = BTreeMap::from([
+                        ("thickness".into(), "tip".into()),
+                        ("vertical_direction".into(), "up".into()),
+                        ("waterlogged".into(), mode.contains("_wet_").to_string()),
+                    ]);
+                } else if mode.contains("_redstone_ore_") {
                     source
                         .properties
                         .insert("lit".into(), mode.contains("_lit_").to_string());
@@ -15626,6 +15680,8 @@ mod tests {
                     let water = mode.ends_with("_water");
                     let mut block = state(if mode.ends_with("_stone") {
                         "stone"
+                    } else if mode.ends_with("_ice") {
+                        "ice"
                     } else if mode.ends_with("_sulfur") {
                         "sulfur"
                     } else if water {
@@ -15738,6 +15794,12 @@ mod tests {
                 0
             } else if mode.ends_with("_jigsaw_fence") {
                 0
+            } else if mode.contains("_lake_spike_") || mode.contains("_lake_dripstone_") {
+                usize::from(
+                    !(mode.contains("_dry_") && mode.ends_with("_air")
+                        || mode.contains("_wet_")
+                            && (mode.ends_with("_water") || mode.ends_with("_ice"))),
+                )
             } else if mode.contains("_iron_ore_") {
                 0
             } else if mode.contains("_lake_") && mode.ends_with("_sulfur") {
@@ -27743,6 +27805,77 @@ mod tests {
         let mut invalid = state("sulfur");
         invalid.properties.insert("invalid".into(), "true".into());
         assert!(failed.set_lake_block([1, 7, 1], &invalid).is_err());
+        assert!(failed.finish().is_err());
+        assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+    }
+
+    #[test]
+    fn lake_speleothem_writes_preserve_validity_and_rollback() {
+        let (mut terrain, tags, _, _) = fixture();
+        let registry = [
+            "air",
+            "cave_air",
+            "void_air",
+            "stone",
+            "diamond_ore",
+            "ice",
+            "sulfur",
+            "water",
+            "lava",
+            "sulfur_spike",
+            "pointed_dripstone",
+        ]
+        .into_iter()
+        .map(|name| format!("minecraft:{name}"))
+        .collect();
+        let motion = HeightmapTags::load(&mut Data, &registry).unwrap();
+        let writable = BTreeSet::from([ChunkPos { x: 0, z: 0 }]);
+        let mut region = terrain
+            .decoration_region(&tags, &motion, writable.clone())
+            .unwrap();
+        let mut index = 0;
+        for name in ["sulfur_spike", "pointed_dripstone"] {
+            for direction in ["up", "down"] {
+                for thickness in ["tip_merge", "tip", "frustum", "middle", "base"] {
+                    for wet in [false, true] {
+                        for target in ["air", "cave_air", "stone", "ice", "sulfur", "water", "lava"]
+                        {
+                            let pos = [index % 16, 8 + index / 256, index / 16 % 16];
+                            index += 1;
+                            let mut source = state(name);
+                            source.properties = BTreeMap::from([
+                                ("thickness".into(), thickness.into()),
+                                ("vertical_direction".into(), direction.into()),
+                                ("waterlogged".into(), wet.to_string()),
+                            ]);
+                            region.set_section_block(pos, &source).unwrap();
+                            let mut replacement = state(target);
+                            if matches!(target, "water" | "lava") {
+                                replacement.properties.insert("level".into(), "0".into());
+                            }
+                            assert!(region.set_lake_block(pos, &replacement).unwrap());
+                            assert_eq!(region.read(pos).unwrap(), replacement);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(index, 280);
+        assert!(region.world.saved_fluid_ticks.is_empty());
+        let invalid_pos = [15, 11, 15];
+        let mut invalid = state("sulfur_spike");
+        invalid
+            .properties
+            .insert("waterlogged".into(), "true".into());
+        region.set_section_block(invalid_pos, &invalid).unwrap();
+        region.finish().unwrap();
+        let before = terrain.snapshot();
+        let mut failed = terrain.decoration_region(&tags, &motion, writable).unwrap();
+        assert!(
+            failed
+                .set_lake_block(invalid_pos, &state("cave_air"))
+                .is_err()
+        );
         assert!(failed.finish().is_err());
         assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
     }

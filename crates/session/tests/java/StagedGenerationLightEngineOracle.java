@@ -267,6 +267,14 @@ public class StagedGenerationLightEngineOracle implements LightChunkGetter, Bloc
         boolean lakeMixed=lakeActive && args[1].endsWith("_mixed");
         boolean lakeOre=lakeActive && args[1].contains("_iron_ore_");
         boolean lakeGenerated=lakeActive && args[1].contains("_lake_genore_");
+        boolean lakeSpeleothem=lakeActive && (args[1].contains("_lake_spike_") || args[1].contains("_lake_dripstone_"));
+        if(lakeSpeleothem) for(var block:List.of(Blocks.SULFUR_SPIKE,Blocks.POINTED_DRIPSTONE))
+            for(var source:block.getStateDefinition().getPossibleStates()) {
+                var wet=source.getValue(net.minecraft.world.level.block.SpeleothemBlock.WATERLOGGED);
+                var fluid=source.getFluidState();
+                if(source.hasBlockEntity() || net.minecraft.world.entity.ai.village.poi.PoiTypes.hasPoi(source) || source.getPostProcessPos(null,BlockPos.ZERO)!=null || (wet ? !fluid.isSource() || fluid.getType()!=net.minecraft.world.level.material.Fluids.WATER : !fluid.isEmpty()) || LightEngine.hasDifferentLightProperties(source,Blocks.CAVE_AIR.defaultBlockState())!=wet || LightEngine.hasDifferentLightProperties(source,Blocks.WATER.defaultBlockState())==wet || LightEngine.hasDifferentLightProperties(source,Blocks.ICE.defaultBlockState())==wet || !LightEngine.hasDifferentLightProperties(source,Blocks.SULFUR.defaultBlockState()) || !LightEngine.hasDifferentLightProperties(source,Blocks.LAVA.defaultBlockState()))
+                    throw new AssertionError("unsupported lake speleothem source "+source);
+            }
         if(lakeGenerated) for(var name:List.of("coal_ore","deepslate_coal_ore","iron_ore","deepslate_iron_ore","copper_ore","deepslate_copper_ore","raw_iron_block","raw_copper_block","gold_ore","deepslate_gold_ore","emerald_ore","deepslate_emerald_ore","lapis_ore","deepslate_lapis_ore","diamond_ore","deepslate_diamond_ore","nether_gold_ore","nether_quartz_ore")) {
             var source=net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(net.minecraft.resources.Identifier.parse("minecraft:"+name)).defaultBlockState();
             if(!source.isSolid() || !source.canOcclude() || source.hasBlockEntity() || !source.getFluidState().isEmpty() || net.minecraft.world.entity.ai.village.poi.PoiTypes.hasPoi(source) || source.getPostProcessPos(null,BlockPos.ZERO)!=null || LightEngine.hasDifferentLightProperties(source,Blocks.STONE.defaultBlockState()))
@@ -390,7 +398,8 @@ public class StagedGenerationLightEngineOracle implements LightChunkGetter, Bloc
                 int[][] positions=lakeMixed ? new int[][]{{16,10,8},{16,10,9},{16,9,8}} : new int[][]{{16,10,8}};
                 var axis=args[1].contains("_deepslate_x_") ? Direction.Axis.X : args[1].contains("_deepslate_z_") ? Direction.Axis.Z : Direction.Axis.Y;
                 var oreName=lakeGenerated ? args[1].split("_lake_genore_",2)[1].replaceFirst("_[^_]+$", "") : "stone";
-                var stone=lakeGenerated ? net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(net.minecraft.resources.Identifier.parse("minecraft:"+oreName)).defaultBlockState()
+                var stone=lakeSpeleothem ? (args[1].contains("_lake_spike_") ? Blocks.SULFUR_SPIKE : Blocks.POINTED_DRIPSTONE).defaultBlockState().setValue(net.minecraft.world.level.block.SpeleothemBlock.TIP_DIRECTION,Direction.UP).setValue(net.minecraft.world.level.block.SpeleothemBlock.THICKNESS,net.minecraft.world.level.block.state.properties.SpeleothemThickness.TIP).setValue(net.minecraft.world.level.block.SpeleothemBlock.WATERLOGGED,args[1].contains("_wet_"))
+                    : lakeGenerated ? net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(net.minecraft.resources.Identifier.parse("minecraft:"+oreName)).defaultBlockState()
                     : args[1].contains("_redstone_ore_")
                     ? (args[1].contains("_deepslate_redstone_ore_") ? Blocks.DEEPSLATE_REDSTONE_ORE : Blocks.REDSTONE_ORE).defaultBlockState().setValue(net.minecraft.world.level.block.RedStoneOreBlock.LIT,args[1].contains("_lit_"))
                     : lakeOre ? Blocks.DEEPSLATE_IRON_ORE.defaultBlockState()
@@ -624,6 +633,7 @@ public class StagedGenerationLightEngineOracle implements LightChunkGetter, Bloc
                 if(kelpColumn)state=args[1].endsWith("_head") ? Blocks.KELP.defaultBlockState().setValue(net.minecraft.world.level.block.GrowingPlantHeadBlock.AGE,20) : Blocks.KELP_PLANT.defaultBlockState();
                 if(roomActive)state=Blocks.CAVE_AIR.defaultBlockState();
                 if(mineshaftActive)state=Blocks.CAVE_AIR.defaultBlockState();
+                if(lakeSpeleothem && args[1].endsWith("_ice"))state=Blocks.ICE.defaultBlockState();
                 if(geodeActive)state=net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(net.minecraft.resources.Identifier.parse("minecraft:"+args[1].split("_to_",2)[1])).defaultBlockState();
                 if(portalActive)state=net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(net.minecraft.resources.Identifier.parse("minecraft:"+portalTarget)).defaultBlockState();
                 if(args[1].equals("vine_active_head")) state=state.setValue(net.minecraft.world.level.block.GrowingPlantHeadBlock.AGE,7);
@@ -632,7 +642,10 @@ public class StagedGenerationLightEngineOracle implements LightChunkGetter, Bloc
                 if(wasEmpty!=eastSection.section.hasOnlyAir()) engine.updateSectionStatus(SectionPos.of(1,0,0),eastSection.section.hasOnlyAir());
                 w.chunks.get(new ChunkPos(1,0)).sources.update(eastSection,0,p[1],p[2]);
                 boolean changed=LightEngine.hasDifferentLightProperties(old,state);
-                if(changed!=(!plantActive && !kelpColumn && (jigsawDecoratedPot || jigsawChain || jigsawSpeleothem ? jigsawWet : jigsawHopper ? false : jigsawPot ? jigsawWater : jigsawGrate ? jigsawWet : jigsawTripwire || jigsawTripwireHook ? jigsawStone : jigsawPressurePlate ? jigsawStone : jigsawButton ? jigsawStone : jigsawLadder ? (jigsawWet || jigsawStone) : jigsawCarpet ? (jigsawWater || jigsawStone) : jigsawCandle ? (jigsawWet || state.getLightEmission()!=0) : (jigsawGate || jigsawDoor || jigsawTrapdoor || jigsawBed || jigsawGlass) ? (jigsawWater || jigsawWet) : jigsawFence ? jigsawWet : (jigsawWood || pileActive || magmaActive || portalActive || patchActive || patchVine || (lakeActive && !lakeOre && !args[1].endsWith("_sulfur")) || lichenActive || (!lakeActive && berries)))))throw new AssertionError("unexpected active light check");
+                if(lakeSpeleothem) {
+                    boolean expected=!(args[1].contains("_dry_") && args[1].endsWith("_air") || args[1].contains("_wet_") && (args[1].endsWith("_water") || args[1].endsWith("_ice")));
+                    if(changed!=expected)throw new AssertionError("unexpected lake speleothem light check");
+                } else if(changed!=(!plantActive && !kelpColumn && (jigsawDecoratedPot || jigsawChain || jigsawSpeleothem ? jigsawWet : jigsawHopper ? false : jigsawPot ? jigsawWater : jigsawGrate ? jigsawWet : jigsawTripwire || jigsawTripwireHook ? jigsawStone : jigsawPressurePlate ? jigsawStone : jigsawButton ? jigsawStone : jigsawLadder ? (jigsawWet || jigsawStone) : jigsawCarpet ? (jigsawWater || jigsawStone) : jigsawCandle ? (jigsawWet || state.getLightEmission()!=0) : (jigsawGate || jigsawDoor || jigsawTrapdoor || jigsawBed || jigsawGlass) ? (jigsawWater || jigsawWet) : jigsawFence ? jigsawWet : (jigsawWood || pileActive || magmaActive || portalActive || patchActive || patchVine || (lakeActive && !lakeOre && !args[1].endsWith("_sulfur")) || lichenActive || (!lakeActive && berries)))))throw new AssertionError("unexpected active light check");
                 if(changed)engine.checkBlock(pos);
                 if(roomReadd){
                     var replacement=Blocks.CALCITE.defaultBlockState();

@@ -394,7 +394,12 @@ impl FallTracker {
         } else {
             // The demo has no data packs and uses the built-in damage tags.
             Ok(match tag {
-                "minecraft:is_fall" => matches!(damage, "minecraft:fall" | "minecraft:stalagmite"),
+                "minecraft:is_drowning" => damage == "minecraft:drown",
+                "minecraft:is_fall" => matches!(
+                    damage,
+                    "minecraft:fall" | "minecraft:ender_pearl" | "minecraft:stalagmite"
+                ),
+                "minecraft:is_freezing" => damage == "minecraft:freeze",
                 "minecraft:bypasses_armor" => matches!(
                     damage,
                     "minecraft:fall"
@@ -436,6 +441,30 @@ impl FallTracker {
 
     pub(crate) fn blocks_damage_knockback(&self, damage: &str) -> Result<bool> {
         self.damage_tag("minecraft:no_knockback", damage)
+    }
+
+    /// Player.isInvulnerableTo checks these tags in order, returning at the
+    /// first match even when a data pack puts one source in several tags.
+    fn rule_prevents_damage(&self, damage: &str, rules: SurvivalRules) -> Result<bool> {
+        if rules.drowning_damage && rules.fall_damage && rules.fire_damage && rules.freeze_damage {
+            return Ok(false);
+        }
+        for (tag, enabled) in [
+            ("minecraft:is_drowning", rules.drowning_damage),
+            ("minecraft:is_fall", rules.fall_damage),
+            ("minecraft:is_fire", rules.fire_damage),
+            ("minecraft:is_freezing", rules.freeze_damage),
+        ] {
+            let matches = if let Some(registry) = &self.enchantments {
+                registry.damage_type_has_optional_tag(tag, damage)?
+            } else {
+                self.damage_tag(tag, damage)?
+            };
+            if matches {
+                return Ok(!enabled);
+            }
+        }
+        Ok(false)
     }
 
     fn immune_to_damage(&self, inventory: &PlayerInventory, damage: &str) -> Result<bool> {
@@ -607,6 +636,7 @@ impl FallTracker {
                 armor,
                 vitals,
                 mode,
+                rules,
                 cooldown,
                 random,
                 item_registry,
@@ -661,7 +691,7 @@ impl FallTracker {
             return Ok((LandingOutcome::default(), false));
         }
         let damage = surface.damage_type;
-        if !rules.fall_damage && self.damage_tag("minecraft:is_fall", damage)? {
+        if self.rule_prevents_damage(damage, rules)? {
             return Ok((
                 LandingOutcome {
                     amount,
@@ -736,10 +766,17 @@ impl FallTracker {
         armor: &mut crate::equipment_attributes::ArmorTracker,
         vitals: &mut PlayerVitals,
         mode: GameMode,
+        rules: SurvivalRules,
         cooldown: &mut DamageCooldown,
         random: &mut native_core::random::LegacyRandom,
         item_registry: Option<&native_resources::item_registry::ItemRegistry>,
     ) -> Result<DamageOutcome> {
+        if vitals.health <= 0.0 || matches!(mode, GameMode::Creative | GameMode::Spectator) {
+            return Ok(DamageOutcome::default());
+        }
+        if self.rule_prevents_damage(damage, rules)? {
+            return Ok(DamageOutcome::default());
+        }
         let Some((accepted_amount, fresh_hit, next_cooldown)) =
             self.prepare_damage(amount, damage, inventory, vitals, mode, Some(*cooldown))?
         else {
@@ -898,6 +935,10 @@ impl FallTracker {
 }
 
 #[cfg(test)]
+#[path = "damage_rule_tests.rs"]
+mod damage_rule_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::survival::EffectDuration;
@@ -1001,6 +1042,7 @@ mod tests {
                         &mut armor,
                         &mut vitals,
                         GameMode::Survival,
+                        SurvivalRules::default(),
                         &mut cooldown,
                         &mut random,
                         None,

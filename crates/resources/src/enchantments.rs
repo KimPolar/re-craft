@@ -1367,6 +1367,17 @@ impl OxygenEnchantments {
         tag_contains(&self.damage_tags, &ResourceId::parse(tag)?, damage)
     }
 
+    /// An absent damage tag contains no types. A present but invalid tag
+    /// remains an error so a broken data pack cannot be silently ignored.
+    pub fn damage_type_has_optional_tag(&self, tag: &str, damage: &str) -> Result<bool> {
+        let id = ResourceId::parse(tag)?;
+        match self.damage_tags.get(&id) {
+            None => Ok(false),
+            Some(Ok(values)) => Ok(values.contains(damage)),
+            Some(Err(error)) => anyhow::bail!("invalid damage type tag: {error}"),
+        }
+    }
+
     /// Check the IDs visible in the active world's data packs.
     pub fn has_damage_type(&self, damage: &str) -> Result<bool> {
         Ok(self.damage_types.contains(&ResourceId::parse(damage)?))

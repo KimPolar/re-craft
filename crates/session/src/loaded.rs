@@ -3534,6 +3534,7 @@ impl LoadedSession {
             &mut self.armor,
             &mut self.vitals,
             self.game_mode,
+            self.survival_rules,
             &mut self.damage_cooldown,
             &mut self.level_random,
             self.item_registry.as_deref(),
@@ -28776,6 +28777,7 @@ impl LoadedSession {
                     &mut armor,
                     &mut vitals,
                     self.game_mode,
+                    self.survival_rules,
                     &mut cooldown,
                     &mut random,
                     self.item_registry.as_deref(),
@@ -74236,6 +74238,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn damage_rules_preserve_burning_and_air_while_blocking_player_damage() {
+        for enabled in [false, true] {
+            for frames in [1, 4] {
+                let mut lava = session();
+                lava.set_survival_rules(crate::survival::SurvivalRules {
+                    natural_health_regeneration: false,
+                    fire_damage: enabled,
+                    ..Default::default()
+                });
+                let block = lava.intern_block(state("minecraft:lava", &[("level", "0")]));
+                for x in 7..=9 {
+                    for y in 1..=3 {
+                        for z in 7..=9 {
+                            assert!(lava.set(IVec3::new(x, y, z), block));
+                        }
+                    }
+                }
+                for _ in 0..frames {
+                    lava.update(TICK / frames);
+                }
+                assert_eq!(lava.vitals.health, if enabled { 16.0 } else { 20.0 });
+                assert_eq!(lava.player_fire_ticks, 300);
+                assert!(!lava.unresolved_player_damage);
+
+                let mut water = session();
+                water.set_survival_rules(crate::survival::SurvivalRules {
+                    natural_health_regeneration: false,
+                    drowning_damage: enabled,
+                    ..Default::default()
+                });
+                let block = water.intern_block(state("minecraft:water", &[("level", "0")]));
+                for x in 7..=9 {
+                    for y in 1..=3 {
+                        for z in 7..=9 {
+                            assert!(water.set(IVec3::new(x, y, z), block));
+                        }
+                    }
+                }
+                water.vitals.air = -19;
+                for _ in 0..frames {
+                    water.update(TICK / frames);
+                }
+                assert_eq!(water.vitals.health, if enabled { 18.0 } else { 20.0 });
+                assert_eq!(water.vitals.air, 0);
+                assert_eq!(water.take_drown_particles().len(), 8);
+                assert!(!water.unresolved_player_damage);
+            }
+        }
+    }
+
+    #[test]
     fn drowning_and_starvation_share_the_fall_damage_cooldown() {
         let mut session = session();
         let water = session.intern_block(state("minecraft:water", &[("level", "0")]));
@@ -81247,6 +81300,7 @@ pub(crate) mod tests {
             difficulty: native_persistence::world::Difficulty::Normal,
             natural_health_regeneration: false,
             fall_damage: true,
+            ..Default::default()
         });
         for _ in 0..20 {
             session.update(TICK);

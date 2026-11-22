@@ -1145,11 +1145,10 @@ impl GenerationReady {
                     native_persistence::random_sequences::RandomSequences::read(None)?,
                 )?;
             }
-            session.set_survival_rules(native_session::survival::SurvivalRules {
-                difficulty: settings.difficulty,
-                natural_health_regeneration: rules.natural_health_regeneration,
-                fall_damage: rules.fall_damage,
-            });
+            session.set_survival_rules(native_session::survival::SurvivalRules::from_game_rules(
+                settings.difficulty,
+                &rules,
+            ));
             session.set_random_tick_speed(rules.random_tick_speed as u32);
             session.set_fire_spread_radius_around_player(rules.fire_spread_radius_around_player)?;
             session.set_death_rules(native_session::DeathRules {

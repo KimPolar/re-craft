@@ -1233,6 +1233,9 @@ pub struct SurvivalRules {
     pub difficulty: Difficulty,
     pub natural_health_regeneration: bool,
     pub fall_damage: bool,
+    pub drowning_damage: bool,
+    pub fire_damage: bool,
+    pub freeze_damage: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1250,6 +1253,31 @@ impl Default for SurvivalRules {
             difficulty: Difficulty::Normal,
             natural_health_regeneration: true,
             fall_damage: true,
+            drowning_damage: true,
+            fire_damage: true,
+            freeze_damage: true,
+        }
+    }
+}
+
+impl SurvivalRules {
+    /// Read the same game-rule snapshot used to initialize the world session.
+    pub fn from_game_rules(
+        difficulty: Difficulty,
+        rules: &native_persistence::world::FluidGameRules,
+    ) -> Self {
+        use native_persistence::game_rules::RuleValue;
+        let boolean = |name| match rules.value(name) {
+            Some(RuleValue::Boolean(value)) => value,
+            _ => unreachable!("built-in damage rule must be boolean: {name}"),
+        };
+        Self {
+            difficulty,
+            natural_health_regeneration: rules.natural_health_regeneration,
+            fall_damage: rules.fall_damage,
+            drowning_damage: boolean("drowning_damage"),
+            fire_damage: boolean("fire_damage"),
+            freeze_damage: boolean("freeze_damage"),
         }
     }
 }

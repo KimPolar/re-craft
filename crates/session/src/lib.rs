@@ -860,6 +860,7 @@ impl LocalSession {
             &mut self.armor,
             &mut self.vitals,
             self.game_mode,
+            self.survival_rules,
             &mut self.damage_cooldown,
             &mut self.level_random,
             None,

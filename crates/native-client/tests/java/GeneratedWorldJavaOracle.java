@@ -7,6 +7,7 @@ import java.io.DataOutput;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -45,14 +46,17 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityProcessor;
+import net.minecraft.world.Difficulty;
 import net.minecraft.world.level.storage.TagValueInput;
 import net.minecraft.world.level.storage.TagValueOutput;
 
 /** Validate a disposable generated world and rewrite all listed chunks with Java. */
 public class GeneratedWorldJavaOracle {
     private static RegistryAccess entityAccess;
+    private static CompoundTag drownedReloadMovement;
     private static final class TestLevel extends ClientLevel {
         TestLevel() { super(null, null, null, null, 0, 0, null, false, 0L, 0); }
         @Override public int getNextEntityId() { return 1; }
@@ -62,18 +66,22 @@ public class GeneratedWorldJavaOracle {
         @Override public GameType gameMode() { return GameType.SURVIVAL; }
     }
     private static final class TestEntityLevel extends ClientLevel {
+        ClientLevel.ClientLevelData data;
         TestEntityLevel() { super(null, null, null, null, 0, 0, null, false, 0L, 0); }
         @Override public int getNextEntityId() { return 1; }
+        @Override public ClientLevel.ClientLevelData getLevelData() { return data; }
         @Override public RegistryAccess registryAccess() { return entityAccess; }
         @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() {
             return net.minecraft.world.flag.FeatureFlags.VANILLA_SET;
         }
     }
 
-    private static TestEntityLevel entityLevel() throws Exception {
+    private static TestEntityLevel entityLevel(Difficulty difficulty) throws Exception {
         var field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
         field.setAccessible(true);
-        return (TestEntityLevel) ((sun.misc.Unsafe) field.get(null)).allocateInstance(TestEntityLevel.class);
+        var level = (TestEntityLevel) ((sun.misc.Unsafe) field.get(null)).allocateInstance(TestEntityLevel.class);
+        level.data = new ClientLevel.ClientLevelData(difficulty, false, false);
+        return level;
     }
 
     private static <T> Registry<T> copyRegistry(HolderLookup.Provider lookup, ResourceKey<? extends Registry<T>> key) {
@@ -280,6 +288,90 @@ public class GeneratedWorldJavaOracle {
         return registry;
     }
 
+    private static void normalizeEntityAttributes(CompoundTag entity) {
+        entity.getList("attributes").ifPresent(attributes -> {
+            var ids = new HashSet<String>();
+            for (var item : attributes) {
+                if (!(item instanceof CompoundTag attribute)) throw new AssertionError("invalid entity attribute");
+                var id = attribute.getStringOr("id", "");
+                if (id.isEmpty() || !ids.add(id)) throw new AssertionError("missing or duplicate entity attribute " + id);
+                attribute.getList("modifiers").ifPresent(modifiers -> {
+                    var modifierIds = new HashSet<String>();
+                    for (var modifier : modifiers) {
+                        if (!(modifier instanceof CompoundTag entry)) throw new AssertionError("invalid attribute modifier");
+                        var modifierId = entry.getStringOr("id", "");
+                        if (modifierId.isEmpty() || !modifierIds.add(modifierId))
+                            throw new AssertionError("missing or duplicate attribute modifier " + modifierId);
+                    }
+                    modifiers.sort(Comparator.comparing(tag -> ((CompoundTag) tag).getStringOr("id", "")));
+                });
+            }
+            attributes.sort(Comparator.comparing(tag -> ((CompoundTag) tag).getStringOr("id", "")));
+        });
+        entity.getList("Passengers").ifPresent(passengers -> passengers.forEach(item -> {
+            if (!(item instanceof CompoundTag passenger)) throw new AssertionError("invalid entity passenger");
+            normalizeEntityAttributes(passenger);
+        }));
+    }
+
+    /** Observe the Java-only default added when a freshly saved adult drowned is reloaded. */
+    private static CompoundTag drownedReloadMovement(HolderLookup.Provider registry, TestEntityLevel level) {
+        var fresh = EntityTypes.DROWNED.create(level, EntitySpawnReason.STRUCTURE);
+        if (fresh == null) throw new AssertionError("cannot create fresh drowned");
+        var first = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, registry);
+        if (!fresh.save(first)) throw new AssertionError("cannot save fresh drowned");
+        var original = first.buildResult();
+        var initialAttributes = original.getList("attributes").orElseThrow();
+        if (!initialAttributes.isEmpty() || original.getByteOr("IsBaby", (byte) -1) != 0)
+            throw new AssertionError("fresh drowned is not the expected adult");
+        var loaded = EntityType.loadEntityRecursive(TagValueInput.create(ProblemReporter.DISCARDING, registry, original),
+                level, EntitySpawnReason.LOAD, EntityProcessor.NOP);
+        if (loaded == null) throw new AssertionError("cannot reload fresh drowned");
+        var output = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, registry);
+        if (!loaded.save(output)) throw new AssertionError("cannot resave fresh drowned");
+        var rewritten = output.buildResult();
+        var attributes = rewritten.getList("attributes").orElseThrow();
+        if (attributes.size() != 1 || !(attributes.get(0) instanceof CompoundTag movement)
+                || !movement.getStringOr("id", "").equals("minecraft:movement_speed")
+                || movement.getDoubleOr("base", Double.NaN) != (double) 0.23f
+                || movement.get("modifiers") != null)
+            throw new AssertionError("unexpected Java drowned reload attribute: " + attributes);
+        var expected = original.copy();
+        expected.getList("attributes").orElseThrow().add(movement.copy());
+        normalizeEntityAttributes(expected);
+        normalizeEntityAttributes(rewritten);
+        if (!expected.equals(rewritten)) throw new AssertionError("unexpected Java drowned reload change");
+        return movement.copy();
+    }
+
+    private static void prepareExpectedEntity(CompoundTag entity, HolderLookup.Provider registry, TestEntityLevel level) {
+        if (entity.getStringOr("id", "").equals("minecraft:drowned")
+                && entity.getByteOr("IsBaby", (byte) -1) == 0) {
+            entity.getList("attributes").ifPresent(attributes -> {
+                boolean hasMovement = attributes.stream().anyMatch(item -> item instanceof CompoundTag attribute
+                        && attribute.getStringOr("id", "").equals("minecraft:movement_speed"));
+                if (!hasMovement) {
+                    if (drownedReloadMovement == null) drownedReloadMovement = drownedReloadMovement(registry, level);
+                    attributes.add(drownedReloadMovement.copy());
+                }
+            });
+        }
+        entity.getList("Passengers").ifPresent(passengers -> passengers.forEach(item -> {
+            if (!(item instanceof CompoundTag passenger)) throw new AssertionError("invalid entity passenger");
+            prepareExpectedEntity(passenger, registry, level);
+        }));
+    }
+
+    private static boolean sameEntityAfterReload(CompoundTag original, CompoundTag rewritten,
+            HolderLookup.Provider registry, TestEntityLevel level) {
+        var expected = original.copy();
+        var actual = rewritten.copy();
+        prepareExpectedEntity(expected, registry, level);
+        normalizeEntityAttributes(expected);
+        normalizeEntityAttributes(actual);
+        return expected.equals(actual);
+    }
+
     private static void verifyEntityRoundTrip(CompoundTag entity, HolderLookup.Provider registry,
             TestEntityLevel level, String location) {
         var id = Identifier.parse(entity.getStringOr("id", ""));
@@ -293,13 +385,49 @@ public class GeneratedWorldJavaOracle {
         if (!loaded.save(output) || !problems.isEmpty())
             throw new AssertionError("cannot save entity " + id + " in " + location + ": " + problems.getReport());
         var rewritten = output.buildResult();
-        if (!entity.equals(rewritten))
+        if (!sameEntityAfterReload(entity, rewritten, registry, level))
             throw new AssertionError("entity " + id + " changed on Java load/save in " + location + ": " + entity + " != " + rewritten);
+    }
+
+    private static void verifyDrownedReloadOracle() throws Exception {
+        var registry = entityRegistry();
+        var level = entityLevel(Difficulty.NORMAL);
+        var fresh = EntityTypes.DROWNED.create(level, EntitySpawnReason.STRUCTURE);
+        if (fresh == null) throw new AssertionError("cannot create fresh drowned");
+        fresh.getAttribute(net.minecraft.world.entity.ai.attributes.Attributes.MAX_HEALTH).setBaseValue(21.0);
+        var first = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, registry);
+        if (!fresh.save(first)) throw new AssertionError("cannot save fresh drowned");
+        var original = first.buildResult();
+        var loaded = EntityType.loadEntityRecursive(TagValueInput.create(ProblemReporter.DISCARDING, registry, original),
+                level, EntitySpawnReason.LOAD, EntityProcessor.NOP);
+        if (loaded == null) throw new AssertionError("cannot reload fresh drowned");
+        var second = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, registry);
+        if (!loaded.save(second)) throw new AssertionError("cannot resave fresh drowned");
+        var rewritten = second.buildResult();
+        if (!sameEntityAfterReload(original, rewritten, registry, level))
+            throw new AssertionError("Java's own fresh drowned did not survive reload");
+        var damaged = rewritten.copy();
+        damaged.putFloat("Health", 19.0f);
+        if (sameEntityAfterReload(original, damaged, registry, level))
+            throw new AssertionError("drowned oracle accepted changed health");
+        var changedMovement = rewritten.copy();
+        var movement = changedMovement.getList("attributes").orElseThrow().stream()
+                .map(tag -> (CompoundTag) tag)
+                .filter(attribute -> attribute.getStringOr("id", "").equals("minecraft:movement_speed"))
+                .findFirst().orElseThrow();
+        movement.putDouble("base", 0.5);
+        if (sameEntityAfterReload(original, changedMovement, registry, level))
+            throw new AssertionError("drowned oracle accepted changed movement speed");
+        var missingAttribute = rewritten.copy();
+        missingAttribute.getList("attributes").orElseThrow().removeIf(tag ->
+                ((CompoundTag) tag).getStringOr("id", "").equals("minecraft:max_health"));
+        if (sameEntityAfterReload(original, missingAttribute, registry, level))
+            throw new AssertionError("drowned oracle accepted a missing attribute");
     }
 
     private static int verifyProtoEntities(Path input) throws Exception {
         var registry = entityRegistry();
-        var level = entityLevel();
+        var level = entityLevel(Difficulty.NORMAL);
         var document = NbtIo.read(input);
         var entities = document.getListOrEmpty("entities");
         if (entities.isEmpty()) throw new AssertionError("spawned entities missing");
@@ -310,14 +438,14 @@ public class GeneratedWorldJavaOracle {
         return entities.size();
     }
 
-    private static int verifySidecars(Path world, String kind, Path list) throws Exception {
+    private static int verifySidecars(Path world, String kind, Path list, Difficulty difficulty) throws Exception {
         var positions = Files.readAllLines(list);
         var directory = world.resolve("dimensions/minecraft/overworld/" + kind);
         var poiOps = RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY)
                 .createSerializationContext(NbtOps.INSTANCE);
         int entityCount = 0;
         var entityRegistry = entityRegistry();
-        var entityLevel = kind.equals("entities") ? entityLevel() : null;
+        var entityLevel = kind.equals("entities") ? entityLevel(difficulty) : null;
         for (var position : positions) {
             var coordinates = position.split(" ");
             if (coordinates.length != 2) throw new AssertionError("invalid " + kind + " position " + position);
@@ -377,6 +505,12 @@ public class GeneratedWorldJavaOracle {
             out.println("PORTAL_ORACLE_OK");
             return;
         }
+        if (args[0].equals("--drowned-self-test")) {
+            verifyDrownedReloadOracle();
+            out.println("DROWNED_ORACLE_OK");
+            return;
+        }
+        verifyDrownedReloadOracle();
         var world = Path.of(args[0]);
         long seed = Long.parseLong(args[1]);
         var worldSpawn = new BlockPos(Integer.parseInt(args[2]), Integer.parseInt(args[3]), Integer.parseInt(args[4]));
@@ -499,8 +633,8 @@ public class GeneratedWorldJavaOracle {
         }
         }
         structures.finish();
-        int entityCount = verifySidecars(world, "entities", Path.of(args[9]));
-        verifySidecars(world, "poi", Path.of(args[10]));
+        int entityCount = verifySidecars(world, "entities", Path.of(args[9]), loaded.getDifficulty());
+        verifySidecars(world, "poi", Path.of(args[10]), loaded.getDifficulty());
         out.println("STRUCTURE_TYPES " + String.join(",", structureTypes));
         out.println("STRUCTURES " + structures.portalStarts + " " + structures.portalReferences + " "
                 + structures.mineshaftStarts + " " + structures.mineshaftReferences);

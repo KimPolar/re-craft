@@ -476,6 +476,8 @@ impl MenuAssets {
         font_options: FontOptions,
     ) -> Result<Self> {
         let mut stack = ResourceStack::open(minecraft_dir)?;
+        // Java reads this from the client JAR, not from resource packs.
+        let deprecated = stack.read_asset("assets/minecraft/lang/deprecated.json")?;
         for pack in packs {
             stack.push_pack(pack)?;
         }
@@ -781,9 +783,12 @@ impl MenuAssets {
         let locale =
             selected_language(selection.as_deref().unwrap_or(&options), &languages).to_owned();
         let namespaces = stack.asset_namespaces()?;
-        let language = load_language_layers(&mut stack, &namespaces, &locale, |name| {
+        let mut language = load_language_layers(&mut stack, &namespaces, &locale, |name| {
             index.read(minecraft_dir, name).ok()
         })?;
+        if let Some(deprecated) = deprecated {
+            apply_deprecated_translations(&mut language, &deprecated);
+        }
         let player_skin = Arc::new(crate::player_skin::PlayerSkin::load(&mut stack, None)?);
         let trim_registry = Arc::new(
             crate::equipment_visual::TrimRegistry::load(&mut stack).unwrap_or_else(|error| {
@@ -957,6 +962,30 @@ fn load_language_layers(
         }
     }
     Ok(language)
+}
+
+/// The Java client applies the built-in removal and rename list after merging
+/// English, the selected locale, and every resource pack.
+fn apply_deprecated_translations(language: &mut HashMap<String, String>, bytes: &[u8]) {
+    #[derive(serde::Deserialize)]
+    struct DeprecatedTranslations {
+        removed: Vec<String>,
+        renamed: HashMap<String, String>,
+    }
+
+    let Ok(deprecated) = serde_json::from_slice::<DeprecatedTranslations>(bytes) else {
+        return;
+    };
+    for key in deprecated.removed {
+        language.remove(&key);
+    }
+    for (old, new) in deprecated.renamed {
+        if let Some(value) = language.remove(&old) {
+            language.insert(new, value);
+        } else {
+            language.remove(&new);
+        }
+    }
 }
 
 /// Java's language parser accepts JSON primitives and keeps the original
@@ -1300,6 +1329,29 @@ mod tests {
     }
 
     #[test]
+    fn deprecated_translations_are_applied_after_layers() {
+        let mut language = HashMap::from([
+            ("old".into(), "from pack".into()),
+            ("new".into(), "overwritten".into()),
+            ("removed".into(), "gone".into()),
+            ("missing_target".into(), "also gone".into()),
+            ("self".into(), "preserved".into()),
+        ]);
+        apply_deprecated_translations(
+            &mut language,
+            br#"{"removed":["removed"],"renamed":{"old":"new","missing":"missing_target","self":"self"}}"#,
+        );
+        assert_eq!(language.get("new").map(String::as_str), Some("from pack"));
+        assert_eq!(language.get("self").map(String::as_str), Some("preserved"));
+        assert!(!language.contains_key("old"));
+        assert!(!language.contains_key("removed"));
+        assert!(!language.contains_key("missing_target"));
+        let previous = language.clone();
+        apply_deprecated_translations(&mut language, br#"{"removed":[],"renamed":[]}"#);
+        assert_eq!(language, previous);
+    }
+
+    #[test]
     fn languages_merge_english_locale_and_pack_layers() {
         use std::collections::{BTreeMap, BTreeSet};
 
@@ -1432,7 +1484,9 @@ mod tests {
             (
                 "assets/minecraft/lang/en_us.json".into(),
                 vec![
-                    bytes(r#"{"english":"English","shared":"base","fallback":"original"}"#),
+                    bytes(
+                        r#"{"english":"English","shared":"base","fallback":"original","gamerule.keepInventory":"English keep","gamerule.minecraft.keep_inventory":"direct English"}"#,
+                    ),
                     bytes(
                         r#"{"shared":"english pack","pack_only":"present","number":1e+02,"negative_zero":-0.00,"flag":true,"format":"%2$04d / %.2f / %s / %%d"}"#,
                     ),
@@ -1442,7 +1496,9 @@ mod tests {
                 "assets/minecraft/lang/ko_kr.json".into(),
                 vec![
                     bytes(r#"{"shared":"lower pack","lower_only":"kept"}"#),
-                    bytes(r#"{"shared":"higher pack"}"#),
+                    bytes(
+                        r#"{"shared":"higher pack","gamerule.keepInventory":"pack keep","gamerule.minecraft.keep_inventory":"direct pack"}"#,
+                    ),
                 ],
             ),
             (
@@ -1450,7 +1506,7 @@ mod tests {
                 vec![bytes(r#"{"example.key":"custom namespace"}"#)],
             ),
         ]));
-        let actual = load_language_layers(
+        let mut actual = load_language_layers(
             &mut provider,
             &BTreeSet::from(["example".into(), "minecraft".into()]),
             "ko_kr",
@@ -1462,6 +1518,11 @@ mod tests {
         let game = std::env::var_os("MINECRAFT_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let mut vanilla = ResourceStack::open(&game)?;
+        let deprecated = vanilla
+            .read_asset("assets/minecraft/lang/deprecated.json")?
+            .context("deprecated translations missing")?;
+        apply_deprecated_translations(&mut actual, &deprecated);
         let version = game.join("versions/26.3");
         let manifest: Value = serde_json::from_slice(&fs::read(version.join("26.3.json"))?)?;
         let temp = tempfile::tempdir()?;
@@ -1513,9 +1574,13 @@ mod tests {
             .lines()
             .filter_map(|line| line.split_once('\t'))
             .collect();
-        assert_eq!(lines.len(), 11);
+        assert_eq!(lines.len(), 13);
         for (key, expected) in lines {
-            assert_eq!(actual.get(key).map(String::as_str), Some(expected), "{key}");
+            assert_eq!(
+                actual.get(key).map_or(key, String::as_str),
+                expected,
+                "{key}"
+            );
         }
         Ok(())
     }

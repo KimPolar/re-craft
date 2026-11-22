@@ -16,12 +16,12 @@ public class LanguageLayersOracle {
     public static void main(String[] args) {
         Map<String, List<Resource>> layers = Map.of(
             "minecraft:lang/en_us.json", List.of(
-                resource("{\"english\":\"English\",\"shared\":\"base\",\"fallback\":\"original\"}"),
+                resource("{\"english\":\"English\",\"shared\":\"base\",\"fallback\":\"original\",\"gamerule.keepInventory\":\"English keep\",\"gamerule.minecraft.keep_inventory\":\"direct English\"}"),
                 resource("{\"shared\":\"english pack\",\"pack_only\":\"present\",\"number\":1e+02,\"negative_zero\":-0.00,\"flag\":true,\"format\":\"%2$04d / %.2f / %s / %%d\"}")),
             "minecraft:lang/ko_kr.json", List.of(
                 resource("{\"shared\":\"Korean\",\"korean_only\":\"retained\"}"),
                 resource("{\"shared\":\"lower pack\",\"lower_only\":\"kept\"}"),
-                resource("{\"shared\":\"higher pack\"}")),
+                resource("{\"shared\":\"higher pack\",\"gamerule.keepInventory\":\"pack keep\",\"gamerule.minecraft.keep_inventory\":\"direct pack\"}")),
             "example:lang/ko_kr.json", List.of(resource("{\"example.key\":\"custom namespace\"}"))
         );
         ResourceManager manager = (ResourceManager) Proxy.newProxyInstance(
@@ -32,7 +32,7 @@ public class LanguageLayersOracle {
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         ClientLanguage language = ClientLanguage.loadFrom(manager, List.of("en_us", "ko_kr"), false);
-        for (String key : List.of("english", "fallback", "pack_only", "korean_only", "lower_only", "shared", "example.key", "number", "negative_zero", "flag", "format")) {
+        for (String key : List.of("english", "fallback", "pack_only", "korean_only", "lower_only", "shared", "example.key", "number", "negative_zero", "flag", "format", "gamerule.keepInventory", "gamerule.minecraft.keep_inventory")) {
             System.out.println(key + "\t" + language.getOrDefault(key));
         }
     }

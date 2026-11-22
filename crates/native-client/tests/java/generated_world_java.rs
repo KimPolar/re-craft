@@ -1,6 +1,7 @@
 //! Opt-in round trip through the installed Java 26.3 codecs in a temporary world.
 use super::*;
 use native_persistence::world::ChunkPos;
+use native_session::GameSession;
 use std::{path::PathBuf, process::Command, time::Duration};
 
 #[path = "generated_world_fixture_java.rs"]
@@ -283,7 +284,7 @@ fn generated_world_seed_one_round_trips_through_java() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires Minecraft 26.3 and Java 25 JDK; the ticked player can have unresolved fire or lava effects"]
+#[ignore = "requires Minecraft 26.3 and Java 25 JDK; generates a temporary world"]
 fn generated_world_seed_one_round_trips_ticked_player_through_java() -> Result<()> {
     generated_world_round_trips_through_java(1, GenerationCheck::TickedPlayer)
 }
@@ -551,7 +552,27 @@ fn generated_world_round_trips_through_java(seed: i64, check: GenerationCheck) -
         .materialize_with_defaults(&dimension, &defaults)
     };
     let mut session_entity_chunks = 0usize;
+    let initial_snapshot = stage.initial.session.snapshot();
+    let initial_terrain = initial_snapshot
+        .world
+        .loaded()
+        .context("initial session terrain missing")?;
     for &pos in session_targets.iter() {
+        let session_chunk = initial_terrain
+            .chunks
+            .get(&pos)
+            .context("initial session target is missing")?;
+        ensure!(
+            session_chunk.status.as_deref() == Some("minecraft:full")
+                && session_chunk.block_light_correct,
+            "postprocessed initial target is not a light-correct FULL chunk: {pos:?}"
+        );
+        ensure!(
+            reader
+                .read_chunk(pos.x, pos.z)?
+                .is_some_and(|chunk| chunk.is_full()),
+            "staged target is not FULL: {pos:?}"
+        );
         let staged_entities = reader.read_entity_chunk(pos.x, pos.z)?;
         match (
             stage.initial.session.saved_entity_chunk(pos),
@@ -961,6 +982,10 @@ fn generated_world_round_trips_through_java(seed: i64, check: GenerationCheck) -
         let initial_tick = session.snapshot().tick;
         let initial_position = native_session::player_data::read_saved_position(&player)?
             .context("initial player position missing")?;
+        #[cfg(debug_assertions)]
+        if check == GenerationCheck::TickedPlayer {
+            session.debug_seed_random_ticks(0x1234_5678, 42);
+        }
         session.submit_command(PlayerCommand::QueryWorldSeed);
         session.submit_command(PlayerCommand::ToggleInventory);
         session.submit_command(PlayerCommand::Move {

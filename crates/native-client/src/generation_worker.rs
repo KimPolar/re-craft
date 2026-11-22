@@ -957,8 +957,13 @@ impl GenerationReady {
             targets.contains(&player_chunk),
             "generated player is outside light-complete targets"
         );
-        let mut world =
-            generated_session_world(&mesh.world, &targets, self.postprocessed.is_some());
+        let mut world = generated_session_world(
+            &mesh.world,
+            &targets,
+            self.postprocessed
+                .as_ref()
+                .map(|processed| &processed.region.chunks),
+        )?;
         ensure!(
             world.chunks.len() == targets.len(),
             "generated session target is missing"
@@ -1267,11 +1272,14 @@ fn generated_session_block_entities(
 
 /// A generated light snapshot includes neighboring chunks. Its transient
 /// session must not import their ticks or block-entity data before streaming.
+/// Only targets with completed conversion and postprocessing are exposed as
+/// FULL. The holder's ticking future and a coordinated world save still need
+/// separate validation.
 fn generated_session_world(
     source: &native_world::loaded::World,
     targets: &BTreeSet<ChunkPos>,
-    converted_ticks: bool,
-) -> native_world::loaded::World {
+    completed: Option<&BTreeSet<ChunkPos>>,
+) -> Result<native_world::loaded::World> {
     let mut world = source.clone();
     world.chunks.retain(|pos, _| targets.contains(pos));
     world.missing_chunks.retain(|pos| targets.contains(pos));
@@ -1281,7 +1289,30 @@ fn generated_session_world(
     world
         .saved_fluid_ticks
         .retain(|pos, _| targets.contains(pos));
-    if converted_ticks {
+    if let Some(completed) = completed {
+        ensure!(
+            targets.is_subset(completed),
+            "generated session target is not postprocessed"
+        );
+        ensure!(
+            world.chunks.len() == targets.len(),
+            "generated session target is missing"
+        );
+        for (&pos, chunk) in &mut world.chunks {
+            ensure!(chunk.position == pos, "generated chunk position differs");
+            let stage = chunk
+                .status
+                .as_deref()
+                .and_then(GenerationStage::from_id)
+                .context("generated chunk status is invalid")?;
+            ensure!(
+                stage >= GenerationStage::Terrain,
+                "generated chunk has no terrain"
+            );
+            if stage != GenerationStage::Full {
+                Arc::make_mut(chunk).status = Some("minecraft:full".into());
+            }
+        }
         // The activated LevelChunk queues are installed separately below.
         // Retaining the protochunk lists here would enqueue them a second time.
         world.saved_block_ticks.clear();
@@ -1293,7 +1324,7 @@ fn generated_session_world(
     world
         .live_block_entities
         .retain(|pos, _| targets.contains(pos));
-    world
+    Ok(world)
 }
 
 pub enum GenerationResult {
@@ -7161,7 +7192,7 @@ mod tests {
     #[test]
     fn generated_session_retains_only_selected_chunk_metadata() {
         use native_world::loaded::{
-            Chunk, SavedBlockEntities, SavedBlockTick, SavedFluidTick, World,
+            Chunk, SavedBlockEntities, SavedBlockTick, SavedFluidTick, Section, World,
         };
         let home = ChunkPos { x: 0, z: 0 };
         let neighbor = ChunkPos { x: -1, z: 0 };
@@ -7171,9 +7202,17 @@ mod tests {
                 pos,
                 Arc::new(Chunk {
                     position: pos,
-                    status: None,
+                    status: Some("minecraft:terrain".into()),
                     block_light_correct: false,
-                    sections: BTreeMap::new(),
+                    sections: BTreeMap::from([(
+                        0,
+                        Arc::new(Section {
+                            blocks: None,
+                            biomes: None,
+                            block_light: None,
+                            sky_light: None,
+                        }),
+                    )]),
                 }),
             );
             source.saved_block_ticks.insert(
@@ -7202,7 +7241,7 @@ mod tests {
                 .insert(pos, SavedBlockEntities::Empty);
             source.missing_chunks.insert(pos);
         }
-        let world = generated_session_world(&source, &BTreeSet::from([home]), false);
+        let world = generated_session_world(&source, &BTreeSet::from([home]), None).unwrap();
         assert_eq!(world.chunks.len(), 1);
         assert!(Arc::ptr_eq(&world.chunks[&home], &source.chunks[&home]));
         assert_eq!(
@@ -7233,7 +7272,27 @@ mod tests {
         assert_eq!(source.saved_block_ticks.len(), 2);
         assert_eq!(source.saved_fluid_ticks.len(), 2);
         assert_eq!(source.chunks.len(), 2);
-        let converted = generated_session_world(&source, &BTreeSet::from([home]), true);
+        let completed = BTreeSet::from([home]);
+        assert!(generated_session_world(&source, &completed, Some(&BTreeSet::new())).is_err());
+        let mut missing = source.clone();
+        missing.chunks.remove(&home);
+        assert!(generated_session_world(&missing, &completed, Some(&completed)).is_err());
+        let mut invalid = source.clone();
+        Arc::make_mut(invalid.chunks.get_mut(&home).unwrap()).status = None;
+        assert!(generated_session_world(&invalid, &completed, Some(&completed)).is_err());
+        let converted = generated_session_world(&source, &completed, Some(&completed)).unwrap();
+        assert_eq!(
+            converted.chunks[&home].status.as_deref(),
+            Some("minecraft:full")
+        );
+        assert_eq!(
+            source.chunks[&home].status.as_deref(),
+            Some("minecraft:terrain")
+        );
+        assert!(Arc::ptr_eq(
+            &converted.chunks[&home].sections[&0],
+            &source.chunks[&home].sections[&0]
+        ));
         assert!(converted.saved_block_ticks.is_empty());
         assert!(converted.saved_fluid_ticks.is_empty());
         assert_eq!(

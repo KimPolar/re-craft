@@ -33,6 +33,10 @@ mod kelp_shape_tests;
 mod tall_shape_tests;
 
 #[cfg(test)]
+#[path = "postprocessing_world_torch_tests.rs"]
+mod torch_shape_tests;
+
+#[cfg(test)]
 #[path = "postprocessing_world_wall_tests.rs"]
 mod wall_shape_tests;
 
@@ -1820,6 +1824,7 @@ enum DryBlock {
     Mushroom,
     Leaves,
     Snowy,
+    WallTorch,
 }
 
 // Full cubes whose block states have no properties and whose Java shape
@@ -2093,6 +2098,13 @@ fn leaf_distance(state: &BlockState) -> Result<Option<u8>> {
 }
 
 fn supported_postprocessing_block(state: &BlockState) -> Result<DryBlock> {
+    if matches!(
+        state.name.as_str(),
+        "minecraft:wall_torch" | "minecraft:soul_wall_torch"
+    ) {
+        ensure!(wall_torch_facing(state).is_some(), "invalid wall torch state");
+        return Ok(DryBlock::WallTorch);
+    }
     if leaf_distance(state)?.is_some() {
         return Ok(DryBlock::Leaves);
     }
@@ -2113,6 +2125,23 @@ fn supported_postprocessing_block(state: &BlockState) -> Result<DryBlock> {
         name if inert_generated_full_cube(name) => Ok(DryBlock::Plain),
         _ => bail!("unsupported generated postprocessing block {}", state.name),
     }
+}
+
+fn wall_torch_facing(state: &BlockState) -> Option<[i32; 3]> {
+    if !matches!(
+        state.name.as_str(),
+        "minecraft:wall_torch" | "minecraft:soul_wall_torch"
+    ) || state.properties.len() != 1
+    {
+        return None;
+    }
+    Some(match state.properties.get("facing")?.as_str() {
+        "north" => [0, 0, -1],
+        "south" => [0, 0, 1],
+        "west" => [-1, 0, 0],
+        "east" => [1, 0, 0],
+        _ => return None,
+    })
 }
 
 fn ladder_state(state: &BlockState) -> Option<(glam::IVec3, bool)> {
@@ -4739,6 +4768,13 @@ impl GeneratedBlockView<'_> {
             flags == 276 && next.name == "minecraft:air" && next.properties.is_empty(),
             "unsupported generated postprocessing write"
         );
+        if wall_torch_facing(&old).is_some() {
+            ensure!(
+                native_world::sky_light::same_sky_behavior(&old, next) == Some(true),
+                "wall torch removal changes direct sky sources"
+            );
+            return self.write_postprocessed_state(pos, &old, next);
+        }
         ensure!(
             matches!(supported_postprocessing_block(&old)?, DryBlock::Mushroom),
             "postprocessing source is not a mushroom"
@@ -5509,6 +5545,19 @@ impl ShapeEdgeWorld for GeneratedBlockView<'_> {
             }
             DryBlock::Snowy => {
                 return snowy_shape_update(state, direction, neighbor, self.snow_tags);
+            }
+            DryBlock::WallTorch => {
+                let facing = wall_torch_facing(state).context("invalid wall torch state")?;
+                if direction == [-facing[0], -facing[1], -facing[2]] {
+                    let support =
+                        self.read(std::array::from_fn(|i| pos[i].wrapping_add(direction[i])))?;
+                    if !super::ore::generation_face_sturdy(&support, facing)? {
+                        return Ok(BlockState {
+                            name: "minecraft:air".into(),
+                            properties: Default::default(),
+                        });
+                    }
+                }
             }
             DryBlock::Plain | DryBlock::Mushroom => {}
         }
@@ -6524,7 +6573,7 @@ pub(crate) mod tests {
         );
     }
 
-    fn fixture_maps(surface: i32) -> native_persistence::heightmap::FullHeightmaps {
+    pub(super) fn fixture_maps(surface: i32) -> native_persistence::heightmap::FullHeightmaps {
         use native_persistence::heightmap::{
             FullHeightmaps, GeneratedHeightmaps, HeightBounds, encode_generated_heightmaps,
             generated_full_heightmaps,

@@ -6923,6 +6923,9 @@ fn magma_opaque_source(old: &BlockState, magma: &BlockState) -> bool {
 // These vanilla blocks have no block entity, POI, or setBlock postprocessing.
 // Reject unknown data-pack effects until their semantics can be preserved.
 fn geode_safe_state(state: &BlockState) -> Result<()> {
+    if tree_glow_lichen(state)? {
+        return Ok(());
+    }
     if matches!(
         state.name.as_str(),
         "minecraft:amethyst_block"
@@ -8944,6 +8947,14 @@ impl OreVeinWorld for DecorationRegion<'_> {
                             || (matches!(old.name.as_str(), "minecraft:water" | "minecraft:lava")
                                 && ((state.name == "minecraft:calcite"
                                     && state.properties.is_empty())
+                                    || geode_full_cube(state)?)
+                                && native_world::block_light::same_light_behavior(&old, state)
+                                    == Some(false))
+                            || (tree_glow_lichen(&old)?
+                                && ((matches!(
+                                    state.name.as_str(),
+                                    "minecraft:air" | "minecraft:calcite"
+                                ) && state.properties.is_empty())
                                     || geode_full_cube(state)?)
                                 && native_world::block_light::same_light_behavior(&old, state)
                                     == Some(false))
@@ -14232,6 +14243,30 @@ mod tests {
 
     #[test]
     #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn staged_geode_lichen_replacement_matches_java_light() {
+        check_staged_light_modes(&[
+            "vine_active_geode_glow_lichen_dry_to_air",
+            "vine_active_self_geode_glow_lichen_wet_to_air",
+            "vine_active_geode_glow_lichen_dry_to_smooth_basalt",
+            "vine_active_self_geode_glow_lichen_wet_to_smooth_basalt",
+            "vine_active_geode_glow_lichen_wet_to_calcite",
+        ]);
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn queued_geode_lichen_replacement_matches_java_light() {
+        check_generation_light_modes(
+            &[
+                "vine_active_geode_glow_lichen_dry_to_air",
+                "vine_active_self_geode_glow_lichen_wet_to_smooth_basalt",
+            ],
+            true,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
     fn staged_mineshaft_replaces_crystals_like_java_light() {
         check_staged_light_modes(&[
             "vine_active_mineshaft_small_amethyst_bud_to_cave_air",
@@ -14914,7 +14949,20 @@ mod tests {
                     .or_else(|| name.strip_suffix("_air_then"))
                     .or_else(|| name.strip_suffix("_air"))
                     .unwrap();
-                let mut source = if name.starts_with("deepslate_") {
+                let lichen = matches!(name, "glow_lichen_dry" | "glow_lichen_wet");
+                let mut source = if lichen {
+                    let mut source = state("glow_lichen");
+                    for face in ["down", "up", "north", "south", "west", "east"] {
+                        source
+                            .properties
+                            .insert(face.into(), (face == "north").to_string());
+                    }
+                    source.properties.insert(
+                        "waterlogged".into(),
+                        (name == "glow_lichen_wet").to_string(),
+                    );
+                    source
+                } else if name.starts_with("deepslate_") {
                     let mut source = state("deepslate");
                     source.properties.insert(
                         "axis".into(),
@@ -19080,6 +19128,31 @@ mod tests {
             }
         }
         assert_eq!(region.world.saved_fluid_ticks[&chunk].len(), 4);
+        let mut lichen = state("glow_lichen");
+        for face in ["down", "up", "north", "south", "west", "east"] {
+            lichen
+                .properties
+                .insert(face.into(), (face == "north").to_string());
+        }
+        for (x, wet) in [(4, false), (5, true)] {
+            lichen
+                .properties
+                .insert("waterlogged".into(), wet.to_string());
+            region.set_section_block([x, 4, 0], &lichen).unwrap();
+            region.schedule_geode_fluid([x, 4, 0]).unwrap();
+            region.schedule_geode_fluid([x, 4, 0]).unwrap();
+            assert!(!region.geode_can_grow(&lichen).unwrap());
+            assert_eq!(
+                region.world.saved_fluid_ticks[&chunk].len(),
+                4 + usize::from(wet)
+            );
+        }
+        assert_eq!(
+            region.world.saved_fluid_ticks[&chunk].last().unwrap().fluid,
+            "minecraft:water"
+        );
+        lichen.properties.remove("north");
+        assert!(geode_safe_state(&lichen).is_err());
         region.finish().unwrap();
     }
 

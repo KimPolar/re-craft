@@ -346,17 +346,27 @@ public class StagedGenerationLightEngineOracle implements LightChunkGetter, Bloc
                 var name=args[1].substring(args[1].indexOf(marker)+marker.length());
                 if(roomReadd)name=name.substring(0,name.length()-5);
                 name=(geodeActive || mineshaftActive) ? name.split("_to_",2)[0] : name.substring(0,name.length()-4);
+                boolean geodeLichen=geodeActive && (name.equals("glow_lichen_dry") || name.equals("glow_lichen_wet"));
+                boolean geodeLichenWet=geodeLichen && name.endsWith("_wet");
+                if(geodeLichen)name="glow_lichen";
                 var axis=name.startsWith("deepslate_") ? name.substring("deepslate_".length()) : "";
                 var block=net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(net.minecraft.resources.Identifier.parse("minecraft:"+(axis.isEmpty()?name:"deepslate")));
                 var source=block.defaultBlockState();
                 if(!axis.isEmpty())source=source.setValue(net.minecraft.world.level.block.RotatedPillarBlock.AXIS,Direction.Axis.byName(axis));
                 if(name.equals("redstone_ore"))source=source.setValue(net.minecraft.world.level.block.RedStoneOreBlock.LIT,true);
                 if(name.equals("oak_fence"))source=source.setValue(net.minecraft.world.level.block.FenceBlock.NORTH,true);
+                if(geodeLichen)source=source.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.NORTH,true).setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED,geodeLichenWet);
                 var target=geodeActive ? net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(net.minecraft.resources.Identifier.parse("minecraft:"+args[1].split("_to_",2)[1])).defaultBlockState() : Blocks.CAVE_AIR.defaultBlockState();
+                if(geodeLichen)
+                    for(var lichen:block.getStateDefinition().getPossibleStates()) {
+                        var fluid=lichen.getFluidState();
+                        var wet=lichen.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED);
+                        if(lichen.hasBlockEntity() || net.minecraft.world.entity.ai.village.poi.PoiTypes.hasPoi(lichen) || lichen.getPostProcessPos(null,BlockPos.ZERO)!=null || (wet ? !fluid.isSource() || fluid.getType()!=net.minecraft.world.level.material.Fluids.WATER : !fluid.isEmpty()))throw new AssertionError("unsupported geode lichen source "+lichen);
+                    }
                 if(geodeActive && (name.equals("water") || name.equals("lava")))
                     for(var fluid:block.getStateDefinition().getPossibleStates())
                         if(fluid.hasBlockEntity() || net.minecraft.world.entity.ai.village.poi.PoiTypes.hasPoi(fluid) || fluid.getPostProcessPos(null,BlockPos.ZERO)!=null || !LightEngine.hasDifferentLightProperties(fluid,target))throw new AssertionError("unsupported geode fluid source "+fluid+" -> "+target);
-                if(source.hasBlockEntity() || net.minecraft.world.entity.ai.village.poi.PoiTypes.hasPoi(source) || source.getPostProcessPos(null,BlockPos.ZERO)!=null || (mineshaftActive && !source.getFluidState().isEmpty()) || (!source.isSolid() && !source.isAir() && !(geodeActive && (name.equals("oak_fence") || name.equals("water") || name.equals("lava"))) && !mineshaftActive) || !LightEngine.hasDifferentLightProperties(source,target))throw new AssertionError("invalid room source "+source);
+                if(source.hasBlockEntity() || net.minecraft.world.entity.ai.village.poi.PoiTypes.hasPoi(source) || source.getPostProcessPos(null,BlockPos.ZERO)!=null || (mineshaftActive && !source.getFluidState().isEmpty()) || (!source.isSolid() && !source.isAir() && !(geodeActive && (name.equals("oak_fence") || name.equals("water") || name.equals("lava") || geodeLichen)) && !mineshaftActive) || !LightEngine.hasDifferentLightProperties(source,target))throw new AssertionError("invalid room source "+source);
                 fake.section.setBlockState(0,10,8,source);w.edits.put(new BlockPos(16,10,8),source);
             }
             if(x==1 && z==0 && (jigsawWet || jigsawWater)) {

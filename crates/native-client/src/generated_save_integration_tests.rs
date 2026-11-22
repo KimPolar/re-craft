@@ -15,6 +15,13 @@ use native_world::{
 
 use crate::generation_pipeline::{InitialWorldOptions, InitialWorldPipeline, InitialWorldResult};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MiningScenario {
+    None,
+    Ground,
+    PlacedOre,
+}
+
 /// Keep this private test world separate from the user's actual saves.
 #[test]
 #[ignore = "requires Minecraft Java Edition 26.3 and long-running world generation"]
@@ -147,9 +154,109 @@ fn existing_generated_world_saves_after_survival_mining() -> Result<()> {
         .session_guard()
         .context("test world session lock is missing")?;
     drop(reader);
-    let result = verify_portal_play_save_scenario(&path, &game, lock, 40, None, true);
+    let result =
+        verify_portal_play_save_scenario(&path, &game, lock, 40, None, MiningScenario::Ground);
     assert_eq!(private_world_files(&fixture)?, original);
     result
+}
+
+/// Place and mine diamond ore in survival on a private generated-world copy,
+/// then save the resulting item, experience orbs and damaged pickaxe.
+#[test]
+#[ignore = "requires a private generated 26.3 test world and Java 25"]
+fn existing_generated_world_saves_after_ore_mining() -> Result<()> {
+    let fixture = private_play_save_world()?;
+    let original = private_world_files(&fixture)?;
+    let (_copy, path) = private_play_save_copy()?;
+    equip_private_ore_mining_fixture(&path)?;
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let reader = WorldReader::open_for_session(&path, DimensionId::parse("overworld")?)?;
+    ensure!(reader.saved_world_seed()? == Some(-1), "wrong test seed");
+    ensure!(
+        reader.fluid_game_rules()?.random_tick_speed == 0,
+        "test world must have random ticks disabled"
+    );
+    let lock = reader
+        .session_guard()
+        .context("test world session lock is missing")?;
+    drop(reader);
+    let result =
+        verify_portal_play_save_scenario(&path, &game, lock, 40, None, MiningScenario::PlacedOre);
+    assert_eq!(private_world_files(&fixture)?, original);
+    result
+}
+
+/// Add the two test items before opening the copied world; never touch the
+/// source fixture or overwrite an occupied inventory slot.
+fn equip_private_ore_mining_fixture(path: &std::path::Path) -> Result<()> {
+    use flate2::{Compression, write::GzEncoder};
+    use native_persistence::nbt::{self, Tag, TagType};
+    use native_session::inventory::PlayerSlot;
+    use std::io::Write;
+
+    let files: Vec<_> = std::fs::read_dir(path.join("players/data"))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|file| file.extension().is_some_and(|extension| extension == "dat"))
+        .collect();
+    ensure!(files.len() == 1, "expected one private test player");
+    let mut player = nbt::read_gzip(std::fs::File::open(&files[0])?)?;
+    let inventory = native_session::player_data::read_saved_player(&player)?;
+    ensure!(
+        inventory.slot(PlayerSlot::Storage(0)).is_none()
+            && inventory.slot(PlayerSlot::Storage(1)).is_none(),
+        "test inventory slots are occupied"
+    );
+    let Tag::Compound(fields) = &mut player.value else {
+        anyhow::bail!("test player is not a compound");
+    };
+    if !fields.iter().any(|(key, _)| key.matches("Inventory")) {
+        fields.push((
+            "Inventory".into(),
+            Tag::List {
+                element_type: TagType::Compound,
+                values: Vec::new(),
+            },
+        ));
+    }
+    let (
+        _,
+        Tag::List {
+            element_type,
+            values,
+        },
+    ) = fields
+        .iter_mut()
+        .find(|(key, _)| key.matches("Inventory"))
+        .context("test inventory is missing")?
+    else {
+        anyhow::bail!("test inventory is not a list");
+    };
+    ensure!(
+        *element_type == TagType::Compound || values.is_empty(),
+        "invalid test inventory"
+    );
+    *element_type = TagType::Compound;
+    for (slot, id) in [(0, "minecraft:diamond_ore"), (1, "minecraft:iron_pickaxe")] {
+        values.push(Tag::Compound(vec![
+            ("Slot".into(), Tag::Byte(slot)),
+            ("id".into(), Tag::String(id.into())),
+            ("count".into(), Tag::Int(1)),
+        ]));
+    }
+    if let Some((_, selected)) = fields
+        .iter_mut()
+        .find(|(key, _)| key.matches("SelectedItemSlot"))
+    {
+        *selected = Tag::Int(0);
+    }
+    let mut compressed = GzEncoder::new(Vec::new(), Compression::default());
+    compressed.write_all(&nbt::write(&player)?)?;
+    std::fs::write(&files[0], compressed.finish()?)?;
+    Ok(())
 }
 
 /// Run the same play/save path with the vanilla random-tick speed. The game
@@ -2893,8 +3000,13 @@ fn verify_generated_portal_play_save_inner(
         }
         return result;
     }
+    let mining = if mine_ground {
+        MiningScenario::Ground
+    } else {
+        MiningScenario::None
+    };
     let result =
-        verify_portal_play_save_scenario(&path, &game, lock, additional_ticks, None, mine_ground);
+        verify_portal_play_save_scenario(&path, &game, lock, additional_ticks, None, mining);
     if result.is_err() && std::env::var_os("RECRAFT_KEEP_FAILED_GENERATED_WORLD").is_some() {
         let kept = parent.keep();
         eprintln!("kept private failed test world: {}", kept.display());
@@ -3220,7 +3332,14 @@ fn verify_portal_play_save_with_random_seed(
     additional_ticks: u64,
     random_seed: Option<(i32, i64)>,
 ) -> Result<()> {
-    verify_portal_play_save_scenario(path, game, lock, additional_ticks, random_seed, false)
+    verify_portal_play_save_scenario(
+        path,
+        game,
+        lock,
+        additional_ticks,
+        random_seed,
+        MiningScenario::None,
+    )
 }
 
 fn verify_portal_play_save_scenario(
@@ -3229,7 +3348,7 @@ fn verify_portal_play_save_scenario(
     lock: native_persistence::save::WorldSessionGuard,
     additional_ticks: u64,
     random_seed: Option<(i32, i64)>,
-    mine_ground: bool,
+    mining: MiningScenario,
 ) -> Result<()> {
     let options = crate::ViewOptions {
         dimension: None,
@@ -3352,14 +3471,18 @@ fn verify_portal_play_save_scenario(
             trace_random_tick_holders(&mut holder_runtime, &session, last)?;
         }
     }
-    let mined = if mine_ground {
-        Some(mine_survival_ground(
+    let mined = match mining {
+        MiningScenario::Ground => Some(mine_survival_ground(
             &mut holder_runtime,
             &mut session,
             &mut streamer,
-        )?)
-    } else {
-        None
+        )?),
+        MiningScenario::PlacedOre => Some(place_and_mine_survival_ore(
+            &mut holder_runtime,
+            &mut session,
+            &mut streamer,
+        )?),
+        MiningScenario::None => None,
     };
     #[cfg(debug_assertions)]
     if let Some(before) = random_before {
@@ -3425,6 +3548,23 @@ fn verify_portal_play_save_scenario(
         std::thread::sleep(Duration::from_millis(5));
     }
     let mut holder_states = std::collections::BTreeMap::new();
+    if mining == MiningScenario::PlacedOre {
+        let snapshot = session.snapshot();
+        let (_, holders) = holder_runtime.generation_parts();
+        for orb in snapshot.experience_orbs.iter() {
+            ensure!(orb.age == 0, "expected an orb that has not ticked");
+            let pos = orb.position.floor().as_ivec3();
+            let chunk = ChunkPos {
+                x: pos.x.div_euclid(16),
+                z: pos.z.div_euclid(16),
+            };
+            eprintln!(
+                "mined orb {orb:?}; block holder {:?}; entity holder {:?}",
+                holders.block_state(chunk)?,
+                holders.entity_state(chunk)?
+            );
+        }
+    }
     for saved in reader.saved_chunk_positions(RegionStore::Terrain)? {
         let position = ChunkPos {
             x: saved.x,
@@ -3437,7 +3577,7 @@ fn verify_portal_play_save_scenario(
     drop(holder_runtime);
     drop(streamer);
     let expected = session.snapshot();
-    if let Some(position) = mined {
+    if let (MiningScenario::Ground, Some(position)) = (mining, mined) {
         let world = expected.world.loaded().context("loaded world missing")?;
         ensure!(
             world.block_edits().any(|edit| {
@@ -3573,7 +3713,8 @@ fn verify_portal_play_save_scenario(
     ensure!(edits.is_empty(), "saved plan omitted block edits");
     drop(writer);
     drop(frozen);
-    let mut reader = WorldReader::open_with_session(&path, DimensionId::parse("overworld")?, lock)?;
+    let mut reader =
+        WorldReader::open_with_session(&path, DimensionId::parse("overworld")?, lock.clone())?;
     let portal_after = reader.read_chunk(20, 19)?.context("portal chunk lost")?;
     assert_eq!(
         native_persistence::nbt::write(&portal_after.document)?,
@@ -3612,17 +3753,22 @@ fn verify_portal_play_save_scenario(
     }
     eprintln!("reopened {} edited blocks", written_edits.len());
     let player = reader.read_player()?.context("saved player missing")?;
-    if mine_ground {
+    if mining != MiningScenario::None {
         let actual = native_session::player_data::read_saved_player(&player)?;
         for index in 0..36 {
             let slot = native_session::inventory::PlayerSlot::Storage(index);
             assert_eq!(actual.slot(slot), expected.inventory.slot(slot));
         }
+        let expected_item = match mining {
+            MiningScenario::Ground => "minecraft:dirt",
+            MiningScenario::PlacedOre => "minecraft:diamond",
+            MiningScenario::None => unreachable!(),
+        };
         let mut checked = Vec::new();
         for item in expected
             .dropped_items
             .iter()
-            .filter(|item| item.stack.id() == "minecraft:dirt")
+            .filter(|item| item.stack.id() == expected_item)
         {
             let at = item.position.floor().as_ivec3();
             let chunk = reader
@@ -3641,12 +3787,62 @@ fn verify_portal_play_save_scenario(
             }
             ensure!(found, "mined item was not retained at {:?}", item.position);
         }
-        ensure!(!checked.is_empty(), "no mined dirt item remained to verify");
+        ensure!(
+            !checked.is_empty(),
+            "no mined {expected_item} item remained to verify"
+        );
+        let mut checked_orbs = Vec::new();
+        let mut checked_orb_uuids = BTreeSet::new();
+        if mining == MiningScenario::PlacedOre {
+            ensure!(
+                !expected.experience_orbs.is_empty(),
+                "mining did not produce an experience orb"
+            );
+            for orb in expected.experience_orbs.iter() {
+                let at = orb.position.floor().as_ivec3();
+                let chunk = reader
+                    .read_entity_chunk(at.x.div_euclid(16), at.z.div_euclid(16))?
+                    .context("experience orb entity chunk is missing")?;
+                let mut found = false;
+                for entry in chunk.entities() {
+                    if let Some(saved) = native_session::saved_orb::read(entry)?
+                        && saved.position == orb.position
+                        && saved.value == orb.value
+                        && u32::try_from(saved.age).ok() == Some(orb.age)
+                        && saved
+                            .uuid
+                            .is_some_and(|uuid| checked_orb_uuids.insert(uuid))
+                    {
+                        found = true;
+                        checked_orbs.push(entry.clone());
+                        break;
+                    }
+                }
+                ensure!(
+                    found,
+                    "experience orb was not retained at {:?}",
+                    orb.position
+                );
+            }
+            let pickaxe = actual
+                .slot(native_session::inventory::PlayerSlot::Storage(1))
+                .context("saved iron pickaxe is missing")?;
+            ensure!(pickaxe.id() == "minecraft:iron_pickaxe", "wrong saved tool");
+            ensure!(
+                pickaxe.components().get("minecraft:damage")
+                    == Some(&native_persistence::nbt::Tag::Int(1)),
+                "pickaxe durability was not saved"
+            );
+            assert_eq!(
+                native_session::player_data::read_saved_experience(&player),
+                expected.experience
+            );
+        }
         let position = mined.context("mined block position is missing")?;
-        let chunk = edited_chunks
-            .get(&position.chunk())
-            .context("mined block chunk was not written")?;
-        verify_mined_data_with_java(game, chunk, position, &checked, &player)?;
+        let chunk = reader
+            .read_chunk(position.x.div_euclid(16), position.z.div_euclid(16))?
+            .context("mined block chunk is missing")?;
+        verify_mined_data_with_java(game, &chunk, position, &checked, &checked_orbs, &player)?;
     }
     let camera = crate::saved_camera(&player)?.context("saved player position missing")?;
     for (actual, expected) in camera
@@ -3659,16 +3855,84 @@ fn verify_portal_play_save_scenario(
     assert_eq!(camera.yaw, expected.player.yaw.to_degrees() - 180.0);
     assert_eq!(camera.pitch, -expected.player.pitch.to_degrees());
     assert_eq!(reader.game_time()?, expected.game_time as i64);
+    if mining == MiningScenario::PlacedOre {
+        drop(reader);
+        let crate::PreparedWorld::Play(reopened) = crate::prepare_world_with_session(
+            path,
+            game,
+            &[],
+            crate::ViewOptions {
+                dimension: None,
+                chunk: None,
+                radius: 1,
+                smoke_test: false,
+                block_report: None,
+                play: true,
+                video: crate::menu_settings::VideoSettings::default(),
+            },
+            None,
+            Some(lock),
+        )?
+        else {
+            anyhow::bail!("saved ore world did not reopen for play");
+        };
+        let crate::PreparedPlayWorld {
+            mut session,
+            mut streamer,
+            holder_runtime,
+            ..
+        } = *reopened;
+        let mut holder_runtime = holder_runtime.context("reopened holder runtime is missing")?;
+        // Initial entity sidecars become live on the first session tick.
+        advance_saved_play_tick(&mut holder_runtime, &mut session, &mut streamer)?;
+        let restored = session.snapshot();
+        assert_eq!(restored.experience, expected.experience);
+        assert_eq!(
+            restored.experience_orbs.len(),
+            expected.experience_orbs.len()
+        );
+        let mut unmatched: Vec<_> = restored.experience_orbs.iter().collect();
+        for orb in expected.experience_orbs.iter() {
+            let index = unmatched
+                .iter()
+                .position(|other| other.position == orb.position && other.value == orb.value)
+                .context("experience orb was not restored into the session")?;
+            unmatched.swap_remove(index);
+        }
+        assert!(unmatched.is_empty());
+        let mut unmatched: Vec<_> = restored
+            .dropped_items
+            .iter()
+            .filter(|item| item.stack.id() == "minecraft:diamond")
+            .collect();
+        for item in expected
+            .dropped_items
+            .iter()
+            .filter(|item| item.stack.id() == "minecraft:diamond")
+        {
+            let index = unmatched
+                .iter()
+                .position(|other| other.position == item.position && other.stack == item.stack)
+                .context("mined diamond was not restored into the session")?;
+            unmatched.swap_remove(index);
+        }
+        assert!(unmatched.is_empty());
+        for index in 0..36 {
+            let slot = native_session::inventory::PlayerSlot::Storage(index);
+            assert_eq!(restored.inventory.slot(slot), expected.inventory.slot(slot));
+        }
+    }
     Ok(())
 }
 
-/// Read the saved block, item entity and player through the installed 26.3
+/// Read the saved block, item/orb entities and player through the installed 26.3
 /// Java codecs. The Java processes receive only temporary NBT copies.
 fn verify_mined_data_with_java(
     game: &std::path::Path,
     chunk: &native_persistence::world::LoadedChunk,
     position: BlockPosition,
     items: &[native_persistence::nbt::Tag],
+    orbs: &[native_persistence::nbt::Tag],
     player: &native_persistence::nbt::NamedTag,
 ) -> Result<()> {
     use native_persistence::nbt::{self, NamedTag, Tag, TagType};
@@ -3733,6 +3997,7 @@ fn verify_mined_data_with_java(
     let sample = native_session::saved_item::read(&original.value)?
         .context("mined item cannot be decoded")?;
     let mut item_cases = items.to_vec();
+    item_cases.extend_from_slice(orbs);
     for (index, (no_gravity, invulnerable_time)) in [(false, 0), (true, 0), (false, 3), (true, 3)]
         .into_iter()
         .enumerate()
@@ -3813,6 +4078,142 @@ fn verify_mined_data_with_java(
         );
     }
     Ok(())
+}
+
+fn place_and_mine_survival_ore(
+    runtime: &mut crate::saved_holder_runtime::SavedHolderRuntime,
+    session: &mut native_session::loaded::LoadedSession,
+    streamer: &mut crate::chunk_stream::ChunkStreamer,
+) -> Result<BlockPosition> {
+    use native_session::{GameMode, inventory::PlayerSlot};
+    use native_world::{collision, raycast::raycast_shapes};
+
+    let before = session.snapshot();
+    ensure!(
+        before.game_mode == GameMode::Survival,
+        "fixture is not survival"
+    );
+    ensure!(
+        before.experience_orbs.is_empty(),
+        "fixture already contains experience orbs"
+    );
+    ensure!(
+        before
+            .inventory
+            .slot(PlayerSlot::Storage(0))
+            .is_some_and(|item| item.id() == "minecraft:diamond_ore"),
+        "ore is missing"
+    );
+    ensure!(
+        before
+            .inventory
+            .slot(PlayerSlot::Storage(1))
+            .is_some_and(|item| item.id() == "minecraft:iron_pickaxe"),
+        "pickaxe is missing"
+    );
+    let world = before.world.loaded().context("loaded world missing")?;
+    let outlines: Vec<_> = world
+        .states()
+        .map(|(_, state)| {
+            collision::block_outline(state).unwrap_or_else(|| collision::unknown_barrier().to_vec())
+        })
+        .collect();
+    let eye = before.player.eye();
+    let feet = before.player.position.floor().as_ivec3();
+    let mut target = None;
+    'search: for distance in (2_i32..=3).rev() {
+        for dx in -distance..=distance {
+            for dz in -distance..=distance {
+                if dx.abs().max(dz.abs()) != distance {
+                    continue;
+                }
+                for dy in [-1, -2, -3] {
+                    let relative = feet + glam::IVec3::new(dx, dy, dz);
+                    let absolute = before.origin + relative;
+                    let Some(block) = world.block(absolute.x, absolute.y, absolute.z) else {
+                        continue;
+                    };
+                    if !matches!(
+                        block.name.as_str(),
+                        "minecraft:dirt" | "minecraft:grass_block"
+                    ) {
+                        continue;
+                    }
+                    let above = absolute + glam::IVec3::Y;
+                    if !world
+                        .block(above.x, above.y, above.z)
+                        .is_some_and(|state| state.name == "minecraft:air")
+                    {
+                        continue;
+                    }
+                    let vector = relative.as_vec3() + glam::Vec3::new(0.5, 0.8, 0.5) - eye;
+                    if vector.length_squared() > 4.4_f32.powi(2) {
+                        continue;
+                    }
+                    let direction = vector.normalize();
+                    let hit = raycast_shapes(eye, direction, 4.5, |position| {
+                        let absolute = before.origin + position;
+                        let id = world.block_id(absolute.x, absolute.y, absolute.z)?;
+                        outlines.get(id.0 as usize).map(Vec::as_slice)
+                    });
+                    if hit.is_some_and(|hit| hit.position == relative && hit.face == glam::IVec3::Y)
+                    {
+                        target = Some((above, direction.x.atan2(-direction.z), direction.y.asin()));
+                        break 'search;
+                    }
+                }
+            }
+        }
+    }
+    let (target, yaw, pitch) = target.context("no reachable support for placing ore")?;
+    session.submit_command(PlayerCommand::SelectSlot(0));
+    session.submit_command(PlayerCommand::Look {
+        yaw: yaw - before.player.yaw,
+        pitch: pitch - before.player.pitch,
+    });
+    advance_saved_play_tick(runtime, session, streamer)?;
+    session.submit_command(PlayerCommand::Place);
+    advance_saved_play_tick(runtime, session, streamer)?;
+    let placed = session.snapshot();
+    ensure!(
+        placed
+            .world
+            .loaded()
+            .and_then(|world| world.block(target.x, target.y, target.z))
+            .is_some_and(|state| state.name == "minecraft:diamond_ore"),
+        "ore placement failed at {target:?}"
+    );
+    let vector = (target - placed.origin).as_vec3() + glam::Vec3::splat(0.5) - placed.player.eye();
+    let direction = vector.normalize();
+    session.submit_command(PlayerCommand::SelectSlot(1));
+    session.submit_command(PlayerCommand::Look {
+        yaw: direction.x.atan2(-direction.z) - placed.player.yaw,
+        pitch: direction.y.asin() - placed.player.pitch,
+    });
+    advance_saved_play_tick(runtime, session, streamer)?;
+    session.submit_command(PlayerCommand::Break);
+    let mut broken = false;
+    for _ in 0..100 {
+        advance_saved_play_tick(runtime, session, streamer)?;
+        if session
+            .snapshot()
+            .world
+            .loaded()
+            .and_then(|world| world.block(target.x, target.y, target.z))
+            .is_some_and(|state| state.name == "minecraft:air")
+        {
+            broken = true;
+            break;
+        }
+    }
+    session.submit_command(PlayerCommand::StopBreak);
+    advance_saved_play_tick(runtime, session, streamer)?;
+    ensure!(broken, "survival ore mining did not finish at {target:?}");
+    Ok(BlockPosition {
+        x: target.x,
+        y: target.y,
+        z: target.z,
+    })
 }
 
 fn mine_survival_ground(

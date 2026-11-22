@@ -256,6 +256,12 @@ public class GeneratedWorldJavaOracle {
         }
         if (saved.getIntOr("XpSeed", 0) != 0 && !Objects.equals(saved.get("XpSeed"), restored.get("XpSeed")))
             throw new AssertionError("generated player enchantment seed changed");
+        if (!saved.getListOrEmpty("Inventory").isEmpty()) {
+            for (var key : new String[]{"Inventory", "SelectedItemSlot"}) {
+                if (!Objects.equals(saved.get(key), restored.get(key)))
+                    throw new AssertionError("generated player inventory field changed on Java load/save: " + key + ": " + saved.get(key) + " != " + restored.get(key));
+            }
+        }
     }
     private static boolean sameLight(DataLayer a, DataLayer b) {
         return a == null ? b == null : b != null && Arrays.equals(a.getData(), b.getData());

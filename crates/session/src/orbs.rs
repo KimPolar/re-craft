@@ -58,6 +58,7 @@ struct Orb {
 struct CreatedOrb {
     uuid: Option<[i32; 4]>,
     origin: DVec3,
+    initial_velocity: DVec3,
     yaw: f32,
     fall_distance: f64,
     verified_position: DVec3,
@@ -67,7 +68,7 @@ struct CreatedOrb {
 }
 
 impl CreatedOrb {
-    fn new(origin: DVec3, yaw: f32) -> Self {
+    fn new(origin: DVec3, yaw: f32, initial_velocity: DVec3) -> Self {
         let mut bytes = [0_u8; 16];
         let uuid = getrandom::fill(&mut bytes)
             .ok()
@@ -76,6 +77,7 @@ impl CreatedOrb {
         Self {
             uuid,
             origin,
+            initial_velocity,
             yaw,
             fall_distance: 0.0,
             verified_position: origin,
@@ -103,6 +105,31 @@ impl CreatedOrb {
             }
         }
         self.verified_position = end;
+    }
+}
+
+impl Orb {
+    /// A newly spawned orb in a non-ticking chunk has not visited a movement
+    /// path yet. Its constructor state is sufficient until its first tick;
+    /// after that the normal path proof must succeed for every movement.
+    fn created_state_verified(&self) -> bool {
+        let Some(created) = &self.created else {
+            return false;
+        };
+        created.valid
+            && created.verified_position == self.visual.position
+            && !self.save_unresolved
+            && (created.checked
+                || (self.visual.position == created.origin
+                    && self.visual.previous_position == created.origin
+                    && self.velocity == created.initial_velocity
+                    && self.visual.age == 0
+                    && self.lifetime == 0
+                    && !self.on_ground
+                    && !self.ground_without_support
+                    && !self.no_gravity
+                    && created.fall_distance == 0.0
+                    && self.damage == OrbDamageState::default()))
     }
 }
 
@@ -509,10 +536,7 @@ impl Orbs {
                     "created orb path chunk is unavailable"
                 );
                 ensure!(
-                    created.checked
-                        && created.valid
-                        && created.verified_position == position
-                        && !orb.save_unresolved,
+                    orb.created_state_verified(),
                     "created orb base state is not verified"
                 );
                 continue;
@@ -658,10 +682,7 @@ impl Orbs {
                 continue;
             }
             ensure!(
-                created.checked
-                    && created.valid
-                    && created.verified_position == orb.visual.position
-                    && !orb.save_unresolved,
+                orb.created_state_verified(),
                 "created orb base state is not verified"
             );
             let state = orb_state(orb);
@@ -762,7 +783,7 @@ impl Orbs {
                 random: LegacyRandom::new(self.entity_seeder.next_long()),
                 source: None,
                 saved_fall_distance: None,
-                created: Some(CreatedOrb::new(position, yaw)),
+                created: Some(CreatedOrb::new(position, yaw, velocity)),
                 save_unresolved: false,
                 damage: OrbDamageState::default(),
             });
@@ -2268,7 +2289,7 @@ mod tests {
             let position = DVec3::new(8.5, 10.1, 8.5);
             let mut orb = test_orb(1, position, 1, 0, 1);
             orb.velocity = DVec3::new(0.2, row["initial"].as_f64().unwrap(), -0.3);
-            orb.created = Some(CreatedOrb::new(position, 0.0));
+            orb.created = Some(CreatedOrb::new(position, 0.0, orb.velocity));
             orb.created.as_mut().unwrap().fall_distance = 5.0;
             orbs.entities.push(orb);
             let floor = row["floor"].as_bool().unwrap();
@@ -2607,7 +2628,7 @@ mod tests {
                     owners.insert(ids[i], [left, right][i]);
                     original.push(vec![source]);
                 } else {
-                    let mut created = CreatedOrb::new(positions[i], 45.0);
+                    let mut created = CreatedOrb::new(positions[i], 45.0, orb.velocity);
                     created.uuid = Some(ids[i]);
                     orb.created = Some(created);
                     original.push(vec![]);
@@ -2735,7 +2756,7 @@ mod tests {
                 ])));
                 owners.insert(uuid, left);
             } else {
-                let mut created = CreatedOrb::new(position, 0.0);
+                let mut created = CreatedOrb::new(position, 0.0, orb.velocity);
                 created.uuid = Some(uuid);
                 created.verify(position, position, true);
                 orb.created = Some(created);
@@ -2783,11 +2804,11 @@ mod tests {
         let mut orbs = Orbs::default();
         let position = DVec3::new(2.0, 5.0, 2.0);
         let mut receiver = test_orb(1, position, 7, 0, 1);
-        let mut receiver_id = CreatedOrb::new(position, 0.0);
+        let mut receiver_id = CreatedOrb::new(position, 0.0, receiver.velocity);
         receiver_id.uuid = Some([1, 2, 3, 4]);
         receiver.created = Some(receiver_id);
         let mut donor = test_orb(41, position + DVec3::X * 0.2, 7, 0, 1);
-        let mut donor_id = CreatedOrb::new(donor.visual.position, 0.0);
+        let mut donor_id = CreatedOrb::new(donor.visual.position, 0.0, donor.velocity);
         donor_id.uuid = Some([5, 6, 7, 8]);
         donor.created = Some(donor_id);
         orbs.entities = vec![receiver, donor];
@@ -2822,10 +2843,10 @@ mod tests {
     }
 
     #[test]
-    fn newly_awarded_orb_remains_uncoordinated_even_if_no_longer_live() {
+    fn newly_awarded_orb_becomes_uncoordinated_after_unverified_pickup() {
         let mut orbs = Orbs::default();
         orbs.award(DVec3::ZERO, 1);
-        assert!(orbs.affected_orb_chunks(&Default::default()).is_err());
+        assert!(orbs.affected_orb_chunks(&Default::default()).is_ok());
         let mut xp = Experience::default();
         orbs.tick(
             IVec3::ZERO,
@@ -2843,6 +2864,60 @@ mod tests {
         assert_eq!(xp.total, 1);
         assert!(orbs.entities.is_empty());
         assert!(orbs.affected_orb_chunks(&Default::default()).is_err());
+    }
+
+    #[test]
+    fn unticked_created_orb_saves_only_unchanged_constructor_state() {
+        use native_world::loaded::ChunkPos;
+
+        let position = DVec3::new(2.5, 5.5, 3.5);
+        let home = ChunkPos { x: 0, z: 0 };
+        let mut orbs = Orbs::default();
+        orbs.set_ticking_chunks(Arc::new(BTreeSet::new()));
+        orbs.award(position, 7);
+        orbs.tick(
+            IVec3::ZERO,
+            DVec3::splat(100.0),
+            PlayerPose::Standing,
+            GameMode::Survival,
+            true,
+            &mut Arc::new(PlayerInventory::default()),
+            &mut LegacyRandom::new(0),
+            &mut Experience::default(),
+            &mut 0,
+            |_| &[],
+            |_| 0.6,
+        );
+        let group = BTreeSet::from([home]);
+        assert_eq!(orbs.affected_orb_chunks(&BTreeMap::new()).unwrap(), group);
+        let drafts = orbs.draft_created_in_chunks(&group).unwrap();
+        let saved = crate::saved_orb::read(&drafts[0].document().value)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.position, position);
+        assert_eq!(saved.velocity, orbs.entities[0].velocity);
+        assert_eq!((saved.age, saved.value, saved.count), (0, 7, 1));
+        let initial = orbs.entities[0].clone();
+        let changes: &[fn(&mut Orb)] = &[
+            |orb| orb.visual.position.x += 1.0,
+            |orb| orb.visual.previous_position.x += 1.0,
+            |orb| orb.velocity.x += 1.0,
+            |orb| orb.visual.age += 1,
+            |orb| orb.lifetime += 1,
+            |orb| orb.on_ground = true,
+            |orb| orb.ground_without_support = true,
+            |orb| orb.no_gravity = true,
+            |orb| orb.created.as_mut().unwrap().fall_distance = 1.0,
+            |orb| orb.created.as_mut().unwrap().valid = false,
+            |orb| orb.damage.health -= 1,
+            |orb| orb.save_unresolved = true,
+        ];
+        for change in changes {
+            orbs.entities[0] = initial.clone();
+            change(&mut orbs.entities[0]);
+            assert!(orbs.affected_orb_chunks(&BTreeMap::new()).is_err());
+            assert!(orbs.draft_created_in_chunks(&group).is_err());
+        }
     }
 
     #[test]

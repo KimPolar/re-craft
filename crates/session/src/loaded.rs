@@ -70208,7 +70208,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn created_orb_drafts_require_a_verified_path_and_known_entity_chunk() {
+    fn created_orb_drafts_require_known_chunks_and_verified_movement() {
         use native_persistence::nbt::{NamedTag, Tag, TagType};
         let mut session = session();
         let home = session.player_chunk().unwrap();
@@ -70239,7 +70239,14 @@ pub(crate) mod tests {
             .unwrap();
         let origin = session.origin.as_dvec3() + DVec3::new(3.5, 3.0, 3.5);
         session.experience_orbs.award(origin, 7);
-        assert!(session.draft_tracked_entity_chunks().is_err());
+        let initial = session.draft_tracked_entity_chunks().unwrap();
+        let Tag::List { values, .. } = initial[&home].document().value.get("Entities").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(values.len(), 1);
+        let orb = crate::saved_orb::read(&values[0]).unwrap().unwrap();
+        assert_eq!((orb.position, orb.age, orb.value), (origin, 0, 7));
         for _ in 0..4 {
             session.update(TICK);
         }

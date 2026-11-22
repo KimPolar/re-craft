@@ -38,7 +38,7 @@ fn generated_world_prepares_initial_entity_ticking() -> Result<()> {
     std::fs::create_dir_all(&root)?;
     let parent = tempfile::Builder::new()
         .prefix("initial-entity-ticking-")
-        .tempdir_in(root)?;
+        .tempdir_in(&root)?;
     let mut settings = crate::world_creation::WorldCreationSettings::new("Test".into());
     settings.seed = crate::chat_input::ChatInput::field("-1");
     settings.game_rules.random_tick_speed = 0;
@@ -118,6 +118,14 @@ fn generated_world_prepares_initial_entity_ticking() -> Result<()> {
     let published = stage.publish(parent.path(), "Test", "New World")?;
     let path = published.path.clone();
     let lock = published.session().clone();
+    if std::env::var_os("RECRAFT_KEEP_GENERATED_WORLD").is_some() {
+        let fixture = tempfile::Builder::new()
+            .prefix("initial-entity-fixture-")
+            .tempdir_in(&root)?;
+        copy_private_world(&path, &fixture.path().join("world"))?;
+        let retained = fixture.keep();
+        eprintln!("kept private entity test world: {}", retained.display());
+    }
     equip_private_ore_mining_fixture(&path)?;
     let mut reader =
         WorldReader::open_with_session(&path, DimensionId::parse("overworld")?, lock.clone())?;
@@ -180,6 +188,384 @@ fn generated_world_prepares_initial_entity_ticking() -> Result<()> {
     eprintln!(
         "initial entity ticking became available after {:?}",
         start.elapsed()
+    );
+    Ok(())
+}
+
+/// Exercise saving and reopening entities after their real holder has ticked.
+#[test]
+#[ignore = "requires a private generated 5x5 FULL world and Java 25"]
+fn existing_generated_world_saves_ticked_ore_entities() -> Result<()> {
+    use native_session::{inventory::PlayerSlot, ticking_preparation::TickingFutureState};
+
+    let fixture = private_play_save_world()?;
+    let original = private_world_files(&fixture)?;
+    let (_copy, path) = private_play_save_copy()?;
+    equip_private_ore_mining_fixture(&path)?;
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let reader = WorldReader::open_for_session(&path, DimensionId::parse("overworld")?)?;
+    ensure!(reader.saved_world_seed()? == Some(-1), "wrong test seed");
+    ensure!(
+        reader.fluid_game_rules()?.random_tick_speed == 0,
+        "random ticks are enabled"
+    );
+    let lock = reader
+        .session_guard()
+        .context("test world lock is missing")?;
+    drop(reader);
+    let options = crate::ViewOptions {
+        dimension: None,
+        chunk: None,
+        radius: 2,
+        smoke_test: false,
+        block_report: None,
+        play: true,
+        video: crate::menu_settings::VideoSettings::default(),
+    };
+    let crate::PreparedWorld::Play(prepared) =
+        crate::prepare_world_with_session(&path, &game, &[], options, None, Some(lock.clone()))?
+    else {
+        anyhow::bail!("generated world did not open for play");
+    };
+    let crate::PreparedPlayWorld {
+        mut session,
+        mut resources,
+        mut streamer,
+        holder_runtime,
+        ..
+    } = *prepared;
+    let spawn = session.snapshot();
+    let position = (spawn.origin.as_vec3() + spawn.player.position)
+        .floor()
+        .as_ivec3();
+    let center = ChunkPos {
+        x: position.x.div_euclid(16),
+        z: position.z.div_euclid(16),
+    };
+    let mut runtime = holder_runtime.context("saved holder runtime was not installed")?;
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+        if runtime.generation_parts().1.entity_state(center)? == TickingFutureState::Available {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "initial entity holder did not become available"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mined =
+        place_and_mine_survival_ore(&mut runtime, &mut session, &mut streamer, Some(center))?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut next_tick = Instant::now() + Duration::from_millis(50);
+    while !session.required_shape_update_chunks().is_empty() {
+        ensure!(
+            Instant::now() < deadline,
+            "shape updates did not settle: {:?}",
+            session.required_shape_update_chunks()
+        );
+        runtime.update(&mut session, &mut streamer, Duration::ZERO)?;
+        if Instant::now() >= next_tick {
+            advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+            next_tick += Duration::from_millis(50);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !runtime.service_with_limit(&mut session, &mut streamer, 64)? {
+        ensure!(
+            Instant::now() < deadline,
+            "saved holder executor did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let expected = session.snapshot();
+    ensure!(
+        expected.experience_orbs.iter().any(|orb| orb.age > 0),
+        "mining did not leave a ticked experience orb to save"
+    );
+    drop(runtime);
+    drop(streamer);
+
+    let mut reader =
+        WorldReader::open_with_session(&path, DimensionId::parse("overworld")?, lock.clone())?;
+    let mut frozen = session
+        .freeze_partial_save()
+        .map_err(|error| error.into_parts().1)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !frozen.poll_lighting().is_settled() {
+        ensure!(
+            Instant::now() < deadline,
+            "saved-world lighting did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let sources = reader.capture_session_save_sources(frozen.source_positions().iter().copied())?;
+    let block_ids = resources.vanilla_block_ids()?;
+    let tags = native_resources::heightmap_tags::HeightmapTags::load(&mut resources, &block_ids)?;
+    let registry = resources.vanilla_generated_block_registry()?;
+    let resolve = |saved: &native_persistence::palette::BlockState| -> Result<BlockState> {
+        let name = String::from_utf16(&saved.name.0)?;
+        let mut supplied = std::collections::BTreeMap::new();
+        for (key, value) in &saved.properties {
+            ensure!(
+                supplied
+                    .insert(String::from_utf16(&key.0)?, String::from_utf16(&value.0)?)
+                    .is_none(),
+                "duplicate block property"
+            );
+        }
+        let (name, properties) =
+            registry.resolve(&serde_json::json!({"id": name, "properties": supplied}))?;
+        ensure!(
+            supplied
+                .iter()
+                .all(|(key, value)| properties.get(key) == Some(value)),
+            "unsupported block property"
+        );
+        Ok(BlockState { name, properties })
+    };
+    let plan = frozen.session().draft_captured_partial_save(
+        &sources,
+        &tags,
+        |saved| {
+            let state = resolve(saved)?;
+            Ok((
+                matches!(
+                    state.name.as_str(),
+                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                ),
+                FluidState::from_block(&state)
+                    .map_err(anyhow::Error::msg)?
+                    .is_some(),
+            ))
+        },
+        &resolve,
+        |state| {
+            ensure!(
+                registry.is_canonical_state(&state.name, &state.properties),
+                "unsupported block state"
+            );
+            Ok(())
+        },
+        |_| anyhow::bail!("unexpected POI change"),
+        1,
+    )?;
+    let mut edits: std::collections::BTreeMap<_, _> = expected
+        .world
+        .loaded()
+        .context("loaded world missing")?
+        .block_edits()
+        .map(|edit| (edit.position, edit.clone()))
+        .collect();
+    drop(reader);
+    let mut writer = lock.acquire_write()?;
+    let written = writer.write_plan(plan, |dimension, change| {
+        ensure!(
+            *dimension == DimensionId::parse("overworld")?,
+            "wrong dimension"
+        );
+        let position = BlockPosition {
+            x: change.x,
+            y: change.y,
+            z: change.z,
+        };
+        let edit = edits
+            .remove(&position)
+            .context("unexpected saved block edit")?;
+        ensure!(
+            edit.original.as_ref() == Some(&resolve(&change.expected)?),
+            "original block changed"
+        );
+        ensure!(
+            edit.replacement == resolve(&change.replacement)?,
+            "saved block changed"
+        );
+        Ok(())
+    })?;
+    ensure!(written.backup_directory.exists(), "save backup is missing");
+    ensure!(edits.is_empty(), "saved plan omitted block edits");
+    drop(writer);
+    drop(frozen);
+
+    let mut reader =
+        WorldReader::open_with_session(&path, DimensionId::parse("overworld")?, lock.clone())?;
+    let player = reader.read_player()?.context("saved player missing")?;
+    let inventory = native_session::player_data::read_saved_player(&player)?;
+    for index in 0..36 {
+        let slot = PlayerSlot::Storage(index);
+        assert_eq!(inventory.slot(slot), expected.inventory.slot(slot));
+    }
+    assert_eq!(
+        native_session::player_data::read_saved_experience(&player),
+        expected.experience
+    );
+    let mut checked_items = Vec::new();
+    for item in expected
+        .dropped_items
+        .iter()
+        .filter(|item| item.stack.id() == "minecraft:diamond")
+    {
+        let at = item.position.floor().as_ivec3();
+        let chunk = reader
+            .read_entity_chunk(at.x.div_euclid(16), at.z.div_euclid(16))?
+            .context("mined item entity chunk is missing")?;
+        let mut found = None;
+        for entry in chunk.entities() {
+            if let Some(saved) = native_session::saved_item::read(entry)?
+                && saved.position == item.position
+                && saved.stack == item.stack
+            {
+                found = Some(entry.clone());
+                break;
+            }
+        }
+        checked_items.push(found.context("mined item was not retained")?);
+    }
+    ensure!(
+        !checked_items.is_empty(),
+        "no mined diamond remained to verify"
+    );
+    let mut checked_orbs = Vec::new();
+    let mut orb_uuids = BTreeSet::new();
+    for orb in expected.experience_orbs.iter() {
+        let at = orb.position.floor().as_ivec3();
+        let chunk = reader
+            .read_entity_chunk(at.x.div_euclid(16), at.z.div_euclid(16))?
+            .context("experience orb entity chunk is missing")?;
+        let mut found = None;
+        for entry in chunk.entities() {
+            if let Some(saved) = native_session::saved_orb::read(entry)?
+                && saved.position == orb.position
+                && saved.value == orb.value
+                && u32::try_from(saved.age).ok() == Some(orb.age)
+                && saved.uuid.is_some_and(|uuid| orb_uuids.insert(uuid))
+            {
+                found = Some(entry.clone());
+                break;
+            }
+        }
+        checked_orbs.push(found.context("ticked experience orb was not retained")?);
+    }
+    let chunk = reader
+        .read_chunk(mined.x.div_euclid(16), mined.z.div_euclid(16))?
+        .context("mined block chunk is missing")?;
+    verify_mined_data_with_java(&game, &chunk, mined, &checked_items, &checked_orbs, &player)?;
+    drop(reader);
+    let crate::PreparedWorld::Play(reopened) = crate::prepare_world_with_session(
+        &path,
+        &game,
+        &[],
+        crate::ViewOptions {
+            dimension: None,
+            chunk: None,
+            radius: 2,
+            smoke_test: false,
+            block_report: None,
+            play: true,
+            video: crate::menu_settings::VideoSettings::default(),
+        },
+        None,
+        Some(lock),
+    )?
+    else {
+        anyhow::bail!("saved world did not reopen for play");
+    };
+    let crate::PreparedPlayWorld {
+        mut session,
+        mut streamer,
+        holder_runtime,
+        ..
+    } = *reopened;
+    let mut runtime = holder_runtime.context("reopened holder runtime is missing")?;
+    // Initial saved entity sidecars become live during the first session tick.
+    advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+    let reopened = session.snapshot();
+    for index in 0..36 {
+        let slot = PlayerSlot::Storage(index);
+        assert_eq!(reopened.inventory.slot(slot), expected.inventory.slot(slot));
+    }
+    assert_eq!(reopened.experience, expected.experience);
+    let mut unmatched: Vec<_> = reopened.experience_orbs.iter().collect();
+    for orb in expected.experience_orbs.iter() {
+        let index = unmatched
+            .iter()
+            .position(|saved| saved.position == orb.position && saved.value == orb.value)
+            .context("ticked experience orb was not restored to the session")?;
+        unmatched.swap_remove(index);
+    }
+    ensure!(unmatched.is_empty(), "unexpected restored experience orb");
+    // A visual tick counter starts again on load; the saved lifetime is a
+    // separate field and must still be present in the live entity's draft.
+    for entry in &checked_orbs {
+        let saved = native_session::saved_orb::read(entry)?.context("saved orb missing")?;
+        let uuid = saved.uuid.context("saved orb UUID missing")?;
+        let draft = session
+            .draft_saved_orb_entity(uuid)?
+            .context("restored orb draft missing")?;
+        let restored = native_session::saved_orb::read(&draft.document().value)?
+            .context("restored orb draft invalid")?;
+        assert_eq!(
+            (
+                restored.uuid,
+                restored.position,
+                restored.velocity,
+                restored.age,
+                restored.value,
+                restored.count
+            ),
+            (
+                saved.uuid,
+                saved.position,
+                saved.velocity,
+                saved.age,
+                saved.value,
+                saved.count
+            )
+        );
+        assert_eq!(
+            (
+                restored.on_ground,
+                restored.no_gravity,
+                restored.health,
+                restored.fire_ticks,
+                restored.invulnerable,
+                restored.invulnerable_time
+            ),
+            (
+                saved.on_ground,
+                saved.no_gravity,
+                saved.health,
+                saved.fire_ticks,
+                saved.invulnerable,
+                saved.invulnerable_time
+            )
+        );
+    }
+    let mut unmatched: Vec<_> = reopened
+        .dropped_items
+        .iter()
+        .filter(|item| item.stack.id() == "minecraft:diamond")
+        .collect();
+    for item in expected
+        .dropped_items
+        .iter()
+        .filter(|item| item.stack.id() == "minecraft:diamond")
+    {
+        let index = unmatched
+            .iter()
+            .position(|saved| saved.position == item.position && saved.stack == item.stack)
+            .context("mined diamond was not restored to the session")?;
+        unmatched.swap_remove(index);
+    }
+    ensure!(unmatched.is_empty(), "unexpected restored diamond item");
+    assert_eq!(
+        private_world_files(&fixture)?,
+        original,
+        "source fixture was changed"
     );
     Ok(())
 }

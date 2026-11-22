@@ -28,6 +28,12 @@ fn generated_portal_world_saves_after_forty_ticks_without_random_ticks() -> Resu
     verify_generated_portal_play_save(40, false)
 }
 
+#[test]
+#[ignore = "requires Minecraft 26.3, Java 25 and long-running world generation"]
+fn generated_portal_world_saves_after_survival_mining() -> Result<()> {
+    verify_generated_portal_play_save_inner(40, false, false, true)
+}
+
 /// Reuse an already generated private fixture to diagnose the gameplay and
 /// save path without regenerating distant chunks. Only its private copy is
 /// opened for the session and written by the test.
@@ -119,6 +125,31 @@ fn existing_generated_portal_world_saves_after_forty_ticks() -> Result<()> {
         before_fluids.len()
     );
     Ok(())
+}
+
+/// Drive a real survival mining command before the private play-save round trip.
+#[test]
+#[ignore = "requires a private generated 26.3 test world and Java 25"]
+fn existing_generated_world_saves_after_survival_mining() -> Result<()> {
+    let fixture = private_play_save_world()?;
+    let original = private_world_files(&fixture)?;
+    let (_copy, path) = private_play_save_copy()?;
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let reader = WorldReader::open_for_session(&path, DimensionId::parse("overworld")?)?;
+    ensure!(reader.saved_world_seed()? == Some(-1), "wrong test seed");
+    ensure!(
+        reader.fluid_game_rules()?.random_tick_speed == 0,
+        "test world must have random ticks disabled"
+    );
+    let lock = reader
+        .session_guard()
+        .context("test world session lock is missing")?;
+    drop(reader);
+    let result = verify_portal_play_save_scenario(&path, &game, lock, 40, None, true);
+    assert_eq!(private_world_files(&fixture)?, original);
+    result
 }
 
 /// Run the same play/save path with the vanilla random-tick speed. The game
@@ -2728,21 +2759,31 @@ fn generated_world_saved_ticking_future_uses_full_neighbors() -> Result<()> {
         drop(reader);
         return verify_saved_ticking(&path, &game, lock);
     }
-    verify_generated_portal_play_save_inner(0, false, true)
+    verify_generated_portal_play_save_inner(0, false, true, false)
 }
 
 fn verify_generated_portal_play_save(
     additional_ticks: u64,
     check_saved_postprocessing: bool,
 ) -> Result<()> {
-    verify_generated_portal_play_save_inner(additional_ticks, check_saved_postprocessing, false)
+    verify_generated_portal_play_save_inner(
+        additional_ticks,
+        check_saved_postprocessing,
+        false,
+        false,
+    )
 }
 
 fn verify_generated_portal_play_save_inner(
     additional_ticks: u64,
     check_saved_postprocessing: bool,
     check_saved_ticking: bool,
+    mine_ground: bool,
 ) -> Result<()> {
+    ensure!(
+        !mine_ground || (!check_saved_postprocessing && !check_saved_ticking),
+        "mining requires a playable world"
+    );
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
@@ -2852,7 +2893,8 @@ fn verify_generated_portal_play_save_inner(
         }
         return result;
     }
-    let result = verify_portal_play_save(&path, &game, lock, additional_ticks);
+    let result =
+        verify_portal_play_save_scenario(&path, &game, lock, additional_ticks, None, mine_ground);
     if result.is_err() && std::env::var_os("RECRAFT_KEEP_FAILED_GENERATED_WORLD").is_some() {
         let kept = parent.keep();
         eprintln!("kept private failed test world: {}", kept.display());
@@ -3178,6 +3220,17 @@ fn verify_portal_play_save_with_random_seed(
     additional_ticks: u64,
     random_seed: Option<(i32, i64)>,
 ) -> Result<()> {
+    verify_portal_play_save_scenario(path, game, lock, additional_ticks, random_seed, false)
+}
+
+fn verify_portal_play_save_scenario(
+    path: &std::path::Path,
+    game: &std::path::Path,
+    lock: native_persistence::save::WorldSessionGuard,
+    additional_ticks: u64,
+    random_seed: Option<(i32, i64)>,
+    mine_ground: bool,
+) -> Result<()> {
     let options = crate::ViewOptions {
         dimension: None,
         chunk: None,
@@ -3299,6 +3352,15 @@ fn verify_portal_play_save_with_random_seed(
             trace_random_tick_holders(&mut holder_runtime, &session, last)?;
         }
     }
+    let mined = if mine_ground {
+        Some(mine_survival_ground(
+            &mut holder_runtime,
+            &mut session,
+            &mut streamer,
+        )?)
+    } else {
+        None
+    };
     #[cfg(debug_assertions)]
     if let Some(before) = random_before {
         let (after, samples) = session.debug_random_tick_samples();
@@ -3375,6 +3437,20 @@ fn verify_portal_play_save_with_random_seed(
     drop(holder_runtime);
     drop(streamer);
     let expected = session.snapshot();
+    if let Some(position) = mined {
+        let world = expected.world.loaded().context("loaded world missing")?;
+        ensure!(
+            world.block_edits().any(|edit| {
+                edit.position == position
+                    && matches!(
+                        edit.original.as_ref().map(|state| state.name.as_str()),
+                        Some("minecraft:dirt" | "minecraft:grass_block")
+                    )
+                    && edit.replacement.name == "minecraft:air"
+            }),
+            "mined block is not recorded for saving at {position:?}"
+        );
+    }
     ensure!(
         expected.tick >= before.tick + 2 + additional_ticks,
         "not all requested gameplay ticks were processed"
@@ -3536,6 +3612,42 @@ fn verify_portal_play_save_with_random_seed(
     }
     eprintln!("reopened {} edited blocks", written_edits.len());
     let player = reader.read_player()?.context("saved player missing")?;
+    if mine_ground {
+        let actual = native_session::player_data::read_saved_player(&player)?;
+        for index in 0..36 {
+            let slot = native_session::inventory::PlayerSlot::Storage(index);
+            assert_eq!(actual.slot(slot), expected.inventory.slot(slot));
+        }
+        let mut checked = Vec::new();
+        for item in expected
+            .dropped_items
+            .iter()
+            .filter(|item| item.stack.id() == "minecraft:dirt")
+        {
+            let at = item.position.floor().as_ivec3();
+            let chunk = reader
+                .read_entity_chunk(at.x.div_euclid(16), at.z.div_euclid(16))?
+                .context("mined item entity chunk is missing")?;
+            let mut found = false;
+            for entry in chunk.entities() {
+                if let Some(saved) = native_session::saved_item::read(entry)?
+                    && saved.position == item.position
+                    && saved.stack == item.stack
+                {
+                    found = true;
+                    checked.push(entry.clone());
+                    break;
+                }
+            }
+            ensure!(found, "mined item was not retained at {:?}", item.position);
+        }
+        ensure!(!checked.is_empty(), "no mined dirt item remained to verify");
+        let position = mined.context("mined block position is missing")?;
+        let chunk = edited_chunks
+            .get(&position.chunk())
+            .context("mined block chunk was not written")?;
+        verify_mined_data_with_java(game, chunk, position, &checked, &player)?;
+    }
     let camera = crate::saved_camera(&player)?.context("saved player position missing")?;
     for (actual, expected) in camera
         .position
@@ -3548,6 +3660,274 @@ fn verify_portal_play_save_with_random_seed(
     assert_eq!(camera.pitch, -expected.player.pitch.to_degrees());
     assert_eq!(reader.game_time()?, expected.game_time as i64);
     Ok(())
+}
+
+/// Read the saved block, item entity and player through the installed 26.3
+/// Java codecs. The Java processes receive only temporary NBT copies.
+fn verify_mined_data_with_java(
+    game: &std::path::Path,
+    chunk: &native_persistence::world::LoadedChunk,
+    position: BlockPosition,
+    items: &[native_persistence::nbt::Tag],
+    player: &native_persistence::nbt::NamedTag,
+) -> Result<()> {
+    use native_persistence::nbt::{self, NamedTag, Tag, TagType};
+    use std::process::Command;
+
+    let temp = tempfile::tempdir()?;
+    let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+        .or_else(|| std::env::var_os("JAVA_HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
+                "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon",
+            )
+        })
+        .join("bin");
+    let version = game.join("versions/26.3");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(version.join("26.3.json"))?)?;
+    ensure!(manifest["id"] == "26.3", "wrong Minecraft version");
+    let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+    for library in manifest["libraries"]
+        .as_array()
+        .context("libraries missing")?
+    {
+        if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+            let path = game.join("libraries").join(path);
+            if path.is_file() {
+                paths.push(path);
+            }
+        }
+    }
+    let classpath = std::env::join_paths(paths)?;
+    let light_source = temp.path().join("ResumedLightOracle.java");
+    let entity_source = temp.path().join("GeneratedWorldJavaOracle.java");
+    std::fs::write(
+        &light_source,
+        include_str!("../tests/java/ResumedLightOracle.java"),
+    )?;
+    std::fs::write(
+        &entity_source,
+        include_str!("../tests/java/GeneratedWorldJavaOracle.java"),
+    )?;
+    let compiled = Command::new(java.join("javac.exe"))
+        .arg("-cp")
+        .arg(&classpath)
+        .arg(light_source)
+        .arg(entity_source)
+        .output()?;
+    ensure!(
+        compiled.status.success(),
+        "Java mining oracle failed to compile: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let chunk_file = temp.path().join("chunk.nbt");
+    let item_file = temp.path().join("items.nbt");
+    let player_file = temp.path().join("player.nbt");
+    std::fs::write(&chunk_file, nbt::write(&chunk.document)?)?;
+    let original = NamedTag {
+        name: "".into(),
+        value: items.first().context("no mined item")?.clone(),
+    };
+    let sample = native_session::saved_item::read(&original.value)?
+        .context("mined item cannot be decoded")?;
+    let mut item_cases = items.to_vec();
+    for (index, (no_gravity, invulnerable_time)) in [(false, 0), (true, 0), (false, 3), (true, 3)]
+        .into_iter()
+        .enumerate()
+    {
+        let state = || native_session::saved_item::ItemSaveState {
+            position: sample.position,
+            velocity: sample.velocity,
+            on_ground: sample.on_ground,
+            no_gravity,
+            age: sample.age,
+            pickup_delay: sample.pickup_delay,
+            health: sample.health,
+            fire_ticks: sample.fire_ticks,
+            invulnerable: sample.invulnerable,
+            invulnerable_time,
+            stack: &sample.stack,
+        };
+        let created = native_session::saved_item::draft_created(
+            [1, 2, 3, index as i32 + 1],
+            None,
+            None,
+            native_session::saved_item::CreatedItemBase {
+                rotation: [0.0, 0.0],
+                fall_distance: 0.0,
+                air: 300,
+                portal_cooldown: 0,
+            },
+            state(),
+        )?;
+        item_cases.push(created.document().value.clone());
+        let updated = native_session::saved_item::draft(&original, state())?;
+        item_cases.push(updated.document().value.clone());
+    }
+    std::fs::write(
+        &item_file,
+        nbt::write(&NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![(
+                "entities".into(),
+                Tag::List {
+                    element_type: TagType::Compound,
+                    values: item_cases,
+                },
+            )]),
+        })?,
+    )?;
+    std::fs::write(&player_file, nbt::write(player)?)?;
+    let checked = Command::new(java.join("java.exe"))
+        .arg("-cp")
+        .arg(&classpath)
+        .arg("ResumedLightOracle")
+        .arg(chunk_file)
+        .args(["-64", "384", "status:full", "block"])
+        .arg(position.x.to_string())
+        .arg(position.y.to_string())
+        .arg(position.z.to_string())
+        .arg("minecraft:air")
+        .output()?;
+    ensure!(
+        checked.status.success(),
+        "Java could not round-trip mined block: {}\n{}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    for (kind, input) in [("--proto-entities", item_file), ("--player", player_file)] {
+        let checked = Command::new(java.join("java.exe"))
+            .arg("-cp")
+            .arg(&classpath)
+            .arg("GeneratedWorldJavaOracle")
+            .arg(kind)
+            .arg(input)
+            .output()?;
+        ensure!(
+            checked.status.success(),
+            "Java could not round-trip {kind}: {}\n{}",
+            String::from_utf8_lossy(&checked.stdout),
+            String::from_utf8_lossy(&checked.stderr)
+        );
+    }
+    Ok(())
+}
+
+fn mine_survival_ground(
+    runtime: &mut crate::saved_holder_runtime::SavedHolderRuntime,
+    session: &mut native_session::loaded::LoadedSession,
+    streamer: &mut crate::chunk_stream::ChunkStreamer,
+) -> Result<BlockPosition> {
+    use native_session::{GameMode, inventory::PlayerSlot};
+    use native_world::{collision, raycast::raycast_shapes};
+
+    fn dirt_total(snapshot: &native_session::WorldSnapshot) -> u32 {
+        let inventory = (0..36)
+            .filter_map(|index| snapshot.inventory.slot(PlayerSlot::Storage(index)))
+            .filter(|item| item.id() == "minecraft:dirt")
+            .map(|item| item.count())
+            .sum::<u32>();
+        inventory
+            + snapshot
+                .dropped_items
+                .iter()
+                .filter(|item| item.stack.id() == "minecraft:dirt")
+                .map(|item| item.stack.count())
+                .sum::<u32>()
+    }
+
+    let before = session.snapshot();
+    ensure!(
+        before.game_mode == GameMode::Survival,
+        "fixture is not survival"
+    );
+    let world = before.world.loaded().context("loaded world missing")?;
+    let outlines: Vec<_> = world
+        .states()
+        .map(|(_, state)| {
+            collision::block_outline(state).unwrap_or_else(|| collision::unknown_barrier().to_vec())
+        })
+        .collect();
+    let eye = before.player.eye();
+    let feet = before.player.position.floor().as_ivec3();
+    let mut target = None;
+    'search: for distance in 1_i32..=3 {
+        for dx in -distance..=distance {
+            for dz in -distance..=distance {
+                if dx.abs().max(dz.abs()) != distance {
+                    continue;
+                }
+                for dy in [-1, -2, -3] {
+                    let relative = feet + glam::IVec3::new(dx, dy, dz);
+                    let absolute = before.origin + relative;
+                    let Some(block) = world.block(absolute.x, absolute.y, absolute.z) else {
+                        continue;
+                    };
+                    if !matches!(
+                        block.name.as_str(),
+                        "minecraft:dirt" | "minecraft:grass_block"
+                    ) {
+                        continue;
+                    }
+                    let center = relative.as_vec3() + glam::Vec3::new(0.5, 0.8, 0.5);
+                    let vector = center - eye;
+                    if vector.length_squared() > 4.4_f32.powi(2) {
+                        continue;
+                    }
+                    let direction = vector.normalize();
+                    let hit = raycast_shapes(eye, direction, 4.5, |position| {
+                        let absolute = before.origin + position;
+                        let id = world.block_id(absolute.x, absolute.y, absolute.z)?;
+                        outlines.get(id.0 as usize).map(Vec::as_slice)
+                    });
+                    if hit.is_some_and(|hit| hit.position == relative) {
+                        target = Some((
+                            BlockPosition {
+                                x: absolute.x,
+                                y: absolute.y,
+                                z: absolute.z,
+                            },
+                            direction.x.atan2(-direction.z),
+                            direction.y.asin(),
+                        ));
+                        break 'search;
+                    }
+                }
+            }
+        }
+    }
+    let (target, yaw, pitch) = target.context("no reachable survival ground block")?;
+    let dirt_before = dirt_total(&before);
+    session.submit_command(PlayerCommand::Look {
+        yaw: yaw - before.player.yaw,
+        pitch: pitch - before.player.pitch,
+    });
+    advance_saved_play_tick(runtime, session, streamer)?;
+    session.submit_command(PlayerCommand::Break);
+    let mut broken = false;
+    for _ in 0..100 {
+        advance_saved_play_tick(runtime, session, streamer)?;
+        let snapshot = session.snapshot();
+        if snapshot
+            .world
+            .loaded()
+            .and_then(|world| world.block(target.x, target.y, target.z))
+            .is_some_and(|state| state.name == "minecraft:air")
+        {
+            broken = true;
+            break;
+        }
+    }
+    session.submit_command(PlayerCommand::StopBreak);
+    advance_saved_play_tick(runtime, session, streamer)?;
+    ensure!(broken, "survival mining did not break {target:?}");
+    ensure!(
+        dirt_total(&session.snapshot()) > dirt_before,
+        "mined ground did not produce a dirt item"
+    );
+    Ok(target)
 }
 
 #[cfg(debug_assertions)]

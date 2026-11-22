@@ -351,6 +351,10 @@ public class GeneratedWorldJavaOracle {
         var out = System.out;
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+        // The standalone bootstrap does not load item prototypes, which are
+        // required when entity or player NBT contains an ItemStack.
+        var itemRegistry = VanillaRegistries.createReloadableLookup(VanillaRegistries.createWorldLookup());
+        for (var pending : BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(itemRegistry)) pending.apply();
         if (args[0].equals("--proto-entities")) {
             out.println("PROTO_ENTITIES_OK " + verifyProtoEntities(Path.of(args[1])));
             return;

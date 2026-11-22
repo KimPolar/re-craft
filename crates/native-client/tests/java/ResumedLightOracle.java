@@ -5,6 +5,7 @@ import java.nio.file.Path;
 import java.util.Objects;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.*;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.nbt.*;
@@ -47,7 +48,25 @@ public class ResumedLightOracle {
         var parsed = SerializableChunkData.parse(height, factory, original);
         if (parsed == null || parsed.chunkStatus() != (fullStatus ? ChunkStatus.FULL : spawnStatus ? ChunkStatus.SPAWN : ChunkStatus.LIGHT)) throw new AssertionError("status");
         var rewritten = parsed.write();
-        if (fullStatus && args.length > 4) {
+        if (fullStatus && args.length > 4 && args[4].equals("block")) {
+            if (args.length != 9) throw new AssertionError("block arguments");
+            int x = Integer.parseInt(args[5]), y = Integer.parseInt(args[6]), z = Integer.parseInt(args[7]);
+            if (Math.floorDiv(x, 16) != original.getIntOr("xPos", Integer.MAX_VALUE)
+                    || Math.floorDiv(z, 16) != original.getIntOr("zPos", Integer.MAX_VALUE))
+                throw new AssertionError("block is outside the chunk");
+            var reparsed = SerializableChunkData.parse(height, factory, rewritten);
+            if (reparsed == null) throw new AssertionError("rewritten chunk missing");
+            var before = parsed.sectionData().stream()
+                    .filter(section -> section.y() == Math.floorDiv(y, 16)).findFirst().orElseThrow();
+            var after = reparsed.sectionData().stream()
+                    .filter(section -> section.y() == Math.floorDiv(y, 16)).findFirst().orElseThrow();
+            if (before.chunkSection() == null || after.chunkSection() == null)
+                throw new AssertionError("block section missing");
+            var block = before.chunkSection().getBlockState(Math.floorMod(x, 16), Math.floorMod(y, 16), Math.floorMod(z, 16));
+            var saved = after.chunkSection().getBlockState(Math.floorMod(x, 16), Math.floorMod(y, 16), Math.floorMod(z, 16));
+            if (!BuiltInRegistries.BLOCK.getKey(block.getBlock()).toString().equals(args[8]) || block != saved)
+                throw new AssertionError("saved block changed: " + block + " != " + saved);
+        } else if (fullStatus && args.length > 4) {
             CompoundTag entityChunk;
             try (var input = new java.io.DataInputStream(Files.newInputStream(Path.of(args[4])))) {
                 entityChunk = NbtIo.read((DataInput) input);

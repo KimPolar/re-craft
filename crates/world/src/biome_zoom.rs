@@ -21,7 +21,7 @@ fn fiddle(seed: i64) -> f64 {
     (((seed >> 24).rem_euclid(1024) as f64 / 1024.0) - 0.5) * 0.9
 }
 
-fn distance(seed: i64, pos: IVec3, fraction: [f64; 3]) -> f64 {
+fn offsets(seed: i64, pos: IVec3) -> [f64; 3] {
     let mut state = seed;
     for salt in [pos.x, pos.y, pos.z, pos.x, pos.y, pos.z] {
         state = next(state, i64::from(salt));
@@ -31,10 +31,65 @@ fn distance(seed: i64, pos: IVec3, fraction: [f64; 3]) -> f64 {
     let y = fiddle(state);
     state = next(state, seed);
     let z = fiddle(state);
+    [x, y, z]
+}
+
+fn distance(seed: i64, pos: IVec3, fraction: [f64; 3]) -> f64 {
+    let [x, y, z] = offsets(seed, pos);
     let dx = fraction[0] + x;
     let dy = fraction[1] + y;
     let dz = fraction[2] + z;
     dz * dz + dy * dy + dx * dx
+}
+
+/// Reuse the eight seeded offsets when sampling multiple blocks in one quart cell.
+/// The seed and cache belong to a single immutable biome source.
+pub struct BiomeZoomCache {
+    seed: i64,
+    base: Option<IVec3>,
+    offsets: [[f64; 3]; 8],
+}
+
+impl BiomeZoomCache {
+    pub fn new(zoom_seed: i64) -> Self {
+        Self {
+            seed: zoom_seed,
+            base: None,
+            offsets: [[0.0; 3]; 8],
+        }
+    }
+
+    pub fn quart_position(&mut self, block: IVec3) -> IVec3 {
+        let shifted = [
+            block.x.wrapping_sub(2),
+            block.y.wrapping_sub(2),
+            block.z.wrapping_sub(2),
+        ];
+        let base = IVec3::new(shifted[0] >> 2, shifted[1] >> 2, shifted[2] >> 2);
+        if self.base != Some(base) {
+            for index in 0..8 {
+                let delta = IVec3::new((index >> 2) & 1, (index >> 1) & 1, index & 1);
+                self.offsets[index as usize] = offsets(self.seed, base + delta);
+            }
+            self.base = Some(base);
+        }
+        let fraction = shifted.map(|value| f64::from(value & 3) / 4.0);
+        let mut best = f64::INFINITY;
+        let mut selected = base;
+        for index in 0..8 {
+            let delta = IVec3::new((index >> 2) & 1, (index >> 1) & 1, index & 1);
+            let [x, y, z] = self.offsets[index as usize];
+            let dx = (fraction[0] - f64::from(delta.x)) + x;
+            let dy = (fraction[1] - f64::from(delta.y)) + y;
+            let dz = (fraction[2] - f64::from(delta.z)) + z;
+            let d = dz * dz + dy * dy + dx * dx;
+            if d < best {
+                best = d;
+                selected = base + delta;
+            }
+        }
+        selected
+    }
 }
 
 /// Select the noise-biome quart coordinate for a block, as BiomeManager does.
@@ -84,6 +139,33 @@ mod tests {
                 let selected = quart_position(obfuscate_seed(seed), position).to_array();
                 for axis in 0..3 {
                     assert!((shifted[axis]..=shifted[axis] + 1).contains(&selected[axis]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_zoom_matches_uncached_across_cells_and_coordinates() {
+        for seed in [0, 1, -1, i64::MIN, i64::MAX] {
+            let seed = obfuscate_seed(seed);
+            let mut cache = BiomeZoomCache::new(seed);
+            for [origin_x, origin_y, origin_z] in [
+                [0, 0, 0],
+                [-17, -64, 31],
+                [i32::MIN, i32::MAX, i32::MIN],
+                [i32::MAX, i32::MIN, i32::MAX],
+            ] {
+                for x in 0..12i32 {
+                    for z in 0..12i32 {
+                        for y in (0..24i32).rev() {
+                            let block = IVec3::new(
+                                origin_x.wrapping_add(x),
+                                origin_y.wrapping_add(y),
+                                origin_z.wrapping_add(z),
+                            );
+                            assert_eq!(cache.quart_position(block), quart_position(seed, block));
+                        }
+                    }
                 }
             }
         }

@@ -24,7 +24,7 @@ use native_resources::{
     surface_pass::{SurfaceBlockKind, SurfaceStageChunk, apply_surface},
     surface_rules::{SeededSurfaceInputs, SurfaceRule, SurfaceRuleCompiler},
 };
-use native_world::biome_zoom::{obfuscate_seed, quart_position};
+use native_world::biome_zoom::{BiomeZoomCache, obfuscate_seed, quart_position};
 use serde_json::Value;
 
 mod captured_postprocessing;
@@ -3550,6 +3550,10 @@ impl BiomeNeighborhood {
     /// Apply Java's seeded biome zoom and clamp the selected quart Y.
     pub fn biome_at_block(&self, x: i32, y: i32, z: i32) -> Result<&ResourceId> {
         let quart = quart_position(self.zoom_seed, IVec3::new(x, y, z));
+        self.biome_at_quart(quart)
+    }
+
+    fn biome_at_quart(&self, quart: IVec3) -> Result<&ResourceId> {
         let key = [quart.x.div_euclid(4), quart.z.div_euclid(4)];
         self.chunks
             .get(&key)
@@ -4847,6 +4851,7 @@ impl TerrainGenerator {
                 size,
             )?
         };
+        let mut biome_zoom = BiomeZoomCache::new(neighborhood.zoom_seed);
         apply_surface(
             &blocks,
             &self.surface,
@@ -4854,7 +4859,10 @@ impl TerrainGenerator {
             &preliminary,
             self.noise.sea_level(),
             classify,
-            |x, y, z| Ok(neighborhood.biome_at_block(x, y, z)?.clone()),
+            |x, y, z| {
+                let quart = biome_zoom.quart_position(IVec3::new(x, y, z));
+                Ok(neighborhood.biome_at_quart(quart)?.clone())
+            },
         )
     }
 

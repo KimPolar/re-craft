@@ -13,7 +13,11 @@ use native_world::{
 };
 
 mod light_replay;
+mod light_worker;
 pub use light_replay::{SessionLightReplay, SessionLightReplayStamp, SessionLightStep};
+pub use light_worker::{
+    SessionLightReplayResult, SessionLightReplayStartError, SessionLightReplayWorker,
+};
 
 // Loaded chunks are pinned until the consumer takes the next batch. Keep both
 // the number of writes and the number of retained chunk payloads bounded.
@@ -80,9 +84,23 @@ pub struct TerrainObservation {
     cursor: u64,
 }
 
+/// A detached upper bound for batches already delivered to an observation.
+/// The owning observation remains on the session thread.
+pub(super) struct TerrainReplayCursor {
+    identity: Weak<()>,
+    sequence: u64,
+}
+
 impl TerrainObservation {
     pub fn initial_tick(&self) -> u64 {
         self.initial_tick
+    }
+
+    fn replay_cursor(&self) -> TerrainReplayCursor {
+        TerrainReplayCursor {
+            identity: Arc::downgrade(&self.identity),
+            sequence: self.cursor,
+        }
     }
 }
 

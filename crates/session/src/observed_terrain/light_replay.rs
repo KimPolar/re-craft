@@ -11,7 +11,9 @@ use native_world::{
     loaded::{BlockState, ChunkPos, LIGHT_BYTES, World},
 };
 
-use super::{PublishedLightChunk, TerrainChange, TerrainEventBatch, TerrainObservation};
+use super::{
+    PublishedLightChunk, TerrainChange, TerrainEventBatch, TerrainObservation, TerrainReplayCursor,
+};
 use crate::worldgen::{QueuedGenerationLightEngine, SavedLightLoadOrder};
 
 /// One explicitly observed engine operation. Each operation consumes the next
@@ -32,6 +34,7 @@ pub enum SessionLightStep {
 /// A detached light engine and terrain revision following one session journal.
 /// Callers must supply the actual light-engine operations and drain boundaries;
 /// terrain events by themselves do not establish Java's asynchronous ordering.
+#[derive(Clone)]
 pub struct SessionLightReplay {
     identity: Weak<()>,
     sequence: u64,
@@ -129,23 +132,55 @@ impl SessionLightReplay {
         observation: &TerrainObservation,
         batch: &TerrainEventBatch,
         steps: &[SessionLightStep],
-        mut is_air: impl FnMut(&BlockState) -> Option<bool>,
+        is_air: impl FnMut(&BlockState) -> Option<bool>,
     ) -> Result<()> {
+        self.apply_batch_at(
+            &observation.replay_cursor(),
+            batch,
+            steps,
+            is_air,
+            || Ok(()),
+        )
+    }
+
+    pub(super) fn validate_batch_at(
+        &self,
+        cursor: &TerrainReplayCursor,
+        batch: &TerrainEventBatch,
+    ) -> Result<std::ops::Range<u64>> {
         ensure!(
-            self.belongs_to(observation) && batch.belongs_to(observation),
+            cursor.identity.strong_count() > 0
+                && Weak::ptr_eq(&self.identity, &cursor.identity)
+                && Weak::ptr_eq(&batch.identity, &cursor.identity),
             "terrain light replay belongs to another observation"
         );
         let range = batch.sequence();
         ensure!(
-            range.start == self.sequence && range.end <= observation.cursor,
+            range.start == self.sequence && range.end <= cursor.sequence,
             "terrain light event batches are missing or out of order"
         );
         ensure!(
             range.end.checked_sub(range.start) == u64::try_from(batch.events().len()).ok(),
             "terrain light event sequence is invalid"
         );
+        Ok(range)
+    }
+
+    /// The cursor freezes the delivered revision while the session continues
+    /// observing later events. No result may be used without revalidation.
+    pub(super) fn apply_batch_at(
+        &mut self,
+        cursor: &TerrainReplayCursor,
+        batch: &TerrainEventBatch,
+        steps: &[SessionLightStep],
+        mut is_air: impl FnMut(&BlockState) -> Option<bool>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        check()?;
+        let range = self.validate_batch_at(cursor, batch)?;
         let mut offset = 0;
         for step in steps {
+            check()?;
             match *step {
                 SessionLightStep::LoadSaved { .. } => {
                     ensure!(
@@ -205,6 +240,7 @@ impl SessionLightReplay {
             "terrain light events were omitted"
         );
         if batch.events().is_empty() {
+            check()?;
             self.sequence = range.end;
             return Ok(());
         }
@@ -219,6 +255,7 @@ impl SessionLightReplay {
         let mut pending_sky = self.pending_sky.clone();
         let mut offset = 0;
         for step in steps {
+            check()?;
             match *step {
                 SessionLightStep::LoadSaved { order } => {
                     let TerrainChange::Loaded { position, chunk } = &batch.events()[offset].change
@@ -329,6 +366,7 @@ impl SessionLightReplay {
                 &mut pending_sky,
             );
         }
+        check()?;
         self.world = world;
         self.engine = Arc::new(engine);
         self.sequence = range.end;

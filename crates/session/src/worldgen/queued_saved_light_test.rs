@@ -1494,6 +1494,243 @@ fn session_light_replay_rejects_gaps_and_rolls_back_failed_drains() {
     assert!(Arc::ptr_eq(replay.world(), &before));
 }
 
+fn wait_for_light_replay(
+    worker: &mut crate::observed_terrain::SessionLightReplayWorker,
+) -> crate::observed_terrain::SessionLightReplayResult {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        if let Some(result) = worker.try_result().unwrap() {
+            return result;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "light replay timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn background_light_replay_catches_up_without_blocking_session_events() {
+    use crate::observed_terrain::{
+        SessionLightReplay, SessionLightReplayResult, SessionLightReplayWorker, SessionLightStep,
+    };
+
+    let (terrain, engine) = live_edit_fixture(true);
+    let player = crate::PlayerState {
+        position: glam::Vec3::new(8.5, 2.0, 8.5),
+        yaw: 0.0,
+        pitch: 0.0,
+        vertical_velocity: 0.0,
+        on_ground: false,
+        pose: crate::PlayerPose::Standing,
+    };
+    let mut session = crate::loaded::LoadedSession::new(
+        terrain.world.as_ref().clone(),
+        glam::IVec3::ZERO,
+        crate::loaded::BuildBounds {
+            min_y: 0,
+            max_y: 32,
+        },
+        player,
+    )
+    .unwrap();
+    let (mut observation, initial) = session.begin_terrain_observation().unwrap();
+    let replay = SessionLightReplay::new(&observation, initial, engine).unwrap();
+    let starting = replay.clone();
+    let state = |name: &str| BlockState {
+        name: format!("minecraft:{name}"),
+        properties: BTreeMap::new(),
+    };
+    assert!(session.set_block_for_postprocessing_test(glam::IVec3::new(8, 20, 8), state("glass")));
+    let first = session.take_terrain_events(&mut observation).unwrap();
+    let (started, waiting) = std::sync::mpsc::channel();
+    let (release, proceed) = std::sync::mpsc::channel();
+    let mut first_call = true;
+    let mut worker = SessionLightReplayWorker::start(
+        &observation,
+        replay,
+        first,
+        vec![SessionLightStep::BlockDrain { edits: 1 }],
+        move |state| {
+            if first_call {
+                first_call = false;
+                started.send(()).unwrap();
+                proceed
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .unwrap();
+            }
+            live_is_air(state)
+        },
+    )
+    .unwrap_or_else(|failure| panic!("failed to start replay: {:#}", failure.error));
+    waiting
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    assert!(worker.try_result().unwrap().is_none());
+
+    // The session continues recording while the first replay is in progress.
+    assert!(session.set_block_for_postprocessing_test(glam::IVec3::new(8, 20, 8), state("air")));
+    let second = session.take_terrain_events(&mut observation).unwrap();
+    let rejected = match SessionLightReplayWorker::start(
+        &observation,
+        starting,
+        second,
+        vec![SessionLightStep::BlockDrain { edits: 1 }],
+        live_is_air,
+    ) {
+        Ok(_) => panic!("out-of-order event batch was accepted"),
+        Err(rejected) => rejected,
+    };
+    assert_eq!(rejected.replay.sequence(), 0);
+    release.send(()).unwrap();
+    let replay = match wait_for_light_replay(&mut worker) {
+        SessionLightReplayResult::Completed(replay) => replay,
+        SessionLightReplayResult::Failed { error, .. } => panic!("replay failed: {error:#}"),
+    };
+    assert!(
+        session
+            .verify_terrain_light_replay(&observation, &replay)
+            .is_err()
+    );
+    let mut worker = SessionLightReplayWorker::start(
+        &observation,
+        replay,
+        rejected.batch,
+        rejected.steps,
+        live_is_air,
+    )
+    .unwrap_or_else(|failure| panic!("failed to continue replay: {:#}", failure.error));
+    let replay = match wait_for_light_replay(&mut worker) {
+        SessionLightReplayResult::Completed(replay) => replay,
+        SessionLightReplayResult::Failed { error, .. } => panic!("replay failed: {error:#}"),
+    };
+    session
+        .verify_terrain_light_replay(&observation, &replay)
+        .unwrap();
+    session
+        .verify_terrain_light_stamp(&replay.stamp(&observation).unwrap())
+        .unwrap();
+}
+
+#[test]
+fn cancelled_or_failed_light_replay_returns_the_previous_revision_for_retry() {
+    use crate::observed_terrain::{
+        SessionLightReplay, SessionLightReplayResult, SessionLightReplayWorker, SessionLightStep,
+    };
+
+    let (terrain, engine) = live_edit_fixture(true);
+    let player = crate::PlayerState {
+        position: glam::Vec3::new(8.5, 2.0, 8.5),
+        yaw: 0.0,
+        pitch: 0.0,
+        vertical_velocity: 0.0,
+        on_ground: false,
+        pose: crate::PlayerPose::Standing,
+    };
+    let mut session = crate::loaded::LoadedSession::new(
+        terrain.world.as_ref().clone(),
+        glam::IVec3::ZERO,
+        crate::loaded::BuildBounds {
+            min_y: 0,
+            max_y: 32,
+        },
+        player,
+    )
+    .unwrap();
+    let (mut observation, initial) = session.begin_terrain_observation().unwrap();
+    let replay = SessionLightReplay::new(&observation, initial, engine).unwrap();
+    let original = Arc::clone(replay.world());
+    assert!(session.set_block_for_postprocessing_test(
+        glam::IVec3::new(8, 20, 8),
+        BlockState {
+            name: "minecraft:glass".into(),
+            properties: BTreeMap::new()
+        },
+    ));
+    let batch = session.take_terrain_events(&mut observation).unwrap();
+    let (started, waiting) = std::sync::mpsc::channel();
+    let (release, proceed) = std::sync::mpsc::channel();
+    let mut first_call = true;
+    let mut worker = SessionLightReplayWorker::start(
+        &observation,
+        replay,
+        batch,
+        vec![SessionLightStep::BlockDrain { edits: 1 }],
+        move |state| {
+            if first_call {
+                first_call = false;
+                started.send(()).unwrap();
+                proceed
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .unwrap();
+            }
+            live_is_air(state)
+        },
+    )
+    .unwrap_or_else(|failure| panic!("failed to start replay: {:#}", failure.error));
+    waiting
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    worker.cancel();
+    release.send(()).unwrap();
+    let (replay, batch, steps) = match wait_for_light_replay(&mut worker) {
+        SessionLightReplayResult::Failed {
+            replay,
+            batch,
+            steps,
+            error,
+        } => {
+            assert!(error.to_string().contains("cancelled"));
+            (replay, batch, steps)
+        }
+        SessionLightReplayResult::Completed(_) => panic!("cancelled replay was accepted"),
+    };
+    assert_eq!(replay.sequence(), 0);
+    assert!(Arc::ptr_eq(replay.world(), &original));
+    let mut worker = SessionLightReplayWorker::start(&observation, replay, batch, steps, |_| None)
+        .unwrap_or_else(|failure| panic!("failed to retry replay: {:#}", failure.error));
+    let (replay, batch, steps) = match wait_for_light_replay(&mut worker) {
+        SessionLightReplayResult::Failed {
+            replay,
+            batch,
+            steps,
+            ..
+        } => (replay, batch, steps),
+        SessionLightReplayResult::Completed(_) => panic!("unsupported replay was accepted"),
+    };
+    assert_eq!(replay.sequence(), 0);
+    assert!(Arc::ptr_eq(replay.world(), &original));
+    let mut worker = SessionLightReplayWorker::start(&observation, replay, batch, steps, |_| {
+        panic!("test light callback panic")
+    })
+    .unwrap_or_else(|failure| panic!("failed to retry replay: {:#}", failure.error));
+    let (replay, batch, steps) = match wait_for_light_replay(&mut worker) {
+        SessionLightReplayResult::Failed {
+            replay,
+            batch,
+            steps,
+            error,
+        } => {
+            assert!(error.to_string().contains("panicked"));
+            (replay, batch, steps)
+        }
+        SessionLightReplayResult::Completed(_) => panic!("panicking replay was accepted"),
+    };
+    assert_eq!(replay.sequence(), 0);
+    assert!(Arc::ptr_eq(replay.world(), &original));
+    let mut worker =
+        SessionLightReplayWorker::start(&observation, replay, batch, steps, live_is_air)
+            .unwrap_or_else(|failure| panic!("failed to retry replay: {:#}", failure.error));
+    let replay = match wait_for_light_replay(&mut worker) {
+        SessionLightReplayResult::Completed(replay) => replay,
+        SessionLightReplayResult::Failed { error, .. } => panic!("replay failed: {error:#}"),
+    };
+    session
+        .verify_terrain_light_replay(&observation, &replay)
+        .unwrap();
+}
+
 #[test]
 fn saved_light_context_keeps_new_unlit_arrivals_and_rejects_unsafe_history() {
     let source = fixture(true);
@@ -1869,14 +2106,20 @@ fn session_recorded_edits_replay_into_java_compared_light_engine() {
         assert_eq!(batch.events().len(), 1);
         // This test explicitly chooses the same one-write drain boundaries as
         // the Java oracle; the session event log does not infer those boundaries.
-        replay
-            .apply_batch(
-                &observation,
-                &batch,
-                &[crate::observed_terrain::SessionLightStep::BlockDrain { edits: 1 }],
-                live_is_air,
-            )
-            .unwrap();
+        let mut worker = crate::observed_terrain::SessionLightReplayWorker::start(
+            &observation,
+            replay,
+            batch,
+            vec![crate::observed_terrain::SessionLightStep::BlockDrain { edits: 1 }],
+            live_is_air,
+        )
+        .unwrap_or_else(|failure| panic!("failed to start replay: {:#}", failure.error));
+        replay = match wait_for_light_replay(&mut worker) {
+            crate::observed_terrain::SessionLightReplayResult::Completed(replay) => replay,
+            crate::observed_terrain::SessionLightReplayResult::Failed { error, .. } => {
+                panic!("replay failed: {error:#}")
+            }
+        };
         session
             .verify_terrain_light_replay(&observation, &replay)
             .unwrap();

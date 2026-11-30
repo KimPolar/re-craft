@@ -450,6 +450,7 @@ struct SavedStructurePlan {
     mineshafts: BTreeMap<SavedStructureKey, ResumedMineshaftStart>,
     ocean_ruins: BTreeMap<SavedStructureKey, ResumedOceanStart>,
     portals: BTreeMap<SavedStructureKey, native_session::worldgen::ruined_portal::PreparedStart>,
+    generated: BTreeMap<SavedStructureKey, native_session::worldgen::PreparedStructureStart>,
     order: Vec<(ResourceId, Vec<SavedStructureKey>)>,
 }
 
@@ -459,12 +460,96 @@ enum SavedStructureUpdates {
 }
 
 impl SavedStructurePlan {
+    fn needs_mineshaft(&self) -> bool {
+        !self.mineshafts.is_empty()
+            || self.generated.values().any(|start| {
+                matches!(
+                    start,
+                    native_session::worldgen::PreparedStructureStart::Mineshaft(_)
+                )
+            })
+    }
+
+    fn needs_ocean(&self) -> bool {
+        !self.ocean_ruins.is_empty()
+            || self.generated.values().any(|start| {
+                matches!(
+                    start,
+                    native_session::worldgen::PreparedStructureStart::OceanRuin(_)
+                )
+            })
+    }
+
+    fn needs_portal(&self) -> bool {
+        !self.portals.is_empty()
+            || self.generated.values().any(|start| {
+                matches!(
+                    start,
+                    native_session::worldgen::PreparedStructureStart::RuinedPortal(_)
+                )
+            })
+    }
+
+    fn needs_jigsaw(&self) -> bool {
+        self.generated.values().any(|start| {
+            matches!(
+                start,
+                native_session::worldgen::PreparedStructureStart::Jigsaw(_)
+            )
+        })
+    }
+
+    fn needs_shipwreck(&self) -> bool {
+        self.generated.values().any(|start| {
+            matches!(
+                start,
+                native_session::worldgen::PreparedStructureStart::Shipwreck(_)
+            )
+        })
+    }
+
+    /// Prepare complete source revisions before committing any changed start.
+    fn generated_updates(
+        &self,
+        sources: &CapturedGeneratedStarts,
+    ) -> Result<CapturedGeneratedStarts> {
+        let mut grouped: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
+        for ((id, position), start) in &self.generated {
+            ensure!(
+                grouped
+                    .entry(*position)
+                    .or_default()
+                    .insert(id.clone(), start.clone())
+                    .is_none(),
+                "duplicate generated structure update"
+            );
+        }
+        let mut result = BTreeMap::new();
+        for (position, updates) in grouped {
+            let source = sources
+                .get(&position)
+                .context("generated structure source missing")?;
+            ensure!(
+                source.position() == position,
+                "generated structure source differs"
+            );
+            result.insert(
+                position,
+                Arc::new(source.with_decoration_updates(&updates)?),
+            );
+        }
+        Ok(result)
+    }
+
     fn planned(
         &self,
     ) -> Result<Vec<native_session::worldgen::structure_batch::PlannedStructureDecoration<'_>>>
     {
         ensure!(
-            self.mineshafts.is_empty() && self.ocean_ruins.is_empty() && self.portals.is_empty(),
+            self.mineshafts.is_empty()
+                && self.ocean_ruins.is_empty()
+                && self.portals.is_empty()
+                && self.generated.is_empty(),
             "mixed structure plan requires mixed placement"
         );
         let mut planned = Vec::with_capacity(self.order.len());
@@ -525,6 +610,17 @@ impl SavedStructurePlan {
                 .context("structure schedule entry disappeared")?;
             let mut starts = Vec::with_capacity(keys.len());
             for key in keys {
+                if let Some(start) = self.generated.get(key) {
+                    ensure!(
+                        !self.starts.contains_key(key)
+                            && !self.mineshafts.contains_key(key)
+                            && !self.ocean_ruins.contains_key(key)
+                            && !self.portals.contains_key(key),
+                        "generated and saved structure starts conflict"
+                    );
+                    starts.push(start.planned());
+                    continue;
+                }
                 match (
                     self.starts.get(key),
                     self.mineshafts.get(key),
@@ -567,6 +663,14 @@ impl SavedStructurePlan {
                 "structure start update count differs"
             );
             for (key, value) in keys.iter().zip(updated) {
+                if let Some(original) = self.generated.get(key) {
+                    ensure!(
+                        std::mem::discriminant(original) == std::mem::discriminant(value)
+                            && original.planned().chunk() == value.planned().chunk(),
+                        "generated structure update type or source differs"
+                    );
+                    continue;
+                }
                 ensure!(
                     matches!(value, PreparedStructureStart::Simple(_))
                         && self.starts.contains_key(key)
@@ -587,6 +691,10 @@ impl SavedStructurePlan {
         }
         for ((_, keys), updated) in self.order.iter().zip(updates) {
             for (key, value) in keys.iter().zip(updated) {
+                if let Some(original) = self.generated.get_mut(key) {
+                    *original = value;
+                    continue;
+                }
                 match value {
                     PreparedStructureStart::Simple(placement) => {
                         self.starts.get_mut(key).expect("validated start").placement = placement;
@@ -615,9 +723,17 @@ impl SavedStructurePlan {
 }
 
 #[derive(Clone)]
-struct UnavailableOceanPlacement;
+struct UnavailableOceanPlacement {
+    region_random: native_resources::worldgen_region_random::RegionRandom,
+}
 
 impl native_session::worldgen::MixedOceanRuinPlacement for UnavailableOceanPlacement {
+    fn worldgen_region_random(
+        &mut self,
+    ) -> Option<&mut native_resources::worldgen_region_random::RegionRandom> {
+        Some(&mut self.region_random)
+    }
+
     fn place(
         &mut self,
         _: &mut native_session::worldgen::DecorationRegion<'_>,
@@ -8258,9 +8374,13 @@ impl PreparedExistingGenerator {
         context: &SavedDecorationContext,
         action: impl FnOnce(&native_session::worldgen::PreparedDecoration<'_, '_>) -> Result<T>,
     ) -> Result<T> {
-        self.with_saved_prepared_decoration_inner(context, false, false, |prepared, _, _, _| {
-            action(prepared)
-        })
+        self.with_saved_prepared_decoration_inner(
+            context,
+            false,
+            false,
+            None,
+            |prepared, _, _, _, _| action(prepared),
+        )
     }
 
     fn with_saved_prepared_decoration_inner<T>(
@@ -8268,11 +8388,15 @@ impl PreparedExistingGenerator {
         context: &SavedDecorationContext,
         needs_mineshaft: bool,
         needs_structure_edges: bool,
+        template_plan: Option<
+            &[native_session::worldgen::structure_batch::PlannedMixedStructureDecoration<'_>],
+        >,
         action: impl FnOnce(
             &native_session::worldgen::PreparedDecoration<'_, '_>,
             &native_resources::block_registry::GeneratedBlockRegistry,
             &BTreeSet<String>,
             &mut ResourceStack,
+            Option<&native_session::worldgen::PreparedJigsawResources<'_>>,
         ) -> Result<T>,
     ) -> Result<T> {
         let plan = context.plan(self)?;
@@ -8281,21 +8405,36 @@ impl PreparedExistingGenerator {
             .terrain_assets
             .as_ref()
             .expect("terrain assets initialized");
+        let templates = template_plan
+            .map(|plan| {
+                native_session::worldgen::PreparedJigsawResources::load(
+                    plan,
+                    &mut self.resources,
+                    &assets.block_ids,
+                    &assets.blocks,
+                )
+            })
+            .transpose()?;
+        let template_features = templates
+            .as_ref()
+            .map_or_else(Vec::new, |value| value.features());
         let mut resolve = |value: &Value| resolve_generated_terrain_state(value, &assets.blocks);
-        let prepared = native_session::worldgen::PreparedDecoration::load_with_structure_edges(
+        let prepared = native_session::worldgen::PreparedDecoration::load_with_jigsaw_features(
             &mut self.resources,
             &plan,
             &assets.block_ids,
-            &assets.blocks,
             &mut resolve,
             needs_mineshaft,
             needs_structure_edges,
+            &template_features,
+            Some(&assets.blocks),
         )?;
         action(
             &prepared,
             &assets.blocks,
             &assets.block_ids,
             &mut self.resources,
+            templates.as_ref(),
         )
     }
 
@@ -8325,6 +8464,27 @@ impl PreparedExistingGenerator {
         references: &native_session::worldgen::structure_references::OrderedStructureReferences,
         target: native_persistence::world::ChunkPos,
     ) -> Result<SavedStructurePlan> {
+        self.prepare_captured_structure_plan_with_generated(
+            previous,
+            previous_mineshafts,
+            previous_oceans,
+            references,
+            target,
+            None,
+        )
+    }
+
+    /// Resolve saved and newly generated sources in the same reference order.
+    /// Generated starts retain their own feature-stage updates between chunks.
+    fn prepare_captured_structure_plan_with_generated(
+        &mut self,
+        previous: &BTreeMap<SavedStructureKey, ResumedTreasureStart>,
+        previous_mineshafts: Option<&BTreeMap<SavedStructureKey, ResumedMineshaftStart>>,
+        previous_oceans: Option<&BTreeMap<SavedStructureKey, ResumedOceanStart>>,
+        references: &native_session::worldgen::structure_references::OrderedStructureReferences,
+        target: native_persistence::world::ChunkPos,
+        generated_sources: Option<&CapturedGeneratedStarts>,
+    ) -> Result<SavedStructurePlan> {
         use native_resources::structure_start::{SimpleStructureKind, SimpleStructureStart};
         use native_session::worldgen::saved_structure_starts::{
             RestoredStructurePiece, RestoredStructureStart,
@@ -8336,6 +8496,7 @@ impl PreparedExistingGenerator {
                 mineshafts: BTreeMap::new(),
                 ocean_ruins: BTreeMap::new(),
                 portals: BTreeMap::new(),
+                generated: BTreeMap::new(),
                 order: Vec::new(),
             });
         }
@@ -8369,6 +8530,7 @@ impl PreparedExistingGenerator {
         let mut mineshafts = BTreeMap::new();
         let mut ocean_ruins = BTreeMap::new();
         let mut portals = BTreeMap::new();
+        let mut generated = BTreeMap::new();
         let mut order = Vec::new();
         for entry in schedule.steps().iter().flatten() {
             let Some(sources) = references.order(&entry.id) else {
@@ -8385,17 +8547,44 @@ impl PreparedExistingGenerator {
                     x: source.x,
                     z: source.z,
                 };
-                let captured = Arc::clone(
-                    &self
-                        .context
-                        .inputs()
-                        .sources()
-                        .chunks()
-                        .get(&saved_pos)
-                        .and_then(|chunk| chunk.terrain.as_ref())
-                        .context("referenced structure source missing")?
-                        .document,
+                let source_input = self
+                    .context
+                    .inputs()
+                    .sources()
+                    .chunks()
+                    .get(&saved_pos)
+                    .context("referenced structure source was not captured")?;
+                let generated_source = generated_sources.and_then(|starts| starts.get(&source));
+                let Some(saved_terrain) = &source_input.terrain else {
+                    let source_starts =
+                        generated_source.context("generated structure source missing")?;
+                    ensure!(
+                        source_starts.position() == source,
+                        "generated structure source differs"
+                    );
+                    ensure!(
+                        !previous.contains_key(&key)
+                            && !previous_mineshafts.is_some_and(|saved| saved.contains_key(&key))
+                            && !previous_oceans.is_some_and(|saved| saved.contains_key(&key)),
+                        "generated structure conflicts with a saved start"
+                    );
+                    let start = source_starts
+                        .starts()
+                        .get(&entry.id)
+                        .context("referenced generated structure start missing")?;
+                    ensure!(
+                        start.planned().chunk() == [source.x, source.z]
+                            && generated.insert(key.clone(), start.clone()).is_none(),
+                        "generated structure start source differs or is duplicated"
+                    );
+                    keys.push(key);
+                    continue;
+                };
+                ensure!(
+                    generated_source.is_none(),
+                    "generated structure overlaps saved terrain"
                 );
+                let captured = Arc::clone(&saved_terrain.document);
                 if let Some(value) = previous_oceans.and_then(|saved| saved.get(&key)) {
                     ensure!(
                         Arc::ptr_eq(&value.source, &captured),
@@ -8587,6 +8776,7 @@ impl PreparedExistingGenerator {
             mineshafts,
             ocean_ruins,
             portals,
+            generated,
             order,
         })
     }
@@ -9369,12 +9559,13 @@ impl PreparedExistingGenerator {
                     validate_saved_decoration_references(&saved)?;
                     saved.references
                 };
-            Some(self.prepare_captured_structure_plan(
+            Some(self.prepare_captured_structure_plan_with_generated(
                 &batch.batch.treasure_starts,
                 Some(&batch.mineshaft_starts),
                 Some(&batch.ocean_starts),
                 &references,
                 context.position,
+                Some(&batch.batch.generated_starts),
             )?)
         } else {
             None
@@ -9458,7 +9649,7 @@ impl PreparedExistingGenerator {
         }
         let structure_lookup = if structures
             .as_ref()
-            .is_some_and(|plan| !plan.ocean_ruins.is_empty())
+            .is_some_and(SavedStructurePlan::needs_ocean)
             && inputs.effects.needs_structure_variants()
         {
             Some(self.capture_ruin_structure_lookup(
@@ -9545,9 +9736,12 @@ impl PreparedExistingGenerator {
         }
         if !structures
             .as_ref()
-            .is_some_and(|plan| !plan.ocean_ruins.is_empty())
+            .is_some_and(SavedStructurePlan::needs_ocean)
         {
             let mut engine = light.as_deref().map(|light| light.engine.clone());
+            let mut unavailable = UnavailableOceanPlacement {
+                region_random: self.generator.region_random(position),
+            };
             let result = self.run_captured_features_with_ocean_inner(
                 &mut batch.batch,
                 &context,
@@ -9556,7 +9750,7 @@ impl PreparedExistingGenerator {
                 Some(&mut batch.mineshaft_starts),
                 Some(&mut batch.ocean_starts),
                 engine.as_mut(),
-                &mut UnavailableOceanPlacement,
+                &mut unavailable,
             )?;
             if let (Some(light), Some(engine)) = (light, engine) {
                 light.engine = engine;
@@ -9654,6 +9848,13 @@ impl PreparedExistingGenerator {
         previous_mineshafts: Option<&mut BTreeMap<SavedStructureKey, ResumedMineshaftStart>>,
         queued: Option<&mut native_session::worldgen::QueuedGenerationLightEngine>,
     ) -> Result<Vec<bool>> {
+        let position = native_world::loaded::ChunkPos {
+            x: context.position.x,
+            z: context.position.z,
+        };
+        let mut unavailable = UnavailableOceanPlacement {
+            region_random: self.generator.region_random(position),
+        };
         self.run_captured_features_with_ocean_inner(
             batch,
             context,
@@ -9662,7 +9863,7 @@ impl PreparedExistingGenerator {
             previous_mineshafts,
             None,
             queued,
-            &mut UnavailableOceanPlacement,
+            &mut unavailable,
         )
     }
 
@@ -9716,12 +9917,13 @@ impl PreparedExistingGenerator {
                 validate_saved_decoration_references(&saved)?;
                 saved.references
             };
-            Some(self.prepare_captured_structure_plan(
+            Some(self.prepare_captured_structure_plan_with_generated(
                 &batch.treasure_starts,
                 previous_mineshafts.as_deref(),
                 previous_oceans.as_deref(),
                 &references,
                 context.position,
+                Some(&batch.generated_starts),
             )?)
         } else {
             None
@@ -9784,43 +9986,67 @@ impl PreparedExistingGenerator {
         }
         let needs_mineshaft = structures
             .as_ref()
-            .is_some_and(|plan| !plan.mineshafts.is_empty());
+            .is_some_and(SavedStructurePlan::needs_mineshaft);
         let needs_ocean = structures
             .as_ref()
-            .is_some_and(|plan| !plan.ocean_ruins.is_empty());
+            .is_some_and(SavedStructurePlan::needs_ocean);
         let needs_portal = structures
             .as_ref()
-            .is_some_and(|plan| !plan.portals.is_empty());
+            .is_some_and(SavedStructurePlan::needs_portal);
+        let needs_jigsaw = structures
+            .as_ref()
+            .is_some_and(SavedStructurePlan::needs_jigsaw);
+        let needs_shipwreck = structures
+            .as_ref()
+            .is_some_and(SavedStructurePlan::needs_shipwreck);
+        let needs_templates = needs_jigsaw || needs_shipwreck || needs_portal;
+        let needs_mixed = structures
+            .as_ref()
+            .is_some_and(|plan| !plan.generated.is_empty())
+            || needs_mineshaft
+            || needs_ocean
+            || needs_portal;
         let mut staged_placement = placement.clone();
-        if needs_ocean {
+        if needs_ocean || needs_jigsaw {
             *staged_placement
                 .worldgen_region_random()
-                .context("ocean ruin region random is missing")? =
+                .context("structure region random is missing")? =
                 self.generator.region_random(center);
         }
-        let known_structure_entities = if needs_mineshaft || needs_ocean {
-            self.refresh_terrain_entity_ids(
-                &batch.terrain,
-                &batch.revision,
-                batch
-                    .sources
-                    .keys()
-                    .map(|pos| native_world::loaded::ChunkPos { x: pos.x, z: pos.z }),
-            )?;
-            let captured = &self
-                .captured_entity_ids
-                .as_ref()
-                .context("captured entity identity index missing")?
-                .0;
-            let generated = &self
-                .generated_entity_ids
-                .as_ref()
-                .context("generated entity identity index missing")?
-                .1
-                .0;
-            Some(Arc::new(
-                captured.union(generated).copied().collect::<BTreeSet<_>>(),
-            ))
+        let known_structure_entities =
+            if needs_mineshaft || needs_ocean || needs_jigsaw || needs_shipwreck {
+                self.refresh_terrain_entity_ids(
+                    &batch.terrain,
+                    &batch.revision,
+                    batch
+                        .sources
+                        .keys()
+                        .map(|pos| native_world::loaded::ChunkPos { x: pos.x, z: pos.z }),
+                )?;
+                let captured = &self
+                    .captured_entity_ids
+                    .as_ref()
+                    .context("captured entity identity index missing")?
+                    .0;
+                let generated = &self
+                    .generated_entity_ids
+                    .as_ref()
+                    .context("generated entity identity index missing")?
+                    .1
+                    .0;
+                Some(Arc::new(
+                    captured.union(generated).copied().collect::<BTreeSet<_>>(),
+                ))
+            } else {
+                None
+            };
+        let template_plan = if needs_templates {
+            Some(
+                structures
+                    .as_ref()
+                    .context("structure plan is missing")?
+                    .planned_mixed()?,
+            )
         } else {
             None
         };
@@ -9842,32 +10068,26 @@ impl PreparedExistingGenerator {
             self.with_saved_prepared_decoration_inner(
                 context,
                 needs_mineshaft,
-                needs_ocean || needs_portal,
-                |prepared, registry, blocks, resources| {
+                needs_ocean || needs_templates,
+                template_plan.as_deref(),
+                |prepared, registry, _blocks, _resources, templates| {
                     if let Some(structures) = &structures {
-                        if needs_mineshaft || needs_ocean || needs_portal {
+                        if needs_mixed {
                             let planned = structures.planned_mixed()?;
-                            let (features, updates) = if needs_portal {
-                                let mut portals =
-                                    native_session::worldgen::MixedPortalPlacementContext::load(
-                                        staged_placement.clone(),
-                                        &planned,
-                                        resources,
-                                        blocks,
-                                        registry,
-                                    )?;
+                            let (features, updates) = if let Some(templates) = templates {
+                                let mut wrapped = templates.wrap(staged_placement.clone());
                                 let result = execute_captured_mixed_with_mineshaft(
                                     prepared,
                                     &mut batch.terrain,
                                     &planned,
-                                    &mut portals,
+                                    &mut wrapped,
                                     needs_mineshaft,
                                     known_structure_entities.as_ref(),
                                     light,
                                     queued.as_deref_mut(),
                                     registry,
                                 )?;
-                                staged_placement = portals.other;
+                                staged_placement = wrapped.other.other;
                                 result
                             } else {
                                 execute_captured_mixed_with_mineshaft(
@@ -9948,7 +10168,7 @@ impl PreparedExistingGenerator {
                 return Err(error);
             }
         };
-        if needs_ocean {
+        if needs_ocean || needs_jigsaw || needs_shipwreck {
             let checked = (|| -> Result<()> {
                 let mut known = known_structure_entities
                     .as_ref()
@@ -9994,6 +10214,14 @@ impl PreparedExistingGenerator {
                 batch.schedule = previous_schedule;
                 bail!("ocean ruin state cannot be retained");
             }
+            let generated = match structures.generated_updates(&batch.generated_starts) {
+                Ok(generated) => generated,
+                Err(error) => {
+                    batch.terrain = previous_terrain;
+                    batch.schedule = previous_schedule;
+                    return Err(error);
+                }
+            };
             batch.treasure_starts.append(&mut structures.starts);
             if let Some(previous) = previous_mineshafts.as_deref_mut() {
                 previous.append(&mut structures.mineshafts);
@@ -10001,12 +10229,20 @@ impl PreparedExistingGenerator {
             if let Some(previous) = previous_oceans.as_deref_mut() {
                 previous.append(&mut structures.ocean_ruins);
             }
+            batch.generated_starts.extend(generated);
         }
-        batch
-            .feature_entity_sources
-            .complete(center, entity_free && !needs_ocean);
+        batch.feature_entity_sources.complete(
+            center,
+            entity_free
+                && !needs_ocean
+                && !needs_jigsaw
+                && !needs_shipwreck
+                && structures
+                    .as_ref()
+                    .is_none_or(|plan| plan.generated.is_empty()),
+        );
         batch.revision = Arc::new(());
-        if needs_ocean {
+        if needs_ocean || needs_jigsaw {
             *placement = staged_placement;
         }
         Ok(result)
@@ -14285,6 +14521,7 @@ mod tests {
             mineshafts: BTreeMap::from([(key.clone(), resumed)]),
             ocean_ruins: BTreeMap::new(),
             portals: BTreeMap::new(),
+            generated: BTreeMap::new(),
             order: vec![(id, vec![key.clone()])],
         };
         let mixed = plan.planned_mixed()?;
@@ -14995,7 +15232,9 @@ mod tests {
         let plains = resources
             .read_data("data/minecraft/worldgen/biome/plains.json")?
             .context("plains biome missing")?;
-        std::fs::write(biome, plains)?;
+        let mut plains: Value = serde_json::from_slice(&plains)?;
+        plains["features"] = json!([]);
+        std::fs::write(biome, serde_json::to_vec(&plains)?)?;
         std::fs::write(
             structure,
             serde_json::to_vec(&json!({
@@ -15050,7 +15289,7 @@ mod tests {
         std::fs::write(root.join("level.dat"), gzip.finish()?)?;
 
         let mut schedule = GenerationSchedule::new();
-        schedule.request(target, GenerationStage::Terrain)?;
+        schedule.request(target, GenerationStage::Features)?;
         let mut reader = WorldReader::open_for_session(root, DimensionId::parse("overworld")?)?;
         let mut actual = prepare_existing_generator_for_schedule(&mut reader, &schedule, &game)?;
         assert!(actual.generate_structures);
@@ -15081,6 +15320,32 @@ mod tests {
         assert!(starts.starts().contains_key(&treasure));
         let references = &work.generated_references[&target];
         assert!(references.references.membership().contains_key(&treasure));
+        let planned = actual.prepare_captured_structure_plan_with_generated(
+            &BTreeMap::new(),
+            None,
+            None,
+            &references.references,
+            native_persistence::world::ChunkPos {
+                x: target.x,
+                z: target.z,
+            },
+            Some(&work.generated_starts),
+        )?;
+        let key = (treasure.clone(), target);
+        assert!(planned.generated.contains_key(&key));
+        let actual_order: Vec<_> = planned
+            .order
+            .iter()
+            .find(|(id, _)| id == &treasure)
+            .context("treasure decoration order missing")?
+            .1
+            .iter()
+            .map(|(_, pos)| (u64::from(pos.x as u32) | (u64::from(pos.z as u32) << 32)) as i64)
+            .collect();
+        assert_eq!(
+            actual_order,
+            references.references.order(&treasure).unwrap()
+        );
         let keys: Vec<_> = references.references.membership().keys().cloned().collect();
         assert!(!starts.terrain_pieces(&treasure)?.is_empty());
         let direct_generator = TerrainGenerator::with_structure_context(
@@ -15167,6 +15432,75 @@ mod tests {
             work.schedule.completed(target),
             Some(GenerationStage::Terrain)
         );
+        let remaining: Vec<_> = work
+            .schedule
+            .requirements()
+            .filter_map(|(position, required)| {
+                (required >= GenerationStage::Terrain
+                    && work.schedule.completed(position) < Some(GenerationStage::Terrain))
+                .then_some(position)
+            })
+            .collect();
+        for position in remaining {
+            let order: Vec<_> = work.generated_references[&position]
+                .references
+                .membership()
+                .keys()
+                .cloned()
+                .collect();
+            actual.run_captured_new_terrain_with_structure_order(
+                &mut work,
+                &mut evaluator,
+                position,
+                &order,
+            )?;
+        }
+        let mut batch = actual.assemble_captured_terrain(work)?;
+        let previous = batch.generated_starts[&target].starts()[&treasure].clone();
+        let context = actual.prepare_captured_decoration(
+            &batch,
+            native_persistence::world::ChunkPos {
+                x: target.x,
+                z: target.z,
+            },
+        )?;
+        let covered = batch
+            .terrain
+            .snapshot()
+            .chunks
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        let tracker =
+            native_world::generation_light::QueuedSectionLightTracker::fresh(true, true, covered)
+                .context("initial light tracker missing")?;
+        let mut light = actual.bind_captured_queued_light(&batch, tracker, [], BTreeMap::new())?;
+        actual.run_captured_features_with_queued_light(&mut batch, &context, &mut light)?;
+        assert_eq!(
+            batch.schedule.completed(target),
+            Some(GenerationStage::Features)
+        );
+        let native_session::worldgen::PreparedStructureStart::Simple(previous) = previous else {
+            bail!("generated treasure has the wrong type")
+        };
+        let native_session::worldgen::PreparedStructureStart::Simple(after) =
+            &batch.generated_starts[&target].starts()[&treasure]
+        else {
+            bail!("decorated treasure has the wrong type")
+        };
+        assert_eq!(after.chunk, previous.chunk);
+        let world = batch.terrain.snapshot();
+        assert_eq!(
+            world
+                .block(
+                    after.bounds.min[0],
+                    after.bounds.min[1],
+                    after.bounds.min[2]
+                )
+                .map(|state| state.name.as_str()),
+            Some("minecraft:chest")
+        );
+        assert!(light.matches_batch(&batch));
         Ok(())
     }
 

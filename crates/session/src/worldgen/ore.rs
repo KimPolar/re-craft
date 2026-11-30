@@ -366,7 +366,7 @@ impl<'a, R> MixedJigsawPlacementContext<'a, R> {
 }
 
 /// Immutable bindings shared by the transactional mixed runner and its clone.
-pub(super) struct PreparedJigsawResources<'a> {
+pub struct PreparedJigsawResources<'a> {
     pub(super) registry: &'a native_resources::block_registry::GeneratedBlockRegistry,
     pub(super) starts: Arc<
         BTreeMap<super::structure_batch::TerrainStartKey, super::jigsaw::PreparedJigsawPlacement>,
@@ -376,14 +376,14 @@ pub(super) struct PreparedJigsawResources<'a> {
 }
 
 impl<'a> PreparedJigsawResources<'a> {
-    pub(super) fn features(&self) -> Vec<&PlacedDecorationFeature> {
+    pub fn features(&self) -> Vec<&PlacedDecorationFeature> {
         self.starts
             .values()
             .flat_map(|start| start.features())
             .collect()
     }
 
-    pub(super) fn load(
+    pub fn load(
         plan: &[PlannedMixedStructureDecoration<'_>],
         provider: &mut impl ResourceProvider,
         blocks: &'a BTreeSet<String>,
@@ -409,7 +409,7 @@ impl<'a> PreparedJigsawResources<'a> {
         })
     }
 
-    pub(super) fn wrap<R>(
+    pub fn wrap<R>(
         &self,
         other: R,
     ) -> MixedJigsawPlacementContext<'a, MixedPortalPlacementContext<'a, R>> {
@@ -1734,7 +1734,8 @@ impl<'p, 's> PreparedDecoration<'p, 's> {
         )
     }
 
-    pub(super) fn load_with_jigsaw_features(
+    /// Resolve the extra feature and block inputs used by captured jigsaw pieces.
+    pub fn load_with_jigsaw_features(
         provider: &mut impl ResourceProvider,
         plan: &'p DecorationPlan<'s>,
         block_registry: &BTreeSet<String>,
@@ -3270,6 +3271,92 @@ fn validate_decorated_hut_start(
         "swamp hut start identity changed"
     );
     super::SavedSwampHutPiece::capture(updated, Default::default())?;
+    Ok(())
+}
+
+/// Validate an executor-produced update before retaining it for another
+/// captured feature center. Reference bounds remain those from STARTS.
+pub(super) fn validate_captured_decoration_update(
+    original: &PreparedStructureStart,
+    updated: &PreparedStructureStart,
+) -> Result<()> {
+    use native_resources::structure_start::SimpleStructureKind;
+    match (original, updated) {
+        (PreparedStructureStart::Simple(before), PreparedStructureStart::Simple(after)) => {
+            ensure!(
+                before.kind == after.kind
+                    && before.chunk == after.chunk
+                    && before.generation_point == after.generation_point
+                    && before.orientation == after.orientation
+                    && before.terrain_adjustment == after.terrain_adjustment
+                    && [0, 2].into_iter().all(|axis| {
+                        before.bounds.min[axis] == after.bounds.min[axis]
+                            && before.bounds.max[axis] == after.bounds.max[axis]
+                    }),
+                "generated simple structure identity changed"
+            );
+            match before.kind {
+                SimpleStructureKind::BuriedTreasure => ensure!(
+                    before.bounds.min == before.bounds.max && after.bounds.min == after.bounds.max,
+                    "generated treasure bounds changed unexpectedly"
+                ),
+                // A changed hut also needs its witch/cat and ground-height
+                // state. Do not discard those fields while retaining a start.
+                _ => ensure!(
+                    before.bounds == after.bounds,
+                    "generated structure piece state is not retained"
+                ),
+            }
+        }
+        (PreparedStructureStart::Mineshaft(before), PreparedStructureStart::Mineshaft(after)) => {
+            validate_decorated_mineshaft_start(before, after)?;
+        }
+        (PreparedStructureStart::OceanRuin(before), PreparedStructureStart::OceanRuin(after)) => {
+            validate_decorated_ocean_start(before, after)?;
+        }
+        (PreparedStructureStart::Jigsaw(before), PreparedStructureStart::Jigsaw(after)) => {
+            ensure!(
+                before.chunk == after.chunk
+                    && before.generation_point == after.generation_point
+                    && before.terrain_adjustment == after.terrain_adjustment
+                    && before.liquid_settings == after.liquid_settings
+                    && before.pieces == after.pieces,
+                "generated jigsaw start changed"
+            );
+        }
+        (
+            PreparedStructureStart::RuinedPortal(before),
+            PreparedStructureStart::RuinedPortal(after),
+        ) => {
+            ensure!(
+                before.chunk == after.chunk
+                    && before.point == after.point
+                    && before.terrain_adjustment == after.terrain_adjustment
+                    && before.piece == after.piece
+                    && Arc::ptr_eq(&before.template, &after.template),
+                "generated ruined portal start changed"
+            );
+        }
+        (PreparedStructureStart::Shipwreck(before), PreparedStructureStart::Shipwreck(after)) => {
+            ensure!(
+                before.chunk == after.chunk
+                    && before.generation_point == after.generation_point
+                    && before.terrain_adjustment == after.terrain_adjustment
+                    && before.piece.template == after.piece.template
+                    && before.piece.rotation == after.piece.rotation
+                    && before.piece.beached == after.piece.beached
+                    && before.piece.position[0] == after.piece.position[0]
+                    && before.piece.position[2] == after.piece.position[2]
+                    && (!before.height_adjusted
+                        || (after.height_adjusted
+                            && before.piece.position[1] == after.piece.position[1]))
+                    && Arc::ptr_eq(&before.template, &after.template),
+                "generated shipwreck start changed unexpectedly"
+            );
+            after.saved_piece_tag()?;
+        }
+        _ => bail!("generated structure update type differs"),
+    }
     Ok(())
 }
 

@@ -134,7 +134,8 @@ pub use ore::{
     DecorationRegion, MixedHutOceanPlacementContext, MixedJigsawPlacementContext,
     MixedMineshaftPlacementContext, MixedOceanRuinPlacement, MixedPortalPlacementContext,
     OceanRuinPlacementContext, PlacedDecorationFeature, PortalPlacementResources,
-    PreparedDecoration, PreparedPortalPlacement, ScheduledDecorationFeature,
+    PreparedDecoration, PreparedJigsawResources, PreparedPortalPlacement,
+    ScheduledDecorationFeature,
 };
 pub use postprocessing_world::{
     GeneratedLavaRules, GeneratedPostprocessing, InitialBonusChestAttempt,

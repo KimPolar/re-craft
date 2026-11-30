@@ -108,6 +108,7 @@ fn saved_portal_filter_and_updates_preserve_the_original_piece() -> Result<()> {
         starts: BTreeMap::new(),
         mineshafts: BTreeMap::new(),
         ocean_ruins: BTreeMap::new(),
+        generated: BTreeMap::new(),
         portals: BTreeMap::from([(key.clone(), original.clone())]),
         order: vec![(id, vec![key.clone()])],
     };
@@ -130,6 +131,108 @@ fn saved_portal_filter_and_updates_preserve_the_original_piece() -> Result<()> {
         &plan.portals[&key].template,
         &original.template
     ));
+    Ok(())
+}
+
+#[test]
+fn mixed_saved_and_generated_starts_keep_order_and_commit_atomically() -> Result<()> {
+    use native_core::beardifier::BoundingBox;
+    use native_resources::structure_start::{SimpleStructureKind, SimpleStructureStart};
+
+    struct Data;
+    impl ResourceProvider for Data {
+        fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn read_data(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(Some(br#"{"step":"surface_structures"}"#.to_vec()))
+        }
+        fn list_data(&mut self, _: &str) -> Result<Vec<ResourceId>> {
+            Ok(vec![ResourceId::parse("minecraft:buried_treasure")?])
+        }
+    }
+
+    let id = ResourceId::parse("minecraft:buried_treasure")?;
+    let saved_pos = ChunkPos { x: -1, z: 0 };
+    let generated_pos = ChunkPos { x: 0, z: 0 };
+    let make_start = |position: ChunkPos, x| SimpleStructureStart {
+        kind: SimpleStructureKind::BuriedTreasure,
+        chunk: [position.x, position.z],
+        generation_point: [x, 90, 9],
+        orientation: None,
+        bounds: BoundingBox::new([x, 90, 9], [x, 90, 9]).unwrap(),
+        terrain_adjustment: TerrainAdjustment::None,
+    };
+    let saved = make_start(saved_pos, -7);
+    let generated = make_start(generated_pos, 9);
+    let source = Arc::new(NamedTag {
+        name: "".into(),
+        value: Tag::Compound(Vec::new()),
+    });
+    let saved_key = (id.clone(), saved_pos);
+    let generated_key = (id.clone(), generated_pos);
+    let mut plan = SavedStructurePlan {
+        schedule: Some(Arc::new(
+            native_resources::structure_decoration::StructureDecorationSchedule::load(&mut Data)?,
+        )),
+        starts: BTreeMap::from([(
+            saved_key.clone(),
+            ResumedTreasureStart {
+                source: Arc::clone(&source),
+                original: Tag::Compound(Vec::new()),
+                references: 0,
+                placement: saved.clone(),
+            },
+        )]),
+        mineshafts: BTreeMap::new(),
+        ocean_ruins: BTreeMap::new(),
+        portals: BTreeMap::new(),
+        generated: BTreeMap::from([(
+            generated_key.clone(),
+            PreparedStructureStart::Simple(generated.clone()),
+        )]),
+        order: vec![(id, vec![saved_key.clone(), generated_key.clone()])],
+    };
+    let planned = plan.planned_mixed()?;
+    assert_eq!(planned[0].starts[0].chunk(), [saved_pos.x, saved_pos.z]);
+    assert_eq!(
+        planned[0].starts[1].chunk(),
+        [generated_pos.x, generated_pos.z]
+    );
+    drop(planned);
+
+    let mut saved_update = saved.clone();
+    saved_update.bounds = BoundingBox::new([-7, 63, 9], [-7, 63, 9]).unwrap();
+    let mut wrong_source = generated.clone();
+    wrong_source.chunk[0] += 1;
+    assert!(
+        plan.apply_mixed_updates(vec![vec![
+            PreparedStructureStart::Simple(saved_update.clone()),
+            PreparedStructureStart::Simple(wrong_source),
+        ]])
+        .is_err()
+    );
+    assert_eq!(plan.starts[&saved_key].placement.bounds, saved.bounds);
+    let PreparedStructureStart::Simple(unchanged) = &plan.generated[&generated_key] else {
+        unreachable!()
+    };
+    assert_eq!(unchanged.bounds, generated.bounds);
+
+    let mut generated_update = generated;
+    generated_update.bounds = BoundingBox::new([9, 62, 9], [9, 62, 9]).unwrap();
+    plan.apply_mixed_updates(vec![vec![
+        PreparedStructureStart::Simple(saved_update.clone()),
+        PreparedStructureStart::Simple(generated_update.clone()),
+    ]])?;
+    assert_eq!(
+        plan.starts[&saved_key].placement.bounds,
+        saved_update.bounds
+    );
+    assert!(Arc::ptr_eq(&plan.starts[&saved_key].source, &source));
+    let PreparedStructureStart::Simple(updated) = &plan.generated[&generated_key] else {
+        unreachable!()
+    };
+    assert_eq!(updated.bounds, generated_update.bounds);
     Ok(())
 }
 
@@ -294,6 +397,7 @@ pub(super) fn exercise_captured_portal_execution(
         starts: BTreeMap::new(),
         mineshafts: BTreeMap::new(),
         ocean_ruins: BTreeMap::new(),
+        generated: BTreeMap::new(),
         portals: BTreeMap::from([(key.clone(), portal)]),
         order: vec![(id.clone(), vec![key.clone()])],
     };
@@ -320,6 +424,9 @@ pub(super) fn exercise_captured_portal_execution(
     let mut bad = start.clone();
     bad.point.position[0] += 1;
     generator.generate_structures = true;
+    let mut unavailable = UnavailableOceanPlacement {
+        region_random: generator.generator.region_random(target),
+    };
     let error = generator
         .run_captured_features_with_ocean_inner(
             &mut draft,
@@ -329,7 +436,7 @@ pub(super) fn exercise_captured_portal_execution(
             None,
             None,
             None,
-            &mut UnavailableOceanPlacement,
+            &mut unavailable,
         )
         .unwrap_err();
     assert!(format!("{error:#}").contains("portal generation point differs"));
@@ -348,7 +455,7 @@ pub(super) fn exercise_captured_portal_execution(
                 None,
                 None,
                 None,
-                &mut UnavailableOceanPlacement,
+                &mut unavailable,
             )?
             .is_empty()
     );

@@ -111,7 +111,8 @@ impl PlannedStructureStart<'_> {
 }
 
 impl PreparedStructureStart {
-    fn planned(&self) -> PlannedStructureStart<'_> {
+    /// Borrow this retained start in the mixed decoration plan.
+    pub fn planned(&self) -> PlannedStructureStart<'_> {
         match self {
             Self::Simple(start) => PlannedStructureStart::Simple(start),
             Self::OceanRuin(start) => PlannedStructureStart::OceanRuin(start),
@@ -125,6 +126,7 @@ impl PreparedStructureStart {
 
 /// A complete, immutable start stage for one newly generated source chunk.
 /// This preserves the generated pieces but does not authorize a world save.
+#[derive(Clone)]
 pub struct CapturedStructureStarts {
     position: ChunkPos,
     starts: BTreeMap<ResourceId, PreparedStructureStart>,
@@ -151,6 +153,31 @@ impl CapturedStructureStarts {
             .context("generated structure start is missing")?
             .planned()
             .terrain_pieces()
+    }
+
+    /// Retain successful decoration changes without changing the reference
+    /// bounds captured before decoration. Every update is validated before a
+    /// new revision is returned; the original remains untouched on failure.
+    pub fn with_decoration_updates(
+        &self,
+        updates: &BTreeMap<ResourceId, PreparedStructureStart>,
+    ) -> Result<Self> {
+        for (id, updated) in updates {
+            let original = self
+                .starts
+                .get(id)
+                .context("generated structure start is missing")?;
+            ensure!(
+                updated.planned().chunk() == [self.position.x, self.position.z],
+                "generated structure source differs"
+            );
+            super::ore::validate_captured_decoration_update(original, updated)?;
+        }
+        let mut result = self.clone();
+        for (id, updated) in updates {
+            result.starts.insert(id.clone(), updated.clone());
+        }
+        Ok(result)
     }
 }
 
@@ -2564,6 +2591,81 @@ mod tests {
             .unwrap();
         assert_eq!(stages.starts[&pos][&id].bounds, moved.bounds);
         assert_eq!(stages.huts[&key], saved);
+    }
+
+    #[test]
+    fn captured_decoration_updates_keep_reference_bounds_and_reject_wrong_sources() -> Result<()> {
+        use native_core::beardifier::BoundingBox;
+        use native_resources::structure_start::SimpleStructureKind;
+
+        let pos = ChunkPos { x: 2, z: -1 };
+        let id = ResourceId::parse("minecraft:buried_treasure")?;
+        let start = SimpleStructureStart {
+            kind: SimpleStructureKind::BuriedTreasure,
+            chunk: [pos.x, pos.z],
+            generation_point: [41, 90, -7],
+            orientation: None,
+            bounds: BoundingBox::new([41, 90, -7], [41, 90, -7]).unwrap(),
+            terrain_adjustment: TerrainAdjustment::None,
+        };
+        let bounds = StructureStartBounds::from_simple(id.clone(), &start)?;
+        let captured = CapturedStructureStarts {
+            position: pos,
+            starts: BTreeMap::from([(id.clone(), PreparedStructureStart::Simple(start.clone()))]),
+            bounds: vec![bounds],
+        };
+        let mut moved = start.clone();
+        moved.bounds = BoundingBox::new([41, 62, -7], [41, 62, -7]).unwrap();
+        let updated = captured.with_decoration_updates(&BTreeMap::from([(
+            id.clone(),
+            PreparedStructureStart::Simple(moved.clone()),
+        )]))?;
+        let PreparedStructureStart::Simple(before) = &captured.starts()[&id] else {
+            unreachable!()
+        };
+        let PreparedStructureStart::Simple(after) = &updated.starts()[&id] else {
+            unreachable!()
+        };
+        assert_eq!(before.bounds, start.bounds);
+        assert_eq!(after.bounds, moved.bounds);
+        assert_eq!(
+            updated.reference_bounds()[0].bounds,
+            captured.reference_bounds()[0].bounds
+        );
+
+        let mut wrong = moved;
+        wrong.chunk[0] += 1;
+        assert!(
+            captured
+                .with_decoration_updates(&BTreeMap::from([(
+                    id.clone(),
+                    PreparedStructureStart::Simple(wrong),
+                )]))
+                .is_err()
+        );
+        assert!(
+            captured
+                .with_decoration_updates(&BTreeMap::from([(
+                    ResourceId::parse("minecraft:unknown")?,
+                    PreparedStructureStart::Simple(start.clone()),
+                )]))
+                .is_err()
+        );
+        let mut wrong = start.clone();
+        wrong.kind = SimpleStructureKind::DesertPyramid;
+        assert!(
+            captured
+                .with_decoration_updates(&BTreeMap::from([(
+                    id.clone(),
+                    PreparedStructureStart::Simple(wrong),
+                )]))
+                .is_err()
+        );
+        let PreparedStructureStart::Simple(unchanged) = &captured.starts()[&id] else {
+            unreachable!()
+        };
+        assert_eq!(unchanged.bounds, start.bounds);
+        Ok(())
     }
 
     #[test]

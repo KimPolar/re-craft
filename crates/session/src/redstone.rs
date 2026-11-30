@@ -66,6 +66,11 @@ pub fn source(state: &BlockState, direction: IVec3) -> Option<(u8, u8, bool)> {
         native_world::collision::block_shape(state)?;
         return Some((0, 0, false));
     }
+    if native_world::collision::door_open(state).is_some()
+        || native_world::collision::trapdoor_state(state).is_some()
+    {
+        return Some((0, 0, false));
+    }
     if state.name == "minecraft:lever"
         || native_core::button::Button::from_id(&state.name).is_some()
     {

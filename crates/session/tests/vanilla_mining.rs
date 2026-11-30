@@ -2560,6 +2560,24 @@ fn supported_redstone_conductors_match_java_states() {
                 .into_iter()
                 .map(|planks| planks.id()),
         );
+    for family in native_core::wood::Planks::ALL
+        .into_iter()
+        .map(|planks| planks.id().strip_suffix("_planks").unwrap())
+        .chain([
+            "minecraft:iron",
+            "minecraft:copper",
+            "minecraft:exposed_copper",
+            "minecraft:weathered_copper",
+            "minecraft:oxidized_copper",
+            "minecraft:waxed_copper",
+            "minecraft:waxed_exposed_copper",
+            "minecraft:waxed_weathered_copper",
+            "minecraft:waxed_oxidized_copper",
+        ])
+    {
+        command.arg(format!("{family}_door"));
+        command.arg(format!("{family}_trapdoor"));
+    }
     run(&mut command);
     let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
     let directions = [

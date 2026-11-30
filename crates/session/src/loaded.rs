@@ -18011,6 +18011,145 @@ impl LoadedSession {
         self.set_player_placed(target, id).then_some(hand)
     }
 
+    fn place_door_or_trapdoor(&mut self, hit: ShapeRayHit) -> Option<crate::inventory::PlayerSlot> {
+        use crate::door_placement::{self, DoorItem};
+
+        let hand = crate::placement_input_hand(&self.inventory);
+        let held = self.inventory.slot(hand)?;
+        let kind = door_placement::item_kind(held.id())?;
+        if !crate::inventory::ordinary_return_supported(held)
+            || held.components().get("minecraft:block_state").is_some()
+            || !self.vanilla_block_ids.as_ref()?.contains(held.id())
+            || !self.player.yaw.is_finite()
+            || !hit.location.is_finite()
+        {
+            return None;
+        }
+        let name = held.id().to_owned();
+        let Cell::State(clicked) = cell(
+            &self.world,
+            self.origin,
+            self.bounds,
+            hit.position,
+            self.states[0],
+        ) else {
+            return None;
+        };
+        let replace_clicked = ordinary_can_replace(self.world.state(clicked)?)?;
+        let target = self.ordinary_placement_target(hit)?;
+        let Cell::State(existing) = cell(
+            &self.world,
+            self.origin,
+            self.bounds,
+            target,
+            self.states[0],
+        ) else {
+            return None;
+        };
+        let java_yaw = f64::from(self.player.yaw.to_degrees() - 180.0);
+        let look = [IVec3::Z, IVec3::NEG_X, IVec3::NEG_Z, IVec3::X]
+            [(((java_yaw / 90.0 + 0.5).floor() as i32) & 3) as usize];
+        let above = add(target, IVec3::Y)?;
+        let powered = match kind {
+            DoorItem::Trapdoor => self.lamp_power(target)?,
+            DoorItem::Door => match (self.lamp_power(target), self.lamp_power(above)) {
+                (Some(true), _) | (_, Some(true)) => true,
+                (Some(false), Some(false)) => false,
+                _ => return None,
+            },
+        };
+        let block = match kind {
+            DoorItem::Trapdoor => {
+                let wet = self
+                    .ordinary_fluid(existing)
+                    .is_some_and(|fluid| fluid.kind == FluidKind::Water && fluid.source);
+                door_placement::trapdoor(
+                    &name,
+                    look,
+                    hit.face,
+                    replace_clicked,
+                    target.y,
+                    hit.location.y,
+                    wet,
+                    powered,
+                )?
+            }
+            DoorItem::Door => {
+                let Cell::State(upper) =
+                    cell(&self.world, self.origin, self.bounds, above, self.states[0])
+                else {
+                    return None;
+                };
+                if ordinary_can_replace(self.world.state(upper)?) != Some(true) {
+                    return None;
+                }
+                let below = add(target, IVec3::NEG_Y)?;
+                let Cell::State(support) =
+                    cell(&self.world, self.origin, self.bounds, below, self.states[0])
+                else {
+                    return None;
+                };
+                if button_support_face(self.world.state(support)?, IVec3::Y) != Some(true) {
+                    return None;
+                }
+                door_placement::door(&name, look, target, hit.location, powered, |offset| {
+                    let position = add(target, offset)?;
+                    let Cell::State(id) = cell(
+                        &self.world,
+                        self.origin,
+                        self.bounds,
+                        position,
+                        self.states[0],
+                    ) else {
+                        return None;
+                    };
+                    self.world.state(id)
+                })?
+            }
+        };
+        let shape = block_shape(&block)?;
+        if !self.falling_blocks_clear_placement(target, &shape) {
+            return None;
+        }
+        let min = self.player.position
+            + Vec3::new(-crate::PLAYER_HALF_WIDTH, 0.0, -crate::PLAYER_HALF_WIDTH);
+        let max = self.player.position
+            + Vec3::new(
+                crate::PLAYER_HALF_WIDTH,
+                self.player.pose.height(),
+                crate::PLAYER_HALF_WIDTH,
+            );
+        if shape.iter().any(|bounds| {
+            min.cmplt(target.as_vec3() + bounds.max).all()
+                && max.cmpgt(target.as_vec3() + bounds.min).all()
+        }) {
+            return None;
+        }
+        if kind == DoorItem::Trapdoor {
+            let id = self.intern_block(block);
+            return self.set_player_placed(target, id).then_some(hand);
+        }
+
+        let mut top = block.clone();
+        top.properties.insert("half".into(), "upper".into());
+        let low = self.intern_block(block);
+        let high = self.intern_block(top);
+        // Both writes must be possible before either is made. Neighbor
+        // callbacks from the first write may still invalidate the second.
+        self.check_block_set(target, low, true, false)?;
+        self.check_block_set(above, high, true, false)?;
+        if !self.set(target, low) {
+            return None;
+        }
+        if !self.set(above, high) {
+            self.unresolved_door_shape = true;
+            self.set(target, existing);
+            return None;
+        }
+        self.placed_block_vibration(target);
+        Some(hand)
+    }
+
     fn place_slab(&mut self, hit: ShapeRayHit) -> Option<crate::inventory::PlayerSlot> {
         let hand = crate::placement_input_hand(&self.inventory);
         let held = self.inventory.slot(hand)?;
@@ -29052,6 +29191,7 @@ impl LoadedSession {
                                 || crate::stair_items::is_stair_item(item.id())
                                 || crate::slab_mining::material(item.id()).is_some()
                                 || native_core::button::Button::from_id(item.id()).is_some()
+                                || crate::door_placement::item_kind(item.id()).is_some()
                                 || matches!(
                                     item.id(),
                                     "minecraft:redstone_lamp"
@@ -29178,6 +29318,7 @@ impl LoadedSession {
                                 && let Some(hand) = self
                                     .place_button(hit)
                                     .or_else(|| self.place_ladder(hit))
+                                    .or_else(|| self.place_door_or_trapdoor(hit))
                                     .or_else(|| self.place_redstone(hit))
                                     .or_else(|| self.place_snow(hit))
                                     .or_else(|| self.place_snow_block(hit))
@@ -32475,6 +32616,11 @@ fn button_can_replace(block: &BlockState) -> Option<bool> {
         return Some(false);
     }
     if native_world::collision::ladder_state(block).is_some() {
+        return Some(false);
+    }
+    if native_world::collision::door_open(block).is_some()
+        || native_world::collision::trapdoor_state(block).is_some()
+    {
         return Some(false);
     }
     if block.name == "minecraft:snow" {
@@ -54150,6 +54296,187 @@ pub(crate) mod tests {
                 ("waterlogged", if waterlogged { "true" } else { "false" }),
             ],
         )
+    }
+
+    #[test]
+    fn door_item_places_both_halves_with_game_mode_item_consumption() {
+        use crate::inventory::{ItemStack, PlayerSlot};
+        use native_persistence::nbt::Tag;
+
+        for name in [
+            "minecraft:oak_door",
+            "minecraft:copper_door",
+            "minecraft:iron_door",
+        ] {
+            for mode in [GameMode::Survival, GameMode::Creative] {
+                let mut session = session();
+                session.set_game_mode(mode);
+                session.set_random_tick_speed(0);
+                session.set_vanilla_block_ids(Arc::new(BTreeSet::from([name.into()])));
+                let mut inventory = PlayerInventory::default();
+                assert!(inventory.set_slot(
+                    PlayerSlot::Storage(0),
+                    ItemStack::new(name.into(), 2, 64, Tag::Compound(vec![]))
+                ));
+                session.set_player_inventory(inventory);
+                assert!(session.set_with_notify(IVec3::new(8, 1, 7), session.states[3], false));
+                assert!(
+                    session
+                        .ray_hit()
+                        .is_some_and(|hit| hit.position == IVec3::new(8, 2, 6))
+                );
+                session.submit_command(PlayerCommand::Place);
+                session.update(TICK);
+                for (y, half) in [(2, "lower"), (3, "upper")] {
+                    let p = session.origin + IVec3::new(8, y, 7);
+                    let placed = session.world.block(p.x, p.y, p.z).unwrap();
+                    assert_eq!(placed.name, name);
+                    assert_eq!(placed.properties["half"], half);
+                    assert_eq!(placed.properties["facing"], "north");
+                    assert_eq!(placed.properties["open"], "false");
+                    assert_eq!(placed.properties["powered"], "false");
+                }
+                assert_eq!(
+                    session
+                        .inventory
+                        .slot(PlayerSlot::Storage(0))
+                        .unwrap()
+                        .count(),
+                    if mode == GameMode::Creative { 2 } else { 1 }
+                );
+                assert!(!session.unresolved_door_shape);
+            }
+        }
+    }
+
+    #[test]
+    fn door_placement_rejects_occupied_upper_and_missing_support() {
+        use crate::inventory::{ItemStack, PlayerSlot};
+        use native_persistence::nbt::Tag;
+
+        for blocked_upper in [false, true] {
+            let mut session = session();
+            session.set_vanilla_block_ids(Arc::new(BTreeSet::from(["minecraft:oak_door".into()])));
+            let mut inventory = PlayerInventory::default();
+            assert!(inventory.set_slot(
+                PlayerSlot::Storage(0),
+                ItemStack::new("minecraft:oak_door".into(), 2, 64, Tag::Compound(vec![]))
+            ));
+            session.set_player_inventory(inventory);
+            let target = IVec3::new(4, 1, 4);
+            let clicked = target + IVec3::NEG_X;
+            assert!(session.set_with_notify(clicked, session.states[3], false));
+            if blocked_upper {
+                assert!(session.set_with_notify(target + IVec3::Y, session.states[3], false));
+            } else {
+                assert!(session.set_with_notify(target + IVec3::NEG_Y, session.states[0], false));
+            }
+            let hit = ShapeRayHit {
+                position: clicked,
+                face: IVec3::X,
+                location: DVec3::new(4.0, 1.5, 4.5),
+                inside: false,
+            };
+            assert!(session.place_door_or_trapdoor(hit).is_none());
+            let p = session.origin + target;
+            assert_eq!(
+                session.world.block(p.x, p.y, p.z).unwrap().name,
+                "minecraft:air"
+            );
+            assert_eq!(
+                session
+                    .inventory
+                    .slot(PlayerSlot::Storage(0))
+                    .unwrap()
+                    .count(),
+                2
+            );
+            assert!(!session.unresolved_door_shape);
+        }
+    }
+
+    #[test]
+    fn door_placement_rejects_unhandled_item_state_component() {
+        use crate::inventory::{ItemStack, PlayerSlot};
+        use native_persistence::nbt::Tag;
+
+        let mut session = session();
+        session.set_vanilla_block_ids(Arc::new(BTreeSet::from(["minecraft:oak_door".into()])));
+        let mut inventory = PlayerInventory::default();
+        assert!(inventory.set_slot(
+            PlayerSlot::Storage(0),
+            ItemStack::new(
+                "minecraft:oak_door".into(),
+                1,
+                64,
+                Tag::Compound(vec![(
+                    "minecraft:block_state".into(),
+                    Tag::Compound(vec![])
+                )]),
+            )
+        ));
+        session.set_player_inventory(inventory);
+        let hit = ShapeRayHit {
+            position: IVec3::new(4, 0, 4),
+            face: IVec3::Y,
+            location: DVec3::new(4.5, 1.0, 4.5),
+            inside: false,
+        };
+        assert!(session.place_door_or_trapdoor(hit).is_none());
+        assert_eq!(
+            session
+                .inventory
+                .slot(PlayerSlot::Storage(0))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn trapdoor_item_placement_uses_click_height_power_and_source_water() {
+        use crate::inventory::{ItemStack, PlayerSlot};
+        use native_persistence::nbt::Tag;
+
+        for name in [
+            "minecraft:oak_trapdoor",
+            "minecraft:iron_trapdoor",
+            "minecraft:copper_trapdoor",
+        ] {
+            let mut session = session();
+            session.set_vanilla_block_ids(Arc::new(BTreeSet::from([name.into()])));
+            let mut inventory = PlayerInventory::default();
+            assert!(inventory.set_slot(
+                PlayerSlot::Storage(0),
+                ItemStack::new(name.into(), 2, 64, Tag::Compound(vec![]))
+            ));
+            session.set_player_inventory(inventory);
+            let target = IVec3::new(5, 2, 4);
+            let clicked = target + IVec3::NEG_X;
+            assert!(session.set_with_notify(clicked, session.states[3], false));
+            let water = session.intern_block(state("minecraft:water", &[("level", "0")]));
+            assert!(session.set_with_notify(target, water, false));
+            let redstone = session.intern_block(state("minecraft:redstone_block", &[]));
+            assert!(session.set_with_notify(target + IVec3::Z, redstone, false));
+            let hit = ShapeRayHit {
+                position: clicked,
+                face: IVec3::X,
+                location: DVec3::new(5.0, 2.75, 4.5),
+                inside: false,
+            };
+            assert_eq!(
+                session.place_door_or_trapdoor(hit),
+                Some(PlayerSlot::Storage(0))
+            );
+            let p = session.origin + target;
+            let placed = session.world.block(p.x, p.y, p.z).unwrap();
+            assert_eq!(placed.name, name);
+            assert_eq!(placed.properties["facing"], "east");
+            assert_eq!(placed.properties["half"], "top");
+            assert_eq!(placed.properties["open"], "true");
+            assert_eq!(placed.properties["powered"], "true");
+            assert_eq!(placed.properties["waterlogged"], "true");
+        }
     }
 
     #[test]

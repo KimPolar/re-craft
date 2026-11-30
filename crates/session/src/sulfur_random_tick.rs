@@ -1,4 +1,4 @@
-//! The verified no-growth branches of Java 26.3 sulfur-spike random ticks.
+//! Java 26.3 sulfur-spike random ticks whose growth can be ruled out.
 
 use anyhow::{Result, bail, ensure};
 use glam::IVec3;
@@ -10,6 +10,89 @@ const GROWTH_PROBABILITY: f32 = 0.011_377_778;
 pub(crate) trait SulfurWorld {
     fn spike_is_tagged(&mut self) -> Result<bool>;
     fn sulfur_above(&mut self, position: IVec3) -> Result<bool>;
+    fn block_below(&mut self, position: IVec3) -> Result<BlockState>;
+    fn is_speleothem(&mut self, state: &BlockState) -> Result<bool>;
+}
+
+/// `isTip` checks the active tag before reading the thickness property.
+fn is_tip(world: &mut impl SulfurWorld, state: &BlockState) -> Result<bool> {
+    if !world.is_speleothem(state)? {
+        return Ok(false);
+    }
+    let thickness = state
+        .properties
+        .get("thickness")
+        .ok_or_else(|| anyhow::anyhow!("tagged speleothem has no thickness"))?;
+    ensure!(
+        matches!(
+            thickness.as_str(),
+            "tip" | "tip_merge" | "frustum" | "middle" | "base"
+        ),
+        "invalid tagged speleothem thickness"
+    );
+    Ok(thickness == "tip")
+}
+
+fn tip_direction_and_wet(state: &BlockState) -> Result<(&str, bool)> {
+    let direction = state
+        .properties
+        .get("vertical_direction")
+        .map(String::as_str)
+        .ok_or_else(|| anyhow::anyhow!("speleothem tip has no direction"))?;
+    ensure!(
+        matches!(direction, "up" | "down"),
+        "invalid speleothem tip direction"
+    );
+    let wet = match state.properties.get("waterlogged").map(String::as_str) {
+        Some("true") => true,
+        Some("false") => false,
+        _ => anyhow::bail!("invalid speleothem tip waterlogged state"),
+    };
+    Ok((direction, wet))
+}
+
+/// The spike's maximum growing length is two: besides the starting state,
+/// Java's `findTip` checks only the block immediately below it.
+fn growth_is_blocked(
+    world: &mut impl SulfurWorld,
+    state: &BlockState,
+    position: IVec3,
+) -> Result<bool> {
+    let (tip, tip_position) = if state.properties["thickness"] == "tip" {
+        (state.clone(), position)
+    } else {
+        let below = world.block_below(position)?;
+        if !is_tip(world, &below)? {
+            return Ok(true);
+        }
+        let tip_position = IVec3::new(
+            position.x,
+            position
+                .y
+                .checked_sub(1)
+                .ok_or_else(|| anyhow::anyhow!("sulfur tip position overflow"))?,
+            position.z,
+        );
+        (below, tip_position)
+    };
+    let (direction, wet) = tip_direction_and_wet(&tip)?;
+    if direction != "down" || wet {
+        return Ok(true);
+    }
+    let target = world.block_below(tip_position)?;
+    if matches!(
+        target.name.as_str(),
+        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+    ) {
+        return Ok(false);
+    }
+    // Java checks the speleothem tag before testing the opposite tip's block
+    // identity. Keep rejecting malformed data-pack tag members.
+    if !is_tip(world, &target)? {
+        return Ok(true);
+    }
+    let (direction, wet) = tip_direction_and_wet(&target)?;
+    Ok(wet || target.name != "minecraft:sulfur_spike" || direction != "up")
 }
 
 /// Consume the same level RNG as Java when a spike provably cannot grow.
@@ -47,18 +130,36 @@ pub(crate) fn random_tick(
     {
         return Ok(());
     }
+    if growth_is_blocked(world, state, position)? {
+        return Ok(());
+    }
     bail!("sulfur spike growth at {position:?} is not yet implemented")
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
 
     use super::*;
 
     struct World {
         tagged: Option<bool>,
         sulfur: Option<bool>,
+        blocks: HashMap<IVec3, BlockState>,
+        tagged_other: bool,
+        missing_below: bool,
+    }
+
+    impl World {
+        fn new(tagged: Option<bool>, sulfur: Option<bool>) -> Self {
+            Self {
+                tagged,
+                sulfur,
+                blocks: HashMap::new(),
+                tagged_other: false,
+                missing_below: false,
+            }
+        }
     }
 
     impl SulfurWorld for World {
@@ -69,6 +170,32 @@ mod tests {
         fn sulfur_above(&mut self, _: IVec3) -> Result<bool> {
             self.sulfur
                 .ok_or_else(|| anyhow::anyhow!("support unavailable"))
+        }
+        fn block_below(&mut self, position: IVec3) -> Result<BlockState> {
+            ensure!(!self.missing_below, "neighbor unavailable");
+            let below = IVec3::new(
+                position.x,
+                position
+                    .y
+                    .checked_sub(1)
+                    .ok_or_else(|| anyhow::anyhow!("position overflow"))?,
+                position.z,
+            );
+            Ok(self
+                .blocks
+                .get(&below)
+                .cloned()
+                .unwrap_or_else(|| BlockState {
+                    name: "minecraft:air".into(),
+                    properties: BTreeMap::new(),
+                }))
+        }
+        fn is_speleothem(&mut self, state: &BlockState) -> Result<bool> {
+            if state.name == "minecraft:sulfur_spike" {
+                self.spike_is_tagged()
+            } else {
+                Ok(self.tagged_other && state.name == "minecraft:pointed_dripstone")
+            }
         }
     }
 
@@ -101,7 +228,7 @@ mod tests {
             let mut expected = random.clone();
             expected.next_float();
             let result = random_tick(
-                &mut World { tagged, sulfur },
+                &mut World::new(tagged, sulfur),
                 &spike(direction, "tip", false),
                 IVec3::ZERO,
                 &mut random,
@@ -119,16 +246,229 @@ mod tests {
             .insert("waterlogged".into(), "invalid".into());
         assert!(
             random_tick(
-                &mut World {
-                    tagged: None,
-                    sulfur: None
-                },
+                &mut World::new(None, None),
                 &invalid,
                 IVec3::ZERO,
                 &mut LegacyRandom::new(seed),
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn blocked_growth_preserves_random_and_possible_growth_remains_rejected() {
+        let seed = (0..100_000_i64)
+            .map(|value| value * 1_000_003)
+            .find(|seed| LegacyRandom::new(*seed).next_float() < GROWTH_PROBABILITY)
+            .unwrap();
+        let solid = BlockState {
+            name: "minecraft:stone".into(),
+            properties: BTreeMap::new(),
+        };
+        let water = BlockState {
+            name: "minecraft:water".into(),
+            properties: BTreeMap::new(),
+        };
+        let mut pointed = spike("down", "tip", false);
+        pointed.name = "minecraft:pointed_dripstone".into();
+        for (root, below, second, expected) in [
+            (spike("down", "tip", true), None, None, true),
+            (spike("down", "tip", false), Some(solid.clone()), None, true),
+            (spike("down", "tip", false), Some(water), None, true),
+            (
+                spike("down", "base", false),
+                Some(solid.clone()),
+                None,
+                true,
+            ),
+            (
+                spike("down", "base", false),
+                Some(spike("up", "tip", false)),
+                None,
+                true,
+            ),
+            (
+                spike("down", "base", false),
+                Some(pointed.clone()),
+                Some(solid.clone()),
+                true,
+            ),
+            (spike("down", "base", false), Some(pointed), None, false),
+            (spike("down", "tip", false), None, None, false),
+            (
+                spike("down", "tip", false),
+                Some(spike("up", "tip", false)),
+                None,
+                false,
+            ),
+        ] {
+            let mut world = World::new(Some(true), Some(true));
+            world.tagged_other = true;
+            if let Some(state) = below {
+                world.blocks.insert(IVec3::NEG_Y, state);
+            }
+            if let Some(state) = second {
+                world.blocks.insert(IVec3::NEG_Y * 2, state);
+            }
+            let mut random = LegacyRandom::new(seed);
+            let mut expected_random = random.clone();
+            expected_random.next_float();
+            assert_eq!(
+                random_tick(&mut world, &root, IVec3::ZERO, &mut random).is_ok(),
+                expected
+            );
+            assert_eq!(random.next_int(), expected_random.next_int());
+        }
+
+        let mut missing = World::new(Some(true), Some(true));
+        missing.missing_below = true;
+        assert!(
+            random_tick(
+                &mut missing,
+                &spike("down", "tip", false),
+                IVec3::ZERO,
+                &mut LegacyRandom::new(seed),
+            )
+            .is_err()
+        );
+        assert!(
+            random_tick(
+                &mut missing,
+                &spike("down", "tip", true),
+                IVec3::ZERO,
+                &mut LegacyRandom::new(seed),
+            )
+            .is_ok()
+        );
+
+        let mut untagged = World::new(Some(true), Some(true));
+        let mut pointed = spike("down", "tip", false);
+        pointed.name = "minecraft:pointed_dripstone".into();
+        untagged.blocks.insert(IVec3::NEG_Y, pointed);
+        let root = spike("down", "base", false);
+        assert!(
+            random_tick(
+                &mut untagged,
+                &root,
+                IVec3::ZERO,
+                &mut LegacyRandom::new(seed)
+            )
+            .is_ok()
+        );
+        untagged.tagged_other = true;
+        assert!(
+            random_tick(
+                &mut untagged,
+                &root,
+                IVec3::ZERO,
+                &mut LegacyRandom::new(seed)
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn blocked_growth_matches_java_26_3() -> Result<()> {
+        use anyhow::{Context, ensure};
+        use std::{path::PathBuf, process::Command};
+
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let version = game.join("versions/26.3");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(version.join("26.3.json"))?)?;
+        ensure!(manifest["id"] == "26.3", "unexpected Minecraft version");
+        let temp = tempfile::tempdir()?;
+        let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+        for library in manifest["libraries"]
+            .as_array()
+            .context("libraries missing")?
+        {
+            if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+                let path = game.join("libraries").join(path);
+                if path.is_file() {
+                    paths.push(path);
+                }
+            }
+        }
+        let classpath = std::env::join_paths(paths)?;
+        let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+            .or_else(|| std::env::var_os("JAVA_HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
+                "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon"
+            )).join("bin");
+        let source = temp.path().join("SulfurSpikeBlockedGrowthOracle.java");
+        std::fs::write(
+            &source,
+            include_str!("../tests/java/SulfurSpikeBlockedGrowthOracle.java"),
+        )?;
+        let compiled = Command::new(java.join("javac.exe"))
+            .arg("-cp")
+            .arg(&classpath)
+            .arg(source)
+            .output()?;
+        ensure!(
+            compiled.status.success(),
+            "Java compilation failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let checked = Command::new(java.join("java.exe"))
+            .arg("-cp")
+            .arg(classpath)
+            .arg("SulfurSpikeBlockedGrowthOracle")
+            .output()?;
+        ensure!(
+            checked.status.success(),
+            "Java execution failed: {} {}",
+            String::from_utf8_lossy(&checked.stdout),
+            String::from_utf8_lossy(&checked.stderr)
+        );
+
+        let plain = |name: &str| BlockState {
+            name: format!("minecraft:{name}"),
+            properties: BTreeMap::new(),
+        };
+        let mut candidates = vec![plain("air"), plain("stone"), plain("water"), plain("lava")];
+        candidates.extend([
+            spike("up", "tip", false),
+            spike("up", "tip", true),
+            spike("down", "tip", false),
+            spike("down", "tip", true),
+            spike("down", "middle", false),
+        ]);
+        for (direction, wet) in [("up", false), ("down", false), ("down", true)] {
+            let mut pointed = spike(direction, "tip", wet);
+            pointed.name = "minecraft:pointed_dripstone".into();
+            candidates.push(pointed);
+        }
+        let stdout = String::from_utf8(checked.stdout)?;
+        let mut cases = 0;
+        for line in stdout.lines().filter(|line| line.starts_with("TICK\t")) {
+            let fields: Vec<_> = line.split('\t').collect();
+            ensure!(fields.len() == 8, "invalid oracle row");
+            let mut world = World::new(Some(true), Some(true));
+            world.tagged_other = fields[4].parse()?;
+            world.blocks.insert(
+                IVec3::NEG_Y,
+                candidates[fields[3].parse::<usize>()?].clone(),
+            );
+            world.blocks.insert(
+                IVec3::NEG_Y * 2,
+                plain(if fields[5].parse()? { "air" } else { "stone" }),
+            );
+            let root = spike("down", fields[1], fields[2].parse()?);
+            let mut random = LegacyRandom::new(fields[6].parse()?);
+            random_tick(&mut world, &root, IVec3::ZERO, &mut random)?;
+            assert_eq!(random.next_int(), fields[7].parse::<i32>()?, "{line}");
+            cases += 1;
+        }
+        assert!(cases > 10_000, "only {cases} Java cases");
+        eprintln!("Compared {cases} blocked sulfur-spike growth ticks with Java 26.3");
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -202,10 +542,7 @@ mod tests {
             let expected: i32 = fields[7].parse()?;
             let mut random = LegacyRandom::new(seed);
             random_tick(
-                &mut World {
-                    tagged: Some(tagged),
-                    sulfur: Some(support == 3),
-                },
+                &mut World::new(Some(tagged), Some(support == 3)),
                 &spike(fields[2], fields[3], wet),
                 IVec3::ZERO,
                 &mut random,

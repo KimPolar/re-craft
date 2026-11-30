@@ -42,10 +42,11 @@ fn sampled_sulfur_spike_uses_level_rng_and_blocks_unimplemented_growth() {
     .map(str::to_owned)
     .collect();
     let tag = ResourceId::parse("minecraft:speleothems").unwrap();
-    for (tagged, sulfur, unresolved) in [
-        (false, true, false),
-        (true, false, false),
-        (true, true, true),
+    for (tagged, sulfur, blocked, unresolved) in [
+        (false, true, false, false),
+        (true, false, false, false),
+        (true, true, false, true),
+        (true, true, true, false),
     ] {
         let mut session = super::tests::session();
         session.set_vanilla_block_ids(Arc::new(ids.clone()));
@@ -81,6 +82,15 @@ fn sampled_sulfur_spike_uses_level_rng_and_blocks_unimplemented_growth() {
         Arc::make_mut(&mut session.world)
             .set_block_id(absolute.x, absolute.y + 1, absolute.z, support)
             .unwrap();
+        if blocked {
+            let stone = session.intern_block(BlockState {
+                name: "minecraft:stone".into(),
+                properties: Default::default(),
+            });
+            Arc::make_mut(&mut session.world)
+                .set_block_id(absolute.x, absolute.y - 1, absolute.z, stone)
+                .unwrap();
+        }
         session.random_block_position =
             native_core::random::BlockRandomPosition::new(position_seed);
         session.level_random = native_core::random::LegacyRandom::new(low_seed);
@@ -90,7 +100,7 @@ fn sampled_sulfur_spike_uses_level_rng_and_blocks_unimplemented_growth() {
         session.advance_random_block_ticks();
         assert_eq!(
             session.unresolved_other_random_tick, unresolved,
-            "tagged={tagged} sulfur={sulfur}"
+            "tagged={tagged} sulfur={sulfur} blocked={blocked}"
         );
         assert_eq!(session.level_random.next_int(), expected.next_int());
         if unresolved {
@@ -105,6 +115,13 @@ fn sampled_sulfur_spike_uses_level_rng_and_blocks_unimplemented_growth() {
                 session
                     .draft_block_ticks(session.player_chunk().unwrap())
                     .is_err()
+            );
+        } else if blocked {
+            assert!(
+                session
+                    .draft_block_ticks(session.player_chunk().unwrap())
+                    .is_ok(),
+                "a blocked spike must not by itself prevent a tick draft"
             );
         }
     }

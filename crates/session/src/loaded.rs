@@ -32949,6 +32949,49 @@ impl crate::sulfur_random_tick::SulfurWorld for SessionSulfur<'_> {
         );
         Ok(state.name == "minecraft:sulfur")
     }
+
+    fn block_below(&mut self, position: IVec3) -> anyhow::Result<BlockState> {
+        use anyhow::Context;
+        let below = add(position, IVec3::NEG_Y).context("sulfur spike position overflow")?;
+        let relative =
+            subtract(below, self.session.origin).context("sulfur spike position overflow")?;
+        let Cell::State(id) = cell(
+            &self.session.world,
+            self.session.origin,
+            self.session.bounds,
+            relative,
+            self.session.states[0],
+        ) else {
+            anyhow::bail!("sulfur spike neighbor is unavailable at {below:?}");
+        };
+        let state = self
+            .session
+            .world
+            .state(id)
+            .context("sulfur spike neighbor state is unavailable")?;
+        anyhow::ensure!(
+            self.session
+                .vanilla_block_ids
+                .as_ref()
+                .context("block registry is unavailable")?
+                .contains(&state.name),
+            "sulfur spike neighbor is not in the block registry"
+        );
+        Ok(state.clone())
+    }
+
+    fn is_speleothem(&mut self, state: &BlockState) -> anyhow::Result<bool> {
+        use anyhow::Context;
+        static TAG: OnceLock<native_resources::packs::ResourceId> = OnceLock::new();
+        let tag = TAG.get_or_init(|| {
+            native_resources::packs::ResourceId::parse("minecraft:speleothems").expect("static tag")
+        });
+        self.session
+            .speleothem_tags
+            .as_ref()
+            .context("speleothem block tag is unavailable")?
+            .contains(tag, &state.name)
+    }
 }
 
 struct SessionSpreadingSoil<'a> {

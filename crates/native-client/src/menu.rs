@@ -289,6 +289,8 @@ struct State {
     settings_path: Option<PathBuf>,
     assets: Option<Arc<MenuAssets>>,
     packs: Vec<PathBuf>,
+    // The pack screen edits a draft; active assets are reloaded only on close.
+    pack_draft: Option<Vec<PathBuf>>,
     language: Option<String>,
     available_packs: Vec<PathBuf>,
     selected_pack: Option<usize>,
@@ -511,6 +513,7 @@ impl State {
             settings_path: None,
             assets: None,
             packs,
+            pack_draft: None,
             language,
             available_packs: Vec::new(),
             selected_pack: None,
@@ -663,6 +666,7 @@ impl State {
                     self.screen = Screen::Title;
                 }
                 if let AssetLoadKind::ChangePacks(selected) = load.kind {
+                    self.pack_draft = None;
                     self.selected_pack = selected;
                     self.refresh_packs();
                     self.save_settings();
@@ -684,7 +688,11 @@ impl State {
                         AssetLoadKind::StartupWithoutPacks(message),
                     );
                 } else {
-                    if self.assets.is_none() {
+                    if matches!(load.kind, AssetLoadKind::ChangePacks(_))
+                        && self.pack_draft.is_some()
+                    {
+                        self.screen = Screen::Packs;
+                    } else if self.assets.is_none() {
                         self.screen = Screen::Missing;
                     }
                     self.error = Some(message);
@@ -810,17 +818,25 @@ impl State {
         }
         match result {
             Some(paths) => {
-                self.available_packs = paths
-                    .into_iter()
-                    .filter(|path| !self.packs.contains(path))
-                    .collect()
+                // The scan can finish after the user has moved a pack between
+                // lists. Keep those moves and filter against the current draft.
+                let selected: std::collections::HashSet<_> =
+                    self.selected_packs().iter().cloned().collect();
+                self.available_packs.retain(|path| !selected.contains(path));
+                let mut existing: std::collections::HashSet<_> =
+                    self.available_packs.iter().cloned().collect();
+                for path in paths {
+                    if !selected.contains(&path) && existing.insert(path.clone()) {
+                        self.available_packs.push(path);
+                    }
+                }
             }
             None => self.error = Some("Could not read the resource pack list.".into()),
         }
         self.available_pack_scroll = self
             .available_pack_scroll
             .min(self.available_packs.len().saturating_sub(1));
-        self.selected_pack_scroll = self.selected_pack_scroll.min(self.packs.len());
+        self.selected_pack_scroll = self.selected_pack_scroll.min(self.selected_packs().len());
         true
     }
 
@@ -876,18 +892,80 @@ impl State {
         }
     }
 
+    fn selected_packs(&self) -> &[PathBuf] {
+        self.pack_draft.as_deref().unwrap_or(&self.packs)
+    }
+
+    fn begin_pack_selection(&mut self) {
+        self.pack_draft = Some(self.packs.clone());
+        self.selected_pack = None;
+        self.available_pack_scroll = 0;
+        self.selected_pack_scroll = 0;
+        self.available_pack_scroll_remainder = 0.0;
+        self.selected_pack_scroll_remainder = 0.0;
+        self.refresh_packs();
+    }
+
+    fn finish_pack_selection(&mut self) {
+        let Some(packs) = self.pack_draft.as_ref() else {
+            return;
+        };
+        if *packs == self.packs {
+            self.pack_draft = None;
+            return;
+        }
+        self.begin_asset_load(
+            self.minecraft_dir.clone(),
+            packs.clone(),
+            AssetLoadKind::ChangePacks(None),
+        );
+    }
+
     fn add_pack(&mut self, path: PathBuf) {
-        if self.packs.contains(&path) {
+        let Some(packs) = &mut self.pack_draft else {
+            return;
+        };
+        if packs.contains(&path) {
             self.error = Some("This resource pack is already selected.".into());
             return;
         }
-        let mut next = self.packs.clone();
-        next.push(path);
-        self.begin_asset_load(
-            self.minecraft_dir.clone(),
-            next,
-            AssetLoadKind::ChangePacks(self.selected_pack),
-        );
+        packs.push(path.clone());
+        self.available_packs.retain(|available| available != &path);
+        self.selected_pack = Some(packs.len() - 1);
+        self.selected_pack_scroll = 0;
+        self.available_pack_scroll = self
+            .available_pack_scroll
+            .min(self.available_packs.len().saturating_sub(1));
+    }
+
+    fn remove_selected_pack(&mut self) {
+        let (Some(index), Some(packs)) = (self.selected_pack, &mut self.pack_draft) else {
+            return;
+        };
+        if index >= packs.len() {
+            return;
+        }
+        let path = packs.remove(index);
+        if !self.available_packs.contains(&path) {
+            self.available_packs.insert(0, path);
+        }
+        self.selected_pack = None;
+        self.selected_pack_scroll = self.selected_pack_scroll.min(packs.len());
+    }
+
+    fn move_selected_pack(&mut self, up: bool) {
+        let (Some(index), Some(packs)) = (self.selected_pack, &mut self.pack_draft) else {
+            return;
+        };
+        let other = if up {
+            index.checked_add(1).filter(|other| *other < packs.len())
+        } else {
+            index.checked_sub(1).filter(|_| index < packs.len())
+        };
+        if let Some(other) = other {
+            packs.swap(index, other);
+            self.selected_pack = Some(other);
+        }
     }
 }
 
@@ -1675,7 +1753,7 @@ impl<'a> Menu<'a> {
             (index < self.state.available_packs.len()).then_some((true, index))
         } else if (w / 2 + 5..w / 2 + 153).contains(&cursor.0) {
             let index = self.state.selected_pack_scroll + row;
-            (index < self.state.packs.len()).then_some((false, index))
+            (index < self.state.selected_packs().len()).then_some((false, index))
         } else {
             None
         };
@@ -2422,10 +2500,8 @@ impl<'a> Menu<'a> {
                 );
             }
             Screen::Packs => {
-                let selected = self
-                    .state
-                    .selected_pack
-                    .is_some_and(|i| i < self.state.packs.len());
+                let packs = self.state.selected_packs();
+                let selected = self.state.selected_pack.is_some_and(|i| i < packs.len());
                 add(
                     ButtonId::AddPackFile,
                     w / 2 - 154,
@@ -2458,7 +2534,7 @@ impl<'a> Menu<'a> {
                     "Move Up".into(),
                     self.state
                         .selected_pack
-                        .is_some_and(|i| i + 1 < self.state.packs.len()),
+                        .is_some_and(|i| i + 1 < packs.len()),
                 );
                 add(
                     ButtonId::PackDown,
@@ -2468,7 +2544,7 @@ impl<'a> Menu<'a> {
                     "Move Down".into(),
                     self.state
                         .selected_pack
-                        .is_some_and(|i| i > 0 && i < self.state.packs.len()),
+                        .is_some_and(|i| i > 0 && i < packs.len()),
                 );
                 add(ButtonId::Done, x, h - 28, 200, tr("gui.done", "Done"), true);
             }
@@ -2861,12 +2937,15 @@ impl<'a> Menu<'a> {
                 );
             }
             ButtonId::Packs => {
-                self.state.refresh_packs();
+                self.state.begin_pack_selection();
                 self.state.screen = Screen::Packs;
             }
             #[cfg(debug_assertions)]
             ButtonId::WorldSettings => self.state.screen = Screen::WorldSettings,
             ButtonId::Done => {
+                if self.state.screen == Screen::Packs {
+                    self.state.finish_pack_selection();
+                }
                 if self.state.screen == Screen::Language {
                     let selected = self
                         .language_ui
@@ -2966,35 +3045,10 @@ impl<'a> Menu<'a> {
             | ButtonId::AddPackFile
             | ButtonId::AddPackFolder => self.open_dialog(id),
             ButtonId::RemovePack => {
-                if let Some(index) = self.state.selected_pack
-                    && index < self.state.packs.len()
-                {
-                    let mut packs = self.state.packs.clone();
-                    packs.remove(index);
-                    self.state.begin_asset_load(
-                        self.state.minecraft_dir.clone(),
-                        packs,
-                        AssetLoadKind::ChangePacks(None),
-                    );
-                }
+                self.state.remove_selected_pack();
             }
             ButtonId::PackUp | ButtonId::PackDown => {
-                if let Some(index) = self.state.selected_pack {
-                    let other = if id == ButtonId::PackUp {
-                        index.checked_add(1).filter(|i| *i < self.state.packs.len())
-                    } else {
-                        index.checked_sub(1)
-                    };
-                    if let Some(other) = other {
-                        let mut packs = self.state.packs.clone();
-                        packs.swap(index, other);
-                        self.state.begin_asset_load(
-                            self.state.minecraft_dir.clone(),
-                            packs,
-                            AssetLoadKind::ChangePacks(Some(other)),
-                        );
-                    }
-                }
+                self.state.move_selected_pack(id == ButtonId::PackUp);
             }
             #[cfg(debug_assertions)]
             ButtonId::Dimension | ButtonId::ChunkX | ButtonId::ChunkZ | ButtonId::Radius => {
@@ -3739,7 +3793,8 @@ impl<'a> Menu<'a> {
                         true,
                     );
                 }
-                for (row, index) in (0..self.state.packs.len())
+                let packs = self.state.selected_packs();
+                for (row, index) in (0..packs.len())
                     .rev()
                     .skip(self.state.selected_pack_scroll)
                     .take(visible)
@@ -3751,7 +3806,7 @@ impl<'a> Menu<'a> {
                         w: right.w - 2,
                         h: 34,
                     };
-                    let name = self.state.packs[index]
+                    let name = packs[index]
                         .file_name()
                         .unwrap_or_default()
                         .to_string_lossy();
@@ -3765,11 +3820,7 @@ impl<'a> Menu<'a> {
                         false,
                     );
                 }
-                let default_row = self
-                    .state
-                    .packs
-                    .len()
-                    .saturating_sub(self.state.selected_pack_scroll);
+                let default_row = packs.len().saturating_sub(self.state.selected_pack_scroll);
                 if default_row < visible {
                     let rect = Rect {
                         x: right.x + 1,
@@ -4375,8 +4426,9 @@ impl ApplicationHandler for Menu<'_> {
                             }
                         } else if self.cursor.0 >= w / 2 + 4 && self.cursor.0 < w / 2 + 154 {
                             let index = self.state.selected_pack_scroll + row;
-                            if index < self.state.packs.len() {
-                                self.state.selected_pack = Some(self.state.packs.len() - 1 - index);
+                            if index < self.state.selected_packs().len() {
+                                self.state.selected_pack =
+                                    Some(self.state.selected_packs().len() - 1 - index);
                                 if self.cursor.0 < w / 2 + 39 {
                                     self.do_button(ButtonId::RemovePack, event_loop);
                                 }
@@ -4540,7 +4592,8 @@ impl ApplicationHandler for Menu<'_> {
                         self.state.available_packs.len().saturating_sub(1),
                     )
                 } else {
-                    (&mut self.state.selected_pack_scroll, self.state.packs.len())
+                    let count = self.state.selected_packs().len();
+                    (&mut self.state.selected_pack_scroll, count)
                 };
                 if steps > 0 {
                     *scroll = scroll.saturating_sub(steps as usize);
@@ -7531,6 +7584,135 @@ public class GuiScaleOracle {
         assert_eq!(state.packs, vec![old_pack]);
         assert_eq!(state.selected_pack, Some(0));
         assert!(state.error.unwrap().contains("invalid pack"));
+    }
+
+    #[test]
+    fn pack_selection_is_staged_until_done_and_survives_failed_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = State::new(tmp.path().to_path_buf(), Vec::new());
+        state.asset_load = None;
+        let a = tmp.path().join("a.zip");
+        let b = tmp.path().join("b.zip");
+        let c = tmp.path().join("c.zip");
+        state.packs = vec![a.clone(), b.clone()];
+        state.begin_pack_selection();
+        state.pack_load = None;
+        state.available_packs = vec![c.clone()];
+
+        state.add_pack(c.clone());
+        state.selected_pack = Some(0);
+        state.move_selected_pack(true);
+        state.remove_selected_pack();
+        assert_eq!(state.available_packs, vec![a.clone()]);
+        state.add_pack(a.clone());
+        assert_eq!(state.selected_packs(), &[b.clone(), c.clone(), a.clone()]);
+        assert_eq!(state.packs, vec![a.clone(), b.clone()]);
+        assert!(state.asset_load.is_none());
+
+        state.finish_pack_selection();
+        assert_eq!(state.packs, vec![a.clone(), b.clone()]);
+        assert_eq!(
+            state.asset_load.as_ref().unwrap().packs,
+            vec![b.clone(), c.clone(), a.clone()]
+        );
+        let (sender, result) = mpsc::channel();
+        state.asset_load = Some(PendingAssetLoad {
+            directory: tmp.path().to_path_buf(),
+            packs: vec![b.clone(), c.clone(), a.clone()],
+            kind: AssetLoadKind::ChangePacks(None),
+            result: BackgroundResult::new(result),
+        });
+        state.screen = Screen::Options;
+        sender.send(Err(anyhow::anyhow!("invalid pack"))).unwrap();
+        assert!(state.poll_asset_load());
+        assert_eq!(state.screen, Screen::Packs);
+        assert_eq!(state.packs, vec![a.clone(), b.clone()]);
+        assert_eq!(state.selected_packs(), &[b, c, a]);
+        assert!(state.error.unwrap().contains("invalid pack"));
+    }
+
+    #[test]
+    fn unchanged_pack_selection_does_not_reload_resources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = State::new(tmp.path().to_path_buf(), Vec::new());
+        state.asset_load = None;
+        state.packs = vec![tmp.path().join("a.zip")];
+        state.begin_pack_selection();
+        state.add_pack(tmp.path().join("b.zip"));
+        state.remove_selected_pack();
+        state.finish_pack_selection();
+        assert!(state.pack_draft.is_none());
+        assert!(state.asset_load.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires locally installed Minecraft 26.3 assets"]
+    fn staged_pack_selection_reloads_and_persists_on_close() {
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_minecraft_dir().unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let pack = tmp.path().join("pack");
+        std::fs::create_dir(&pack).unwrap();
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            r#"{"pack":{"description":"test","min_format":[97,1],"max_format":[97,1]}}"#,
+        )
+        .unwrap();
+        let mut state = State::new(game, Vec::new());
+        state.settings_path = Some(tmp.path().join("settings.json"));
+        let (audio, _probe) = crate::audio::Audio::test_channel();
+        state.audio = Some(audio);
+        let wait = |state: &mut State| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while state.asset_load.is_some() && Instant::now() < deadline {
+                state.poll_asset_load();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(state.asset_load.is_none(), "resource loading timed out");
+            assert!(state.error.is_none(), "{:?}", state.error);
+        };
+        wait(&mut state);
+        let previous = Arc::clone(state.assets.as_ref().unwrap());
+        state.begin_pack_selection();
+        state.add_pack(pack.clone());
+        assert!(state.asset_load.is_none());
+        assert!(Arc::ptr_eq(state.assets.as_ref().unwrap(), &previous));
+        assert!(state.packs.is_empty());
+        state.finish_pack_selection();
+        assert!(state.asset_load.is_some());
+        wait(&mut state);
+        assert_eq!(state.packs, vec![pack.clone()]);
+        assert!(state.pack_draft.is_none());
+        assert!(!Arc::ptr_eq(state.assets.as_ref().unwrap(), &previous));
+        let saved: Settings =
+            serde_json::from_slice(&std::fs::read(state.settings_path.unwrap()).unwrap()).unwrap();
+        assert_eq!(saved.resource_packs, vec![pack]);
+    }
+
+    #[test]
+    fn pack_scan_keeps_changes_made_while_it_was_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = State::new(tmp.path().to_path_buf(), Vec::new());
+        state.asset_load = None;
+        let selected = tmp.path().join("selected.zip");
+        let added = tmp.path().join("added.zip");
+        let other = tmp.path().join("other.zip");
+        state.packs = vec![selected.clone()];
+        state.pack_draft = Some(state.packs.clone());
+        let (sender, result) = mpsc::channel();
+        state.pack_load = Some(PendingPackLoad {
+            directory: tmp.path().to_path_buf(),
+            result,
+        });
+        state.selected_pack = Some(0);
+        state.remove_selected_pack();
+        state.add_pack(added.clone());
+        sender
+            .send(vec![selected.clone(), added, other.clone()])
+            .unwrap();
+        assert!(state.poll_pack_load());
+        assert_eq!(state.available_packs, vec![selected, other]);
     }
 
     #[test]

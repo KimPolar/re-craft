@@ -732,9 +732,330 @@ fn live_is_air(state: &BlockState) -> Option<bool> {
         | "minecraft:torch"
         | "minecraft:wall_torch"
         | "minecraft:soul_torch"
-        | "minecraft:redstone_torch" => Some(false),
+        | "minecraft:redstone_torch"
+        | "minecraft:redstone_lamp" => Some(false),
         _ => None,
     }
+}
+
+#[test]
+fn light_replay_rejects_the_wrong_dimension_sky_capability() {
+    use crate::observed_terrain::SessionLightReplay;
+
+    let (terrain, engine) = live_edit_fixture(false);
+    let player = crate::PlayerState {
+        position: glam::Vec3::new(8.5, 2.0, 8.5),
+        yaw: 0.0,
+        pitch: 0.0,
+        vertical_velocity: 0.0,
+        on_ground: false,
+        pose: crate::PlayerPose::Standing,
+    };
+    let mut session = crate::loaded::LoadedSession::new(
+        terrain.world.as_ref().clone(),
+        glam::IVec3::ZERO,
+        crate::loaded::BuildBounds {
+            min_y: 0,
+            max_y: 32,
+        },
+        player,
+    )
+    .unwrap();
+    session.set_has_skylight(true).unwrap();
+    let (observation, initial) = session.begin_terrain_observation().unwrap();
+    let replay = SessionLightReplay::new(&observation, initial, engine).unwrap();
+    let stamp = replay.stamp(&observation).unwrap();
+    assert!(
+        session
+            .verify_terrain_light_replay(&observation, &replay)
+            .is_err()
+    );
+    assert!(session.verify_terrain_light_stamp(&stamp).is_err());
+    session.set_has_skylight(false).unwrap();
+    // Changing the capability does not revive a stamp from before the change.
+    assert!(session.verify_terrain_light_stamp(&stamp).is_err());
+}
+
+#[test]
+fn session_light_replay_tracks_live_light_publication() {
+    for (lamp, emitted) in [
+        (
+            BlockState {
+                name: "minecraft:torch".into(),
+                properties: BTreeMap::new(),
+            },
+            14,
+        ),
+        (
+            BlockState {
+                name: "minecraft:redstone_lamp".into(),
+                properties: BTreeMap::from([("lit".into(), "true".into())]),
+            },
+            15,
+        ),
+    ] {
+        verify_live_light_publication(lamp, emitted);
+    }
+}
+
+fn verify_live_light_publication(lamp: BlockState, emitted: u8) {
+    use crate::observed_terrain::{SessionLightReplay, SessionLightStep, TerrainChange};
+
+    let (mut terrain, initial_engine) = live_edit_fixture(false);
+    for chunk in Arc::make_mut(&mut terrain.world).chunks.values_mut() {
+        for section in Arc::make_mut(chunk).sections.values_mut() {
+            Arc::make_mut(section).block_light = Some(Box::new([0; LIGHT_BYTES]));
+        }
+    }
+    let engine = QueuedGenerationLightEngine::new(
+        &terrain,
+        initial_engine.tracker().clone(),
+        initial_engine.registered_positions(),
+        BTreeMap::new(),
+        false,
+        live_is_air,
+    )
+    .unwrap();
+    let player = crate::PlayerState {
+        position: glam::Vec3::new(8.5, 2.0, 8.5),
+        yaw: 0.0,
+        pitch: 0.0,
+        vertical_velocity: 0.0,
+        on_ground: false,
+        pose: crate::PlayerPose::Standing,
+    };
+    let mut session = crate::loaded::LoadedSession::new(
+        terrain.world.as_ref().clone(),
+        glam::IVec3::ZERO,
+        crate::loaded::BuildBounds {
+            min_y: 0,
+            max_y: 32,
+        },
+        player,
+    )
+    .unwrap();
+    let (mut observation, initial) = session.begin_terrain_observation().unwrap();
+    let mut incomplete =
+        SessionLightReplay::new(&observation, Arc::clone(&initial), engine.clone()).unwrap();
+    let mut replay = SessionLightReplay::new(&observation, initial, engine).unwrap();
+    let initial_stamp = replay.stamp(&observation).unwrap();
+    session.verify_terrain_light_stamp(&initial_stamp).unwrap();
+    assert!(session.set_block_for_postprocessing_test(glam::IVec3::new(8, 15, 8), lamp));
+    let world = session.world_for_postprocessing_test();
+    let light = &world.chunks[&ChunkPos { x: 0, z: 0 }].sections[&0]
+        .block_light
+        .as_ref()
+        .unwrap();
+    let index = 8 + 8 * 16 + 15 * 256;
+    assert_eq!(
+        light[index / 2] & 15,
+        emitted,
+        "session block light did not update"
+    );
+    let batch = session.take_terrain_events(&mut observation).unwrap();
+    assert!(matches!(
+        batch.events()[0].change,
+        TerrainChange::Block { .. }
+    ));
+    assert!(matches!(
+        &batch.events()[1].change,
+        TerrainChange::LightPublished { channel: LightChannel::Block, chunks } if !chunks.is_empty()
+    ));
+    assert_eq!(batch.events().len(), 2);
+    let before = Arc::clone(replay.world());
+    assert!(
+        replay
+            .apply_batch(
+                &observation,
+                &batch,
+                &[SessionLightStep::BlockDrain { edits: 1 }],
+                live_is_air,
+            )
+            .is_err()
+    );
+    assert_eq!(replay.sequence(), 0);
+    assert!(Arc::ptr_eq(replay.world(), &before));
+    assert!(
+        session
+            .verify_terrain_light_replay(&observation, &replay)
+            .is_err()
+    );
+    let neighbor = ChunkPos { x: 1, z: 0 };
+    let mut omitted = batch.clone();
+    assert!(omitted.omit_light_chunk_for_test(neighbor));
+    incomplete
+        .apply_batch(
+            &observation,
+            &omitted,
+            &[
+                SessionLightStep::BlockDrain { edits: 1 },
+                SessionLightStep::LightPublished,
+            ],
+            live_is_air,
+        )
+        .unwrap();
+    assert!(incomplete.stamp(&observation).is_err());
+    assert!(
+        session
+            .verify_terrain_light_replay(&observation, &incomplete)
+            .is_err()
+    );
+    replay
+        .apply_batch(
+            &observation,
+            &batch,
+            &[
+                SessionLightStep::BlockDrain { edits: 1 },
+                SessionLightStep::LightPublished,
+            ],
+            live_is_air,
+        )
+        .unwrap();
+    let stamp = replay.stamp(&observation).unwrap();
+    session
+        .verify_terrain_light_replay(&observation, &replay)
+        .unwrap();
+    session.verify_terrain_light_stamp(&stamp).unwrap();
+    assert!(session.verify_terrain_light_stamp(&initial_stamp).is_err());
+
+    // The replay has observed the corresponding cross-chunk light update.
+    assert!(
+        replay
+            .engine()
+            .tracker()
+            .snapshot()
+            .block_light([16, 15, 8])
+            .is_some_and(|light| light > 0)
+    );
+    assert!(session.set_block_for_postprocessing_test(
+        glam::IVec3::new(10, 15, 8),
+        BlockState {
+            name: "minecraft:torch".into(),
+            properties: BTreeMap::new()
+        },
+    ));
+    assert!(session.verify_terrain_light_stamp(&stamp).is_err());
+}
+
+#[test]
+fn observed_light_publication_rejects_forgery_without_changing_engine() {
+    let (terrain, mut engine) = live_edit_fixture(false);
+    let before = Arc::clone(&terrain.world);
+    let center = ChunkPos { x: 0, z: 0 };
+    let positions = BTreeSet::from([center]);
+    let mut forged = before.as_ref().clone();
+    let chunk = Arc::make_mut(forged.chunks.get_mut(&center).unwrap());
+    Arc::make_mut(chunk.sections.get_mut(&0).unwrap()).block_light =
+        Some(Box::new([1; LIGHT_BYTES]));
+    let forged = Arc::new(forged);
+    assert!(
+        engine
+            .adopt_observed_light_storage(&before, &forged, LightChannel::Block, &positions)
+            .is_err()
+    );
+    engine.verify_world(&before).unwrap();
+
+    let mut extra = before.as_ref().clone();
+    let other = ChunkPos { x: 1, z: 0 };
+    let chunk = Arc::make_mut(extra.chunks.get_mut(&other).unwrap());
+    Arc::make_mut(chunk.sections.get_mut(&0).unwrap()).block_light =
+        Some(Box::new([1; LIGHT_BYTES]));
+    assert!(
+        engine
+            .adopt_observed_light_storage(
+                &before,
+                &Arc::new(extra),
+                LightChannel::Block,
+                &positions
+            )
+            .is_err()
+    );
+    engine.verify_world(&before).unwrap();
+
+    // An omitted block-light layer and an explicitly stored all-zero layer
+    // represent the same light values while the engine retains its allocation.
+    let mut zero = before.as_ref().clone();
+    let chunk = Arc::make_mut(zero.chunks.get_mut(&center).unwrap());
+    Arc::make_mut(chunk.sections.get_mut(&0).unwrap()).block_light =
+        Some(Box::new([0; LIGHT_BYTES]));
+    let zero = Arc::new(zero);
+    engine
+        .adopt_observed_light_storage(&before, &zero, LightChannel::Block, &positions)
+        .unwrap();
+    engine.verify_world(&zero).unwrap();
+}
+
+#[test]
+fn observed_sky_publication_requires_matching_engine_storage() {
+    let (terrain, mut engine) = live_edit_fixture(true);
+    let before = Arc::clone(&terrain.world);
+    let center = ChunkPos { x: 0, z: 0 };
+    let positions = BTreeSet::from([center]);
+    let layer = engine
+        .tracker()
+        .snapshot()
+        .column(center)
+        .unwrap()
+        .sky_layers()
+        .get(&0)
+        .unwrap()
+        .clone();
+    let mut matching = before.as_ref().clone();
+    let chunk = Arc::make_mut(matching.chunks.get_mut(&center).unwrap());
+    Arc::make_mut(chunk.sections.get_mut(&0).unwrap()).sky_light = Some(Box::new(*layer));
+    let matching = Arc::new(matching);
+    engine
+        .adopt_observed_light_storage(&before, &matching, LightChannel::Sky, &positions)
+        .unwrap();
+    engine.verify_world(&matching).unwrap();
+
+    let mut forged = matching.as_ref().clone();
+    let chunk = Arc::make_mut(forged.chunks.get_mut(&center).unwrap());
+    Arc::make_mut(chunk.sections.get_mut(&0).unwrap()).sky_light = Some(Box::new([0; LIGHT_BYTES]));
+    assert!(
+        engine
+            .adopt_observed_light_storage(
+                &matching,
+                &Arc::new(forged),
+                LightChannel::Sky,
+                &positions
+            )
+            .is_err()
+    );
+    engine.verify_world(&matching).unwrap();
+
+    // A missing top sky layer has the engine's implicit full-sky value.
+    let neighbor = ChunkPos { x: 1, z: 0 };
+    assert!(
+        !engine
+            .tracker()
+            .snapshot()
+            .column(neighbor)
+            .unwrap()
+            .sky_layers()
+            .contains_key(&2)
+    );
+    let mut with_padding = matching.as_ref().clone();
+    let chunk = Arc::make_mut(with_padding.chunks.get_mut(&neighbor).unwrap());
+    chunk.sections.insert(
+        2,
+        Arc::new(Section {
+            blocks: None,
+            biomes: None,
+            block_light: None,
+            sky_light: Some(Box::new([0xff; LIGHT_BYTES])),
+        }),
+    );
+    let with_padding = Arc::new(with_padding);
+    engine
+        .adopt_observed_light_storage(
+            &matching,
+            &with_padding,
+            LightChannel::Sky,
+            &BTreeSet::from([neighbor]),
+        )
+        .unwrap();
+    engine.verify_world(&with_padding).unwrap();
 }
 
 fn mutate_live(
@@ -1093,6 +1414,14 @@ fn observed_live_edits_match_java_for_ordered_drains() {
             name: "minecraft:redstone_torch".into(),
             properties: BTreeMap::from([("lit".into(), "false".into())]),
         };
+        let unlit_lamp = BlockState {
+            name: "minecraft:redstone_lamp".into(),
+            properties: BTreeMap::from([("lit".into(), "false".into())]),
+        };
+        let lit_lamp = BlockState {
+            name: "minecraft:redstone_lamp".into(),
+            properties: BTreeMap::from([("lit".into(), "true".into())]),
+        };
         let berries = BlockState {
             name: "minecraft:cave_vines_plant".into(),
             properties: BTreeMap::from([("berries".into(), "true".into())]),
@@ -1117,6 +1446,10 @@ fn observed_live_edits_match_java_for_ordered_drains() {
             vec![wall_torch],
             vec![soul_torch],
             vec![unlit_redstone_torch],
+            vec![air.clone()],
+            vec![unlit_lamp.clone()],
+            vec![lit_lamp],
+            vec![unlit_lamp],
             vec![air],
         ];
         for (index, batch) in batches.into_iter().enumerate() {

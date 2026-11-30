@@ -64,6 +64,7 @@ pub(crate) struct SkyLighting {
     enabled: bool,
     configured: bool,
     generation: u64,
+    applied_revision: u64,
     failed_generation: Option<u64>,
     retry_delay: u8,
     worker: Option<(u64, Receiver<Reply>)>,
@@ -81,6 +82,10 @@ pub(crate) struct SkyLighting {
 }
 
 impl SkyLighting {
+    pub(crate) fn applied_revision(&self) -> u64 {
+        self.applied_revision
+    }
+
     pub(crate) fn capture_generation_guard(&self) -> SkyGenerationGuard {
         SkyGenerationGuard {
             enabled: self.enabled,
@@ -344,6 +349,7 @@ impl SkyLighting {
                         });
                         match result {
                             Some(((updated, sources, originals), completed)) => {
+                                self.applied_revision = self.applied_revision.wrapping_add(1);
                                 if let Ok(cache) = self.unchanged_cache.get_mut() {
                                     *cache = None;
                                 }
@@ -1232,6 +1238,28 @@ mod tests {
         sky.wait_for_worker();
         sky.advance(world, Some(bounds))
     }
+
+    #[test]
+    fn completed_sky_work_advances_revision_even_without_changed_layers() {
+        let bounds = LightBounds::new(0, 32).unwrap();
+        let mut world = fixture();
+        let mut sky = SkyLighting::default();
+        sky.set_enabled(true);
+        edit(
+            &mut sky,
+            &mut world,
+            BlockPosition { x: 1, y: 5, z: 1 },
+            state("wheat", &[("age", "0")]),
+        );
+        assert!(!sky.settled());
+        assert_eq!(sky.applied_revision(), 0);
+        assert!(finish(&mut sky, &mut world, bounds).is_empty());
+        assert!(sky.settled());
+        assert_eq!(sky.applied_revision(), 1);
+        assert!(sky.advance(&mut world, Some(bounds)).is_empty());
+        assert_eq!(sky.applied_revision(), 1);
+    }
+
     #[test]
     fn pending_sky_light_is_reusable_only_for_equivalent_edits() {
         let bounds = LightBounds::new(0, 32).unwrap();

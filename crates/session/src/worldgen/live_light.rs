@@ -24,6 +24,155 @@ pub struct ObservedLightEdit {
 }
 
 impl QueuedGenerationLightEngine {
+    /// Adopt a session's published light arrays only when the previously
+    /// replayed engine produced the same storage for every changed layer.
+    /// Failure leaves the engine and its registration history untouched.
+    pub(crate) fn adopt_observed_light_storage(
+        &mut self,
+        before: &Arc<World>,
+        after: &Arc<World>,
+        channel: native_world::generation_light::LightChannel,
+        positions: &BTreeSet<ChunkPos>,
+    ) -> Result<()> {
+        use native_world::generation_light::LightChannel;
+
+        self.verify_world(before)?;
+        ensure!(
+            before.dimension == after.dimension
+                && after.state_registry_extends(before)
+                && before.chunks.len() == after.chunks.len(),
+            "published light world differs"
+        );
+        for (position, chunk) in &before.chunks {
+            if !positions.contains(position) {
+                ensure!(
+                    after
+                        .chunks
+                        .get(position)
+                        .is_some_and(|current| Arc::ptr_eq(chunk, current)),
+                    "unobserved chunk change during light publication"
+                );
+            }
+        }
+        let snapshot = self.tracker.snapshot();
+        ensure!(
+            match channel {
+                LightChannel::Block => snapshot.has_block_channel(),
+                LightChannel::Sky => snapshot.has_sky_channel(),
+            },
+            "published light channel is disabled"
+        );
+        for position in positions {
+            let old = before
+                .chunks
+                .get(position)
+                .context("light source chunk is missing")?;
+            let new = after
+                .chunks
+                .get(position)
+                .context("published light chunk is missing")?;
+            ensure!(
+                old.position == *position
+                    && new.position == *position
+                    && old.status == new.status
+                    && old.block_light_correct == new.block_light_correct,
+                "published light chunk metadata differs"
+            );
+            let column = snapshot
+                .complete_column(*position)
+                .context("published light column is not observed")?;
+            let sections: BTreeSet<_> = old
+                .sections
+                .keys()
+                .chain(new.sections.keys())
+                .copied()
+                .collect();
+            for y in sections {
+                let left = old.sections.get(&y);
+                let right = new.sections.get(&y);
+                if left.zip(right).is_some_and(|(a, b)| Arc::ptr_eq(a, b)) {
+                    continue;
+                }
+                ensure!(
+                    left.and_then(|section| section.blocks.as_ref())
+                        == right.and_then(|section| section.blocks.as_ref())
+                        && left.and_then(|section| section.biomes.as_ref())
+                            == right.and_then(|section| section.biomes.as_ref()),
+                    "published light changed terrain at {position:?}, section {y}"
+                );
+                let old_block = left.and_then(|section| section.block_light.as_deref());
+                let new_block = right.and_then(|section| section.block_light.as_deref());
+                let old_sky = left.and_then(|section| section.sky_light.as_deref());
+                let new_sky = right.and_then(|section| section.sky_light.as_deref());
+                let (previous, published, visible) = match channel {
+                    LightChannel::Block => {
+                        ensure!(old_sky == new_sky, "block light changed sky storage");
+                        (
+                            old_block,
+                            new_block,
+                            column.block_layers().get(&i32::from(y)),
+                        )
+                    }
+                    LightChannel::Sky => {
+                        ensure!(old_block == new_block, "sky light changed block storage");
+                        (old_sky, new_sky, column.sky_layers().get(&i32::from(y)))
+                    }
+                };
+                if previous != published {
+                    let min_section = self
+                        .min_y
+                        .div_euclid(16)
+                        .checked_sub(1)
+                        .context("light section underflow")?;
+                    let max_section = self
+                        .min_y
+                        .checked_add(self.height)
+                        .context("light height overflow")?
+                        .div_euclid(16);
+                    ensure!(
+                        (min_section..=max_section).contains(&i32::from(y)),
+                        "published light section is outside dimension bounds"
+                    );
+                    let matches = match (channel, published, visible) {
+                        (_, Some(actual), Some(expected)) => actual == expected.as_ref(),
+                        (LightChannel::Block, Some(actual), None) => {
+                            actual.iter().all(|&byte| byte == 0)
+                        }
+                        (LightChannel::Block, None, Some(expected)) => {
+                            new.block_light_correct && expected.iter().all(|&byte| byte == 0)
+                        }
+                        (LightChannel::Block, None, None) => new.block_light_correct,
+                        (LightChannel::Sky, Some(actual), None) => {
+                            if let Some((_, above)) =
+                                column.sky_layers().range(i32::from(y)..).next()
+                            {
+                                actual
+                                    .chunks_exact(native_world::loaded::LIGHT_BYTES / 16)
+                                    .all(|slice| {
+                                        slice == &above[..native_world::loaded::LIGHT_BYTES / 16]
+                                    })
+                            } else {
+                                actual.iter().all(|&byte| byte == 0xff)
+                            }
+                        }
+                        (LightChannel::Sky, None, _) => false,
+                    };
+                    ensure!(
+                        matches,
+                        "published light differs from replay at {position:?}, section {y}"
+                    );
+                }
+            }
+        }
+        self.observed_world = Arc::clone(after);
+        for position in positions {
+            if let Some(registered) = self.registered.get_mut(position) {
+                *registered = Arc::clone(after.chunks.get(position).expect("checked chunk"));
+            }
+        }
+        Ok(())
+    }
+
     /// Bind this observed revision to a reconstructed generation snapshot.
     /// Registered chunks and every active 3x3 input neighborhood must contain
     /// the same blocks; a deliberately cleared saved-light layer is allowed

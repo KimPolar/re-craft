@@ -592,6 +592,11 @@ impl VisibleLightSnapshot {
         self.columns.get(&pos).cloned()
     }
 
+    /// Inspect a covered column without cloning its layer maps.
+    pub fn column(&self, pos: ChunkPos) -> Option<&VisibleLightColumn> {
+        self.columns.get(&pos)
+    }
+
     /// Compare complete visible storage, including allocated zero layers,
     /// without expanding or copying section arrays.
     pub fn same_complete_column(&self, other: &Self, pos: ChunkPos) -> Option<bool> {

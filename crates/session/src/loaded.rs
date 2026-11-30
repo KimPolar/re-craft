@@ -4406,6 +4406,14 @@ impl LoadedSession {
         if self.tick != 0 || !self.block_edits.is_empty() {
             return Err("sky-light capability must be configured before simulation begins");
         }
+        if self.sky_lighting.capability() != Some(has_skylight)
+            && let Some(journal) = &mut self.terrain_journal
+        {
+            journal.record(
+                self.tick,
+                crate::observed_terrain::TerrainChange::LightConfiguration { has_skylight },
+            );
+        }
         self.sky_lighting.set_enabled(has_skylight);
         Ok(())
     }
@@ -9177,11 +9185,17 @@ impl LoadedSession {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             replay.belongs_to(observation)
+                && self.pending_light.is_empty()
+                && self.sky_lighting.settled()
+                && self.sky_lighting.capability().is_none_or(|has_skylight| {
+                    replay.engine().tracker().snapshot().has_sky_channel() == has_skylight
+                })
                 && self.terrain_journal.as_ref().is_some_and(|journal| {
                     journal.is_caught_up(observation, replay.sequence())
                 }),
             "terrain light replay is stale or incomplete"
         );
+        replay.verify_stored_light()?;
         Ok(())
     }
 
@@ -9192,9 +9206,16 @@ impl LoadedSession {
         stamp: &crate::observed_terrain::SessionLightReplayStamp,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.terrain_journal
-                .as_ref()
-                .is_some_and(|journal| journal.matches_light_stamp(stamp)),
+            self.pending_light.is_empty()
+                && self.sky_lighting.settled()
+                && self
+                    .sky_lighting
+                    .capability()
+                    .is_none_or(|has_skylight| stamp.has_skylight == has_skylight)
+                && self
+                    .terrain_journal
+                    .as_ref()
+                    .is_some_and(|journal| journal.matches_light_stamp(stamp)),
             "terrain light revision is stale or incomplete"
         );
         Ok(())
@@ -22226,6 +22247,30 @@ impl LoadedSession {
         };
         match result {
             Some(changed) => {
+                if let Some(journal) = &mut self.terrain_journal {
+                    let chunks = changed
+                        .iter()
+                        .map(|position| crate::observed_terrain::PublishedLightChunk {
+                            position: *position,
+                            before: Arc::clone(
+                                before.get(position).expect("captured block-light source"),
+                            ),
+                            after: Arc::clone(
+                                self.world
+                                    .chunks
+                                    .get(position)
+                                    .expect("published block-light chunk"),
+                            ),
+                        })
+                        .collect();
+                    journal.record(
+                        self.tick,
+                        crate::observed_terrain::TerrainChange::LightPublished {
+                            channel: native_world::generation_light::LightChannel::Block,
+                            chunks,
+                        },
+                    );
+                }
                 for position in group {
                     self.pending_light.remove(&position);
                 }
@@ -22267,12 +22312,38 @@ impl LoadedSession {
     fn advance_pending_lighting(&mut self) {
         let sky_bounds =
             native_world::block_light::LightBounds::new(self.bounds.min_y, self.bounds.max_y);
+        let before_sky_revision = self.sky_lighting.applied_revision();
         let sky_changed = self.sky_lighting.advance_with_parked(
             &mut self.world,
             &mut self.parked_chunks,
             sky_bounds,
         );
         let sky_originals = self.sky_lighting.take_applied_originals();
+        if self.sky_lighting.applied_revision() != before_sky_revision
+            && let Some(journal) = &mut self.terrain_journal
+        {
+            let chunks = sky_changed
+                .iter()
+                .map(|position| crate::observed_terrain::PublishedLightChunk {
+                    position: *position,
+                    before: Arc::clone(sky_originals.get(position).expect("captured sky source")),
+                    after: Arc::clone(
+                        self.world
+                            .chunks
+                            .get(position)
+                            .or_else(|| self.parked_chunks.get(position))
+                            .expect("published sky-light chunk"),
+                    ),
+                })
+                .collect();
+            journal.record(
+                self.tick,
+                crate::observed_terrain::TerrainChange::LightPublished {
+                    channel: native_world::generation_light::LightChannel::Sky,
+                    chunks,
+                },
+            );
+        }
         for (pos, chunk) in sky_originals {
             if sky_changed.contains(&pos) {
                 self.original_light_chunks.entry(pos).or_insert(chunk);
@@ -22783,6 +22854,7 @@ impl LoadedSession {
             original_state,
             replacement_state,
         );
+        let sky_was_pending = !self.sky_lighting.settled();
         self.sky_lighting.discard_trivial(
             &self.world,
             BlockPosition {
@@ -22791,6 +22863,18 @@ impl LoadedSession {
                 z: pos.z,
             },
         );
+        if sky_was_pending
+            && self.sky_lighting.settled()
+            && let Some(journal) = &mut self.terrain_journal
+        {
+            journal.record(
+                self.tick,
+                crate::observed_terrain::TerrainChange::LightPublished {
+                    channel: native_world::generation_light::LightChannel::Sky,
+                    chunks: Vec::new(),
+                },
+            );
+        }
         if !postprocessed
             && self.spawn_heightmaps.contains_key(&chunk_pos)
             && let Some(maps) = Arc::make_mut(&mut self.spawn_heightmaps).remove(&chunk_pos)
@@ -37703,6 +37787,111 @@ pub(crate) mod tests {
         let empty = session.take_terrain_events(&mut observation).unwrap();
         assert_eq!(empty.sequence(), 4..4);
         assert!(empty.events().is_empty());
+        session.end_terrain_observation(&observation).unwrap();
+    }
+
+    #[test]
+    fn terrain_observation_records_completed_sky_light_worker() {
+        use crate::observed_terrain::TerrainChange;
+        use native_world::generation_light::LightChannel;
+
+        let mut session = session();
+        let home = session.player_chunk().unwrap();
+        let air = session.states[0];
+        for dx in -1..=2 {
+            for dz in -1..=2 {
+                let position = ChunkPos {
+                    x: home.x + dx,
+                    z: home.z + dz,
+                };
+                let sections = (-1..=2)
+                    .map(|y| {
+                        (
+                            y,
+                            Arc::new(Section {
+                                blocks: (0..=1).contains(&y).then(|| Box::new([air; BLOCK_COUNT])),
+                                biomes: None,
+                                block_light: Some(Box::new([0; LIGHT_BYTES])),
+                                sky_light: Some(Box::new([0xff; LIGHT_BYTES])),
+                            }),
+                        )
+                    })
+                    .collect();
+                Arc::make_mut(&mut session.world).chunks.insert(
+                    position,
+                    Arc::new(Chunk {
+                        position,
+                        status: Some("minecraft:full".into()),
+                        block_light_correct: true,
+                        sections,
+                    }),
+                );
+            }
+        }
+        session.set_has_skylight(true).unwrap();
+        let (mut observation, _) = session.begin_terrain_observation().unwrap();
+        let stone = session.states[3];
+        assert!(session.set(IVec3::new(8, 15, 8), stone));
+        assert!(!session.sky_lighting.settled());
+        session.advance_pending_lighting();
+        session.sky_lighting.wait_for_worker();
+        session.advance_pending_lighting();
+        assert!(session.sky_lighting.settled());
+        let batch = session.take_terrain_events(&mut observation).unwrap();
+        let mut sky_updates = batch
+            .events()
+            .iter()
+            .filter_map(|event| match &event.change {
+                TerrainChange::LightPublished {
+                    channel: LightChannel::Sky,
+                    chunks,
+                } => Some(chunks),
+                _ => None,
+            });
+        let updates = sky_updates
+            .next()
+            .expect("sky publication was not recorded");
+        assert!(sky_updates.next().is_none());
+        assert!(!updates.is_empty());
+        assert!(updates.iter().any(|update| {
+            update.before.sections.iter().any(|(y, before)| {
+                update
+                    .after
+                    .sections
+                    .get(y)
+                    .is_some_and(|after| before.sky_light != after.sky_light)
+            })
+        }));
+        session.end_terrain_observation(&observation).unwrap();
+    }
+
+    #[test]
+    fn terrain_observation_records_sky_capability_changes() {
+        use crate::observed_terrain::TerrainChange;
+        let mut session = session();
+        let (mut observation, _) = session.begin_terrain_observation().unwrap();
+        session.set_has_skylight(true).unwrap();
+        let first = session.take_terrain_events(&mut observation).unwrap();
+        assert!(matches!(
+            first.events()[0].change,
+            TerrainChange::LightConfiguration { has_skylight: true }
+        ));
+        session.set_has_skylight(true).unwrap();
+        assert!(
+            session
+                .take_terrain_events(&mut observation)
+                .unwrap()
+                .events()
+                .is_empty()
+        );
+        session.set_has_skylight(false).unwrap();
+        let second = session.take_terrain_events(&mut observation).unwrap();
+        assert!(matches!(
+            second.events()[0].change,
+            TerrainChange::LightConfiguration {
+                has_skylight: false
+            }
+        ));
         session.end_terrain_observation(&observation).unwrap();
     }
 

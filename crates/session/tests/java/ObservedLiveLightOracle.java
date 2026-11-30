@@ -59,11 +59,15 @@ public class ObservedLiveLightOracle extends SavedLiveLightOracle {
         var soulTorch = Blocks.SOUL_TORCH.defaultBlockState();
         var unlitRedstoneTorch = Blocks.REDSTONE_TORCH.defaultBlockState()
             .setValue(BlockStateProperties.LIT, false);
+        var unlitLamp = Blocks.REDSTONE_LAMP.defaultBlockState()
+            .setValue(BlockStateProperties.LIT, false);
+        var litLamp = unlitLamp.setValue(BlockStateProperties.LIT, true);
         var berries = Blocks.CAVE_VINES_PLANT.defaultBlockState().setValue(CaveVines.BERRIES, true);
         BlockState[][] batches = {
             {glass}, {air}, {berries}, {air}, {stone}, {air},
             {glass, air, stone, berries, air, glass}, {air},
-            {torch}, {wallTorch}, {soulTorch}, {unlitRedstoneTorch}, {air}
+            {torch}, {wallTorch}, {soulTorch}, {unlitRedstoneTorch}, {air},
+            {unlitLamp}, {litLamp}, {unlitLamp}, {air}
         };
         var pos = new BlockPos(8, 20, 8);
         boolean empty = true;

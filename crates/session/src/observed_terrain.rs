@@ -1,13 +1,16 @@
 //! Ordered terrain changes observed while a loaded session is running.
 //!
-//! This records block writes and logical chunk membership, not light storage,
-//! light-engine drain boundaries, block entities, scheduled ticks or sidecars.
-//! A consumer must obtain those separately before replaying into lighting.
+//! This records block writes, logical chunk membership, and published light
+//! storage. It does not establish Java light-engine drain boundaries, block
+//! entities, scheduled ticks, or sidecars; those require separate evidence.
 
 use std::sync::{Arc, Weak};
 
 use anyhow::{Context, Result, ensure};
-use native_world::loaded::{BlockStateId, Chunk, ChunkPos, World, WorldRegistriesSnapshot};
+use native_world::{
+    generation_light::LightChannel,
+    loaded::{BlockStateId, Chunk, ChunkPos, World, WorldRegistriesSnapshot},
+};
 
 mod light_replay;
 pub use light_replay::{SessionLightReplay, SessionLightReplayStamp, SessionLightStep};
@@ -21,6 +24,14 @@ const MAX_LOADED_CHUNKS: usize = 64;
 pub struct InstalledTerrainChunk {
     pub position: ChunkPos,
     pub before: Option<Arc<Chunk>>,
+    pub after: Arc<Chunk>,
+}
+
+/// Stored arrays before and after one completed session lighting operation.
+#[derive(Clone, Debug)]
+pub struct PublishedLightChunk {
+    pub position: ChunkPos,
+    pub before: Arc<Chunk>,
     pub after: Arc<Chunk>,
 }
 
@@ -43,6 +54,15 @@ pub enum TerrainChange {
     /// The event does not contain the generation light-engine history.
     Installed {
         chunks: Vec<InstalledTerrainChunk>,
+    },
+    /// A completed block or sky update, including an empty successful drain.
+    LightPublished {
+        channel: LightChannel,
+        chunks: Vec<PublishedLightChunk>,
+    },
+    /// A dimension capability change needs a new observed light engine.
+    LightConfiguration {
+        has_skylight: bool,
     },
 }
 
@@ -68,6 +88,7 @@ impl TerrainObservation {
 
 /// Events between two successive reads. Chunk and block IDs refer to the
 /// append-only state and biome registries, including newly loaded IDs.
+#[cfg_attr(test, derive(Clone))]
 pub struct TerrainEventBatch {
     identity: Weak<()>,
     start: u64,
@@ -77,6 +98,19 @@ pub struct TerrainEventBatch {
 }
 
 impl TerrainEventBatch {
+    #[cfg(test)]
+    pub(crate) fn omit_light_chunk_for_test(&mut self, position: ChunkPos) -> bool {
+        for event in &mut self.events {
+            if let TerrainChange::LightPublished { chunks, .. } = &mut event.change
+                && let Some(index) = chunks.iter().position(|chunk| chunk.position == position)
+            {
+                chunks.remove(index);
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn belongs_to(&self, observation: &TerrainObservation) -> bool {
         Weak::ptr_eq(&self.identity, &Arc::downgrade(&observation.identity))
     }
@@ -183,6 +217,7 @@ impl TerrainJournal {
                 .iter()
                 .map(|chunk| 1 + usize::from(chunk.before.is_some()))
                 .sum(),
+            TerrainChange::LightPublished { chunks, .. } => chunks.len().saturating_mul(2),
             _ => 0,
         };
         let Some(next) = self.next.checked_add(1) else {

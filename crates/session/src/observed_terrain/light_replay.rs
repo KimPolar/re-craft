@@ -1,20 +1,32 @@
 //! Connect ordered session terrain events to a continuously observed engine.
 
-use std::sync::{Arc, Weak};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Weak},
+};
 
 use anyhow::{Context, Result, ensure};
-use native_world::loaded::{BlockState, World};
+use native_world::{
+    generation_light::{LightChannel, VisibleLightSnapshot},
+    loaded::{BlockState, ChunkPos, LIGHT_BYTES, World},
+};
 
-use super::{TerrainChange, TerrainEventBatch, TerrainObservation};
+use super::{PublishedLightChunk, TerrainChange, TerrainEventBatch, TerrainObservation};
 use crate::worldgen::{QueuedGenerationLightEngine, SavedLightLoadOrder};
 
 /// One explicitly observed engine operation. Each operation consumes the next
 /// terrain event, except a block drain which consumes `edits` consecutive writes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionLightStep {
-    LoadSaved { order: SavedLightLoadOrder },
+    LoadSaved {
+        order: SavedLightLoadOrder,
+    },
     Unload,
-    BlockDrain { edits: usize },
+    BlockDrain {
+        edits: usize,
+    },
+    /// Adopt stored light only after it matches the observed engine output.
+    LightPublished,
 }
 
 /// A detached light engine and terrain revision following one session journal.
@@ -25,6 +37,8 @@ pub struct SessionLightReplay {
     sequence: u64,
     world: Arc<World>,
     engine: QueuedGenerationLightEngine,
+    pending_block: BTreeSet<(ChunkPos, i8)>,
+    pending_sky: BTreeSet<(ChunkPos, i8)>,
 }
 
 /// Identifies the session event revision used by a detached generation job.
@@ -32,6 +46,7 @@ pub struct SessionLightReplay {
 pub struct SessionLightReplayStamp {
     pub(super) identity: Weak<()>,
     pub(super) sequence: u64,
+    pub(crate) has_skylight: bool,
 }
 
 impl SessionLightReplay {
@@ -56,6 +71,8 @@ impl SessionLightReplay {
             sequence: 0,
             world: initial_world,
             engine,
+            pending_block: BTreeSet::new(),
+            pending_sky: BTreeSet::new(),
         })
     }
 
@@ -75,6 +92,14 @@ impl SessionLightReplay {
         &self.world
     }
 
+    pub(crate) fn verify_stored_light(&self) -> Result<()> {
+        ensure!(
+            self.pending_block.is_empty() && self.pending_sky.is_empty(),
+            "session light publication has not caught up with the replay"
+        );
+        Ok(())
+    }
+
     /// Capture a replay revision for later session revalidation. The session
     /// must separately confirm there are no unread or newly recorded events.
     pub fn stamp(&self, observation: &TerrainObservation) -> Result<SessionLightReplayStamp> {
@@ -82,9 +107,11 @@ impl SessionLightReplay {
             self.belongs_to(observation) && self.sequence == observation.cursor,
             "terrain light replay has not reached the observation cursor"
         );
+        self.verify_stored_light()?;
         Ok(SessionLightReplayStamp {
             identity: Weak::clone(&self.identity),
             sequence: self.sequence,
+            has_skylight: self.engine.tracker().snapshot().has_sky_channel(),
         })
     }
 
@@ -154,6 +181,16 @@ impl SessionLightReplay {
                     );
                     offset = end;
                 }
+                SessionLightStep::LightPublished => {
+                    ensure!(
+                        matches!(
+                            batch.events().get(offset).map(|event| &event.change),
+                            Some(TerrainChange::LightPublished { .. })
+                        ),
+                        "expected published light storage"
+                    );
+                    offset += 1;
+                }
             }
         }
         ensure!(
@@ -171,6 +208,8 @@ impl SessionLightReplay {
             "terrain light registries differ"
         );
         let mut engine = self.engine.clone();
+        let mut pending_block = self.pending_block.clone();
+        let mut pending_sky = self.pending_sky.clone();
         let mut offset = 0;
         for step in steps {
             match *step {
@@ -204,6 +243,7 @@ impl SessionLightReplay {
                 SessionLightStep::BlockDrain { edits } => {
                     let end = offset + edits;
                     let changes = batch.light_edits(offset..end)?;
+                    let affected = affected_light_columns(&changes)?;
                     for event in &batch.events()[offset..end] {
                         let TerrainChange::Block {
                             position: [x, y, z],
@@ -223,14 +263,242 @@ impl SessionLightReplay {
                             "observed light block did not change"
                         );
                     }
+                    let snapshot = engine.tracker().snapshot();
+                    let mut previous = VisibleLightSnapshot::new(
+                        snapshot.has_block_channel(),
+                        snapshot.has_sky_channel(),
+                    );
+                    for &position in &affected {
+                        if let Some(column) = snapshot.complete_column(position) {
+                            previous.insert_complete_column(position, column);
+                        }
+                    }
                     engine.apply_observed_world_edits(&world, &changes, &mut is_air)?;
+                    record_changed_stored_layers(
+                        &previous,
+                        engine.tracker().snapshot(),
+                        &world,
+                        &affected,
+                        &mut pending_block,
+                        &mut pending_sky,
+                    );
                     offset = end;
                 }
+                SessionLightStep::LightPublished => {
+                    let TerrainChange::LightPublished { channel, chunks } =
+                        &batch.events()[offset].change
+                    else {
+                        unreachable!("event type was checked")
+                    };
+                    let before = Arc::clone(&world);
+                    let mut seen = std::collections::BTreeSet::new();
+                    for PublishedLightChunk {
+                        position,
+                        before: source,
+                        after,
+                    } in chunks
+                    {
+                        ensure!(seen.insert(*position), "duplicate published light chunk");
+                        let current = world
+                            .chunks
+                            .get(position)
+                            .context("published light chunk is missing")?;
+                        ensure!(
+                            same_chunk(current, source),
+                            "published light source differs at {position:?}"
+                        );
+                        Arc::make_mut(&mut world)
+                            .chunks
+                            .insert(*position, Arc::clone(after));
+                    }
+                    engine.adopt_observed_light_storage(&before, &world, *channel, &seen)?;
+                    offset += 1;
+                }
             }
+            reconcile_stored_layers(
+                engine.tracker().snapshot(),
+                &world,
+                &mut pending_block,
+                &mut pending_sky,
+            );
         }
         self.world = world;
         self.engine = engine;
         self.sequence = range.end;
+        self.pending_block = pending_block;
+        self.pending_sky = pending_sky;
         Ok(())
+    }
+}
+
+fn same_chunk(a: &native_world::loaded::Chunk, b: &native_world::loaded::Chunk) -> bool {
+    if a.position != b.position
+        || a.status != b.status
+        || a.block_light_correct != b.block_light_correct
+        || a.sections.len() != b.sections.len()
+    {
+        return false;
+    }
+    a.sections.iter().all(|(y, left)| {
+        b.sections.get(y).is_some_and(|right| {
+            Arc::ptr_eq(left, right)
+                || (left.blocks == right.blocks
+                    && left.biomes == right.biomes
+                    && left.block_light == right.block_light
+                    && left.sky_light == right.sky_light)
+        })
+    })
+}
+
+#[derive(Clone, Copy)]
+enum LightValues<'a> {
+    Bytes(&'a [u8; LIGHT_BYTES]),
+    Repeated(&'a [u8]),
+    Filled(u8),
+}
+
+impl LightValues<'_> {
+    fn matches(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Bytes(a), Self::Bytes(b)) => std::ptr::eq(a, b) || a == b,
+            (Self::Repeated(a), Self::Repeated(b)) => a == b,
+            (Self::Filled(a), Self::Filled(b)) => a == b,
+            (Self::Bytes(bytes), Self::Repeated(slice))
+            | (Self::Repeated(slice), Self::Bytes(bytes)) => {
+                bytes.chunks_exact(slice.len()).all(|part| part == slice)
+            }
+            (Self::Bytes(bytes), Self::Filled(value))
+            | (Self::Filled(value), Self::Bytes(bytes)) => bytes.iter().all(|&v| v == value),
+            (Self::Repeated(bytes), Self::Filled(value))
+            | (Self::Filled(value), Self::Repeated(bytes)) => bytes.iter().all(|&v| v == value),
+        }
+    }
+}
+
+fn visible_values(
+    snapshot: &VisibleLightSnapshot,
+    position: ChunkPos,
+    y: i8,
+    channel: LightChannel,
+) -> Option<LightValues<'_>> {
+    let column = snapshot.column(position)?;
+    let y = i32::from(y);
+    match channel {
+        LightChannel::Block if snapshot.has_block_channel() => Some(
+            column
+                .block_layers()
+                .get(&y)
+                .map_or(LightValues::Filled(0), |layer| LightValues::Bytes(layer)),
+        ),
+        LightChannel::Sky if snapshot.has_sky_channel() => {
+            if let Some(layer) = column.sky_layers().get(&y) {
+                Some(LightValues::Bytes(layer))
+            } else if let Some((_, above)) = column.sky_layers().range(y..).next() {
+                Some(LightValues::Repeated(&above[..LIGHT_BYTES / 16]))
+            } else {
+                Some(LightValues::Filled(0xff))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn record_changed_stored_layers(
+    before: &VisibleLightSnapshot,
+    after: &VisibleLightSnapshot,
+    world: &World,
+    affected: &BTreeSet<ChunkPos>,
+    pending_block: &mut BTreeSet<(ChunkPos, i8)>,
+    pending_sky: &mut BTreeSet<(ChunkPos, i8)>,
+) {
+    for &position in affected {
+        let Some(chunk) = world.chunks.get(&position) else {
+            continue;
+        };
+        for (&y, section) in &chunk.sections {
+            for (channel, pending, represented) in [
+                (
+                    LightChannel::Block,
+                    &mut *pending_block,
+                    section.block_light.is_some() || chunk.block_light_correct,
+                ),
+                (
+                    LightChannel::Sky,
+                    &mut *pending_sky,
+                    section.sky_light.is_some(),
+                ),
+            ] {
+                if !represented {
+                    continue;
+                }
+                let old = visible_values(before, position, y, channel);
+                let new = visible_values(after, position, y, channel);
+                let changed = match (old, new) {
+                    (Some(old), Some(new)) => !old.matches(new),
+                    (None, None) => false,
+                    _ => true,
+                };
+                if changed {
+                    pending.insert((position, y));
+                }
+            }
+        }
+    }
+}
+
+/// Both queued light checks and section-status changes cover at most a
+/// two-chunk horizontal halo around each observed block edit.
+fn affected_light_columns(
+    edits: &[crate::worldgen::ObservedLightEdit],
+) -> Result<BTreeSet<ChunkPos>> {
+    let mut affected = BTreeSet::new();
+    for edit in edits {
+        let center = ChunkPos {
+            x: edit.position[0].div_euclid(16),
+            z: edit.position[2].div_euclid(16),
+        };
+        for dx in -2..=2 {
+            for dz in -2..=2 {
+                affected.insert(ChunkPos {
+                    x: center.x.checked_add(dx).context("light X overflow")?,
+                    z: center.z.checked_add(dz).context("light Z overflow")?,
+                });
+            }
+        }
+    }
+    Ok(affected)
+}
+
+fn reconcile_stored_layers(
+    snapshot: &VisibleLightSnapshot,
+    world: &World,
+    pending_block: &mut BTreeSet<(ChunkPos, i8)>,
+    pending_sky: &mut BTreeSet<(ChunkPos, i8)>,
+) {
+    for (channel, pending) in [
+        (LightChannel::Block, pending_block),
+        (LightChannel::Sky, pending_sky),
+    ] {
+        pending.retain(|&(position, y)| {
+            let Some(chunk) = world.chunks.get(&position) else {
+                return false;
+            };
+            let Some(section) = chunk.sections.get(&y) else {
+                return false;
+            };
+            let actual = match channel {
+                LightChannel::Block => section
+                    .block_light
+                    .as_deref()
+                    .map(LightValues::Bytes)
+                    .or_else(|| chunk.block_light_correct.then_some(LightValues::Filled(0))),
+                LightChannel::Sky => section.sky_light.as_deref().map(LightValues::Bytes),
+            };
+            let Some(actual) = actual else {
+                return channel == LightChannel::Block;
+            };
+            !visible_values(snapshot, position, y, channel)
+                .is_some_and(|visible| visible.matches(actual))
+        });
     }
 }

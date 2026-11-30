@@ -10,6 +10,10 @@ mod trapdoor_mining_tests;
 mod door_break_tests;
 
 #[cfg(test)]
+#[path = "loaded_trapdoor_bucket_tests.rs"]
+mod trapdoor_bucket_tests;
+
+#[cfg(test)]
 #[path = "loaded_frosted_ice_tests.rs"]
 mod frosted_ice_save_tests;
 
@@ -13520,6 +13524,27 @@ impl LoadedSession {
         );
     }
 
+    /// Events such as bucket use have a player source but no affected block
+    /// in their Java game-event context.
+    fn player_vibration_at(&mut self, event: &str, relative: IVec3) {
+        if self.sculk_listeners.is_empty()
+            || self.vibration_event_tags.is_none()
+            || self.vibration_block_tags.is_none()
+        {
+            return;
+        }
+        let Some(position) = add(self.origin, relative) else {
+            return;
+        };
+        self.dispatch_vibration(
+            event,
+            position.as_dvec3() + DVec3::splat(0.5),
+            self.player_uuid,
+            Some(self.player_vibration_source()),
+            None,
+        );
+    }
+
     fn player_vibration_source(&self) -> crate::vibration::VibrationSource {
         crate::vibration::VibrationSource {
             spectator: self.game_mode == GameMode::Spectator,
@@ -19362,6 +19387,7 @@ impl LoadedSession {
                 1.0,
                 1.0,
             );
+            self.player_vibration_at("minecraft:fluid_place", target);
         }
         self.inventory = Arc::new(inventory);
         let swing = if hand == crate::inventory::PlayerSlot::Offhand {
@@ -19812,6 +19838,7 @@ impl LoadedSession {
                 && (crate::stair_items::is_stair_item(&block.name)
                     || crate::slab_mining::material(&block.name).is_some()
                     || native_world::collision::ladder_state(block).is_some()
+                    || native_world::collision::trapdoor_state(block).is_some()
                     || native_world::collision::fence_waterlogged(block) == Some(true)
                     || native_world::collision::glow_lichen_faces(block).is_some()
                     || matches!(
@@ -19845,6 +19872,7 @@ impl LoadedSession {
             1.0,
             1.0,
         );
+        self.player_vibration_at("minecraft:fluid_pickup", hit.position);
         self.inventory = Arc::new(inventory);
         if let Some(stack) = overflow {
             self.dropped_items.drop_player(
@@ -33133,6 +33161,9 @@ fn bucket_waterloggable(block: &BlockState) -> Option<bool> {
     if native_world::collision::ladder_state(block).is_some() {
         return Some(true);
     }
+    if native_world::collision::trapdoor_state(block).is_some() {
+        return Some(true);
+    }
     if crate::stair_items::is_stair_item(&block.name)
         || matches!(
             block.name.as_str(),
@@ -45432,7 +45463,7 @@ pub(crate) mod tests {
         (Arc::new(events), Arc::new(blocks))
     }
 
-    fn splash_test_session(
+    pub(super) fn splash_test_session(
         calibrated: bool,
         phase: crate::sculk_sensor::Phase,
         input: u8,
@@ -48894,7 +48925,7 @@ pub(crate) mod tests {
         );
     }
 
-    fn bucket_environment(
+    pub(super) fn bucket_environment(
         evaporates: bool,
     ) -> Arc<native_resources::fluid_environment::FastLavaEnvironment> {
         use native_resources::packs::{ResourceId, ResourceProvider};

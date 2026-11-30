@@ -2012,7 +2012,7 @@ fn snowy_shape_update(
 
 // These vanilla pillars have exactly one axis property, no contained fluid,
 // full faces, and no neighbor-shape side effects in Java 26.3.
-fn inert_generated_pillar(state: &BlockState) -> bool {
+pub(crate) fn inert_generated_pillar(state: &BlockState) -> bool {
     if state.properties.len() != 1
         || !matches!(
             state.properties.get("axis").map(String::as_str),
@@ -2102,7 +2102,10 @@ fn supported_postprocessing_block(state: &BlockState) -> Result<DryBlock> {
         state.name.as_str(),
         "minecraft:wall_torch" | "minecraft:soul_wall_torch"
     ) {
-        ensure!(wall_torch_facing(state).is_some(), "invalid wall torch state");
+        ensure!(
+            wall_torch_facing(state).is_some(),
+            "invalid wall torch state"
+        );
         return Ok(DryBlock::WallTorch);
     }
     if leaf_distance(state)?.is_some() {

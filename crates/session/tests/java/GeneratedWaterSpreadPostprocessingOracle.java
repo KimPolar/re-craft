@@ -53,6 +53,14 @@ public class GeneratedWaterSpreadPostprocessingOracle {
         throw new NoSuchFieldException(name);
     }
     static BlockState get(BlockPos p) {return blocks.getOrDefault(p,Blocks.STONE.defaultBlockState());}
+    static String sulfurState(BlockState state) {
+        if(state.is(Blocks.SULFUR_SPIKE) || state.is(Blocks.POINTED_DRIPSTONE))return
+            (state.is(Blocks.POINTED_DRIPSTONE)?"pointed:":"")+state.getValue(SpeleothemBlock.TIP_DIRECTION).getName()
+            +":"+state.getValue(SpeleothemBlock.THICKNESS).getSerializedName()
+            +":"+state.getValue(SpeleothemBlock.WATERLOGGED);
+        if(state.is(Blocks.BASALT))return "basalt:"+state.getValue(BlockStateProperties.AXIS).getName();
+        return BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
+    }
     static class FakeLevel extends ServerLevel {
         FakeLevel(){super(null,null,null,null,null,null,false,0L,List.of(),false);}
         @Override public BlockState getBlockState(BlockPos p){return get(p);}
@@ -129,6 +137,92 @@ public class GeneratedWaterSpreadPostprocessingOracle {
         set(chunk,"upgradeData",unsafe.allocateInstance(FakeUpgrade.class));
         attributes=EnvironmentAttributeSystem.builder().build();rules=new GameRules(FeatureFlags.DEFAULT_FLAGS);
         out.println("BEGIN_RESULT");
+        if(args.length>0 && args[0].equals("sulfur_growth")) {
+            for(var block:List.of(Blocks.SULFUR_SPIKE,Blocks.POINTED_DRIPSTONE))
+                for(var state:block.getStateDefinition().getPossibleStates())
+                    for(var at:List.of(BlockPos.ZERO,new BlockPos(9,12,-5)))
+                        for(var direction:Direction.values())
+                            if(state.isFaceSturdy(EmptyBlockGetter.INSTANCE,at,direction))
+                                throw new AssertionError("unexpected sturdy speleothem face: "+state+" "+direction);
+            var seeds=new ArrayList<Long>();
+            for(boolean down:List.of(false,true)) {
+                int count=0;
+                for(long n=0;count<6;n++) {
+                    long seed=n*1000003L;var probe=RandomSource.create(seed);
+                    if(probe.nextFloat()<0.011377778f && probe.nextBoolean()==down) {
+                        seeds.add(seed);count++;
+                    }
+                }
+            }
+            var root=new BlockPos(8,12,8);
+            for(int mode=0;mode<22;mode++) for(long seed:seeds) {
+                blocks.clear();lightChecks.clear();fizzEvents.clear();fallingEntities.clear();
+                bind.invoke(Fluids.EMPTY.builtInRegistryHolder(),(mode==11 || mode==12)?List.of(FluidTags.WATER):List.of());
+                bind.invoke(Fluids.WATER.builtInRegistryHolder(),(mode==14 || mode==16)?List.of(FluidTags.BUBBLE_COLUMN_CAN_OCCUPY):
+                    mode==15?List.of(FluidTags.WATER,FluidTags.LAVA,FluidTags.BUBBLE_COLUMN_CAN_OCCUPY):
+                    List.of(FluidTags.WATER,FluidTags.BUBBLE_COLUMN_CAN_OCCUPY));
+                bind.invoke(Fluids.FLOWING_WATER.builtInRegistryHolder(),mode==19?List.of(FluidTags.WATER,FluidTags.LAVA):List.of(FluidTags.WATER));
+                bind.invoke(Fluids.LAVA.builtInRegistryHolder(),(mode==13 || mode==18)?List.of():List.of(FluidTags.LAVA));
+                bind.invoke(Fluids.FLOWING_LAVA.builtInRegistryHolder(),(mode==13 || mode==17)?List.of():List.of(FluidTags.LAVA));
+                for(int x=7;x<=9;x++)for(int z=7;z<=9;z++)for(int y=1;y<=15;y++)
+                    blocks.put(new BlockPos(x,y,z),Blocks.AIR.defaultBlockState());
+                var down=Blocks.SULFUR_SPIKE.defaultBlockState()
+                    .setValue(SpeleothemBlock.TIP_DIRECTION,Direction.DOWN);
+                var up=Blocks.SULFUR_SPIKE.defaultBlockState()
+                    .setValue(SpeleothemBlock.TIP_DIRECTION,Direction.UP);
+                var initial=(mode==1 || mode==20)?down.setValue(SpeleothemBlock.THICKNESS,
+                    net.minecraft.world.level.block.state.properties.SpeleothemThickness.FRUSTUM):down;
+                blocks.put(root,initial);blocks.put(root.above(),Blocks.SULFUR.defaultBlockState());
+                if(mode==1)blocks.put(root.below(),down);
+                if(mode==2){blocks.put(root.below(),up);blocks.put(root.below(2),Blocks.STONE.defaultBlockState());}
+                if(mode==3 || mode==11)blocks.put(root.below(4),Blocks.STONE.defaultBlockState());
+                if(mode==4){blocks.put(root.below(3),up);blocks.put(root.below(4),Blocks.STONE.defaultBlockState());}
+                if(mode==5)blocks.put(root.below().east(),Blocks.WATER.defaultBlockState());
+                if(mode==6)blocks.put(root.below().east(),up.setValue(SpeleothemBlock.WATERLOGGED,true));
+                if(mode==7)blocks.put(root.below(2),down.setValue(SpeleothemBlock.WATERLOGGED,true));
+                if((mode>=8 && mode<=10) || (mode>=12 && mode<=14) || mode==16)
+                    blocks.put(root.below().east(),Blocks.LAVA.defaultBlockState());
+                if(mode==17 || mode==18)blocks.put(root.below().east(),Blocks.LAVA.defaultBlockState().setValue(LiquidBlock.LEVEL,3));
+                if(mode==9 || mode==13 || mode==14 || mode==15 || mode==17 || mode==18 || mode==19)
+                    blocks.put(root.east(),Blocks.WATER.defaultBlockState());
+                if(mode==16)blocks.put(root.east(),Blocks.WATER.defaultBlockState().setValue(LiquidBlock.LEVEL,1));
+                if(mode==15)blocks.put(root.below().east(),Blocks.WATER.defaultBlockState());
+                if(mode==19)blocks.put(root.below().east(),Blocks.WATER.defaultBlockState().setValue(LiquidBlock.LEVEL,1));
+                if(mode==20 || mode==21)blocks.put(root.below(),Blocks.POINTED_DRIPSTONE.defaultBlockState()
+                    .setValue(SpeleothemBlock.TIP_DIRECTION,mode==20?Direction.DOWN:Direction.UP));
+                if(mode==21)blocks.put(root.below(2),Blocks.STONE.defaultBlockState());
+                if(mode==10){blocks.put(root.below().east(2),Blocks.BLUE_ICE.defaultBlockState());
+                    blocks.put(root.below(2).east(),Blocks.SOUL_SOIL.defaultBlockState());}
+                var bt=new LevelChunkTicks<Block>(List.of());var ft=new LevelChunkTicks<Fluid>(List.of());
+                blockAccess=new LevelTicks<Block>(p->true);fluidAccess=new LevelTicks<Fluid>(p->true);
+                blockAccess.addContainer(new ChunkPos(0,0),bt);fluidAccess.addContainer(new ChunkPos(0,0),ft);
+                counter=0;random=RandomSource.create(seed);set(level,"random",random);
+                updater=new CollectingNeighborUpdater(level,100000);
+                initial.randomTick(level,root,random);
+                var states=new StringBuilder();
+                for(int y=1;y<=14;y++) {
+                    var state=get(new BlockPos(8,y,8));
+                    if(y>1)states.append(',');
+                    states.append(sulfurState(state));
+                }
+                var fluids=new StringJoiner(";");
+                for(var tick:ft.pack(100)) {
+                    var p=tick.pos();
+                    fluids.add(BuiltInRegistries.FLUID.getKey(tick.type()).getPath()+":"+(p.getX()-root.getX())
+                        +":"+p.getY()+":"+(p.getZ()-root.getZ())+":"+tick.delay()+":"+tick.priority().getValue());
+                }
+                var blockTicks=new StringJoiner(";");
+                for(var tick:bt.pack(100)) {
+                    var p=tick.pos();
+                    blockTicks.add(BuiltInRegistries.BLOCK.getKey(tick.type()).getPath()+":"+(p.getX()-root.getX())
+                        +":"+p.getY()+":"+(p.getZ()-root.getZ())+":"+tick.delay()+":"+tick.priority().getValue());
+                }
+                out.printf("%d %d %d %d %d %s %s %s %d %s%n",mode,seed,random.nextInt(),bt.pack(100).size(),ft.pack(100).size(),states,
+                    sulfurState(get(root.below().east())),fluids.length()==0?"-":fluids.toString(),fizzEvents.size(),
+                    blockTicks.length()==0?"-":blockTicks.toString());
+            }
+            out.println("END_RESULT");return;
+        }
         if(args.length>0 && (args[0].equals("edge_ticking_sequence") || args[0].equals("edge_ticking_first"))) {
             blocks.clear();lightChecks.clear();fizzEvents.clear();fallingEntities.clear();
             var firstPos=new ChunkPos(0,0);var secondPos=new ChunkPos(1,0);

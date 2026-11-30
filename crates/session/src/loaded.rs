@@ -2177,6 +2177,7 @@ pub struct LoadedSession {
     unresolved_spreading_soil_detail: Option<String>,
     unresolved_other_random_tick: bool,
     unresolved_other_random_tick_detail: Option<String>,
+    unresolved_fluid_reaction: Option<String>,
     unresolved_crop_shape: bool,
     unresolved_speleothem_shape: bool,
     unresolved_stalactite_lifecycle: bool,
@@ -6419,6 +6420,13 @@ impl LoadedSession {
                 .unwrap_or("unknown cause")
         );
         anyhow::ensure!(
+            self.unresolved_fluid_reaction.is_none(),
+            "a fluid reaction could not be resolved for saving: {}",
+            self.unresolved_fluid_reaction
+                .as_deref()
+                .unwrap_or("unknown cause")
+        );
+        anyhow::ensure!(
             !self.unresolved_crop_shape,
             "a crop neighbor update could not be resolved for saving"
         );
@@ -8931,6 +8939,7 @@ impl LoadedSession {
             (self.unresolved_crop_tick, "crop tick"),
             (self.unresolved_spreading_soil_tick, "spreading soil tick"),
             (self.unresolved_other_random_tick, "other random tick"),
+            (self.unresolved_fluid_reaction.is_some(), "fluid reaction"),
             (self.unresolved_ice_tick, "ice tick"),
             (self.unresolved_bubble_tick, "bubble column tick"),
             (self.unresolved_kelp_shape, "kelp neighbor or fluid update"),
@@ -11396,6 +11405,7 @@ impl LoadedSession {
             unresolved_spreading_soil_detail: None,
             unresolved_other_random_tick: false,
             unresolved_other_random_tick_detail: None,
+            unresolved_fluid_reaction: None,
             unresolved_crop_shape: false,
             unresolved_speleothem_shape: false,
             unresolved_stalactite_lifecycle: false,
@@ -14838,6 +14848,13 @@ impl LoadedSession {
                 .unwrap_or("unknown cause")
         );
         ensure!(
+            self.unresolved_fluid_reaction.is_none(),
+            "a fluid reaction could not be resolved for saving: {}",
+            self.unresolved_fluid_reaction
+                .as_deref()
+                .unwrap_or("unknown cause")
+        );
+        ensure!(
             !self.unresolved_crop_shape,
             "a crop neighbor update could not be resolved for saving"
         );
@@ -15167,6 +15184,13 @@ impl LoadedSession {
         self.validate_stair_updates()?;
         self.validate_speleothem_updates()?;
         self.validate_lichen_updates()?;
+        ensure!(
+            self.unresolved_fluid_reaction.is_none(),
+            "a fluid reaction could not be resolved for saving: {}",
+            self.unresolved_fluid_reaction
+                .as_deref()
+                .unwrap_or("unknown cause")
+        );
         ensure!(
             self.commands.is_empty(),
             "pending player commands have not reached a tick"
@@ -26757,7 +26781,7 @@ impl LoadedSession {
             && new_name != Some("minecraft:bubble_column")
             && matches!(cell(&self.world, self.origin, self.bounds, position, self.states[0]), Cell::State(id) if id == new)
             && let Some(fluid) = self.simulated_fluid(new)
-            && !(fluid.kind == FluidKind::Lava && self.react_lava(position))
+            && !self.react_liquid(position)
         {
             self.schedule_fluid(position, fluid, settings.delay(fluid.kind));
         }
@@ -27053,7 +27077,7 @@ impl LoadedSession {
                 continue;
             }
             if let Some(fluid) = self.simulated_fluid(id)
-                && !(fluid.kind == FluidKind::Lava && self.react_lava(neighbor))
+                && !self.react_liquid(neighbor)
             {
                 self.schedule_fluid(neighbor, fluid, settings.delay(fluid.kind));
             }
@@ -27114,7 +27138,8 @@ impl LoadedSession {
         }
     }
 
-    fn react_lava(&mut self, position: IVec3) -> bool {
+    fn liquid_reaction(&self, position: IVec3) -> anyhow::Result<Option<fluid_sim::Solidified>> {
+        use anyhow::Context;
         let Cell::State(id) = cell(
             &self.world,
             self.origin,
@@ -27122,42 +27147,78 @@ impl LoadedSession {
             position,
             self.states[0],
         ) else {
-            return false;
+            anyhow::bail!("liquid block is unavailable at {position:?}");
         };
-        let Some(lava) = self.ordinary_fluid(id) else {
-            return false;
+        let Some(liquid) = self.ordinary_fluid(id) else {
+            return Ok(None);
         };
-        let reaction = fluid_sim::lava_reaction(
-            &|pos| {
-                let Cell::State(id) =
-                    cell(&self.world, self.origin, self.bounds, pos, self.states[0])
-                else {
-                    return fluid_sim::LavaNeighbor::Other;
-                };
-                if self
-                    .fluids
-                    .get(id.0 as usize)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|fluid| fluid.kind == FluidKind::Water)
-                {
-                    return fluid_sim::LavaNeighbor::Water;
-                }
-                match self.world.state(id).map(|state| state.name.as_str()) {
-                    Some("minecraft:blue_ice") => fluid_sim::LavaNeighbor::BlueIce,
-                    Some("minecraft:soul_soil") => fluid_sim::LavaNeighbor::SoulSoil,
-                    _ => fluid_sim::LavaNeighbor::Other,
-                }
-            },
-            position,
-            lava,
-        );
+        let lava_tag = self
+            .lava_fluid_tag
+            .context("lava fluid tag is unavailable")?;
+        // LiquidBlock stores the source fluid type even for flowing states.
+        let block_fluid_bit = match liquid.kind {
+            FluidKind::Water => 1 << 1,
+            FluidKind::Lava => 1 << 3,
+        };
+        if lava_tag & block_fluid_bit == 0 {
+            return Ok(None);
+        }
+        let water_tag = self
+            .farmland_water_tag
+            .context("water fluid tag is unavailable")?;
+        let read = |pos: IVec3| -> anyhow::Result<&BlockState> {
+            let Cell::State(id) = cell(&self.world, self.origin, self.bounds, pos, self.states[0])
+            else {
+                anyhow::bail!("liquid reaction neighbor is unavailable at {pos:?}");
+            };
+            self.world
+                .state(id)
+                .context("liquid reaction state is unavailable")
+        };
+        let below = add(position, IVec3::NEG_Y).context("liquid reaction position overflow")?;
+        let soul_soil = read(below)?.name == "minecraft:soul_soil";
+        for direction in [IVec3::Y, IVec3::NEG_Z, IVec3::Z, IVec3::NEG_X, IVec3::X] {
+            let neighbor = add(position, direction).context("liquid reaction position overflow")?;
+            let state = read(neighbor)?;
+            if let Some(wet) = state.properties.get("waterlogged") {
+                anyhow::ensure!(
+                    matches!(wet.as_str(), "true" | "false"),
+                    "invalid waterlogged state"
+                );
+            }
+            let fluid = FluidState::from_block(state).map_err(anyhow::Error::msg)?;
+            if water_tag & fluid_state_tag_bit(fluid) != 0 {
+                return Ok(Some(if liquid.source {
+                    fluid_sim::Solidified::Obsidian
+                } else {
+                    fluid_sim::Solidified::Cobblestone
+                }));
+            }
+            if soul_soil && state.name == "minecraft:blue_ice" {
+                return Ok(Some(fluid_sim::Solidified::Basalt));
+            }
+        }
+        Ok(None)
+    }
+
+    fn react_liquid(&mut self, position: IVec3) -> bool {
+        let reaction = match self.liquid_reaction(position) {
+            Ok(reaction) => reaction,
+            Err(error) => {
+                self.unresolved_fluid_reaction
+                    .get_or_insert_with(|| format!("{error:#}"));
+                return false;
+            }
+        };
         let Some(block) = reaction else { return false };
         let id = self.intern_solid(block);
         if self.set(position, id) {
             let _ = self.push_lava_fizz(position);
             true
         } else {
+            self.unresolved_fluid_reaction.get_or_insert_with(|| {
+                format!("fluid reaction block could not be replaced at {position:?}")
+            });
             false
         }
     }
@@ -30797,6 +30858,32 @@ fn fluid_tag_bits(tag: &BTreeSet<String>) -> u8 {
     })
 }
 
+fn fluid_state_tag_bit(fluid: Option<FluidState>) -> u8 {
+    match fluid {
+        None => 1,
+        Some(FluidState {
+            kind: FluidKind::Water,
+            source: true,
+            ..
+        }) => 1 << 1,
+        Some(FluidState {
+            kind: FluidKind::Water,
+            source: false,
+            ..
+        }) => 1 << 2,
+        Some(FluidState {
+            kind: FluidKind::Lava,
+            source: true,
+            ..
+        }) => 1 << 3,
+        Some(FluidState {
+            kind: FluidKind::Lava,
+            source: false,
+            ..
+        }) => 1 << 4,
+    }
+}
+
 fn bubble_proof_water(state: &BlockState) -> Option<FluidState> {
     if state.name != "minecraft:water"
         || state.properties.len() != 1
@@ -32950,11 +33037,10 @@ impl crate::sulfur_random_tick::SulfurWorld for SessionSulfur<'_> {
         Ok(state.name == "minecraft:sulfur")
     }
 
-    fn block_below(&mut self, position: IVec3) -> anyhow::Result<BlockState> {
+    fn block(&mut self, position: IVec3) -> anyhow::Result<BlockState> {
         use anyhow::Context;
-        let below = add(position, IVec3::NEG_Y).context("sulfur spike position overflow")?;
         let relative =
-            subtract(below, self.session.origin).context("sulfur spike position overflow")?;
+            subtract(position, self.session.origin).context("sulfur spike position overflow")?;
         let Cell::State(id) = cell(
             &self.session.world,
             self.session.origin,
@@ -32962,7 +33048,7 @@ impl crate::sulfur_random_tick::SulfurWorld for SessionSulfur<'_> {
             relative,
             self.session.states[0],
         ) else {
-            anyhow::bail!("sulfur spike neighbor is unavailable at {below:?}");
+            anyhow::bail!("sulfur spike neighbor is unavailable at {position:?}");
         };
         let state = self
             .session
@@ -32991,6 +33077,120 @@ impl crate::sulfur_random_tick::SulfurWorld for SessionSulfur<'_> {
             .as_ref()
             .context("speleothem block tag is unavailable")?
             .contains(tag, &state.name)
+    }
+
+    fn sturdy_top(&mut self, state: &BlockState) -> anyhow::Result<bool> {
+        use anyhow::Context;
+        native_world::collision::button_support_face(state, IVec3::Y)
+            .context("sulfur growth support face is unavailable")
+    }
+
+    fn water_tagged(&mut self, state: &BlockState) -> anyhow::Result<bool> {
+        use anyhow::Context;
+        let tag = self
+            .session
+            .farmland_water_tag
+            .context("water fluid tag is unavailable")?;
+        let fluid = FluidState::from_block(state).map_err(anyhow::Error::msg)?;
+        Ok(tag & fluid_state_tag_bit(fluid) != 0)
+    }
+
+    fn set_speleothem(
+        &mut self,
+        position: IVec3,
+        state: BlockState,
+        random: &mut native_core::random::LegacyRandom,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context;
+        if self.block(position)? == state {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            (self.session.bounds.min_y..self.session.bounds.max_y).contains(&position.y),
+            "sulfur growth placement is outside build height"
+        );
+        // Shape callbacks can propagate along a vertical speleothem chain.
+        // Verify each neighbor before the first write, and fail closed for
+        // blocks whose callbacks are not yet certified for this path.
+        let mut pending = vec![position];
+        let mut seen = BTreeSet::new();
+        while let Some(current) = pending.pop() {
+            if !seen.insert(current.to_array()) {
+                continue;
+            }
+            anyhow::ensure!(
+                seen.len() <= 256,
+                "sulfur growth neighbor chain is too long"
+            );
+            for offset in [
+                IVec3::ZERO,
+                IVec3::NEG_Y,
+                IVec3::Y,
+                IVec3::NEG_X,
+                IVec3::X,
+                IVec3::NEG_Z,
+                IVec3::Z,
+            ] {
+                let at = add(current, offset).context("sulfur growth neighbor overflow")?;
+                let neighbor = self.block(at)?;
+                let spike = matches!(
+                    neighbor.name.as_str(),
+                    "minecraft:sulfur_spike" | "minecraft:pointed_dripstone"
+                );
+                if spike {
+                    anyhow::ensure!(
+                        native_world::collision::positioned_speleothem_shape(
+                            &neighbor,
+                            IVec3::ZERO
+                        )
+                        .is_some(),
+                        "invalid sulfur growth neighbor at {at:?}"
+                    );
+                    if offset.x == 0 && offset.z == 0 {
+                        pending.push(at);
+                    }
+                } else {
+                    let liquid =
+                        matches!(neighbor.name.as_str(), "minecraft:water" | "minecraft:lava")
+                            && neighbor.properties.len() == 1
+                            && neighbor.properties.get("level").is_some_and(|level| {
+                                level
+                                    .parse::<u8>()
+                                    .is_ok_and(|value| value <= 15 && value.to_string() == *level)
+                            });
+                    anyhow::ensure!(
+                        liquid
+                            || crate::worldgen::inert_generated_pillar(&neighbor)
+                            || (neighbor.properties.is_empty()
+                                && (matches!(
+                                    neighbor.name.as_str(),
+                                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                                ) || crate::worldgen::inert_generated_full_cube(
+                                    &neighbor.name
+                                ))),
+                        "unsupported sulfur growth neighbor {} at {at:?}",
+                        neighbor.name
+                    );
+                    // Only liquids that can solidify propagate another block
+                    // update. Avoid walking an entire inactive lava pool.
+                    if liquid {
+                        let relative = subtract(at, self.session.origin)
+                            .context("sulfur growth neighbor overflow")?;
+                        if self.session.liquid_reaction(relative)?.is_some() {
+                            pending.push(at);
+                        }
+                    }
+                }
+            }
+        }
+        let relative =
+            subtract(position, self.session.origin).context("sulfur growth position overflow")?;
+        let id = self.session.intern_block(state);
+        self.session.level_random = random.clone();
+        let applied = self.session.set(relative, id);
+        *random = self.session.level_random.clone();
+        anyhow::ensure!(applied, "sulfur growth block could not be placed");
+        Ok(())
     }
 }
 
@@ -33067,30 +33267,7 @@ impl crate::spreading_soil::SpreadingWorld for SessionSpreadingSoil<'_> {
             .farmland_water_tag
             .context("water fluid tag is unavailable")?;
         let fluid = FluidState::from_block(state).map_err(anyhow::Error::msg)?;
-        let bit = match fluid {
-            None => 1,
-            Some(FluidState {
-                kind: FluidKind::Water,
-                source: true,
-                ..
-            }) => 1 << 1,
-            Some(FluidState {
-                kind: FluidKind::Water,
-                source: false,
-                ..
-            }) => 1 << 2,
-            Some(FluidState {
-                kind: FluidKind::Lava,
-                source: true,
-                ..
-            }) => 1 << 3,
-            Some(FluidState {
-                kind: FluidKind::Lava,
-                source: false,
-                ..
-            }) => 1 << 4,
-        };
-        Ok(tag & bit != 0)
+        Ok(tag & fluid_state_tag_bit(fluid) != 0)
     }
 
     fn snowy(&mut self, state: &BlockState) -> anyhow::Result<bool> {
@@ -49073,7 +49250,7 @@ pub(crate) mod tests {
                 session.schedule_fluid(source, lava, 0);
                 session.advance_fluid_ticks();
             } else {
-                assert!(session.react_lava(source));
+                assert!(session.react_liquid(source));
             }
             assert_eq!(
                 session.take_lava_fizz(),
@@ -87043,7 +87220,7 @@ pub(crate) mod tests {
         blocks[8 + 8 * 16 + 2 * 256] = fluid;
         blocks[8 + 8 * 16 + 256] = stone;
         blocks[9 + 8 * 16 + 2 * 256] = stone;
-        LoadedSession::new(
+        let mut session = LoadedSession::new(
             world,
             origin,
             BuildBounds {
@@ -87052,7 +87229,16 @@ pub(crate) mod tests {
             },
             player,
         )
-        .unwrap()
+        .unwrap();
+        session.set_farmland_water_tag(Arc::new(BTreeSet::from([
+            "minecraft:water".into(),
+            "minecraft:flowing_water".into(),
+        ])));
+        session.set_lava_fluid_tag(Arc::new(BTreeSet::from([
+            "minecraft:lava".into(),
+            "minecraft:flowing_lava".into(),
+        ])));
+        session
     }
 
     #[test]

@@ -1,8 +1,9 @@
-//! Java 26.3 sulfur-spike random ticks whose growth can be ruled out.
+//! Java 26.3 sulfur-spike random ticks and growth.
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use glam::IVec3;
 use native_core::random::LegacyRandom;
+use native_world::fluid::{FluidKind, FluidState};
 use native_world::loaded::BlockState;
 
 const GROWTH_PROBABILITY: f32 = 0.011_377_778;
@@ -10,8 +11,16 @@ const GROWTH_PROBABILITY: f32 = 0.011_377_778;
 pub(crate) trait SulfurWorld {
     fn spike_is_tagged(&mut self) -> Result<bool>;
     fn sulfur_above(&mut self, position: IVec3) -> Result<bool>;
-    fn block_below(&mut self, position: IVec3) -> Result<BlockState>;
+    fn block(&mut self, position: IVec3) -> Result<BlockState>;
     fn is_speleothem(&mut self, state: &BlockState) -> Result<bool>;
+    fn sturdy_top(&mut self, state: &BlockState) -> Result<bool>;
+    fn water_tagged(&mut self, state: &BlockState) -> Result<bool>;
+    fn set_speleothem(
+        &mut self,
+        position: IVec3,
+        state: BlockState,
+        random: &mut LegacyRandom,
+    ) -> Result<()>;
 }
 
 /// `isTip` checks the active tag before reading the thickness property.
@@ -51,52 +60,170 @@ fn tip_direction_and_wet(state: &BlockState) -> Result<(&str, bool)> {
     Ok((direction, wet))
 }
 
-/// The spike's maximum growing length is two: besides the starting state,
-/// Java's `findTip` checks only the block immediately below it.
-fn growth_is_blocked(
+fn offset_y(position: IVec3, offset: i32) -> Result<IVec3> {
+    Ok(IVec3::new(
+        position.x,
+        position
+            .y
+            .checked_add(offset)
+            .ok_or_else(|| anyhow::anyhow!("sulfur spike position overflow"))?,
+        position.z,
+    ))
+}
+
+fn fluid(state: &BlockState) -> Result<Option<FluidState>> {
+    if let Some(wet) = state.properties.get("waterlogged") {
+        ensure!(
+            matches!(wet.as_str(), "true" | "false"),
+            "invalid waterlogged state"
+        );
+    }
+    FluidState::from_block(state).map_err(anyhow::Error::msg)
+}
+
+fn air(state: &BlockState) -> bool {
+    matches!(
+        state.name.as_str(),
+        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+    )
+}
+
+fn opposite_tip(world: &mut impl SulfurWorld, state: &BlockState, direction: &str) -> Result<bool> {
+    if !is_tip(world, state)? {
+        return Ok(false);
+    }
+    let (facing, _) = tip_direction_and_wet(state)?;
+    Ok(facing == direction && state.name == "minecraft:sulfur_spike")
+}
+
+fn can_tip_grow(world: &mut impl SulfurWorld, tip: IVec3, direction: i32) -> Result<bool> {
+    let target = world.block(offset_y(tip, direction)?)?;
+    if fluid(&target)?.is_some() {
+        return Ok(false);
+    }
+    if air(&target) {
+        return Ok(true);
+    }
+    opposite_tip(world, &target, if direction < 0 { "up" } else { "down" })
+}
+
+/// Sulfur spikes have a maximum growing length of two; `findTip` checks the
+/// starting state and, when necessary, exactly one block below it.
+fn growth_tip(
     world: &mut impl SulfurWorld,
     state: &BlockState,
     position: IVec3,
-) -> Result<bool> {
+) -> Result<Option<IVec3>> {
     let (tip, tip_position) = if state.properties["thickness"] == "tip" {
         (state.clone(), position)
     } else {
-        let below = world.block_below(position)?;
+        let tip_position = offset_y(position, -1)?;
+        let below = world.block(tip_position)?;
         if !is_tip(world, &below)? {
-            return Ok(true);
+            return Ok(None);
         }
-        let tip_position = IVec3::new(
-            position.x,
-            position
-                .y
-                .checked_sub(1)
-                .ok_or_else(|| anyhow::anyhow!("sulfur tip position overflow"))?,
-            position.z,
-        );
         (below, tip_position)
     };
     let (direction, wet) = tip_direction_and_wet(&tip)?;
     if direction != "down" || wet {
-        return Ok(true);
+        return Ok(None);
     }
-    let target = world.block_below(tip_position)?;
-    if matches!(
-        target.name.as_str(),
-        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-    ) {
-        return Ok(false);
+    if can_tip_grow(world, tip_position, -1)? {
+        Ok(Some(tip_position))
+    } else {
+        Ok(None)
     }
-    // Java checks the speleothem tag before testing the opposite tip's block
-    // identity. Keep rejecting malformed data-pack tag members.
-    if !is_tip(world, &target)? {
-        return Ok(true);
-    }
-    let (direction, wet) = tip_direction_and_wet(&target)?;
-    Ok(wet || target.name != "minecraft:sulfur_spike" || direction != "up")
 }
 
-/// Consume the same level RNG as Java when a spike provably cannot grow.
-/// Possible growth remains an error until placement and callbacks are handled.
+fn place(
+    world: &mut impl SulfurWorld,
+    position: IVec3,
+    direction: &str,
+    thickness: &str,
+    random: &mut LegacyRandom,
+) -> Result<()> {
+    let original = world.block(position)?;
+    let wet = fluid(&original)?.is_some_and(|fluid| fluid.kind == FluidKind::Water && fluid.source);
+    world.set_speleothem(
+        position,
+        BlockState {
+            name: "minecraft:sulfur_spike".into(),
+            properties: std::collections::BTreeMap::from([
+                ("vertical_direction".into(), direction.into()),
+                ("thickness".into(), thickness.into()),
+                ("waterlogged".into(), wet.to_string()),
+            ]),
+        },
+        random,
+    )
+}
+
+fn grow(
+    world: &mut impl SulfurWorld,
+    start: IVec3,
+    direction: i32,
+    random: &mut LegacyRandom,
+) -> Result<()> {
+    let target_pos = offset_y(start, direction)?;
+    let target = world.block(target_pos)?;
+    if opposite_tip(world, &target, if direction < 0 { "up" } else { "down" })? {
+        let (upper, lower) = if direction < 0 {
+            (start, target_pos)
+        } else {
+            (target_pos, start)
+        };
+        place(world, upper, "down", "tip_merge", random)?;
+        place(world, lower, "up", "tip_merge", random)?;
+    } else if air(&target) || target.name == "minecraft:water" {
+        place(
+            world,
+            target_pos,
+            if direction < 0 { "down" } else { "up" },
+            "tip",
+            random,
+        )?;
+    }
+    Ok(())
+}
+
+fn grow_stalagmite(
+    world: &mut impl SulfurWorld,
+    tip: IVec3,
+    random: &mut LegacyRandom,
+) -> Result<()> {
+    let mut current = tip;
+    for _ in 0..10 {
+        current = offset_y(current, -1)?;
+        let state = world.block(current)?;
+        if fluid(&state)?.is_some() {
+            return Ok(());
+        }
+        if opposite_tip(world, &state, "up")? && can_tip_grow(world, current, 1)? {
+            return grow(world, current, 1, random);
+        }
+        let support_pos = offset_y(current, -1)?;
+        let support = world.block(support_pos)?;
+        let sturdy = world.sturdy_top(&support)?;
+        let same_up = if sturdy || !world.is_speleothem(&support)? {
+            false
+        } else {
+            let direction = support
+                .properties
+                .get("vertical_direction")
+                .ok_or_else(|| anyhow::anyhow!("tagged speleothem has no direction"))?;
+            ensure!(
+                matches!(direction.as_str(), "up" | "down"),
+                "invalid speleothem direction"
+            );
+            direction == "up" && support.name == "minecraft:sulfur_spike"
+        };
+        if (sturdy || same_up) && !world.water_tagged(&support)? {
+            return grow(world, support_pos, 1, random);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn random_tick(
     world: &mut impl SulfurWorld,
     state: &BlockState,
@@ -130,10 +257,14 @@ pub(crate) fn random_tick(
     {
         return Ok(());
     }
-    if growth_is_blocked(world, state, position)? {
-        return Ok(());
+    if let Some(tip) = growth_tip(world, state, position)? {
+        if random.next_bool() {
+            grow(world, tip, -1, random)?;
+        } else {
+            grow_stalagmite(world, tip, random)?;
+        }
     }
-    bail!("sulfur spike growth at {position:?} is not yet implemented")
+    Ok(())
 }
 
 #[cfg(test)]
@@ -171,19 +302,11 @@ mod tests {
             self.sulfur
                 .ok_or_else(|| anyhow::anyhow!("support unavailable"))
         }
-        fn block_below(&mut self, position: IVec3) -> Result<BlockState> {
+        fn block(&mut self, position: IVec3) -> Result<BlockState> {
             ensure!(!self.missing_below, "neighbor unavailable");
-            let below = IVec3::new(
-                position.x,
-                position
-                    .y
-                    .checked_sub(1)
-                    .ok_or_else(|| anyhow::anyhow!("position overflow"))?,
-                position.z,
-            );
             Ok(self
                 .blocks
-                .get(&below)
+                .get(&position)
                 .cloned()
                 .unwrap_or_else(|| BlockState {
                     name: "minecraft:air".into(),
@@ -196,6 +319,18 @@ mod tests {
             } else {
                 Ok(self.tagged_other && state.name == "minecraft:pointed_dripstone")
             }
+        }
+        fn sturdy_top(&mut self, state: &BlockState) -> Result<bool> {
+            Ok(matches!(
+                state.name.as_str(),
+                "minecraft:stone" | "minecraft:sulfur"
+            ))
+        }
+        fn water_tagged(&mut self, state: &BlockState) -> Result<bool> {
+            Ok(fluid(state)?.is_some_and(|fluid| fluid.kind == FluidKind::Water))
+        }
+        fn set_speleothem(&mut self, _: IVec3, _: BlockState, _: &mut LegacyRandom) -> Result<()> {
+            anyhow::bail!("test world does not permit growth")
         }
     }
 
@@ -213,7 +348,10 @@ mod tests {
     #[test]
     fn random_tick_only_queries_needed_data_and_rejects_possible_growth() {
         let seed = (0..100_000_i64)
-            .find(|seed| LegacyRandom::new(*seed * 1_000_003).next_float() < GROWTH_PROBABILITY)
+            .find(|seed| {
+                let mut random = LegacyRandom::new(*seed * 1_000_003);
+                random.next_float() < GROWTH_PROBABILITY && random.next_bool()
+            })
             .unwrap()
             * 1_000_003;
         for (direction, tagged, sulfur, succeeds) in [
@@ -227,6 +365,9 @@ mod tests {
             let mut random = LegacyRandom::new(seed);
             let mut expected = random.clone();
             expected.next_float();
+            if direction == "down" && tagged == Some(true) && sulfur == Some(true) {
+                expected.next_bool();
+            }
             let result = random_tick(
                 &mut World::new(tagged, sulfur),
                 &spike(direction, "tip", false),
@@ -259,7 +400,10 @@ mod tests {
     fn blocked_growth_preserves_random_and_possible_growth_remains_rejected() {
         let seed = (0..100_000_i64)
             .map(|value| value * 1_000_003)
-            .find(|seed| LegacyRandom::new(*seed).next_float() < GROWTH_PROBABILITY)
+            .find(|seed| {
+                let mut random = LegacyRandom::new(*seed);
+                random.next_float() < GROWTH_PROBABILITY && random.next_bool()
+            })
             .unwrap();
         let solid = BlockState {
             name: "minecraft:stone".into(),
@@ -313,6 +457,9 @@ mod tests {
             let mut random = LegacyRandom::new(seed);
             let mut expected_random = random.clone();
             expected_random.next_float();
+            if !expected {
+                expected_random.next_bool();
+            }
             assert_eq!(
                 random_tick(&mut world, &root, IVec3::ZERO, &mut random).is_ok(),
                 expected

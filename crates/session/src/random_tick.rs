@@ -200,6 +200,8 @@ mod tests {
                 Some("false") => false,
                 other => panic!("invalid Java lava-ignition result: {other:?}"),
             };
+            let expected_empty: bool = fields.next().unwrap().parse().unwrap();
+            let expected_source_water: bool = fields.next().unwrap().parse().unwrap();
             let properties = fields
                 .map(|field| {
                     let (key, value) = field.split_once('=').unwrap();
@@ -207,6 +209,15 @@ mod tests {
                 })
                 .collect::<BTreeMap<_, _>>();
             let state = BlockState { name, properties };
+            let fluid = native_world::fluid::FluidState::from_block(&state).unwrap();
+            assert_eq!(fluid.is_none(), expected_empty, "fluid: {state:?}");
+            assert_eq!(
+                fluid.is_some_and(
+                    |fluid| fluid.kind == native_world::fluid::FluidKind::Water && fluid.source
+                ),
+                expected_source_water,
+                "source water: {state:?}"
+            );
             assert_eq!(
                 crate::lava_fire::ignited_by_lava(&state.name),
                 Some(expected_ignition),
@@ -221,6 +232,8 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 20_000, "only {checked} Java states were checked");
-        eprintln!("Compared random-tick and lava-ignition eligibility for {checked} Java block states");
+        eprintln!(
+            "Compared random-tick and lava-ignition eligibility for {checked} Java block states"
+        );
     }
 }

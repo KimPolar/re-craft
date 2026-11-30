@@ -38,6 +38,12 @@ pub enum Cell {
         facing: IVec3,
         waterlogged: bool,
     },
+    /// A trapdoor occupies one outer face of its block cell. The normal points
+    /// toward that face and changes when the trapdoor is opened or closed.
+    Trapdoor {
+        normal: IVec3,
+        waterlogged: bool,
+    },
     /// A half slab, optionally holding source water.
     Slab {
         top: bool,
@@ -61,6 +67,30 @@ impl Cell {
     pub fn contained_fluid(self) -> Option<FluidState> {
         fluid(self)
     }
+}
+
+/// Build a fluid cell from a validated vanilla trapdoor state.
+pub fn trapdoor_cell(state: &crate::loaded::BlockState) -> Option<Cell> {
+    let (open, waterlogged) = crate::collision::trapdoor_state(state)?;
+    let normal = if open {
+        match state.properties.get("facing")?.as_str() {
+            "north" => IVec3::Z,
+            "south" => IVec3::NEG_Z,
+            "west" => IVec3::X,
+            "east" => IVec3::NEG_X,
+            _ => return None,
+        }
+    } else {
+        match state.properties.get("half")?.as_str() {
+            "top" => IVec3::Y,
+            "bottom" => IVec3::NEG_Y,
+            _ => return None,
+        }
+    };
+    Some(Cell::Trapdoor {
+        normal,
+        waterlogged,
+    })
 }
 
 /// Build a cell from the actual collision box at an absolute world position.
@@ -196,6 +226,7 @@ pub enum ChangedBlock {
     WaterloggedOpen,
     WaterloggedSpeleothem { faces: u32 },
     WaterloggedLadder { facing: IVec3 },
+    WaterloggedTrapdoor { normal: IVec3 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -282,6 +313,7 @@ fn source(cell: Cell, kind: FluidKind) -> bool {
         || matches!(cell, Cell::Stairs { waterlogged: true, .. } if kind == FluidKind::Water)
         || matches!(cell, Cell::Chest { waterlogged: true } if kind == FluidKind::Water)
         || matches!(cell, Cell::Ladder { waterlogged: true, .. } if kind == FluidKind::Water)
+        || matches!(cell, Cell::Trapdoor { waterlogged: true, .. } if kind == FluidKind::Water)
         || matches!(cell, Cell::Speleothem { waterlogged: true, .. } if kind == FluidKind::Water)
 }
 
@@ -303,6 +335,9 @@ fn fluid(cell: Cell) -> Option<FluidState> {
             waterlogged: true, ..
         }
         | Cell::Ladder {
+            waterlogged: true, ..
+        }
+        | Cell::Trapdoor {
             waterlogged: true, ..
         } => Some(flowing(FluidKind::Water, 8, false)),
         _ => None,
@@ -339,6 +374,13 @@ fn face(cell: Cell, direction: IVec3) -> u8 {
         }
         Cell::Ladder { facing, .. } => {
             if direction == -facing {
+                15
+            } else {
+                0
+            }
+        }
+        Cell::Trapdoor { normal, .. } => {
+            if direction == normal {
                 15
             } else {
                 0
@@ -487,7 +529,8 @@ fn can_search(cell: Cell, kind: FluidKind) -> bool {
         | Cell::FenceDry
         | Cell::OpenDry
         | Cell::Speleothem { .. }
-        | Cell::Ladder { .. } => !source(cell, kind),
+        | Cell::Ladder { .. }
+        | Cell::Trapdoor { .. } => !source(cell, kind),
         Cell::Solid
         | Cell::GrateWater(_)
         | Cell::BubbleWater(_)
@@ -517,6 +560,9 @@ fn is_hole(world: &impl Fn(IVec3) -> Cell, pos: IVec3, kind: FluidKind) -> bool 
         }
         | Cell::Ladder {
             waterlogged: true, ..
+        }
+        | Cell::Trapdoor {
+            waterlogged: true, ..
         } => kind == FluidKind::Water,
         _ => false,
     }
@@ -541,6 +587,9 @@ fn can_replace(
             waterlogged: false, ..
         }
         | Cell::Ladder {
+            waterlogged: false, ..
+        }
+        | Cell::Trapdoor {
             waterlogged: false, ..
         } => incoming.kind == FluidKind::Water && incoming.source,
         Cell::FenceDry | Cell::OpenDry => incoming.kind == FluidKind::Water && incoming.source,
@@ -588,6 +637,7 @@ fn slope_distance(
                 | Cell::OpenDry
                 | Cell::Speleothem { .. }
                 | Cell::Ladder { .. }
+                | Cell::Trapdoor { .. }
         ) || !can_search(candidate, kind)
             || !can_pass(current, candidate, direction)
         {
@@ -656,6 +706,7 @@ fn side_changes_from(
                 | Cell::OpenDry
                 | Cell::Speleothem { .. }
                 | Cell::Ladder { .. }
+                | Cell::Trapdoor { .. }
         ) && !(new.kind == FluidKind::Water && new.source)
         {
             continue;
@@ -689,6 +740,9 @@ fn side_changes_from(
                             ChangedBlock::WaterloggedSpeleothem { faces }
                         }
                         Cell::Ladder { facing, .. } => ChangedBlock::WaterloggedLadder { facing },
+                        Cell::Trapdoor { normal, .. } => {
+                            ChangedBlock::WaterloggedTrapdoor { normal }
+                        }
                         _ => ChangedBlock::Fluid(new),
                     },
                 });
@@ -740,6 +794,7 @@ pub fn tick(
                     | Cell::OpenWater(_)
                     | Cell::Speleothem { .. }
                     | Cell::Ladder { .. }
+                    | Cell::Trapdoor { .. }
             ) {
                 original
             } else {
@@ -777,6 +832,8 @@ pub fn tick(
                 ChangedBlock::WaterloggedSpeleothem { faces }
             } else if let Cell::Ladder { facing, .. } = below {
                 ChangedBlock::WaterloggedLadder { facing }
+            } else if let Cell::Trapdoor { normal, .. } = below {
+                ChangedBlock::WaterloggedTrapdoor { normal }
             } else {
                 ChangedBlock::Fluid(next)
             };
@@ -814,6 +871,10 @@ pub fn tick(
                             },
                             ChangedBlock::WaterloggedLadder { facing } => Cell::Ladder {
                                 facing,
+                                waterlogged: true,
+                            },
+                            ChangedBlock::WaterloggedTrapdoor { normal } => Cell::Trapdoor {
+                                normal,
                                 waterlogged: true,
                             },
                             _ => Cell::Solid,
@@ -1043,7 +1104,8 @@ pub fn tick_live<W: LiveFluidWorld>(
             | ChangedBlock::WaterloggedFence
             | ChangedBlock::WaterloggedOpen
             | ChangedBlock::WaterloggedSpeleothem { .. }
-            | ChangedBlock::WaterloggedLadder { .. } => flowing(FluidKind::Water, 8, false),
+            | ChangedBlock::WaterloggedLadder { .. }
+            | ChangedBlock::WaterloggedTrapdoor { .. } => flowing(FluidKind::Water, 8, false),
             ChangedBlock::Air | ChangedBlock::Solid(_) => {
                 unreachable!("side planning only emits fluid")
             }
@@ -1350,6 +1412,26 @@ mod tests {
                 },
                 block_shape(&state).unwrap(),
             ));
+        }
+        for facing in ["north", "south", "west", "east"] {
+            for half in ["bottom", "top"] {
+                for open in ["false", "true"] {
+                    let state = BlockState {
+                        name: "minecraft:oak_trapdoor".into(),
+                        properties: [
+                            ("facing", facing),
+                            ("half", half),
+                            ("open", open),
+                            ("powered", "false"),
+                            ("waterlogged", "true"),
+                        ]
+                        .into_iter()
+                        .map(|(key, value)| (key.into(), value.into()))
+                        .collect(),
+                    };
+                    shapes.push((trapdoor_cell(&state).unwrap(), block_shape(&state).unwrap()));
+                }
+            }
         }
         for (from, from_boxes) in &shapes {
             for (to, to_boxes) in &shapes {

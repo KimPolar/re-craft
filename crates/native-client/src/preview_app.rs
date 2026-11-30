@@ -814,6 +814,7 @@ impl Viewer {
                 .peekable();
             let mut buckets = play.session.take_bucket_sounds().into_iter().peekable();
             let mut compasses = play.session.take_compass_sounds().into_iter().peekable();
+            let mut doors = play.session.take_door_sounds().into_iter().peekable();
             while let Some((_, kind)) = [
                 buttons.peek().map(|event| (event.sequence, 0)),
                 levers.peek().map(|event| (event.sequence, 1)),
@@ -821,6 +822,7 @@ impl Viewer {
                 locked_chests.peek().map(|event| (event.sequence, 3)),
                 buckets.peek().map(|event| (event.sequence, 4)),
                 compasses.peek().map(|event| (event.sequence, 5)),
+                doors.peek().map(|event| (event.sequence, 6)),
             ]
             .into_iter()
             .flatten()
@@ -857,10 +859,16 @@ impl Viewer {
                             audio.bucket(event);
                         }
                     }
-                    _ => {
+                    5 => {
                         let event = compasses.next().unwrap();
                         if let Some(audio) = &self.audio {
                             audio.compass(event);
+                        }
+                    }
+                    _ => {
+                        let event = doors.next().unwrap();
+                        if let Some(audio) = &self.audio {
+                            audio.consume(event.into_sound());
                         }
                     }
                 }

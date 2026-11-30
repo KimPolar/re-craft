@@ -2182,6 +2182,7 @@ pub struct LoadedSession {
     unresolved_speleothem_shape: bool,
     unresolved_stalactite_lifecycle: bool,
     unresolved_lichen_shape: bool,
+    unresolved_door_shape: bool,
     // Java's level counter is shared by block and fluid schedule calls.
     next_sub_tick: i64,
     fluid_chunks_seen: BTreeSet<ChunkPos>,
@@ -2223,6 +2224,7 @@ pub struct LoadedSession {
     block_tick_sequence: u64,
     button_sounds: VecDeque<ButtonSoundEvent>,
     lever_sounds: VecDeque<LeverSoundEvent>,
+    door_sounds: VecDeque<DoorSoundEvent>,
     chest_sounds: VecDeque<ChestSoundEvent>,
     locked_chest_sounds: VecDeque<LockedChestSoundEvent>,
     bucket_sounds: VecDeque<BucketSoundEvent>,
@@ -2266,13 +2268,21 @@ pub struct LoadedSession {
         Option<Arc<native_resources::fluid_environment::WaterEvaporationEnvironment>>,
     water_source_conversion: bool,
     lava_source_conversion: bool,
-    block_notifications: VecDeque<(IVec3, BlockStateId, BlockStateId)>,
+    block_notifications: VecDeque<BlockNotification>,
     pending_stair_updates: BTreeMap<ChunkPos, BTreeSet<BlockPosition>>,
     pending_fence_updates: BTreeMap<ChunkPos, BTreeSet<(BlockPosition, BlockPosition)>>,
     pending_lichen_updates: VecDeque<(BlockPosition, BlockPosition, BlockStateId)>,
     replaying_lichen_updates: bool,
     lichen_replay_generated: VecDeque<(BlockPosition, BlockPosition, BlockStateId)>,
     notifying_blocks: bool,
+}
+
+#[derive(Clone, Copy)]
+struct BlockNotification {
+    position: IVec3,
+    old: BlockStateId,
+    new: BlockStateId,
+    notify_neighbors: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2532,6 +2542,28 @@ pub struct LeverSoundEvent {
     pub powered: bool,
     pub tick: u64,
     pub sequence: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DoorSoundEvent {
+    pub position: IVec3,
+    pub sound: &'static str,
+    pub pitch: f32,
+    pub sequence: u64,
+}
+
+impl DoorSoundEvent {
+    pub fn into_sound(self) -> crate::ConsumeSound {
+        crate::ConsumeSound {
+            position: self.position.as_dvec3() + DVec3::splat(0.5),
+            info: crate::ConsumeSoundInfo {
+                event: self.sound.into(),
+                volume: 1.0,
+                pitch: self.pitch,
+                category: crate::ConsumeSoundCategory::Block,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -6384,6 +6416,10 @@ impl LoadedSession {
             "wall neighbor or fluid effects are not yet fully tracked for saving"
         );
         anyhow::ensure!(
+            !self.unresolved_door_shape,
+            "door neighbor effects are not yet fully tracked for saving"
+        );
+        anyhow::ensure!(
             !self.unresolved_seagrass_shape,
             "seagrass neighbor or fluid effects are not yet fully tracked for saving"
         );
@@ -8956,6 +8992,7 @@ impl LoadedSession {
         self.validate_simulation_ticket_progress()?;
         let unresolved = [
             (self.unresolved_lichen_shape, "lichen shape"),
+            (self.unresolved_door_shape, "door shape"),
             (self.unresolved_fence_shape, "fence shape"),
             (self.unresolved_leaf_shape, "leaf shape"),
             (self.unresolved_leaf_decay, "leaf decay"),
@@ -11436,6 +11473,7 @@ impl LoadedSession {
             unresolved_speleothem_shape: false,
             unresolved_stalactite_lifecycle: false,
             unresolved_lichen_shape: false,
+            unresolved_door_shape: false,
             next_sub_tick: 0,
             fluid_chunks_seen,
             sand_ticks: BTreeMap::new(),
@@ -11476,6 +11514,7 @@ impl LoadedSession {
             block_tick_sequence: 0,
             button_sounds: VecDeque::new(),
             lever_sounds: VecDeque::new(),
+            door_sounds: VecDeque::new(),
             chest_sounds: VecDeque::new(),
             locked_chest_sounds: VecDeque::new(),
             bucket_sounds: VecDeque::new(),
@@ -14833,6 +14872,10 @@ impl LoadedSession {
         ensure!(
             !self.unresolved_wall_shape,
             "wall neighbor or fluid effects are not yet fully tracked for saving"
+        );
+        ensure!(
+            !self.unresolved_door_shape,
+            "door neighbor effects are not yet fully tracked for saving"
         );
         ensure!(
             !self.unresolved_seagrass_shape,
@@ -21428,8 +21471,12 @@ impl LoadedSession {
             &chest.slots,
             &mut self.level_random,
         );
-        self.block_notifications
-            .push_back((relative, id, replacement));
+        self.block_notifications.push_back(BlockNotification {
+            position: relative,
+            old: id,
+            new: replacement,
+            notify_neighbors: true,
+        });
         self.notify_fluid_neighbors();
         if let Some((position, state)) = partner {
             let id = self.intern_block(state);
@@ -22038,6 +22085,26 @@ impl LoadedSession {
         self.set_with_banner_removal(relative, id, notify, false)
     }
 
+    /// Java's flags 2 and 10 update neighboring shapes without invoking the
+    /// redstone neighbor callbacks represented by flag 1.
+    fn set_with_shape_updates(&mut self, relative: IVec3, id: BlockStateId) -> bool {
+        let Some(checked) = self.check_block_set(relative, id, true, false) else {
+            return false;
+        };
+        let old = checked.old;
+        if !self.apply_block_set(relative, id, false, checked) {
+            return false;
+        }
+        self.block_notifications.push_back(BlockNotification {
+            position: relative,
+            old,
+            new: id,
+            notify_neighbors: false,
+        });
+        self.notify_fluid_neighbors();
+        true
+    }
+
     fn check_block_set(
         &self,
         relative: IVec3,
@@ -22479,7 +22546,12 @@ impl LoadedSession {
             self.unresolved_ice_tick = true;
         }
         if notify {
-            self.block_notifications.push_back((relative, old, id));
+            self.block_notifications.push_back(BlockNotification {
+                position: relative,
+                old,
+                new: id,
+                notify_neighbors: true,
+            });
             self.notify_fluid_neighbors();
         }
         true
@@ -22558,6 +22630,9 @@ impl LoadedSession {
             return Some(fluid);
         }
         if native_world::collision::ladder_state(state).is_some_and(|(_, wet)| wet) {
+            return Some(fluid);
+        }
+        if native_world::collision::trapdoor_state(state).is_some_and(|(_, wet)| wet) {
             return Some(fluid);
         }
         if self.slab_top(state).is_none()
@@ -23687,6 +23762,95 @@ impl LoadedSession {
             self.block_action_vibration(relative, !powered, false);
         }
         true
+    }
+
+    fn use_door(&mut self, relative: IVec3) -> bool {
+        let Cell::State(old) = cell(
+            &self.world,
+            self.origin,
+            self.bounds,
+            relative,
+            self.states[0],
+        ) else {
+            return false;
+        };
+        let Some(action) = self.world.state(old).and_then(crate::door_use::hand_use) else {
+            return false;
+        };
+        // A door's other half is updated synchronously by the shape callback.
+        // Check it first so an unsupported dependent block cannot leave the
+        // two halves in different states after the clicked half is changed.
+        if native_world::collision::door_open(&action.state).is_some() {
+            let direction = match action.state.properties.get("half").map(String::as_str) {
+                Some("lower") => IVec3::Y,
+                Some("upper") => IVec3::NEG_Y,
+                _ => return true,
+            };
+            if let Some(pair) = add(relative, direction)
+                && let Cell::State(pair_id) =
+                    cell(&self.world, self.origin, self.bounds, pair, self.states[0])
+                && let Some(pair_state) = self.world.state(pair_id).cloned()
+                && native_world::collision::door_open(&pair_state).is_some()
+                && pair_state.properties.get("half") != action.state.properties.get("half")
+            {
+                let Some(next_pair) =
+                    native_world::door::update_shape(&pair_state, -direction, &action.state, None)
+                else {
+                    return true;
+                };
+                let next_pair = self.intern_block(next_pair);
+                if next_pair != pair_id
+                    && self.check_block_set(pair, next_pair, true, false).is_none()
+                {
+                    return true;
+                }
+            }
+        }
+        let next = self.intern_block(action.state);
+        if !self.set_with_shape_updates(relative, next) {
+            return true;
+        }
+        if action.waterlogged {
+            if let Some(water) = self.simulated_fluid(next) {
+                self.schedule_fluid(relative, water, self.fluid_settings().delay(water.kind));
+            } else {
+                self.unresolved_door_shape = true;
+            }
+        }
+        self.first_person.start_swing(
+            crate::animation::Hand::Main,
+            self.fall.effects(),
+            &self.breathing_effects,
+        );
+        if let Some(position) = add(self.origin, relative) {
+            let pitch = self.level_random.next_float() * 0.1 + 0.9;
+            let sequence = self.next_sound_sequence();
+            if self.door_sounds.len() == 4096 {
+                self.door_sounds.pop_front();
+            }
+            self.door_sounds.push_back(DoorSoundEvent {
+                position,
+                sound: action.sound,
+                pitch,
+                sequence,
+            });
+            self.dispatch_vibration(
+                if action.opening {
+                    "minecraft:block_open"
+                } else {
+                    "minecraft:block_close"
+                },
+                position.as_dvec3() + DVec3::splat(0.5),
+                self.player_uuid,
+                Some(self.player_vibration_source()),
+                None,
+            );
+        }
+        true
+    }
+
+    pub fn take_door_sounds(&mut self) -> Vec<DoorSoundEvent> {
+        self.door_sounds.drain(..).collect()
     }
 
     pub fn take_lever_sounds(&mut self) -> Vec<LeverSoundEvent> {
@@ -25644,8 +25808,13 @@ impl LoadedSession {
             return;
         }
         self.notifying_blocks = true;
-        while let Some((position, old, new)) = self.block_notifications.pop_front() {
-            self.notify_one_block(position, old, new);
+        while let Some(notification) = self.block_notifications.pop_front() {
+            self.notify_one_block_with_flags(
+                notification.position,
+                notification.old,
+                notification.new,
+                notification.notify_neighbors,
+            );
         }
         self.notifying_blocks = false;
     }
@@ -25811,6 +25980,64 @@ impl LoadedSession {
         }
         let next = self.intern_block(next);
         self.set(position, next)
+    }
+
+    /// Door halves copy the opposite half's complete state during a vertical
+    /// shape update. Unhandled removal and support changes block saving.
+    fn update_door_neighbor(
+        &mut self,
+        position: IVec3,
+        id: BlockStateId,
+        direction: IVec3,
+        neighbor: BlockStateId,
+    ) -> bool {
+        let Some(old) = self.world.state(id).cloned() else {
+            return false;
+        };
+        if native_world::collision::door_open(&old).is_none() {
+            return false;
+        }
+        if old.properties.get("half").map(String::as_str) == Some("lower")
+            && direction == IVec3::NEG_Y
+        {
+            if self
+                .world
+                .state(neighbor)
+                .and_then(|state| button_support_face(state, IVec3::Y))
+                != Some(true)
+            {
+                self.unresolved_door_shape = true;
+            }
+            return true;
+        }
+        let pair = matches!(
+            (old.properties.get("half").map(String::as_str), direction),
+            (Some("lower"), IVec3::Y) | (Some("upper"), IVec3::NEG_Y)
+        );
+        if !pair {
+            return false;
+        }
+        let Some(other) = self.world.state(neighbor) else {
+            self.unresolved_door_shape = true;
+            return true;
+        };
+        if native_world::collision::door_open(other).is_none()
+            || other.properties.get("half") == old.properties.get("half")
+        {
+            self.unresolved_door_shape = true;
+            return true;
+        }
+        let Some(next) = native_world::door::update_shape(&old, direction, other, None) else {
+            self.unresolved_door_shape = true;
+            return true;
+        };
+        if next != old {
+            let next = self.intern_block(next);
+            if !self.set_with_shape_updates(position, next) {
+                self.unresolved_door_shape = true;
+            }
+        }
+        true
     }
 
     fn queue_fence_update(&mut self, fence: IVec3, source: IVec3, waiting: IVec3) {
@@ -26786,7 +27013,18 @@ impl LoadedSession {
         true
     }
 
+    #[cfg(test)]
     fn notify_one_block(&mut self, position: IVec3, old: BlockStateId, new: BlockStateId) {
+        self.notify_one_block_with_flags(position, old, new, true);
+    }
+
+    fn notify_one_block_with_flags(
+        &mut self,
+        position: IVec3,
+        old: BlockStateId,
+        new: BlockStateId,
+        notify_neighbors: bool,
+    ) {
         let settings = self.fluid_settings();
         let old_name = self.world.state(old).map(|state| state.name.as_str());
         let new_name = self.world.state(new).map(|state| state.name.as_str());
@@ -26822,35 +27060,37 @@ impl LoadedSession {
             self.schedule_sand(position, kind);
         }
         // Level.setBlock notifies redstone neighbors before shape updates.
-        for direction in [
-            IVec3::NEG_X,
-            IVec3::X,
-            IVec3::NEG_Y,
-            IVec3::Y,
-            IVec3::NEG_Z,
-            IVec3::Z,
-        ] {
-            let Some(neighbor) = add(position, direction) else {
-                continue;
-            };
-            if let Cell::State(id) = cell(
-                &self.world,
-                self.origin,
-                self.bounds,
-                neighbor,
-                self.states[0],
-            ) {
-                self.schedule_water_bubble_check(neighbor, id);
-            }
-            if let Cell::State(id) = cell(
-                &self.world,
-                self.origin,
-                self.bounds,
-                neighbor,
-                self.states[0],
-            ) && self.world.state(id).and_then(redstone_lamp_lit).is_some()
-            {
-                self.update_lamp(neighbor);
+        if notify_neighbors {
+            for direction in [
+                IVec3::NEG_X,
+                IVec3::X,
+                IVec3::NEG_Y,
+                IVec3::Y,
+                IVec3::NEG_Z,
+                IVec3::Z,
+            ] {
+                let Some(neighbor) = add(position, direction) else {
+                    continue;
+                };
+                if let Cell::State(id) = cell(
+                    &self.world,
+                    self.origin,
+                    self.bounds,
+                    neighbor,
+                    self.states[0],
+                ) {
+                    self.schedule_water_bubble_check(neighbor, id);
+                }
+                if let Cell::State(id) = cell(
+                    &self.world,
+                    self.origin,
+                    self.bounds,
+                    neighbor,
+                    self.states[0],
+                ) && self.world.state(id).and_then(redstone_lamp_lit).is_some()
+                {
+                    self.update_lamp(neighbor);
+                }
             }
         }
         // BlockBehaviour.UPDATE_SHAPE_ORDER: west, east, north, south, down, up.
@@ -26926,6 +27166,9 @@ impl LoadedSession {
                 position,
                 self.states[0],
             ) {
+                if self.update_door_neighbor(neighbor, id, -direction, current) {
+                    continue;
+                }
                 if self.update_seagrass_neighbor(neighbor, id, -direction, current) {
                     continue;
                 }
@@ -27112,7 +27355,11 @@ impl LoadedSession {
             self.schedule_column_shape_check(neighbor, direction, id, new);
         }
         // Attached signal sources notify both their own position and their support.
-        for (index, support) in [old_support, new_support].into_iter().enumerate() {
+        for (index, support) in [old_support, new_support]
+            .into_iter()
+            .enumerate()
+            .filter(|_| notify_neighbors)
+        {
             if index == 1 && support == old_support {
                 continue;
             }
@@ -27533,6 +27780,9 @@ impl LoadedSession {
                 waterlogged,
             };
         }
+        if let Some(trapdoor) = fluid_sim::trapdoor_cell(state) {
+            return trapdoor;
+        }
         if matches!(
             state.name.as_str(),
             "minecraft:chest" | "minecraft:trapped_chest"
@@ -27671,7 +27921,8 @@ impl LoadedSession {
             | fluid_sim::ChangedBlock::WaterloggedStairs { .. }
             | fluid_sim::ChangedBlock::WaterloggedChest
             | fluid_sim::ChangedBlock::WaterloggedFence
-            | fluid_sim::ChangedBlock::WaterloggedLadder { .. } => {
+            | fluid_sim::ChangedBlock::WaterloggedLadder { .. }
+            | fluid_sim::ChangedBlock::WaterloggedTrapdoor { .. } => {
                 let expected = match change.block {
                     fluid_sim::ChangedBlock::WaterloggedOpen => fluid_sim::Cell::OpenDry,
                     fluid_sim::ChangedBlock::WaterloggedSpeleothem { faces } => {
@@ -27697,6 +27948,12 @@ impl LoadedSession {
                     fluid_sim::ChangedBlock::WaterloggedLadder { facing } => {
                         fluid_sim::Cell::Ladder {
                             facing,
+                            waterlogged: false,
+                        }
+                    }
+                    fluid_sim::ChangedBlock::WaterloggedTrapdoor { normal } => {
+                        fluid_sim::Cell::Trapdoor {
+                            normal,
                             waterlogged: false,
                         }
                     }
@@ -27778,6 +28035,7 @@ impl LoadedSession {
                     | fluid_sim::ChangedBlock::WaterloggedChest
                     | fluid_sim::ChangedBlock::WaterloggedFence
                     | fluid_sim::ChangedBlock::WaterloggedLadder { .. }
+                    | fluid_sim::ChangedBlock::WaterloggedTrapdoor { .. }
             ) && let Some(water) = self.simulated_fluid(id)
             {
                 self.schedule_fluid(change.position, water, settings.delay(water.kind));
@@ -28829,7 +29087,9 @@ impl LoadedSession {
                         if !handled {
                             if self.game_mode != GameMode::Spectator
                                 && !bypass
-                                && (self.use_button(hit.position) || self.use_lever(hit.position))
+                                && (self.use_button(hit.position)
+                                    || self.use_lever(hit.position)
+                                    || self.use_door(hit.position))
                             {
                                 handled = true;
                             } else if chest && (self.game_mode == GameMode::Spectator || !bypass) {
@@ -31297,13 +31557,20 @@ impl fluid_sim::LiveFluidWorld for SessionFluidTick<'_> {
             } if fluid.kind == FluidKind::Water && fluid.source => {
                 ChangedBlock::WaterloggedLadder { facing }
             }
+            FluidCell::Trapdoor {
+                normal,
+                waterlogged: false,
+            } if fluid.kind == FluidKind::Water && fluid.source => {
+                ChangedBlock::WaterloggedTrapdoor { normal }
+            }
             FluidCell::Slab { .. }
             | FluidCell::Stairs { .. }
             | FluidCell::Chest { .. }
             | FluidCell::FenceDry
             | FluidCell::OpenDry
             | FluidCell::Speleothem { .. }
-            | FluidCell::Ladder { .. } => {
+            | FluidCell::Ladder { .. }
+            | FluidCell::Trapdoor { .. } => {
                 return Ok(());
             }
             _ => ChangedBlock::Fluid(fluid),
@@ -53857,6 +54124,271 @@ pub(crate) mod tests {
             }
             assert!(!read(&session));
         }
+    }
+
+    fn test_door(name: &str, half: &str, open: bool, powered: bool) -> BlockState {
+        state(
+            name,
+            &[
+                ("facing", "north"),
+                ("half", half),
+                ("hinge", "left"),
+                ("open", if open { "true" } else { "false" }),
+                ("powered", if powered { "true" } else { "false" }),
+            ],
+        )
+    }
+
+    fn test_trapdoor(name: &str, open: bool, waterlogged: bool) -> BlockState {
+        state(
+            name,
+            &[
+                ("facing", "north"),
+                ("half", "bottom"),
+                ("open", if open { "true" } else { "false" }),
+                ("powered", "false"),
+                ("waterlogged", if waterlogged { "true" } else { "false" }),
+            ],
+        )
+    }
+
+    #[test]
+    fn door_use_syncs_both_halves_and_emits_ordered_sounds() {
+        for clicked_upper in [false, true] {
+            for name in ["minecraft:oak_door", "minecraft:copper_door"] {
+                let mut session = session();
+                session.set_random_tick_speed(0);
+                session.level_random = native_core::random::LegacyRandom::new(42);
+                let lower = IVec3::new(8, 1, 7);
+                let upper = lower + IVec3::Y;
+                let lower_id = session.intern_block(test_door(name, "lower", false, true));
+                let upper_id = session.intern_block(test_door(name, "upper", false, true));
+                assert!(session.set_with_notify(lower, lower_id, false));
+                assert!(session.set_with_notify(upper, upper_id, false));
+                let before = Arc::clone(&session.world);
+                assert!(session.use_door(if clicked_upper { upper } else { lower }));
+                for pos in [lower, upper] {
+                    let absolute = session.origin + pos;
+                    let block = session
+                        .world
+                        .block(absolute.x, absolute.y, absolute.z)
+                        .unwrap();
+                    assert_eq!(block.properties["open"], "true");
+                    assert_eq!(block.properties["powered"], "true");
+                    assert_eq!(
+                        before
+                            .block(absolute.x, absolute.y, absolute.z)
+                            .unwrap()
+                            .properties["open"],
+                        "false"
+                    );
+                }
+                assert!(!session.unresolved_door_shape);
+                let mut random = native_core::random::LegacyRandom::new(42);
+                let first_pitch = random.next_float() * 0.1 + 0.9;
+                assert!(matches!(
+                    session.take_door_sounds().as_slice(),
+                    [DoorSoundEvent { pitch, sequence: 0, .. }] if *pitch == first_pitch
+                ));
+                assert!(session.use_door(if clicked_upper { upper } else { lower }));
+                for pos in [lower, upper] {
+                    let absolute = session.origin + pos;
+                    assert_eq!(
+                        session
+                            .world
+                            .block(absolute.x, absolute.y, absolute.z)
+                            .unwrap()
+                            .properties["open"],
+                        "false"
+                    );
+                }
+                let sounds = session.take_door_sounds();
+                assert_eq!(sounds.len(), 1);
+                assert_eq!(sounds[0].sequence, 1);
+                assert_eq!(sounds[0].pitch, random.next_float() * 0.1 + 0.9);
+                assert!(sounds[0].sound.ends_with(".close"));
+                assert_eq!(session.level_random.next_int(), random.next_int());
+            }
+        }
+    }
+
+    #[test]
+    fn door_input_respects_game_mode_sneaking_and_iron() {
+        use crate::inventory::{ItemStack, PlayerSlot};
+        use native_persistence::nbt::Tag;
+
+        let lower = IVec3::new(8, 1, 7);
+        let upper = lower + IVec3::Y;
+        for mode in [
+            GameMode::Survival,
+            GameMode::Creative,
+            GameMode::Adventure,
+            GameMode::Spectator,
+        ] {
+            let mut session = session();
+            session.set_game_mode(mode);
+            session.set_random_tick_speed(0);
+            let low = session.intern_block(test_door("minecraft:oak_door", "lower", false, false));
+            let high = session.intern_block(test_door("minecraft:oak_door", "upper", false, false));
+            assert!(session.set_with_notify(lower, low, false));
+            assert!(session.set_with_notify(upper, high, false));
+            assert!(session.ray_hit().is_some_and(|hit| hit.position == upper));
+            session.submit_command(PlayerCommand::Place);
+            session.update(TICK);
+            let p = session.origin + upper;
+            assert_eq!(
+                session.world.block(p.x, p.y, p.z).unwrap().properties["open"] == "true",
+                mode != GameMode::Spectator,
+                "{mode:?}"
+            );
+            assert_eq!(
+                session.take_door_sounds().len(),
+                usize::from(mode != GameMode::Spectator)
+            );
+        }
+        for (name, sneaking, main_held, off_held, opens) in [
+            ("minecraft:oak_door", true, false, false, true),
+            ("minecraft:oak_door", true, true, false, false),
+            ("minecraft:oak_door", true, false, true, false),
+            ("minecraft:iron_door", false, false, false, false),
+        ] {
+            let mut session = session();
+            session.set_random_tick_speed(0);
+            let low = session.intern_block(test_door(name, "lower", false, false));
+            let high = session.intern_block(test_door(name, "upper", false, false));
+            assert!(session.set_with_notify(lower, low, false));
+            assert!(session.set_with_notify(upper, high, false));
+            let mut inventory = PlayerInventory::default();
+            if main_held || off_held {
+                assert!(inventory.set_slot(
+                    if off_held {
+                        PlayerSlot::Offhand
+                    } else {
+                        PlayerSlot::Storage(0)
+                    },
+                    ItemStack::new("minecraft:stone".into(), 2, 64, Tag::Compound(vec![]))
+                ));
+            }
+            session.set_player_inventory(inventory);
+            session.submit_command(PlayerCommand::Sneak(sneaking));
+            session.submit_command(PlayerCommand::Place);
+            session.update(TICK);
+            let p = session.origin + upper;
+            assert_eq!(
+                session.world.block(p.x, p.y, p.z).unwrap().properties["open"] == "true",
+                opens,
+                "{name} sneak={sneaking} main={main_held} off={off_held}"
+            );
+        }
+    }
+
+    #[test]
+    fn door_use_does_not_split_halves_when_pair_update_is_unsupported() {
+        let mut session = session();
+        let lower = IVec3::new(8, 5, 8);
+        let upper = lower + IVec3::Y;
+        let low = session.intern_block(test_door("minecraft:oak_door", "lower", false, false));
+        let high = session.intern_block(test_door("minecraft:oak_door", "upper", false, false));
+        let ladder = session.intern_block(state(
+            "minecraft:ladder",
+            &[("facing", "east"), ("waterlogged", "false")],
+        ));
+        assert!(session.set_with_notify(lower, low, false));
+        assert!(session.set_with_notify(upper, high, false));
+        assert!(session.set_with_notify(upper + IVec3::X, ladder, false));
+        assert!(session.use_door(lower));
+        for position in [lower, upper] {
+            let position = session.origin + position;
+            assert_eq!(
+                session
+                    .world
+                    .block(position.x, position.y, position.z)
+                    .unwrap()
+                    .properties["open"],
+                "false"
+            );
+        }
+        assert!(session.take_door_sounds().is_empty());
+        assert!(!session.unresolved_door_shape);
+    }
+
+    #[test]
+    fn door_support_removal_is_marked_unresolved() {
+        let mut session = session();
+        let support = IVec3::new(8, 4, 8);
+        let lower = support + IVec3::Y;
+        let upper = lower + IVec3::Y;
+        let low = session.intern_block(test_door("minecraft:oak_door", "lower", false, false));
+        let high = session.intern_block(test_door("minecraft:oak_door", "upper", false, false));
+        assert!(session.set_with_notify(support, session.states[3], false));
+        assert!(session.set_with_notify(lower, low, false));
+        assert!(session.set_with_notify(upper, high, false));
+        assert!(session.set(support, session.states[2]));
+        assert!(!session.unresolved_door_shape);
+        assert!(session.set(support, session.states[0]));
+        assert!(session.unresolved_door_shape);
+        assert!(session.validate_generation_stage_block_readiness().is_err());
+    }
+
+    #[test]
+    fn wet_trapdoor_use_preserves_water_and_schedules_its_tick() {
+        for name in ["minecraft:oak_trapdoor", "minecraft:copper_trapdoor"] {
+            let mut session = session();
+            let position = IVec3::new(8, 5, 8);
+            let initial = session.intern_block(test_trapdoor(name, false, true));
+            assert!(session.set_with_notify(position, initial, false));
+            assert!(session.use_door(position));
+            let absolute = session.origin + position;
+            let result = session
+                .world
+                .block(absolute.x, absolute.y, absolute.z)
+                .unwrap();
+            assert_eq!(result.properties["open"], "true");
+            assert_eq!(result.properties["waterlogged"], "true");
+            assert!(matches!(
+                session.simulation_cell(position),
+                fluid_sim::Cell::Trapdoor {
+                    normal: IVec3::Z,
+                    waterlogged: true
+                }
+            ));
+            assert!(session.fluid_pending.iter().any(|tick| tick.x == absolute.x
+                && tick.y == absolute.y
+                && tick.z == absolute.z
+                && tick.kind == FluidKind::Water
+                && tick.source));
+            assert_eq!(
+                session.fluid_ticks.keys().next().unwrap().0,
+                session.scheduled_tick() + 5
+            );
+            assert!(!session.unresolved_door_shape);
+        }
+    }
+
+    #[test]
+    fn door_use_updates_shapes_without_redstone_neighbor_callbacks() {
+        let mut session = session();
+        let lower = IVec3::new(8, 5, 8);
+        let upper = lower + IVec3::Y;
+        let lamp = lower + IVec3::X;
+        let low = session.intern_block(test_door("minecraft:oak_door", "lower", false, false));
+        let high = session.intern_block(test_door("minecraft:oak_door", "upper", false, false));
+        let lit = session.intern_block(state("minecraft:redstone_lamp", &[("lit", "true")]));
+        assert!(session.set_with_notify(lower, low, false));
+        assert!(session.set_with_notify(upper, high, false));
+        assert!(session.set_with_notify(lamp, lit, false));
+        assert!(session.use_door(lower));
+        assert!(session.lamp_ticks.is_empty());
+        let position = session.origin + lamp;
+        assert_eq!(
+            redstone_lamp_lit(
+                session
+                    .world
+                    .block(position.x, position.y, position.z)
+                    .unwrap()
+            ),
+            Some(true)
+        );
     }
 
     #[test]

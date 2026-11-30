@@ -78,6 +78,18 @@ public class FluidTickOracle {
   static int ladderCode(BlockState s) {
     return -365-(java.util.Arrays.asList(DIRS).indexOf(s.getValue(LadderBlock.FACING))*2+(s.getValue(LadderBlock.WATERLOGGED)?1:0));
   }
+  static BlockState trapdoor(int code) {
+    int i=-373-code, wet=i%2; i/=2; int powered=i%2; i/=2; int open=i%2; i/=2; int half=i%2; i/=2;
+    return Blocks.OAK_TRAPDOOR.defaultBlockState().setValue(TrapDoorBlock.FACING,DIRS[i])
+      .setValue(TrapDoorBlock.HALF,half==0?Half.BOTTOM:Half.TOP)
+      .setValue(TrapDoorBlock.OPEN,open==1).setValue(TrapDoorBlock.POWERED,powered==1)
+      .setValue(TrapDoorBlock.WATERLOGGED,wet==1);
+  }
+  static int trapdoorCode(BlockState s) {
+    int dir=java.util.Arrays.asList(DIRS).indexOf(s.getValue(TrapDoorBlock.FACING));
+    int half=s.getValue(TrapDoorBlock.HALF)==Half.BOTTOM?0:1;
+    return -373-(((((dir*2+half)*2+(s.getValue(TrapDoorBlock.OPEN)?1:0))*2+(s.getValue(TrapDoorBlock.POWERED)?1:0))*2)+(s.getValue(TrapDoorBlock.WATERLOGGED)?1:0));
+  }
   static class TestLevel extends ServerLevel {
     Map<BlockPos,BlockState> blocks; JsonArray changes; GameRules rules;
     EnvironmentAttributeSystem attrs; RandomSource random; boolean lava;
@@ -102,6 +114,7 @@ public class FluidTickOracle {
       else if (s.is(Blocks.CHEST) || s.is(Blocks.TRAPPED_CHEST)) a.add(chestCode(s));
       else if (s.is(Blocks.OAK_FENCE) || s.is(Blocks.NETHER_BRICK_FENCE)) a.add(fenceCode(s));
       else if (s.is(Blocks.LADDER)) a.add(ladderCode(s));
+      else if (s.is(Blocks.OAK_TRAPDOOR)) a.add(trapdoorCode(s));
       else a.add(s.getValue(LiquidBlock.LEVEL) + (s.is(lava ? Blocks.WATER : Blocks.LAVA) ? 20 : 0));
       changes.add(a);
       if (trigger != null && p.equals(trigger)) { blocks.put(mutation,replacement); trigger=null; }
@@ -141,7 +154,7 @@ public class FluidTickOracle {
           case -13 -> Blocks.COPPER_GRATE.waxed().oxidized();
           default -> null;
         };
-        BlockState state=code <= -365 && code >= -372 ? ladder(code) : code == -364 ? Blocks.GLOW_LICHEN.defaultBlockState().setValue(MultifaceBlock.getFaceProperty(Direction.NORTH),true).setValue(BlockStateProperties.WATERLOGGED,true) : code == -18 ? Blocks.SHORT_GRASS.defaultBlockState() : code == -19 ? Blocks.FERN.defaultBlockState() : code == -20 ? Blocks.DEAD_BUSH.defaultBlockState() : code == -2 ? Blocks.STONE.defaultBlockState() : code == -3 ? Blocks.BLUE_ICE.defaultBlockState() : code == -4 ? Blocks.SOUL_SOIL.defaultBlockState() : code == -5 ? Blocks.OAK_SLAB.defaultBlockState().setValue(SlabBlock.WATERLOGGED,true) : code <= -300 && code >= -363 ? fence(code) : code <= -200 && code >= -247 ? chest(code) : code <= -100 && code >= -179 ? stairs(code) : code <= -14 && code >= -17 ? Blocks.OAK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, code == -15 || code == -17 ? SlabType.TOP : SlabType.BOTTOM).setValue(SlabBlock.WATERLOGGED, code <= -16) : grate != null ? grate.defaultBlockState().setValue(BlockStateProperties.WATERLOGGED,true) : liquid.defaultBlockState().setValue(LiquidBlock.LEVEL,code >= 20 ? code-20 : code);
+        BlockState state=code <= -373 && code >= -436 ? trapdoor(code) : code <= -365 && code >= -372 ? ladder(code) : code == -364 ? Blocks.GLOW_LICHEN.defaultBlockState().setValue(MultifaceBlock.getFaceProperty(Direction.NORTH),true).setValue(BlockStateProperties.WATERLOGGED,true) : code == -18 ? Blocks.SHORT_GRASS.defaultBlockState() : code == -19 ? Blocks.FERN.defaultBlockState() : code == -20 ? Blocks.DEAD_BUSH.defaultBlockState() : code == -2 ? Blocks.STONE.defaultBlockState() : code == -3 ? Blocks.BLUE_ICE.defaultBlockState() : code == -4 ? Blocks.SOUL_SOIL.defaultBlockState() : code == -5 ? Blocks.OAK_SLAB.defaultBlockState().setValue(SlabBlock.WATERLOGGED,true) : code <= -300 && code >= -363 ? fence(code) : code <= -200 && code >= -247 ? chest(code) : code <= -100 && code >= -179 ? stairs(code) : code <= -14 && code >= -17 ? Blocks.OAK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, code == -15 || code == -17 ? SlabType.TOP : SlabType.BOTTOM).setValue(SlabBlock.WATERLOGGED, code <= -16) : grate != null ? grate.defaultBlockState().setValue(BlockStateProperties.WATERLOGGED,true) : liquid.defaultBlockState().setValue(LiquidBlock.LEVEL,code >= 20 ? code-20 : code);
         world.blocks.put(new BlockPos(a.get(0).getAsInt(),a.get(1).getAsInt(),a.get(2).getAsInt()),state);
       }
       if (s.has("mutation")) {
@@ -275,6 +288,10 @@ impl LiveFixture {
                 facing,
                 waterlogged: true,
             },
+            ChangedBlock::WaterloggedTrapdoor { normal } => Cell::Trapdoor {
+                normal,
+                waterlogged: true,
+            },
         };
         self.blocks.insert(position, next);
         self.changes.push(fluid_sim::Change { position, block });
@@ -336,6 +353,7 @@ impl fluid_sim::LiveFluidWorld for LiveFixture {
             Cell::OpenDry => ChangedBlock::WaterloggedOpen,
             Cell::Speleothem { faces, .. } => ChangedBlock::WaterloggedSpeleothem { faces },
             Cell::Ladder { facing, .. } => ChangedBlock::WaterloggedLadder { facing },
+            Cell::Trapdoor { normal, .. } => ChangedBlock::WaterloggedTrapdoor { normal },
             _ => ChangedBlock::Fluid(fluid),
         };
         self.set(position, block);
@@ -722,6 +740,27 @@ fn scheduled_fluid_tick_matches_vanilla_in_simple_terrain() {
             }
         }
     }
+    // Each dry trapdoor can receive a water source, while each wet state can
+    // itself spread according to its open/closed collision face.
+    for shape in 0..32 {
+        let dry = -373 - shape * 2;
+        let wet = dry - 1;
+        for convert in [false, true] {
+            for (dx, dz) in directions {
+                scenarios.push(json!({"blocks": [[0,0,0,0],[0,-1,0,-2],[dx,0,dz,dry],[dx,-1,dz,-2],[2*dx,0,2*dz,0],[-dx,0,-dz,-2],[-dz,0,dx,-2],[dz,0,-dx,-2]], "lava": false, "fast": false, "convert": convert}));
+                scenarios.push(json!({"blocks": [[0,0,0,wet],[0,-1,0,-2],[dx,0,dz,-14]], "lava": false, "fast": false, "convert": convert}));
+            }
+            for below in [-2, -14, -15, -1] {
+                let mut blocks = vec![json!([0, 0, 0, wet])];
+                if below != -1 {
+                    blocks.push(json!([0, -1, 0, below]));
+                }
+                scenarios.push(
+                    json!({"blocks": blocks, "lava": false, "fast": false, "convert": convert}),
+                );
+            }
+        }
+    }
     // Lava burns these blocks without invoking the server loot manager, so the
     // isolated Java level can compare both downward and sideways replacement.
     for plant in [-18, -19, -20] {
@@ -754,6 +793,17 @@ fn scheduled_fluid_tick_matches_vanilla_in_simple_terrain() {
                 .iter()
                 .any(|change| change[3].as_i64() == Some(code))),
             "Java did not waterlog ladder {code}"
+        );
+    }
+    for shape in 0..32 {
+        let code = -374 - 2 * shape;
+        assert!(
+            expected.as_array().unwrap().iter().any(|row| row
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|change| change[3].as_i64() == Some(code))),
+            "Java did not waterlog trapdoor {code}"
         );
     }
     let waterlogged_chests: std::collections::BTreeSet<_> = expected
@@ -842,6 +892,30 @@ fn scheduled_fluid_tick_matches_vanilla_in_simple_terrain() {
                     Cell::Solid
                 } else if level == -364 {
                     Cell::OpenWater(liquid(FluidKind::Water, 0))
+                } else if (-436..=-373).contains(&level) {
+                    let mut index = (-373 - level) as usize;
+                    let wet = index % 2 != 0;
+                    index /= 2;
+                    let powered = index % 2 != 0;
+                    index /= 2;
+                    let open = index % 2 != 0;
+                    index /= 2;
+                    let top = index % 2 != 0;
+                    index /= 2;
+                    let state = native_world::loaded::BlockState {
+                        name: "minecraft:oak_trapdoor".into(),
+                        properties: [
+                            ("facing", ["north", "south", "west", "east"][index]),
+                            ("half", if top { "top" } else { "bottom" }),
+                            ("open", if open { "true" } else { "false" }),
+                            ("powered", if powered { "true" } else { "false" }),
+                            ("waterlogged", if wet { "true" } else { "false" }),
+                        ]
+                        .into_iter()
+                        .map(|(key, value)| (key.into(), value.into()))
+                        .collect(),
+                    };
+                    fluid_sim::trapdoor_cell(&state).unwrap()
                 } else if (-372..=-365).contains(&level) {
                     let index = (-365 - level) as usize;
                     Cell::Ladder {
@@ -947,6 +1021,9 @@ fn scheduled_fluid_tick_matches_vanilla_in_simple_terrain() {
                         panic!("the Java fluid fixture does not encode speleothems")
                     }
                     ChangedBlock::WaterloggedLadder { .. } => {
+                        block_codes[&change.position] as i32 - 1
+                    }
+                    ChangedBlock::WaterloggedTrapdoor { .. } => {
                         block_codes[&change.position] as i32 - 1
                     }
                     ChangedBlock::Fluid(s) => {

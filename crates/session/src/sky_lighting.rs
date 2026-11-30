@@ -232,6 +232,17 @@ impl SkyLighting {
         &self.missing_chunks
     }
 
+    /// A failed pass is not retried until its world inputs change.
+    pub(crate) fn waits_for_new_input(&self) -> bool {
+        !self.pending.is_empty()
+            && (!self.enabled
+                || (self.worker.is_none() && self.failed_generation == Some(self.generation)))
+    }
+
+    pub(crate) fn worker_running(&self) -> bool {
+        self.worker.is_some()
+    }
+
     pub(crate) fn streaming_changed(&mut self) {
         self.invalidate();
         self.retry_delay = 0;

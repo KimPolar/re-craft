@@ -1138,6 +1138,14 @@ pub struct PartialSaveLighting {
     pub sky_pending: bool,
 }
 
+/// The maximum area a pending block-light change can affect. A region is not
+/// itself proof that any particular neighboring chunk is missing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PendingBlockLightRegion {
+    pub position: BlockPosition,
+    pub radius: i32,
+}
+
 impl PartialSaveLighting {
     pub fn is_settled(self) -> bool {
         self.pending_block_changes == 0 && !self.sky_pending
@@ -1191,6 +1199,42 @@ impl FrozenPartialSave {
 
     pub(crate) fn save_identity(&self) -> &Arc<()> {
         &self.identity
+    }
+
+    pub(crate) fn pending_block_light_regions(&self) -> Vec<PendingBlockLightRegion> {
+        self.session
+            .pending_light
+            .iter()
+            .map(|(&position, pending)| PendingBlockLightRegion {
+                position,
+                radius: pending.change.radius(),
+            })
+            .collect()
+    }
+
+    /// A frozen session cannot acquire missing chunks. Return it to its caller
+    /// once every pending block-light group has tried the current inputs or a
+    /// sky-light pass reports missing neighbors.
+    pub(crate) fn lighting_needs_world_data(&self, progress: PartialSaveLighting) -> bool {
+        (progress.sky_pending
+            && (!self.session.missing_sky_chunks().is_empty()
+                || self.session.sky_lighting.waits_for_new_input()))
+            || (!progress.sky_pending
+                && progress.pending_block_changes > 0
+                && self
+                    .session
+                    .pending_light
+                    .values()
+                    .all(|pending| pending.last_attempt == Some(self.session.light_generation)))
+    }
+
+    pub(crate) fn lighting_waits_for_worker(&self) -> bool {
+        self.session.sky_lighting.worker_running()
+            && self
+                .session
+                .pending_light
+                .values()
+                .all(|pending| pending.last_attempt == Some(self.session.light_generation))
     }
 
     pub(crate) fn mark_lighting_failed(&mut self) {
@@ -38181,6 +38225,30 @@ pub(crate) mod tests {
         }
     }
 
+    fn wait_save_flow(
+        mut flow: crate::save_flow::PartialSaveFlow,
+    ) -> (
+        FrozenPartialSave,
+        anyhow::Result<crate::save_flow::SaveFlowOutcome>,
+        Vec<crate::save_flow::SaveFlowPhase>,
+    ) {
+        use crate::save_flow::SaveFlowPoll;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut phases = Vec::new();
+        loop {
+            let phase = flow.phase();
+            if phases.last() != Some(&phase) {
+                phases.push(phase);
+            }
+            match flow.poll() {
+                SaveFlowPoll::Pending(next) => flow = next,
+                SaveFlowPoll::Ready { frozen, result } => return (frozen, result, phases),
+            }
+            assert!(std::time::Instant::now() < deadline, "save flow timed out");
+            std::thread::yield_now();
+        }
+    }
+
     fn empty_planned_save(
         frozen: FrozenPartialSave,
         reader: &mut native_persistence::world::WorldReader,
@@ -39092,6 +39160,523 @@ pub(crate) mod tests {
             session.commands.front(),
             Some(PlayerCommand::StopUse)
         ));
+    }
+
+    #[test]
+    fn save_flow_commits_captured_level_without_advancing_gameplay() {
+        use crate::save_flow::{PartialSaveFlow, SaveFlowOutcome, SaveFlowPhase};
+        use native_persistence::{save::WorldSavePlan, world::DimensionId};
+
+        let (directory, reader, mut session) = locked_session_for_save();
+        let guard = reader.session_guard().unwrap();
+        let original = std::fs::read(directory.path().join("level.dat")).unwrap();
+        session.submit_command(PlayerCommand::StopUse);
+        let before = session.snapshot();
+        let frozen = session.freeze_partial_save().unwrap();
+        let flow = PartialSaveFlow::start(
+            frozen,
+            directory.path().to_path_buf(),
+            DimensionId::parse("overworld").unwrap(),
+            guard.clone(),
+            |session, sources| {
+                assert_eq!(session.snapshot().tick, 0);
+                let mut plan = WorldSavePlan::new();
+                plan.add_level_time(sources.level(), 42)?;
+                Ok(plan)
+            },
+            |_, _| anyhow::bail!("unexpected block change"),
+        )
+        .unwrap();
+        let (frozen, result, phases) = wait_save_flow(flow);
+        let SaveFlowOutcome::Saved(saved) = result.unwrap() else {
+            panic!("save flow did not write")
+        };
+        assert_eq!(
+            phases,
+            [
+                SaveFlowPhase::Lighting,
+                SaveFlowPhase::Capturing,
+                SaveFlowPhase::Planning,
+                SaveFlowPhase::Writing,
+            ]
+        );
+        assert!(Arc::ptr_eq(&before, &frozen.session().snapshot()));
+        assert_eq!(
+            std::fs::read(saved.backup_directory.join("world-data/level.dat")).unwrap(),
+            original
+        );
+        let reopened = native_persistence::world::WorldReader::open_with_session(
+            directory.path(),
+            DimensionId::parse("overworld").unwrap(),
+            guard,
+        )
+        .unwrap();
+        assert_eq!(reopened.game_time().unwrap(), 42);
+    }
+
+    #[test]
+    fn save_flow_cancels_planning_and_preserves_session_and_disk() {
+        use crate::save_flow::{PartialSaveFlow, SaveFlowOutcome, SaveFlowPhase, SaveFlowPoll};
+        use native_persistence::{save::WorldSavePlan, world::DimensionId};
+        use std::sync::mpsc;
+
+        let (directory, reader, mut session) = locked_session_for_save();
+        let guard = reader.session_guard().unwrap();
+        let original = std::fs::read(directory.path().join("level.dat")).unwrap();
+        session.submit_command(PlayerCommand::StopBreak);
+        let before = session.snapshot();
+        let frozen = session.freeze_partial_save().unwrap();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let mut flow = PartialSaveFlow::start(
+            frozen,
+            directory.path().to_path_buf(),
+            DimensionId::parse("overworld").unwrap(),
+            guard,
+            move |_, _| {
+                entered_tx.send(())?;
+                release_rx.recv()?;
+                Ok(WorldSavePlan::new())
+            },
+            |_, _| anyhow::bail!("cancelled flow must not write"),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while flow.phase() != SaveFlowPhase::Planning {
+            match flow.poll() {
+                SaveFlowPoll::Pending(next) => flow = next,
+                SaveFlowPoll::Ready { .. } => panic!("flow stopped before planning"),
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "planning did not start"
+            );
+            std::thread::yield_now();
+        }
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(flow.cancel());
+        let SaveFlowPoll::Pending(flow) = flow.poll() else {
+            panic!("flow returned while planning was running")
+        };
+        release_tx.send(()).unwrap();
+        let (frozen, result, _) = wait_save_flow(flow);
+        assert!(matches!(result.unwrap(), SaveFlowOutcome::Cancelled));
+        let session = frozen.resume();
+        assert!(Arc::ptr_eq(&before, &session.snapshot()));
+        assert!(matches!(
+            session.commands.front(),
+            Some(PlayerCommand::StopBreak)
+        ));
+        assert_eq!(
+            std::fs::read(directory.path().join("level.dat")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn save_flow_does_not_hide_a_started_write_failure() {
+        use crate::{
+            save_capture::PartialSaveWriteWorker,
+            save_flow::{PartialSaveFlow, SaveFlowPoll},
+        };
+        use std::sync::mpsc;
+
+        let (_directory, mut reader, session) = locked_session_for_save();
+        let guard = reader.session_guard().unwrap();
+        let before = session.snapshot();
+        let frozen = session.freeze_partial_save().unwrap();
+        let (frozen, planned) = empty_planned_save(frozen, &mut reader);
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let worker = PartialSaveWriteWorker::start_with_test_work(
+            frozen,
+            planned,
+            || {},
+            move |_| {
+                entered_tx.send(())?;
+                release_rx.recv()?;
+                anyhow::bail!("injected write failure")
+            },
+        )
+        .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut flow = PartialSaveFlow::test_writing(worker, guard);
+        assert!(!flow.cancel());
+        let SaveFlowPoll::Pending(flow) = flow.poll() else {
+            panic!("flow returned while write was running")
+        };
+        release_tx.send(()).unwrap();
+        let (frozen, result, _) = wait_save_flow(flow);
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("injected write failure")
+        );
+        assert!(Arc::ptr_eq(&before, &frozen.session().snapshot()));
+    }
+
+    #[test]
+    fn save_flow_cancels_pending_write_before_it_starts() {
+        use crate::{
+            save_capture::PartialSaveWriteWorker,
+            save_flow::{PartialSaveFlow, SaveFlowOutcome, SaveFlowPoll},
+        };
+        use std::sync::mpsc;
+
+        let (_directory, mut reader, session) = locked_session_for_save();
+        let guard = reader.session_guard().unwrap();
+        let frozen = session.freeze_partial_save().unwrap();
+        let (frozen, planned) = empty_planned_save(frozen, &mut reader);
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let worker = PartialSaveWriteWorker::start_with_test_work(
+            frozen,
+            planned,
+            move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            },
+            |_| panic!("cancelled write must not start"),
+        )
+        .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut flow = PartialSaveFlow::test_writing(worker, guard);
+        assert!(flow.cancel());
+        let SaveFlowPoll::Pending(flow) = flow.poll() else {
+            panic!("flow returned before the cancelled worker stopped")
+        };
+        release_tx.send(()).unwrap();
+        let (_frozen, result, _) = wait_save_flow(flow);
+        assert!(matches!(result.unwrap(), SaveFlowOutcome::Cancelled));
+    }
+
+    #[test]
+    fn save_flow_cancels_capture_without_waiting_for_read_only_io() {
+        use crate::{
+            save_capture::PartialSaveCaptureWorker,
+            save_flow::{PartialSaveFlow, SaveFlowOutcome, SaveFlowPoll},
+        };
+        use native_persistence::world::DimensionId;
+        use std::sync::mpsc;
+
+        let (_directory, reader, mut session) = locked_session_for_save();
+        let guard = reader.session_guard().unwrap();
+        let before = session.snapshot();
+        session.submit_command(PlayerCommand::StopUse);
+        let frozen = session.freeze_partial_save().unwrap();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let (finished_tx, finished_rx) = mpsc::sync_channel(0);
+        let worker = PartialSaveCaptureWorker::start_with_test_open(
+            frozen,
+            &guard,
+            &DimensionId::parse("overworld").unwrap(),
+            move || {
+                entered_tx.send(())?;
+                release_rx.recv()?;
+                finished_tx.send(())?;
+                anyhow::bail!("cancelled capture")
+            },
+        )
+        .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut flow = PartialSaveFlow::test_capturing(worker, guard);
+        assert!(flow.cancel());
+        let SaveFlowPoll::Ready { frozen, result } = flow.poll() else {
+            panic!("read-only capture cancellation should return immediately")
+        };
+        assert!(matches!(result.unwrap(), SaveFlowOutcome::Cancelled));
+        let session = frozen.resume();
+        assert!(Arc::ptr_eq(&before, &session.snapshot()));
+        assert!(matches!(
+            session.commands.front(),
+            Some(PlayerCommand::StopUse)
+        ));
+        release_tx.send(()).unwrap();
+        finished_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn save_flow_returns_session_when_lighting_needs_missing_chunks() {
+        use crate::save_flow::{PartialSaveFlow, SaveFlowOutcome};
+        use native_persistence::world::DimensionId;
+
+        let (directory, reader, mut session) = locked_session_for_save();
+        let guard = reader.session_guard().unwrap();
+        let original = std::fs::read(directory.path().join("level.dat")).unwrap();
+        let home = session.player_chunk().unwrap();
+        let air = session.states[0];
+        let world = Arc::make_mut(&mut session.world);
+        let chunk = Arc::make_mut(world.chunks.get_mut(&home).unwrap());
+        chunk.block_light_correct = true;
+        let section = Arc::make_mut(chunk.sections.get_mut(&0).unwrap());
+        section.block_light = Some(Box::new([0; LIGHT_BYTES]));
+        section.sky_light = Some(Box::new([0xff; LIGHT_BYTES]));
+        for y in [-1, 1, 2] {
+            chunk.sections.insert(
+                y,
+                Arc::new(Section {
+                    blocks: (y == 1).then(|| Box::new([air; BLOCK_COUNT])),
+                    biomes: None,
+                    block_light: Some(Box::new([0; LIGHT_BYTES])),
+                    sky_light: Some(Box::new([0xff; LIGHT_BYTES])),
+                }),
+            );
+        }
+        session.set_has_skylight(true).unwrap();
+        let water = session.intern_block(state("minecraft:water", &[("level", "0")]));
+        assert!(session.set_with_notify(IVec3::new(8, 5, 8), water, false));
+        let tick = session.snapshot().tick;
+        session.submit_command(PlayerCommand::StopUse);
+        let frozen = session.freeze_partial_save().unwrap();
+        let flow = PartialSaveFlow::start(
+            frozen,
+            directory.path().to_path_buf(),
+            DimensionId::parse("overworld").unwrap(),
+            guard,
+            |_, _| panic!("missing lighting must stop before planning"),
+            |_, _| panic!("missing lighting must stop before writing"),
+        )
+        .unwrap();
+        let (frozen, result, _) = wait_save_flow(flow);
+        let SaveFlowOutcome::UnsettledLighting {
+            lighting,
+            missing_sky_chunks,
+            pending_block_regions: _,
+        } = result.unwrap()
+        else {
+            panic!("missing lighting was not reported")
+        };
+        assert!(lighting.sky_pending);
+        assert!(!missing_sky_chunks.is_empty());
+        assert_eq!(
+            std::fs::read(directory.path().join("level.dat")).unwrap(),
+            original
+        );
+        let session = frozen.resume();
+        assert_eq!(session.snapshot().tick, tick);
+        assert!(matches!(
+            session.commands.front(),
+            Some(PlayerCommand::StopUse)
+        ));
+    }
+
+    #[test]
+    fn save_flow_returns_when_block_light_cannot_progress() {
+        use crate::save_flow::{PartialSaveFlow, SaveFlowOutcome};
+        use native_persistence::world::DimensionId;
+
+        let (directory, reader, mut session) = locked_session_for_save();
+        let guard = reader.session_guard().unwrap();
+        let original = std::fs::read(directory.path().join("level.dat")).unwrap();
+        let position = BlockPosition {
+            x: session.origin.x + 8,
+            y: 5,
+            z: session.origin.z + 8,
+        };
+        session.pending_light.insert(
+            position,
+            PendingLight {
+                change: native_world::block_light::LightChange::unknown(),
+                last_attempt: Some(session.light_generation),
+            },
+        );
+        let frozen = session.freeze_partial_save().unwrap();
+        let flow = PartialSaveFlow::start(
+            frozen,
+            directory.path().to_path_buf(),
+            DimensionId::parse("overworld").unwrap(),
+            guard,
+            |_, _| panic!("unsettled lighting must stop before planning"),
+            |_, _| panic!("unsettled lighting must stop before writing"),
+        )
+        .unwrap();
+        let (frozen, result, _) = wait_save_flow(flow);
+        let SaveFlowOutcome::UnsettledLighting {
+            lighting,
+            missing_sky_chunks,
+            pending_block_regions,
+        } = result.unwrap()
+        else {
+            panic!("blocked block lighting was not reported")
+        };
+        assert_eq!(lighting.pending_block_changes, 1);
+        assert!(!lighting.sky_pending);
+        assert!(missing_sky_chunks.is_empty());
+        assert_eq!(
+            pending_block_regions,
+            [PendingBlockLightRegion {
+                position,
+                radius: native_world::block_light::LightChange::unknown().radius(),
+            }]
+        );
+        assert!(frozen.session().pending_light.contains_key(&position));
+        assert_eq!(
+            std::fs::read(directory.path().join("level.dat")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn save_flow_returns_when_sky_light_fails_without_missing_chunks() {
+        use crate::save_flow::{PartialSaveFlow, SaveFlowOutcome};
+        use native_persistence::world::DimensionId;
+
+        let (directory, reader, mut session) = locked_session_for_save();
+        let guard = reader.session_guard().unwrap();
+        let original = std::fs::read(directory.path().join("level.dat")).unwrap();
+        session.set_has_skylight(true).unwrap();
+        let water = session.intern_block(state("minecraft:water", &[("level", "0")]));
+        assert!(session.set_with_notify(IVec3::new(8, 5, 8), water, false));
+        assert!(!session.sky_lighting.settled());
+        // Simulate a sky pass that cannot run and has no missing-chunk report.
+        session.bounds.max_y = session.bounds.min_y;
+        let frozen = session.freeze_partial_save().unwrap();
+        let flow = PartialSaveFlow::start(
+            frozen,
+            directory.path().to_path_buf(),
+            DimensionId::parse("overworld").unwrap(),
+            guard,
+            |_, _| panic!("failed sky lighting must stop before planning"),
+            |_, _| panic!("failed sky lighting must stop before writing"),
+        )
+        .unwrap();
+        let (_frozen, result, _) = wait_save_flow(flow);
+        let SaveFlowOutcome::UnsettledLighting {
+            lighting,
+            missing_sky_chunks,
+            ..
+        } = result.unwrap()
+        else {
+            panic!("failed sky lighting was not reported")
+        };
+        assert!(lighting.sky_pending);
+        assert!(missing_sky_chunks.is_empty());
+        assert_eq!(
+            std::fs::read(directory.path().join("level.dat")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn save_flow_waits_without_starting_extra_lighting_workers_and_can_cancel() {
+        use crate::save_flow::{PartialSaveFlow, SaveFlowOutcome, SaveFlowPhase, SaveFlowPoll};
+
+        let (_directory, reader, mut session) = locked_session_for_save();
+        let guard = reader.session_guard().unwrap();
+        session.submit_command(PlayerCommand::StopUse);
+        let before = session.snapshot();
+        let frozen = session.freeze_partial_save().unwrap();
+        let retry_at = std::time::Instant::now() + Duration::from_secs(60);
+        let mut flow = PartialSaveFlow::test_waiting(frozen, guard, retry_at);
+        for _ in 0..128 {
+            assert_eq!(flow.phase(), SaveFlowPhase::Lighting);
+            assert_eq!(flow.next_poll_deadline(), Some(retry_at));
+            let SaveFlowPoll::Pending(next) = flow.poll() else {
+                panic!("lighting restarted before the retry deadline")
+            };
+            flow = next;
+        }
+        assert!(flow.cancel());
+        let SaveFlowPoll::Ready { frozen, result } = flow.poll() else {
+            panic!("waiting lighting did not cancel immediately")
+        };
+        assert!(matches!(result.unwrap(), SaveFlowOutcome::Cancelled));
+        let session = frozen.resume();
+        assert!(Arc::ptr_eq(&before, &session.snapshot()));
+        assert!(matches!(
+            session.commands.front(),
+            Some(PlayerCommand::StopUse)
+        ));
+    }
+
+    #[test]
+    fn save_flow_rejects_world_changes_during_lighting_and_capture() {
+        use crate::{
+            save_capture::{PartialSaveCaptureWorker, PartialSaveLightingWorker},
+            save_flow::PartialSaveFlow,
+        };
+        use std::sync::mpsc;
+
+        let (directory, mut reader, session) = locked_session_for_save();
+        let guard = reader.session_guard().unwrap();
+        let original = std::fs::read(directory.path().join("level.dat")).unwrap();
+        let frozen = session.freeze_partial_save().unwrap();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let worker = PartialSaveLightingWorker::start_with_test_work(frozen, move |frozen| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            frozen.poll_lighting()
+        })
+        .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let flow = PartialSaveFlow::test_lighting(worker, guard.clone());
+        drop(guard.acquire_write().unwrap());
+        release_tx.send(()).unwrap();
+        let (frozen, result, _) = wait_save_flow(flow);
+        assert!(result.err().unwrap().to_string().contains("world changed"));
+
+        let sources = reader
+            .capture_session_save_sources(frozen.source_positions().iter().copied())
+            .unwrap();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let worker = PartialSaveCaptureWorker::start_with_test_work(frozen, move || {
+            entered_tx.send(())?;
+            release_rx.recv()?;
+            Ok(sources)
+        })
+        .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let flow = PartialSaveFlow::test_capturing(worker, guard.clone());
+        drop(guard.acquire_write().unwrap());
+        release_tx.send(()).unwrap();
+        let (_frozen, result, _) = wait_save_flow(flow);
+        assert!(result.err().unwrap().to_string().contains("world changed"));
+        assert_eq!(
+            std::fs::read(directory.path().join("level.dat")).unwrap(),
+            original
+        );
+        assert!(guard.read_stamp().is_ok());
+    }
+
+    #[test]
+    fn save_flow_rejects_wrong_world_and_dimension_before_starting() {
+        use crate::save_flow::PartialSaveFlow;
+        use native_persistence::world::DimensionId;
+
+        let (directory, reader, session) = locked_session_for_save();
+        let (_other_directory, other_reader, _other_session) = locked_session_for_save();
+        let before = session.snapshot();
+        let frozen = session.freeze_partial_save().unwrap();
+        let (frozen, error) = PartialSaveFlow::start(
+            frozen,
+            directory.path().to_path_buf(),
+            DimensionId::parse("overworld").unwrap(),
+            other_reader.session_guard().unwrap(),
+            |_, _| panic!("wrong world must not start planning"),
+            |_, _| panic!("wrong world must not start writing"),
+        )
+        .err()
+        .unwrap()
+        .into_parts();
+        assert!(error.to_string().contains("another world"));
+        let (frozen, error) = PartialSaveFlow::start(
+            frozen,
+            directory.path().to_path_buf(),
+            DimensionId::parse("the_nether").unwrap(),
+            reader.session_guard().unwrap(),
+            |_, _| panic!("wrong dimension must not start planning"),
+            |_, _| panic!("wrong dimension must not start writing"),
+        )
+        .err()
+        .unwrap()
+        .into_parts();
+        assert!(error.to_string().contains("another dimension"));
+        assert!(Arc::ptr_eq(&before, &frozen.session().snapshot()));
     }
 
     #[test]

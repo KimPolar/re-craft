@@ -996,30 +996,31 @@ fn save_private_play_session(
     expected: &native_session::WorldSnapshot,
     validate_poi_type: impl FnMut(&native_persistence::nbt::JavaString) -> Result<()> + Send + 'static,
 ) -> Result<()> {
-    let mut reader =
-        WorldReader::open_with_session(path, DimensionId::parse("overworld")?, lock.clone())?;
-    let mut frozen = session
+    let frozen = session
         .freeze_partial_save()
         .map_err(|error| error.into_parts().1)?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !frozen.poll_lighting().is_settled() {
-        ensure!(
-            Instant::now() < deadline,
-            "saved-world lighting did not settle"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let sources = reader.capture_session_save_sources(frozen.source_positions().iter().copied())?;
     let block_ids = resources.vanilla_block_ids()?;
     let tags = native_resources::heightmap_tags::HeightmapTags::load(resources, &block_ids)?;
     let registry = std::sync::Arc::new(resources.vanilla_generated_block_registry()?);
-    let worker_registry = std::sync::Arc::clone(&registry);
-    let mut worker = native_session::save_capture::PartialSavePlanningWorker::start(
+    let planning_registry = std::sync::Arc::clone(&registry);
+    let edits = std::sync::Arc::new(std::sync::Mutex::new(
+        expected
+            .world
+            .loaded()
+            .context("loaded world missing")?
+            .block_edits()
+            .map(|edit| (edit.position, edit.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+    ));
+    let worker_edits = std::sync::Arc::clone(&edits);
+    let mut flow = native_session::save_flow::PartialSaveFlow::start(
         frozen,
-        sources,
+        path.to_path_buf(),
+        DimensionId::parse("overworld")?,
+        lock.clone(),
         move |session, sources| {
             let resolve = |saved: &native_persistence::palette::BlockState| {
-                resolve_saved_play_state(&worker_registry, saved)
+                resolve_saved_play_state(&planning_registry, saved)
             };
             session.draft_captured_partial_save(
                 sources,
@@ -1039,7 +1040,7 @@ fn save_private_play_session(
                 &resolve,
                 |state| {
                     ensure!(
-                        worker_registry.is_canonical_state(&state.name, &state.properties),
+                        planning_registry.is_canonical_state(&state.name, &state.properties),
                         "unsupported block state"
                     );
                     Ok(())
@@ -1048,35 +1049,6 @@ fn save_private_play_session(
                 1,
             )
         },
-    )
-    .map_err(|error| error.into_parts().1)?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let (frozen, plan) = loop {
-        use native_session::save_capture::PartialSavePlanningPoll;
-        match worker.poll() {
-            PartialSavePlanningPoll::Pending(next) => worker = next,
-            PartialSavePlanningPoll::Ready { frozen, result } => {
-                break (frozen, result?.context("save planning was cancelled")?);
-            }
-        }
-        ensure!(Instant::now() < deadline, "save planning did not finish");
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    let edits = std::sync::Arc::new(std::sync::Mutex::new(
-        expected
-            .world
-            .loaded()
-            .context("loaded world missing")?
-            .block_edits()
-            .map(|edit| (edit.position, edit.clone()))
-            .collect::<std::collections::BTreeMap<_, _>>(),
-    ));
-    let worker_edits = std::sync::Arc::clone(&edits);
-    let worker_registry = std::sync::Arc::clone(&registry);
-    drop(reader);
-    let mut worker = native_session::save_capture::PartialSaveWriteWorker::start(
-        frozen,
-        plan,
         move |dimension, change| {
             ensure!(
                 *dimension == DimensionId::parse("overworld")?,
@@ -1094,15 +1066,11 @@ fn save_private_play_session(
                 .context("unexpected saved block edit")?;
             ensure!(
                 edit.original.as_ref()
-                    == Some(&resolve_saved_play_state(
-                        &worker_registry,
-                        &change.expected
-                    )?),
+                    == Some(&resolve_saved_play_state(&registry, &change.expected)?),
                 "original block changed"
             );
             ensure!(
-                edit.replacement
-                    == resolve_saved_play_state(&worker_registry, &change.replacement)?,
+                edit.replacement == resolve_saved_play_state(&registry, &change.replacement)?,
                 "saved block changed"
             );
             Ok(())
@@ -1112,18 +1080,28 @@ fn save_private_play_session(
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut timed_out = false;
     let (_frozen, written) = loop {
-        use native_session::save_capture::PartialSaveWritePoll;
-        match worker.poll() {
-            PartialSaveWritePoll::Pending(next) => worker = next,
-            PartialSaveWritePoll::Ready { frozen, result } => {
-                let written = result?.context("save write was cancelled")?;
+        use native_session::save_flow::{SaveFlowOutcome, SaveFlowPoll};
+        match flow.poll() {
+            SaveFlowPoll::Pending(next) => flow = next,
+            SaveFlowPoll::Ready { frozen, result } => {
+                let written = match result? {
+                    SaveFlowOutcome::Saved(written) => written,
+                    SaveFlowOutcome::Cancelled => anyhow::bail!("save flow was cancelled"),
+                    SaveFlowOutcome::UnsettledLighting {
+                        lighting,
+                        missing_sky_chunks,
+                        pending_block_regions,
+                    } => anyhow::bail!(
+                        "saved-world lighting needs data: {lighting:?}, {missing_sky_chunks:?}, {pending_block_regions:?}"
+                    ),
+                };
                 ensure!(!timed_out, "save write exceeded its deadline");
                 break (frozen, written);
             }
         }
         if !timed_out && Instant::now() >= deadline {
             timed_out = true;
-            worker.cancel();
+            flow.cancel();
         }
         std::thread::sleep(Duration::from_millis(5));
     };

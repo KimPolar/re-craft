@@ -6,6 +6,10 @@
 mod trapdoor_mining_tests;
 
 #[cfg(test)]
+#[path = "loaded_door_break_tests.rs"]
+mod door_break_tests;
+
+#[cfg(test)]
 #[path = "loaded_frosted_ice_tests.rs"]
 mod frosted_ice_save_tests;
 
@@ -21356,6 +21360,8 @@ impl LoadedSession {
         let slab = crate::slab_mining::material(&name).is_some();
         let trapdoor = crate::door_placement::item_kind(&name)
             == Some(crate::door_placement::DoorItem::Trapdoor);
+        let door =
+            crate::door_placement::item_kind(&name) == Some(crate::door_placement::DoorItem::Door);
         let lodestone = name == "minecraft:lodestone";
         let honey = name == "minecraft:honey_block";
         let ladder = name == "minecraft:ladder";
@@ -21380,6 +21386,15 @@ impl LoadedSession {
                 .world
                 .state(id)
                 .and_then(native_world::collision::trapdoor_state)
+                .is_none()
+        {
+            return;
+        }
+        if door
+            && self
+                .world
+                .state(id)
+                .and_then(native_world::collision::door_open)
                 .is_none()
         {
             return;
@@ -21416,7 +21431,7 @@ impl LoadedSession {
         {
             return;
         }
-        if (snow || stair || slab || trapdoor || lodestone || honey || crop || ladder)
+        if (snow || stair || slab || trapdoor || door || lodestone || honey || crop || ladder)
             && self.game_mode != GameMode::Creative
             && properties.is_none()
         {
@@ -21426,6 +21441,7 @@ impl LoadedSession {
             || stair
             || slab
             || trapdoor
+            || door
             || lodestone
             || honey
             || crop
@@ -21437,6 +21453,28 @@ impl LoadedSession {
         let Some(original_state) = self.world.state(id).cloned() else {
             return;
         };
+        if door
+            && self.game_mode == GameMode::Creative
+            && original_state.properties.get("half").map(String::as_str) == Some("upper")
+            && let Some(lower) = add(relative, IVec3::NEG_Y)
+            && let Cell::State(lower_id) =
+                cell(&self.world, self.origin, self.bounds, lower, self.states[0])
+            && self.world.state(lower_id).is_some_and(|state| {
+                state.name == name
+                    && native_world::collision::door_open(state).is_some()
+                    && state.properties.get("half").map(String::as_str) == Some("lower")
+            })
+        {
+            // DoorBlock.playerWillDestroy removes the matching lower half with
+            // flag 35 before the clicked half's player event. Its shape update
+            // can still evaluate a data pack's upper-half loot without a player.
+            let Some(checked) = self.check_block_set(lower, self.states[0], true, false) else {
+                return;
+            };
+            assert!(self.apply_block_set(lower, self.states[0], true, checked));
+            self.player_block_vibration("minecraft:block_destroy", relative, id);
+            return;
+        }
         if player_loot {
             if (name == "minecraft:snow"
                 && native_world::collision::snow_layers(&original_state).is_none())
@@ -21491,6 +21529,9 @@ impl LoadedSession {
                 );
             }
             if player_loot {
+                if door {
+                    self.vitals.add_exhaustion(0.005);
+                }
                 // Java resolves loot after neighbor notifications and tool wear.
                 // The preflight checks every branch before the world mutation.
                 let (drops, _) = self
@@ -21636,6 +21677,13 @@ impl LoadedSession {
         };
         // Vanilla removes the block entity and scatters it before notifying
         // neighbors; those notifications may themselves produce drops.
+        if !self
+            .world
+            .state(replacement)
+            .is_some_and(|state| self.door_cascade_safe(relative, state))
+        {
+            return;
+        }
         let Some(checked) = self.check_block_set(relative, replacement, false, false) else {
             return;
         };
@@ -22287,6 +22335,26 @@ impl LoadedSession {
         notify: bool,
         allow_banner_removal: bool,
     ) -> Option<BlockSetCheck> {
+        let replacement = self.world.state(id)?.clone();
+        let checked = self.check_block_set_without_door(
+            relative,
+            &replacement,
+            notify,
+            allow_banner_removal,
+        )?;
+        if notify && !self.door_cascade_safe(relative, &replacement) {
+            return None;
+        }
+        Some(checked)
+    }
+
+    fn check_block_set_without_door(
+        &self,
+        relative: IVec3,
+        replacement: &BlockState,
+        notify: bool,
+        allow_banner_removal: bool,
+    ) -> Option<BlockSetCheck> {
         let pos = add(self.origin, relative)?;
         if pos.y < self.bounds.min_y || pos.y >= self.bounds.max_y {
             return None;
@@ -22309,11 +22377,11 @@ impl LoadedSession {
             .and_then(|section| section.blocks.as_ref())
             .map(|blocks| blocks[index]);
         let old = original.unwrap_or(self.states[0]);
-        if old == id {
+        if self.world.state(old)? == replacement {
             return None;
         }
         let original_state = original.and_then(|old| self.world.state(old).cloned());
-        let replacement_state = self.world.state(id).cloned()?;
+        let replacement_state = replacement.clone();
         // Entity-bearing banners must go through their coordinated lifecycle.
         if !allow_banner_removal
             && original_state
@@ -22436,6 +22504,91 @@ impl LoadedSession {
             original_state,
             replacement_state,
         })
+    }
+
+    /// Check all vertical door updates before an edit that can remove or
+    /// synchronize another half. Other dependent blocks and loot tables must
+    /// also be safe before the first write is committed.
+    fn door_cascade_safe(&self, position: IVec3, replacement: &BlockState) -> bool {
+        let has_door_neighbor = [IVec3::NEG_Y, IVec3::Y].into_iter().any(|offset| {
+            add(position, offset).is_some_and(|neighbor| {
+                matches!(cell(&self.world, self.origin, self.bounds, neighbor, self.states[0]),
+                    Cell::State(id) if self.world.state(id).is_some_and(|block|
+                        crate::door_placement::item_kind(&block.name)
+                            == Some(crate::door_placement::DoorItem::Door)))
+            })
+        });
+        if !has_door_neighbor {
+            return true;
+        }
+
+        let mut planned = BTreeMap::from([(position.to_array(), replacement.clone())]);
+        let mut pending = VecDeque::from([(position, replacement.clone())]);
+        let mut steps = 0;
+        while let Some((source, changed)) = pending.pop_front() {
+            steps += 1;
+            if steps > 512 {
+                return false;
+            }
+            for offset in [IVec3::NEG_Y, IVec3::Y] {
+                let Some(neighbor) = add(source, offset) else {
+                    return false;
+                };
+                let Cell::State(id) = cell(
+                    &self.world,
+                    self.origin,
+                    self.bounds,
+                    neighbor,
+                    self.states[0],
+                ) else {
+                    return false;
+                };
+                let Some(actual) = self.world.state(id) else {
+                    return false;
+                };
+                let old = planned.get(&neighbor.to_array()).unwrap_or(actual);
+                if crate::door_placement::item_kind(&old.name)
+                    != Some(crate::door_placement::DoorItem::Door)
+                {
+                    continue;
+                }
+                if native_world::collision::door_open(old).is_none() {
+                    return false;
+                }
+                let direction = -offset;
+                let sturdy = if direction == IVec3::NEG_Y
+                    && old.properties.get("half").map(String::as_str) == Some("lower")
+                {
+                    let Some(sturdy) = button_support_face(&changed, IVec3::Y) else {
+                        return false;
+                    };
+                    Some(sturdy)
+                } else {
+                    None
+                };
+                let Some(next) = native_world::door::update_shape(old, direction, &changed, sturdy)
+                else {
+                    return false;
+                };
+                if next == *old {
+                    continue;
+                }
+                // A second edit to a not-yet-written virtual state requires a
+                // fuller transaction model; do not mutate the original world.
+                if old != actual
+                    || self
+                        .check_block_set_without_door(neighbor, &next, true, false)
+                        .is_none()
+                    || (next.name == "minecraft:air"
+                        && !self.can_stage_block_loot_without_entity(old))
+                {
+                    return false;
+                }
+                planned.insert(neighbor.to_array(), next.clone());
+                pending.push_back((neighbor, next));
+            }
+        }
+        true
     }
 
     /// Preflight dependent ladders before a support change is committed.
@@ -26274,8 +26427,8 @@ impl LoadedSession {
         self.set(position, next)
     }
 
-    /// Door halves copy the opposite half's complete state during a vertical
-    /// shape update. Unhandled removal and support changes block saving.
+    /// Door halves copy the opposite half's state or drop when their pair or
+    /// support disappears, just as Block.updateOrDestroy does on the server.
     fn update_door_neighbor(
         &mut self,
         position: IVec3,
@@ -26289,40 +26442,62 @@ impl LoadedSession {
         if native_world::collision::door_open(&old).is_none() {
             return false;
         }
-        if old.properties.get("half").map(String::as_str) == Some("lower")
-            && direction == IVec3::NEG_Y
-        {
-            if self
-                .world
-                .state(neighbor)
-                .and_then(|state| button_support_face(state, IVec3::Y))
-                != Some(true)
-            {
-                self.unresolved_door_shape = true;
-            }
-            return true;
-        }
+        let support = old.properties.get("half").map(String::as_str) == Some("lower")
+            && direction == IVec3::NEG_Y;
         let pair = matches!(
             (old.properties.get("half").map(String::as_str), direction),
             (Some("lower"), IVec3::Y) | (Some("upper"), IVec3::NEG_Y)
         );
-        if !pair {
+        if !pair && !support {
             return false;
         }
         let Some(other) = self.world.state(neighbor) else {
             self.unresolved_door_shape = true;
             return true;
         };
-        if native_world::collision::door_open(other).is_none()
-            || other.properties.get("half") == old.properties.get("half")
-        {
-            self.unresolved_door_shape = true;
-            return true;
-        }
-        let Some(next) = native_world::door::update_shape(&old, direction, other, None) else {
+        let sturdy = if support {
+            let Some(sturdy) = button_support_face(other, IVec3::Y) else {
+                self.unresolved_door_shape = true;
+                return true;
+            };
+            Some(sturdy)
+        } else {
+            None
+        };
+        let Some(next) = native_world::door::update_shape(&old, direction, other, sturdy) else {
             self.unresolved_door_shape = true;
             return true;
         };
+        if next.name == "minecraft:air" {
+            let Some(absolute) = add(self.origin, position) else {
+                self.unresolved_door_shape = true;
+                return true;
+            };
+            let Some(checked) = self.check_block_set(position, self.states[0], true, false) else {
+                self.unresolved_door_shape = true;
+                return true;
+            };
+            let Ok((drops, _)) = self.stage_block_loot_without_entity(&old) else {
+                self.unresolved_door_shape = true;
+                return true;
+            };
+            self.dropped_items.drop_block_resources(
+                absolute,
+                drops,
+                None,
+                self.block_drops,
+                &mut self.level_random,
+            );
+            assert!(self.apply_block_set(position, self.states[0], true, checked));
+            self.dispatch_vibration(
+                "minecraft:block_destroy",
+                absolute.as_dvec3() + DVec3::splat(0.5),
+                None,
+                None,
+                Some(&old.name),
+            );
+            return true;
+        }
         if next != old {
             let next = self.intern_block(next);
             if !self.set_with_shape_updates(position, next) {
@@ -55105,7 +55280,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn door_support_removal_is_marked_unresolved() {
+    fn door_support_removal_waits_for_available_loot() {
         let mut session = session();
         let support = IVec3::new(8, 4, 8);
         let lower = support + IVec3::Y;
@@ -55117,9 +55292,20 @@ pub(crate) mod tests {
         assert!(session.set_with_notify(upper, high, false));
         assert!(session.set(support, session.states[2]));
         assert!(!session.unresolved_door_shape);
-        assert!(session.set(support, session.states[0]));
-        assert!(session.unresolved_door_shape);
-        assert!(session.validate_generation_stage_block_readiness().is_err());
+        assert!(!session.set(support, session.states[0]));
+        assert!(!session.unresolved_door_shape);
+        assert!(
+            matches!(cell(&session.world, session.origin, session.bounds,
+            support, session.states[0]), Cell::State(id) if id == session.states[2])
+        );
+        assert!(
+            matches!(cell(&session.world, session.origin, session.bounds,
+            lower, session.states[0]), Cell::State(id) if id == low)
+        );
+        assert!(
+            matches!(cell(&session.world, session.origin, session.bounds,
+            upper, session.states[0]), Cell::State(id) if id == high)
+        );
     }
 
     #[test]

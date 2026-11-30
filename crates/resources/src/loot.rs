@@ -837,88 +837,88 @@ impl BlockLootTables {
     /// Read tables and referenced predicates from the configured world data packs.
     pub fn load(provider: &mut impl ResourceProvider) -> Result<Self> {
         let mut result = Self::default();
-        let names =
-            BASIC_BLOCKS
-                .into_iter()
-                .chain(
-                    native_core::leaf::LeafKind::ALL
-                        .into_iter()
-                        .map(|name| name.strip_prefix("minecraft:").unwrap()),
-                )
-                .chain(native_core::stairs::ITEMS.iter().copied())
-                .chain(
-                    native_core::button::Button::ALL
-                        .into_iter()
-                        .map(|button| button.id().strip_prefix("minecraft:").unwrap()),
-                )
-                .chain(
-                    native_core::wood::Planks::ALL
-                        .into_iter()
-                        .map(|planks| planks.id().strip_prefix("minecraft:").unwrap())
-                        .chain(std::iter::once("crafting_table")),
-                )
-                .chain(
-                    native_core::wood::Wood::all()
-                        .map(|wood| wood.id().strip_prefix("minecraft:").unwrap()),
-                )
-                .map(str::to_owned)
-                .chain(native_core::wood::Planks::ALL.into_iter().map(|planks| {
-                    format!(
-                        "{}_trapdoor",
+        let names = BASIC_BLOCKS
+            .into_iter()
+            .chain(
+                native_core::leaf::LeafKind::ALL
+                    .into_iter()
+                    .map(|name| name.strip_prefix("minecraft:").unwrap()),
+            )
+            .chain(native_core::stairs::ITEMS.iter().copied())
+            .chain(
+                native_core::button::Button::ALL
+                    .into_iter()
+                    .map(|button| button.id().strip_prefix("minecraft:").unwrap()),
+            )
+            .chain(
+                native_core::wood::Planks::ALL
+                    .into_iter()
+                    .map(|planks| planks.id().strip_prefix("minecraft:").unwrap())
+                    .chain(std::iter::once("crafting_table")),
+            )
+            .chain(
+                native_core::wood::Wood::all()
+                    .map(|wood| wood.id().strip_prefix("minecraft:").unwrap()),
+            )
+            .map(str::to_owned)
+            .chain(
+                native_core::wood::Planks::ALL
+                    .into_iter()
+                    .map(|planks| {
                         planks
                             .id()
                             .strip_prefix("minecraft:")
                             .and_then(|name| name.strip_suffix("_planks"))
                             .expect("vanilla planks have a block family")
-                    )
-                }))
-                .chain(
-                    [
-                        "iron_trapdoor",
-                        "copper_trapdoor",
-                        "exposed_copper_trapdoor",
-                        "weathered_copper_trapdoor",
-                        "oxidized_copper_trapdoor",
-                        "waxed_copper_trapdoor",
-                        "waxed_exposed_copper_trapdoor",
-                        "waxed_weathered_copper_trapdoor",
-                        "waxed_oxidized_copper_trapdoor",
-                    ]
-                    .map(str::to_owned),
-                )
-                .chain(native_core::stairs::ITEMS.iter().map(|name| {
+                    })
+                    .chain([
+                        "iron",
+                        "copper",
+                        "exposed_copper",
+                        "weathered_copper",
+                        "oxidized_copper",
+                        "waxed_copper",
+                        "waxed_exposed_copper",
+                        "waxed_weathered_copper",
+                        "waxed_oxidized_copper",
+                    ])
+                    .flat_map(|family| [format!("{family}_door"), format!("{family}_trapdoor")]),
+            )
+            .chain(
+                native_core::stairs::ITEMS.iter().map(|name| {
                     format!("{}_slab", name.strip_suffix("_stairs").expect("stair item"))
-                }))
-                .chain(
-                    [
-                        "cut_red_sandstone_slab",
-                        "cut_sandstone_slab",
-                        "petrified_oak_slab",
-                        "smooth_stone_slab",
-                    ]
-                    .map(str::to_owned),
-                )
-                .chain(
-                    [
-                        "white",
-                        "orange",
-                        "magenta",
-                        "light_blue",
-                        "yellow",
-                        "lime",
-                        "pink",
-                        "gray",
-                        "light_gray",
-                        "cyan",
-                        "purple",
-                        "blue",
-                        "brown",
-                        "green",
-                        "red",
-                        "black",
-                    ]
-                    .map(|color| format!("{color}_banner")),
-                );
+                }),
+            )
+            .chain(
+                [
+                    "cut_red_sandstone_slab",
+                    "cut_sandstone_slab",
+                    "petrified_oak_slab",
+                    "smooth_stone_slab",
+                ]
+                .map(str::to_owned),
+            )
+            .chain(
+                [
+                    "white",
+                    "orange",
+                    "magenta",
+                    "light_blue",
+                    "yellow",
+                    "lime",
+                    "pink",
+                    "gray",
+                    "light_gray",
+                    "cyan",
+                    "purple",
+                    "blue",
+                    "brown",
+                    "green",
+                    "red",
+                    "black",
+                ]
+                .map(|color| format!("{color}_banner")),
+            );
         for name in names {
             let id = ResourceId::parse(&format!("minecraft:blocks/{name}"))?;
             let path = format!("data/{}/loot_table/{}.json", id.namespace, id.path);

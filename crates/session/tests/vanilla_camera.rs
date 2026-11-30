@@ -370,3 +370,75 @@ fn walking_camera_matrix_matches_vanilla() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
+fn hurt_and_death_camera_matrices_match_vanilla() {
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("APPDATA").unwrap()).join(".minecraft"));
+    let _verified = native_resources::packs::ResourceStack::open(&game).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("HurtCameraOracle.java");
+    std::fs::write(&source, include_str!("java/HurtCameraOracle.java")).unwrap();
+    let cp = classpath(&game, temp.path());
+    run(Command::new(java_bin().join("javac"))
+        .arg("-cp")
+        .arg(&cp)
+        .arg(&source));
+
+    let mut cases = Vec::new();
+    let mut expected = Vec::new();
+    for hurt in [0, 1, 3, 5, 9, 10] {
+        for direction in [-180.0_f32, -45.0, 0.0, 30.0, 180.0] {
+            for partial in [0.0_f32, 0.125, 0.5, 1.0] {
+                for strength in [0.0_f64, 0.3, 1.0] {
+                    for death in [None, Some(0_u64), Some(1), Some(5), Some(20), Some(30)] {
+                        cases.push(json!({"hurt": hurt, "direction": direction, "partial": partial, "strength": strength, "death": death}));
+                        expected.push(
+                            native_session::camera::hurt_transform(
+                                hurt, direction, partial, strength, death,
+                            )
+                            .to_cols_array(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let input = temp.path().join("input.json");
+    let output = temp.path().join("output.json");
+    std::fs::write(&input, serde_json::to_vec(&cases).unwrap()).unwrap();
+    run(Command::new(java_bin().join("java"))
+        .arg("-cp")
+        .arg(&cp)
+        .arg("HurtCameraOracle")
+        .arg(&input)
+        .arg(&output));
+    let actual: Value = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    assert_eq!(actual["unlocated_angle"], 0.0);
+    assert_eq!(actual["health_events"], json!([0, 10, 10, 8, 10, 37.0]));
+    for row in actual["directions"].as_array().unwrap() {
+        let row = row.as_array().unwrap();
+        let offset = DVec3::new(row[0].as_f64().unwrap(), 0.0, row[1].as_f64().unwrap());
+        let yaw = row[2].as_f64().unwrap() as f32;
+        let expected = row[3].as_f64().unwrap() as f32;
+        let actual = native_session::camera::damage_direction(offset, yaw);
+        assert!(
+            (actual - expected).abs() < 0.000_01,
+            "offset {offset:?}, yaw {yaw}"
+        );
+    }
+    let matrices = actual["matrices"].as_array().unwrap();
+    assert_eq!(matrices.len(), expected.len());
+    for (index, (actual, expected)) in matrices.iter().zip(expected).enumerate() {
+        for (component, expected) in actual.as_array().unwrap().iter().zip(expected) {
+            let actual = component.as_f64().unwrap() as f32;
+            assert!(
+                (actual - expected).abs() < 0.000_01,
+                "case {index}: Java {actual}, Rust {expected}; input {}",
+                cases[index]
+            );
+        }
+    }
+}

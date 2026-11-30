@@ -210,6 +210,8 @@ pub struct Renderer {
     view_yaw: f32,
     view_bobbing: bool,
     bob_transform: Mat4,
+    damage_tilt_strength: f64,
+    hurt_transform: Mat4,
     depth: wgpu::TextureView,
     sky_clear: wgpu::Color,
     sky_rgb: Option<[f32; 3]>,
@@ -582,11 +584,25 @@ impl Renderer {
         self.bob_transform = camera.bob_transform(partial);
     }
 
-    fn effective_bob(&self) -> Mat4 {
+    pub fn set_damage_tilt_strength(&mut self, strength: f64) {
+        self.damage_tilt_strength = strength.clamp(0.0, 1.0);
+    }
+
+    pub fn set_camera_hurt(&mut self, snapshot: &WorldSnapshot, partial: f32) {
+        let death_ticks = snapshot
+            .death
+            .map(|death| snapshot.tick.saturating_sub(death.tick));
+        self.hurt_transform =
+            snapshot
+                .camera
+                .hurt_transform(partial, self.damage_tilt_strength, death_ticks);
+    }
+
+    fn camera_transform(&self) -> Mat4 {
         if self.view_bobbing {
-            self.bob_transform
+            self.hurt_transform * self.bob_transform
         } else {
-            Mat4::IDENTITY
+            self.hurt_transform
         }
     }
 
@@ -665,7 +681,7 @@ impl Renderer {
         );
         let camera = CameraUniform {
             view_projection: (projection
-                * self.effective_bob()
+                * self.camera_transform()
                 * Mat4::look_to_rh(eye, direction, camera_up(direction, self.view_yaw)))
             .to_cols_array_2d(),
             viewport: [width as f32, height as f32],
@@ -1442,6 +1458,8 @@ impl Renderer {
             view_yaw: 0.0,
             view_bobbing: true,
             bob_transform: Mat4::IDENTITY,
+            damage_tilt_strength: 1.0,
+            hurt_transform: Mat4::IDENTITY,
             depth,
             sky_clear: wgpu::Color {
                 r: 0.35,
@@ -1912,6 +1930,7 @@ impl Renderer {
     ) -> Result<()> {
         self.set_fov_modifier(snapshot.camera.fov_modifier(partial_tick));
         self.set_camera_bob(&snapshot.camera, partial_tick);
+        self.set_camera_hurt(snapshot, partial_tick);
         self.preview_mode = false;
         self.translucent_count = 0;
         let world = snapshot
@@ -2390,15 +2409,16 @@ impl Renderer {
         // Java uses its separate 70-degree HUD FOV for the player's hands.
         let hand_projection = perspective(70.0, aspect);
         let view = Mat4::look_to_rh(eye, direction, camera_up(direction, self.view_yaw));
+        let camera_transform = self.camera_transform();
         let camera = CameraUniform {
-            view_projection: (projection * self.effective_bob() * view).to_cols_array_2d(),
+            view_projection: (projection * camera_transform * view).to_cols_array_2d(),
             viewport: [self.config.width as f32, self.config.height as f32],
             padding: [0.0; 2],
         };
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&camera));
         let sky_matrix = projection
-            * self.effective_bob()
+            * camera_transform
             * Mat4::look_to_rh(Vec3::ZERO, direction, camera_up(direction, self.view_yaw));
         let sky_background = self.sky_rgb.unwrap_or_else(|| {
             let convert = |component: f64| {
@@ -2603,7 +2623,7 @@ impl Renderer {
                 &mut encoder,
                 view,
                 &self.depth,
-                hand_projection * self.effective_bob(),
+                hand_projection * camera_transform,
             );
         }
         if let Some(overlay) = &mut self.water_overlay {

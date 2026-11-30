@@ -102,6 +102,28 @@ fn hurt_time_tracks_accepted_hits_at_the_correct_tick_phase() {
     assert!(touching_fire.unresolved_player_fire_contact);
 }
 
+#[test]
+fn camera_hurt_time_is_not_loaded_from_server_and_tracks_health_sync() {
+    let source = player_source(vec![Tag::Short(4)]);
+    let mut test = session();
+    test.set_random_tick_speed(0);
+    test.set_player_vitals(crate::survival::PlayerVitals::default());
+    test.restore_saved_player_inventory(&source).unwrap();
+    assert_eq!(
+        test.camera.hurt_transform(0.5, 1.0, None),
+        glam::Mat4::IDENTITY
+    );
+    assert!(test.player_damage(2.0, "minecraft:cactus", DeathCause::Cactus));
+    test.update(TICK);
+    assert_eq!(test.player_hurt_time, 9);
+    let first = test.snapshot().camera.hurt_transform(0.5, 1.0, None);
+    assert_ne!(first, glam::Mat4::IDENTITY);
+    assert!(test.player_damage(3.0, "minecraft:cactus", DeathCause::Cactus));
+    test.update(TICK);
+    assert_eq!(test.player_hurt_time, 8);
+    assert_eq!(test.snapshot().camera.hurt_transform(0.5, 1.0, None), first);
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 #[ignore = "requires Minecraft 26.3 and Java 25 JDK"]

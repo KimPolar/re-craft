@@ -252,6 +252,7 @@ pub struct VideoSettings {
     /// Walking camera motion, controlled by the accessibility screen.
     pub view_bobbing: bool,
     pub fov_effect_scale: UnitInterval,
+    pub damage_tilt_strength: UnitInterval,
     pub glint_speed: UnitInterval,
     pub glint_strength: UnitInterval,
     pub panorama_speed: UnitInterval,
@@ -327,6 +328,7 @@ impl Default for VideoSettings {
             fov: 70,
             view_bobbing: true,
             fov_effect_scale: UnitInterval::new(1.0),
+            damage_tilt_strength: UnitInterval::new(1.0),
             glint_speed: UnitInterval::new(0.5),
             glint_strength: UnitInterval::new(0.75),
             panorama_speed: UnitInterval::new(1.0),
@@ -418,6 +420,7 @@ impl VideoSettings {
             glint_speed: self.glint_speed.valid_or(0.5),
             brightness: self.brightness.valid_or(0.5),
             fov_effect_scale: self.fov_effect_scale.valid_or(1.0),
+            damage_tilt_strength: self.damage_tilt_strength.valid_or(1.0),
             glint_strength: self.glint_strength.valid_or(0.75),
             panorama_speed: self.panorama_speed.valid_or(1.0),
             mouse_sensitivity: self.mouse_sensitivity.valid_or(0.5),
@@ -898,6 +901,7 @@ mod tests {
             glint_strength: UnitInterval::new(0.0),
             panorama_speed: UnitInterval::new(0.25),
             fov_effect_scale: UnitInterval::new(0.4),
+            damage_tilt_strength: UnitInterval::new(0.6),
             ..VideoSettings::default()
         };
         let data = serde_json::to_vec(&video).unwrap();
@@ -908,14 +912,16 @@ mod tests {
         assert_eq!(value["glint_strength"], 0.0);
         assert_eq!(value["panorama_speed"], 0.25);
         assert_eq!(value["fov_effect_scale"], 0.4);
+        assert_eq!(value["damage_tilt_strength"], 0.6);
         let invalid: VideoSettings = serde_json::from_str(
-            r#"{"glint_speed":1.5,"glint_strength":-1.0,"panorama_speed":2.0,"fov_effect_scale":-1.0}"#,
+            r#"{"glint_speed":1.5,"glint_strength":-1.0,"panorama_speed":2.0,"fov_effect_scale":-1.0,"damage_tilt_strength":1.1}"#,
         )
         .unwrap();
         assert_eq!(invalid.valid().glint_speed.value(), 0.5);
         assert_eq!(invalid.valid().glint_strength.value(), 0.75);
         assert_eq!(invalid.valid().panorama_speed.value(), 1.0);
         assert_eq!(invalid.valid().fov_effect_scale.value(), 1.0);
+        assert_eq!(invalid.valid().damage_tilt_strength.value(), 1.0);
     }
 
     #[test]

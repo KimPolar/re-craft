@@ -13,6 +13,9 @@ pub struct CameraMotion {
     walk_distance: f32,
     previous_bob: f32,
     bob: f32,
+    hurt_time: i32,
+    hurt_direction: f32,
+    synchronized_health: Option<f32>,
 }
 
 impl CameraMotion {
@@ -28,6 +31,9 @@ impl CameraMotion {
             walk_distance: 0.0,
             previous_bob: 0.0,
             bob: 0.0,
+            hurt_time: 0,
+            hurt_direction: 0.0,
+            synchronized_health: None,
         }
     }
 
@@ -109,6 +115,54 @@ impl CameraMotion {
         self.walk_distance += f64::from(x * x + z * z).sqrt() as f32 * 0.6;
     }
 
+    /// Advance the client-side animation separately from the saved server timer.
+    pub(crate) fn tick_hurt(&mut self) {
+        if self.hurt_time > 0 {
+            self.hurt_time -= 1;
+        }
+    }
+
+    /// A fresh damage event reaches the local client even when absorption
+    /// prevents health loss. Its direction is sent by a separate event.
+    pub(crate) fn damage_event(&mut self) {
+        self.hurt_time = 10;
+    }
+
+    pub(crate) fn damage_from_source(&mut self, source_offset: DVec3, player_yaw: f32) {
+        self.hurt_direction = damage_direction(source_offset, player_yaw.to_degrees() - 180.0);
+    }
+
+    pub(crate) fn initialize_health(&mut self, health: f32) {
+        self.synchronized_health = Some(health);
+    }
+
+    /// LocalPlayer.hurtTo starts the animation again on a health decrease,
+    /// including a stronger hit received during the server's damage cooldown.
+    pub(crate) fn synchronize_health(&mut self, health: f32) {
+        if self
+            .synchronized_health
+            .is_some_and(|previous| health < previous)
+        {
+            self.hurt_time = 10;
+        }
+        self.synchronized_health = Some(health);
+    }
+
+    pub fn hurt_transform(
+        &self,
+        partial_tick: f32,
+        strength: f64,
+        death_ticks: Option<u64>,
+    ) -> Mat4 {
+        hurt_transform(
+            self.hurt_time,
+            self.hurt_direction,
+            partial_tick,
+            strength,
+            death_ticks,
+        )
+    }
+
     /// Vanilla's walking transform is applied to both the scene and held items.
     pub fn bob_transform(&self, partial_tick: f32) -> Mat4 {
         let fraction = partial_tick.clamp(0.0, 1.0);
@@ -144,6 +198,40 @@ impl CameraMotion {
     }
 }
 
+/// ServerPlayer.indicateDamage uses the source's horizontal offset and yaw.
+pub fn damage_direction(source_offset: DVec3, java_yaw: f32) -> f32 {
+    (crate::respawn::java_atan2(source_offset.z, source_offset.x) * 57.295_776_367_187_5
+        - f64::from(java_yaw)) as f32
+}
+
+/// Java 26.3's camera damage and death rotations before walking bobbing.
+pub fn hurt_transform(
+    hurt_time: i32,
+    hurt_direction: f32,
+    partial_tick: f32,
+    strength: f64,
+    death_ticks: Option<u64>,
+) -> Mat4 {
+    let partial = partial_tick.clamp(0.0, 1.0);
+    let death = death_ticks.map_or(Mat4::IDENTITY, |ticks| {
+        let time = ((ticks.min(20) as f32) + partial).min(20.0);
+        Mat4::from_rotation_z((40.0_f32 - 8000.0_f32 / (time + 200.0)).to_radians())
+    });
+    let remaining = hurt_time as f32 - partial;
+    if remaining <= 0.0 || strength == 0.0 {
+        return death;
+    }
+    let phase = remaining / 10.0;
+    let phase = phase * phase * phase * phase * std::f32::consts::PI;
+    let sine = crate::physics::java_sin(f64::from(phase), false);
+    let tilt = (f64::from(-sine) * 14.0 * strength) as f32;
+    let direction = hurt_direction.to_radians();
+    death
+        * Mat4::from_rotation_y(-direction)
+        * Mat4::from_rotation_z(tilt.to_radians())
+        * Mat4::from_rotation_y(direction)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,6 +239,29 @@ mod tests {
         CROUCH_EYE_HEIGHT, EYE_HEIGHT, GameSession, LocalSession, PlayerCommand, PlayerPose,
     };
     use std::time::Duration;
+
+    #[test]
+    fn client_hurt_events_and_health_updates_have_separate_timing() {
+        let mut camera = CameraMotion::new(DVec3::ZERO, 1.62);
+        camera.initialize_health(20.0);
+        camera.damage_event();
+        camera.damage_from_source(DVec3::ZERO, std::f32::consts::PI);
+        assert_eq!(camera.hurt_time, 10);
+        assert!((camera.hurt_direction - 0.0).abs() < 0.0001);
+        camera.tick_hurt();
+        camera.synchronize_health(19.0);
+        assert_eq!(camera.hurt_time, 10);
+        camera.tick_hurt();
+        camera.synchronize_health(19.0);
+        assert_eq!(camera.hurt_time, 9);
+        camera.synchronize_health(18.0);
+        assert_eq!(camera.hurt_time, 10);
+        camera.tick_hurt();
+        camera.synchronize_health(20.0);
+        assert_eq!(camera.hurt_time, 9);
+        assert_eq!(camera.hurt_transform(0.5, 0.0, None), Mat4::IDENTITY);
+        assert_ne!(camera.hurt_transform(0.5, 0.0, Some(5)), Mat4::IDENTITY);
+    }
 
     #[test]
     fn entity_eye_uses_current_pose_instead_of_smoothed_camera_height() {

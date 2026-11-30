@@ -111,7 +111,7 @@ fn look_at_spawn_yaw(position: DVec3, pos: IVec3) -> f32 {
 
 /// Mth.atan2's lookup and correction, including Java's inverse-square-root
 /// approximation. Called only for finite stand-up positions.
-fn java_atan2(mut y: f64, mut x: f64) -> f64 {
+pub(crate) fn java_atan2(mut y: f64, mut x: f64) -> f64 {
     let length_squared = x * x + y * y;
     if length_squared.is_nan() {
         return f64::NAN;

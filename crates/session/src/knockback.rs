@@ -1,4 +1,4 @@
-//! Java's living-entity knockback for a damage source without a position.
+//! Java's living-entity knockback for positioned and unlocated damage.
 use glam::DVec3;
 use native_core::random::LegacyRandom;
 
@@ -8,11 +8,21 @@ pub(crate) fn from_unlocated_damage(
     resistance: f64,
     random: &mut LegacyRandom,
 ) -> DVec3 {
+    from_damage(velocity, on_ground, resistance, random, DVec3::ZERO)
+}
+
+pub(crate) fn from_damage(
+    velocity: DVec3,
+    on_ground: bool,
+    resistance: f64,
+    random: &mut LegacyRandom,
+    source_offset: DVec3,
+) -> DVec3 {
     let strength = f64::from(0.4_f32) * (1.0 - resistance);
     if strength <= 0.0 {
         return velocity;
     }
-    let (mut x, mut z) = (0.0, 0.0);
+    let (mut x, mut z) = (source_offset.x, source_offset.z);
     while x * x + z * z < f64::from(1.0e-5_f32) {
         x = (random.next_double() - random.next_double()) * 0.01;
         z = (random.next_double() - random.next_double()) * 0.01;
@@ -48,7 +58,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
-    fn player_unlocated_knockback_and_lava_sound_random_match_java() {
+    fn player_knockback_and_lava_sound_random_match_java() {
         use std::{path::PathBuf, process::Command};
         let game = std::env::var_os("MINECRAFT_DIR")
             .map(PathBuf::from)
@@ -101,7 +111,7 @@ mod tests {
         );
         let rows: Vec<serde_json::Value> =
             serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
-        assert_eq!(rows.len(), 120);
+        assert_eq!(rows.len(), 480);
         for row in rows {
             let initial = row["initial"].as_array().unwrap();
             let velocity = DVec3::new(
@@ -110,11 +120,17 @@ mod tests {
                 initial[2].as_f64().unwrap(),
             );
             let mut random = LegacyRandom::new(row["seed"].as_i64().unwrap());
-            let actual = from_unlocated_damage(
+            let offset = row["offset"].as_array().unwrap();
+            let actual = from_damage(
                 velocity,
                 row["grounded"].as_bool().unwrap(),
                 row["resistance"].as_f64().unwrap(),
                 &mut random,
+                DVec3::new(
+                    offset[0].as_f64().unwrap(),
+                    0.0,
+                    offset[1].as_f64().unwrap(),
+                ),
             );
             let expected = row["result"].as_array().unwrap();
             for (component, expected) in actual.to_array().into_iter().zip(expected) {

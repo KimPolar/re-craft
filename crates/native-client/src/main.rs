@@ -2301,9 +2301,14 @@ fn apply_game_video(
         renderer.set_fov(next.fov);
     }
     if next.view_bobbing != current.view_bobbing
-        && let Some(renderer) = renderer
+        && let Some(renderer) = renderer.as_deref_mut()
     {
         renderer.set_view_bobbing(next.view_bobbing);
+    }
+    if next.damage_tilt_strength != current.damage_tilt_strength
+        && let Some(renderer) = renderer
+    {
+        renderer.set_damage_tilt_strength(next.damage_tilt_strength.value());
     }
     *current = next;
 }
@@ -3060,6 +3065,7 @@ impl ApplicationHandler for App {
         };
         renderer.set_fov(self.video.fov);
         renderer.set_view_bobbing(self.video.view_bobbing);
+        renderer.set_damage_tilt_strength(self.video.damage_tilt_strength.value());
         #[cfg(debug_assertions)]
         println!("Graphics backend: {}", renderer.backend_name);
         self.window = Some(window);

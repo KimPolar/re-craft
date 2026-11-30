@@ -1572,6 +1572,7 @@ impl Viewer {
             renderer.set_banner_time(snapshot.game_time, play.session.partial_tick());
             renderer.set_fov_modifier(snapshot.camera.fov_modifier(play.session.partial_tick()));
             renderer.set_camera_bob(&snapshot.camera, play.session.partial_tick());
+            renderer.set_camera_hurt(snapshot, play.session.partial_tick());
             if let Err(error) = renderer.update_experience_orbs(
                 &snapshot.experience_orbs,
                 self.scene.origin,
@@ -1708,6 +1709,7 @@ impl ApplicationHandler for Viewer {
         };
         renderer.set_fov(self.video.fov);
         renderer.set_view_bobbing(self.video.view_bobbing);
+        renderer.set_damage_tilt_strength(self.video.damage_tilt_strength.value());
         if self
             .play
             .as_ref()

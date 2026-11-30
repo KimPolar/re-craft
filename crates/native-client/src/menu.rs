@@ -110,6 +110,7 @@ enum ButtonId {
     Accessibility,
     ViewBobbing,
     FovEffectScale,
+    DamageTilt,
     GlintSpeed,
     GlintStrength,
     PanoramaSpeed,
@@ -174,6 +175,7 @@ impl ButtonId {
         match self {
             Self::ViewBobbing => Some(AccessibilityControl::ViewBobbing),
             Self::FovEffectScale => Some(AccessibilityControl::FovEffectScale),
+            Self::DamageTilt => Some(AccessibilityControl::DamageTilt),
             Self::GlintSpeed => Some(AccessibilityControl::GlintSpeed),
             Self::GlintStrength => Some(AccessibilityControl::GlintStrength),
             Self::PanoramaSpeed => Some(AccessibilityControl::PanoramaSpeed),
@@ -2392,6 +2394,7 @@ impl<'a> Menu<'a> {
                     ButtonId::MenuBlur,
                     ButtonId::ViewBobbing,
                     ButtonId::FovEffectScale,
+                    ButtonId::DamageTilt,
                     ButtonId::GlintSpeed,
                     ButtonId::GlintStrength,
                     ButtonId::PanoramaSpeed,
@@ -2761,6 +2764,7 @@ impl<'a> Menu<'a> {
                 self.state.video_dirty = true;
             }
             ButtonId::FovEffectScale
+            | ButtonId::DamageTilt
             | ButtonId::GlintSpeed
             | ButtonId::GlintStrength
             | ButtonId::PanoramaSpeed
@@ -4243,6 +4247,7 @@ impl ApplicationHandler for Menu<'_> {
                                 | ButtonId::VideoBrightness
                                 | ButtonId::OptionsFov
                                 | ButtonId::FovEffectScale
+                                | ButtonId::DamageTilt
                                 | ButtonId::GlintSpeed
                                 | ButtonId::GlintStrength
                                 | ButtonId::PanoramaSpeed
@@ -4278,6 +4283,7 @@ impl ApplicationHandler for Menu<'_> {
                                 | ButtonId::OptionsFov
                                 | ButtonId::ViewBobbing
                                 | ButtonId::FovEffectScale
+                                | ButtonId::DamageTilt
                                 | ButtonId::GlintSpeed
                                 | ButtonId::GlintStrength
                                 | ButtonId::PanoramaSpeed
@@ -5017,6 +5023,7 @@ impl ApplicationHandler for Menu<'_> {
                             Some(
                                 ButtonId::GlintSpeed
                                     | ButtonId::FovEffectScale
+                                    | ButtonId::DamageTilt
                                     | ButtonId::GlintStrength
                                     | ButtonId::PanoramaSpeed
                                     | ButtonId::MenuBlur
@@ -5070,6 +5077,7 @@ impl ApplicationHandler for Menu<'_> {
                             id,
                             ButtonId::GlintSpeed
                                 | ButtonId::FovEffectScale
+                                | ButtonId::DamageTilt
                                 | ButtonId::GlintStrength
                                 | ButtonId::PanoramaSpeed
                                 | ButtonId::MenuBlur

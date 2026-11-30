@@ -92,6 +92,7 @@ enum PauseButton {
     Accessibility,
     ViewBobbing,
     FovEffectScale,
+    DamageTilt,
     GlintSpeed,
     GlintStrength,
     PanoramaSpeed,
@@ -118,6 +119,7 @@ impl PauseButton {
         match self {
             Self::ViewBobbing => Some(AccessibilityControl::ViewBobbing),
             Self::FovEffectScale => Some(AccessibilityControl::FovEffectScale),
+            Self::DamageTilt => Some(AccessibilityControl::DamageTilt),
             Self::GlintSpeed => Some(AccessibilityControl::GlintSpeed),
             Self::GlintStrength => Some(AccessibilityControl::GlintStrength),
             Self::PanoramaSpeed => Some(AccessibilityControl::PanoramaSpeed),
@@ -1604,6 +1606,7 @@ impl GameUi {
                         |control| match control {
                             AccessibilityControl::ViewBobbing => PauseButton::ViewBobbing,
                             AccessibilityControl::FovEffectScale => PauseButton::FovEffectScale,
+                            AccessibilityControl::DamageTilt => PauseButton::DamageTilt,
                             AccessibilityControl::GlintSpeed => PauseButton::GlintSpeed,
                             AccessibilityControl::GlintStrength => PauseButton::GlintStrength,
                             AccessibilityControl::PanoramaSpeed => PauseButton::PanoramaSpeed,
@@ -1782,6 +1785,7 @@ impl GameUi {
                 PauseAction::None
             }
             PauseButton::FovEffectScale
+            | PauseButton::DamageTilt
             | PauseButton::GlintSpeed
             | PauseButton::GlintStrength
             | PauseButton::PanoramaSpeed
@@ -2005,6 +2009,7 @@ impl GameUi {
                 | PauseButton::VideoBrightness
                 | PauseButton::GlintSpeed
                 | PauseButton::FovEffectScale
+                | PauseButton::DamageTilt
                 | PauseButton::GlintStrength
                 | PauseButton::PanoramaSpeed
                 | PauseButton::MenuBlur
@@ -2277,6 +2282,7 @@ impl GameUi {
                     PauseButton::MenuBlur,
                     PauseButton::ViewBobbing,
                     PauseButton::FovEffectScale,
+                    PauseButton::DamageTilt,
                     PauseButton::GlintSpeed,
                     PauseButton::GlintStrength,
                     PauseButton::PanoramaSpeed,
@@ -2364,6 +2370,7 @@ impl GameUi {
                 Some(
                     PauseButton::GlintSpeed
                         | PauseButton::FovEffectScale
+                        | PauseButton::DamageTilt
                         | PauseButton::GlintStrength
                         | PauseButton::PanoramaSpeed
                         | PauseButton::MenuBlur
@@ -2516,6 +2523,7 @@ impl GameUi {
                     | PauseButton::VideoBrightness
                     | PauseButton::GlintSpeed
                     | PauseButton::FovEffectScale
+                    | PauseButton::DamageTilt
                     | PauseButton::GlintStrength
                     | PauseButton::PanoramaSpeed
                     | PauseButton::MenuBlur
@@ -6312,6 +6320,13 @@ mod inventory_tests {
         ui.pause_key(KeyCode::ArrowLeft, false);
         assert_eq!(
             ui.video_settings().fov_effect_scale.value(),
+            1.0 + f64::from(-1.0_f32 / 142.0)
+        );
+        ui.pause_key(KeyCode::Tab, false);
+        assert_eq!(ui.pause_focus, Some(PauseButton::DamageTilt));
+        ui.pause_key(KeyCode::ArrowLeft, false);
+        assert_eq!(
+            ui.video_settings().damage_tilt_strength.value(),
             1.0 + f64::from(-1.0_f32 / 142.0)
         );
         ui.pause_key(KeyCode::Tab, false);

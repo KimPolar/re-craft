@@ -877,8 +877,10 @@ impl LocalSession {
             return;
         }
         if outcome.fresh_hit {
+            self.camera.damage_event();
             match self.fall.blocks_damage_knockback(source) {
                 Ok(false) => {
+                    self.camera.damage_from_source(DVec3::ZERO, self.player.yaw);
                     let base = player_data::SavedAttribute::with_base(0.0);
                     let resistance = match &self.enchantments {
                         Some(registry) => equipment_attributes::knockback_resistance(
@@ -1218,6 +1220,7 @@ impl LocalSession {
 
     pub fn set_player_vitals(&mut self, vitals: survival::PlayerVitals) {
         self.vitals = vitals;
+        self.camera.initialize_health(vitals.health);
         self.death = (vitals.health <= 0.0).then_some(DeathInfo {
             cause: DeathCause::Unknown,
             tick: self.tick,
@@ -1231,6 +1234,7 @@ impl LocalSession {
         let snapshot = Arc::make_mut(&mut self.snapshot);
         snapshot.vitals = vitals;
         snapshot.death = self.death;
+        snapshot.camera = self.camera;
     }
 
     pub fn set_survival_rules(&mut self, rules: survival::SurvivalRules) {
@@ -1500,6 +1504,7 @@ impl LocalSession {
     }
 
     fn advance_tick(&mut self) {
+        self.camera.tick_hurt();
         // Java ticks the camera before ticking the player entity.
         let camera_target_eye_height = self.player.pose.eye_height();
         let camera_sprinting = self.sprint.active;
@@ -2379,6 +2384,7 @@ impl LocalSession {
         if self.death.is_some() {
             self.process_death();
         }
+        self.camera.synchronize_health(self.vitals.health);
         self.tick += 1;
     }
 
@@ -3087,6 +3093,7 @@ mod tests {
         }
         let registry =
             Arc::new(native_resources::enchantments::OxygenEnchantments::load(&mut Data).unwrap());
+        let mut expected_camera = None;
         for frames in [1, 5] {
             let mut test = LocalSession::demo();
             let effect = survival::EffectDuration {
@@ -3112,6 +3119,12 @@ mod tests {
                 test.update(TICK / frames);
             }
             assert_eq!(test.vitals.health, 9.0);
+            let camera = test.snapshot().camera.hurt_transform(0.5, 1.0, None);
+            assert_ne!(camera, glam::Mat4::IDENTITY);
+            if let Some(expected) = expected_camera {
+                assert_eq!(camera, expected);
+            }
+            expected_camera = Some(camera);
             let sounds = test.take_consume_sounds();
             assert_eq!(sounds.len(), 1);
             assert_eq!(sounds[0].info.event, "entity.player.hurt");

@@ -3435,6 +3435,7 @@ impl LoadedSession {
     /// Restore health and food before play begins. World files remain untouched.
     pub fn set_player_vitals(&mut self, vitals: crate::survival::PlayerVitals) {
         self.vitals = vitals;
+        self.camera.initialize_health(vitals.health);
         self.death = (vitals.health <= 0.0).then_some(DeathInfo {
             cause: DeathCause::Unknown,
             tick: self.tick,
@@ -3454,6 +3455,7 @@ impl LoadedSession {
         let snapshot = Arc::make_mut(&mut self.snapshot);
         snapshot.vitals = vitals;
         snapshot.death = self.death;
+        snapshot.camera = self.camera;
     }
 
     pub fn set_player_score(&mut self, score: i32) {
@@ -3534,6 +3536,16 @@ impl LoadedSession {
         source: &'static str,
         cause: DeathCause,
     ) -> Option<crate::fall::DamageOutcome> {
+        self.apply_player_damage_at(amount, source, cause, None)
+    }
+
+    fn apply_player_damage_at(
+        &mut self,
+        amount: f32,
+        source: &'static str,
+        cause: DeathCause,
+        source_position: Option<DVec3>,
+    ) -> Option<crate::fall::DamageOutcome> {
         let previous_inventory = Arc::clone(&self.inventory);
         let outcome = match self.fall.damage_with_equipment(
             amount,
@@ -3560,7 +3572,7 @@ impl LoadedSession {
             return Some(outcome);
         }
         self.queue_broken_equipment(&previous_inventory);
-        self.player_damage_feedback(source, outcome);
+        self.player_damage_feedback(source, outcome, source_position);
         if self.death.is_none() && self.vitals.health <= 0.0 {
             self.death = Some(DeathInfo {
                 cause,
@@ -3576,23 +3588,34 @@ impl LoadedSession {
         Some(outcome)
     }
 
-    fn player_damage_feedback(&mut self, source: &str, outcome: crate::fall::DamageOutcome) {
+    fn player_damage_feedback(
+        &mut self,
+        source: &str,
+        outcome: crate::fall::DamageOutcome,
+        source_position: Option<DVec3>,
+    ) {
         if !outcome.accepted {
             return;
         }
         if outcome.fresh_hit {
+            self.camera.damage_event();
             // LivingEntity resets the saved hurt animation only for a fresh
             // hit; a stronger hit during the cooldown keeps its current time.
             self.player_hurt_time = 10;
             match self.fall.blocks_damage_knockback(source) {
                 Ok(true) => {}
                 Ok(false) => {
+                    let offset = source_position.map_or(DVec3::ZERO, |source| {
+                        source - (self.origin.as_dvec3() + self.motion.position)
+                    });
+                    self.camera.damage_from_source(offset, self.player.yaw);
                     if let Some(resistance) = self.knockback_resistance {
-                        self.motion.velocity = crate::knockback::from_unlocated_damage(
+                        self.motion.velocity = crate::knockback::from_damage(
                             self.motion.velocity,
                             self.motion.on_ground,
                             resistance,
                             &mut self.player_random,
+                            offset,
                         );
                     } else {
                         self.stream_errors.push(format!(
@@ -25338,10 +25361,11 @@ impl LoadedSession {
                         self.player.height(),
                     );
                     if falling.min.cmplt(player.max).all() && falling.max.cmpgt(player.min).all() {
-                        self.player_damage(
+                        let _ = self.apply_player_damage_at(
                             amount as f32,
                             "minecraft:falling_stalactite",
                             DeathCause::FallingStalactite,
+                            Some(entity.motion.position),
                         );
                     }
                 }
@@ -27902,9 +27926,11 @@ impl LoadedSession {
     }
 
     fn advance_tick(&mut self) {
+        self.camera.tick_hurt();
         self.advancing_tick = true;
         let exposed = self.advance_tick_inner();
         self.advancing_tick = false;
+        self.camera.synchronize_health(self.vitals.health);
         self.update_player_simulation();
         self.chest_lids.tick(self.inventory.menu());
         crate::collect_pickup_sounds(
@@ -29801,7 +29827,7 @@ impl LoadedSession {
                 }
             }
             if let Some(source) = landing.source {
-                self.player_damage_feedback(source, landing.damage);
+                self.player_damage_feedback(source, landing.damage, None);
             }
             if self.death.is_none() && self.vitals.health <= 0.0 {
                 self.death = Some(DeathInfo {
@@ -75711,7 +75737,7 @@ pub(crate) mod tests {
                             &mut test.damage_cooldown,
                         )
                         .unwrap();
-                    test.player_damage_feedback(landing.source.unwrap(), landing.damage);
+                    test.player_damage_feedback(landing.source.unwrap(), landing.damage, None);
                 } else {
                     let (id, cause) = match *source {
                         "lava" => ("minecraft:lava", DeathCause::Lava),
@@ -93531,15 +93557,17 @@ pub(crate) mod tests {
 
     #[test]
     fn falling_stalactite_hurts_overlapping_survival_player_on_landing() {
-        for (mode, overlap, expected) in [
-            (GameMode::Survival, true, 6.0),
-            (GameMode::Creative, true, 20.0),
-            (GameMode::Survival, false, 20.0),
+        for (mode, player_x, expected) in [
+            (GameMode::Survival, 8.5, 6.0),
+            (GameMode::Creative, 8.5, 20.0),
+            (GameMode::Survival, 10.5, 20.0),
+            (GameMode::Survival, 8.25, 6.0),
         ] {
             let mut session = session();
             session.set_game_mode(mode);
             session.set_speleothem_tags(test_speleothem_tags());
-            session.motion.position = DVec3::new(if overlap { 8.5 } else { 10.5 }, 1.0, 8.5);
+            session.motion.position = DVec3::new(player_x, 1.0, 8.5);
+            session.player.yaw = std::f32::consts::PI;
             let block = state(
                 "minecraft:pointed_dripstone",
                 &[
@@ -93573,8 +93601,16 @@ pub(crate) mod tests {
             session.advance_falling_sand();
             assert_eq!(
                 session.vitals.health, expected,
-                "{mode:?} overlap={overlap}"
+                "{mode:?} player_x={player_x}"
             );
+            if player_x == 8.25 {
+                assert!((session.motion.velocity.x + f64::from(0.4_f32)).abs() < 1.0e-12);
+                assert_eq!(session.motion.velocity.z, 0.0);
+                assert_eq!(
+                    session.camera.hurt_transform(0.5, 1.0, None),
+                    crate::camera::hurt_transform(10, 0.0, 0.5, 1.0, None)
+                );
+            }
             assert!(session.falling_sand.is_empty());
         }
     }

@@ -3628,6 +3628,99 @@ fn verify_live_saved_holder_runtime(
     Ok(())
 }
 
+/// Bind a synthetic observed engine to real staged generation. This exercises
+/// worker ownership and stale checks, not Java's live light-engine history.
+fn bind_test_observed_light(
+    staged: crate::chunk_stream::StagedMissingTerrain,
+    streamer: &crate::chunk_stream::ChunkStreamer,
+    session: &mut native_session::loaded::LoadedSession,
+) -> Result<(
+    crate::chunk_stream::StagedMissingTerrain,
+    native_session::observed_terrain::TerrainObservation,
+)> {
+    use crate::chunk_stream::{
+        MissingGenerationObservedLightResult, MissingGenerationObservedLightWorker,
+    };
+
+    let make_replay = |observation: &native_session::observed_terrain::TerrainObservation,
+                       initial: std::sync::Arc<native_world::loaded::World>|
+     -> Result<_> {
+        let tracker =
+            native_world::generation_light::QueuedSectionLightTracker::fresh(true, true, [])
+                .context("synthetic light tracker is unavailable")?;
+        let engine = native_session::worldgen::QueuedGenerationLightEngine::new_from_world(
+            std::sync::Arc::clone(&initial),
+            -1,
+            native_session::loaded::BuildBounds {
+                min_y: -64,
+                max_y: 320,
+            },
+            tracker,
+            [],
+            Default::default(),
+            true,
+            |_| None,
+        )?;
+        native_session::observed_terrain::SessionLightReplay::new(observation, initial, engine)
+    };
+    let (stale_observation, initial) = session.begin_terrain_observation()?;
+    let stale_replay = make_replay(&stale_observation, initial)?;
+    session.end_terrain_observation(&stale_observation)?;
+    let rejected = match MissingGenerationObservedLightWorker::start(
+        staged,
+        streamer,
+        session,
+        &stale_observation,
+        &stale_replay,
+    ) {
+        Ok(_) => anyhow::bail!("a stale light observation started binding"),
+        Err(rejected) => rejected,
+    };
+    ensure!(
+        rejected.error.to_string().contains("stale"),
+        "unexpected error"
+    );
+    let (observation, initial) = session.begin_terrain_observation()?;
+    let replay = make_replay(&observation, initial)?;
+    let mut binding = MissingGenerationObservedLightWorker::start(
+        rejected.terrain,
+        streamer,
+        session,
+        &observation,
+        &replay,
+    )
+    .map_err(|failure| failure.error)?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let staged = loop {
+        if let Some(result) = binding.try_result(streamer, session)? {
+            match result {
+                MissingGenerationObservedLightResult::Completed(terrain) => break terrain,
+                MissingGenerationObservedLightResult::Failed { error, .. } => return Err(error),
+            }
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "observed light binding timed out"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let duplicate = match MissingGenerationObservedLightWorker::start(
+        staged,
+        streamer,
+        session,
+        &observation,
+        &replay,
+    ) {
+        Ok(_) => anyhow::bail!("observed light was bound twice"),
+        Err(rejected) => rejected,
+    };
+    ensure!(
+        duplicate.error.to_string().contains("already bound"),
+        "unexpected error"
+    );
+    Ok((duplicate.terrain, observation))
+}
+
 /// Exercise the same holder assignment and tick executor used by gameplay;
 /// intermediate generation must not complete a holder or modify the world.
 fn verify_live_missing_terrain(
@@ -3842,6 +3935,16 @@ fn verify_live_missing_terrain(
     ensure!(
         !session.has_resident_or_parked_chunk(target),
         "partial features entered the session"
+    );
+    let (staged, observation) = bind_test_observed_light(staged, streamer, session)?;
+    ensure!(
+        staged.is_current(streamer, session),
+        "bound light was stale"
+    );
+    session.end_terrain_observation(&observation)?;
+    ensure!(
+        !staged.is_current(streamer, session),
+        "ended observation retained a usable light revision"
     );
     crate::generation_staging::discard_async(staged);
     Ok(())
@@ -4126,7 +4229,15 @@ fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<
         StagedMissingFeatureResult, StagedMissingLightResult,
     };
 
-    let path = private_play_save_world()?;
+    let fixture = private_play_save_world()?;
+    let root = std::fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/region-test-temp"),
+    )?;
+    let copy = tempfile::Builder::new()
+        .prefix("observed-light-binding-")
+        .tempdir_in(root)?;
+    let path = copy.path().join("world");
+    copy_private_world(&fixture, &path)?;
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
@@ -4441,26 +4552,8 @@ fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<
         failure.error.to_string().contains("not bound"),
         "unexpected light error"
     );
-    let mut staged = failure.terrain;
-    let tracker = native_world::generation_light::QueuedSectionLightTracker::fresh(true, true, [])
-        .context("synthetic light tracker is unavailable")?;
-    let (observation, initial) = session.begin_terrain_observation()?;
-    let engine = native_session::worldgen::QueuedGenerationLightEngine::new_from_world(
-        std::sync::Arc::clone(&initial),
-        -1,
-        native_session::loaded::BuildBounds {
-            min_y: -64,
-            max_y: 320,
-        },
-        tracker,
-        [],
-        Default::default(),
-        true,
-        |_| None,
-    )?;
-    let replay =
-        native_session::observed_terrain::SessionLightReplay::new(&observation, initial, engine)?;
-    staged.bind_session_observed_light(&streamer, &session, &observation, &replay)?;
+    let (staged, _observation) =
+        bind_test_observed_light(failure.terrain, &streamer, &mut session)?;
     let failure = match MissingGenerationStagedLightWorker::start(
         staged,
         &streamer,

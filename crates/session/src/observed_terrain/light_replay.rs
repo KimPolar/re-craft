@@ -36,7 +36,7 @@ pub struct SessionLightReplay {
     identity: Weak<()>,
     sequence: u64,
     world: Arc<World>,
-    engine: QueuedGenerationLightEngine,
+    engine: Arc<QueuedGenerationLightEngine>,
     pending_block: BTreeSet<(ChunkPos, i8)>,
     pending_sky: BTreeSet<(ChunkPos, i8)>,
 }
@@ -70,7 +70,7 @@ impl SessionLightReplay {
             identity: Arc::downgrade(&observation.identity),
             sequence: 0,
             world: initial_world,
-            engine,
+            engine: Arc::new(engine),
             pending_block: BTreeSet::new(),
             pending_sky: BTreeSet::new(),
         })
@@ -85,7 +85,14 @@ impl SessionLightReplay {
     }
 
     pub fn engine(&self) -> &QueuedGenerationLightEngine {
-        &self.engine
+        self.engine.as_ref()
+    }
+
+    /// Share this immutable revision with a worker without copying the light
+    /// engine on the simulation thread. A stamp must still be revalidated
+    /// against the session before a worker result can be used.
+    pub fn engine_snapshot(&self) -> Arc<QueuedGenerationLightEngine> {
+        Arc::clone(&self.engine)
     }
 
     pub fn world(&self) -> &Arc<World> {
@@ -207,7 +214,7 @@ impl SessionLightReplay {
             Arc::make_mut(&mut world).adopt_registries_snapshot(batch.registries()),
             "terrain light registries differ"
         );
-        let mut engine = self.engine.clone();
+        let mut engine = self.engine.as_ref().clone();
         let mut pending_block = self.pending_block.clone();
         let mut pending_sky = self.pending_sky.clone();
         let mut offset = 0;
@@ -323,7 +330,7 @@ impl SessionLightReplay {
             );
         }
         self.world = world;
-        self.engine = engine;
+        self.engine = Arc::new(engine);
         self.sequence = range.end;
         self.pending_block = pending_block;
         self.pending_sky = pending_sky;

@@ -838,6 +838,8 @@ fn verify_live_light_publication(lamp: BlockState, emitted: u8) {
     let mut incomplete =
         SessionLightReplay::new(&observation, Arc::clone(&initial), engine.clone()).unwrap();
     let mut replay = SessionLightReplay::new(&observation, initial, engine).unwrap();
+    let shared_engine = replay.engine_snapshot();
+    assert!(Arc::ptr_eq(&shared_engine, &replay.engine_snapshot()));
     let initial_stamp = replay.stamp(&observation).unwrap();
     session.verify_terrain_light_stamp(&initial_stamp).unwrap();
     assert!(session.set_block_for_postprocessing_test(glam::IVec3::new(8, 15, 8), lamp));
@@ -875,6 +877,7 @@ fn verify_live_light_publication(lamp: BlockState, emitted: u8) {
     );
     assert_eq!(replay.sequence(), 0);
     assert!(Arc::ptr_eq(replay.world(), &before));
+    assert!(Arc::ptr_eq(&shared_engine, &replay.engine_snapshot()));
     assert!(
         session
             .verify_terrain_light_replay(&observation, &replay)
@@ -911,6 +914,15 @@ fn verify_live_light_publication(lamp: BlockState, emitted: u8) {
             live_is_air,
         )
         .unwrap();
+    assert!(!Arc::ptr_eq(&shared_engine, &replay.engine_snapshot()));
+    assert_eq!(
+        shared_engine.tracker().snapshot().block_light([8, 15, 8]),
+        Some(0)
+    );
+    assert_eq!(
+        replay.engine().tracker().snapshot().block_light([8, 15, 8]),
+        Some(emitted)
+    );
     let stamp = replay.stamp(&observation).unwrap();
     session
         .verify_terrain_light_replay(&observation, &replay)

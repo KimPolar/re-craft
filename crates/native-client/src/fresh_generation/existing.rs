@@ -2821,6 +2821,11 @@ pub(crate) struct LiveGenerationTerrainStageDraft {
     terrain: native_session::loaded::GenerationTerrainStageDraft,
 }
 
+struct ObservedSavedLightContext {
+    world: Arc<native_world::loaded::World>,
+    chunks: BTreeMap<native_world::loaded::ChunkPos, Arc<native_world::loaded::Chunk>>,
+}
+
 /// Detached generation terrain incorporating captured live blocks. Feature
 /// work remains intermediate; lighting, play and saving still need validation.
 pub(crate) struct StagedLiveTerrainBatch {
@@ -2828,11 +2833,54 @@ pub(crate) struct StagedLiveTerrainBatch {
     feature_order: Vec<native_world::loaded::ChunkPos>,
     mineshaft_starts: BTreeMap<SavedStructureKey, ResumedMineshaftStart>,
     ocean_starts: BTreeMap<SavedStructureKey, ResumedOceanStart>,
+    observed_light_context: Option<ObservedSavedLightContext>,
 }
 
 impl StagedLiveTerrainBatch {
     pub fn snapshot(&self) -> Arc<native_world::loaded::World> {
         self.batch.terrain.snapshot()
+    }
+
+    /// Auxiliary saved chunks are immutable inputs to lighting only.
+    pub fn verify_observed_light_context(&self) -> Result<()> {
+        let Some(context) = &self.observed_light_context else {
+            return Ok(());
+        };
+        let world = self.batch.terrain.snapshot();
+        if Arc::ptr_eq(&world, &context.world) {
+            return Ok(());
+        }
+        ensure!(
+            context.chunks.iter().all(|(pos, chunk)| world
+                .chunks
+                .get(pos)
+                .is_some_and(|current| Arc::ptr_eq(chunk, current))),
+            "saved light context changed"
+        );
+        Ok(())
+    }
+
+    /// After a feature pass, retain the validated shared-world fast path.
+    pub fn refresh_observed_light_context(&mut self) -> Result<()> {
+        self.verify_observed_light_context()?;
+        if let Some(context) = &mut self.observed_light_context {
+            context.world = self.batch.terrain.snapshot();
+        }
+        Ok(())
+    }
+
+    fn verify_feature_light(&self, light: Option<&CapturedQueuedLight>) -> Result<()> {
+        self.verify_observed_light_context()?;
+        if let Some(context) = &self.observed_light_context {
+            let light = light.context("auxiliary saved light requires the observed engine")?;
+            let positions = context.chunks.keys().copied().collect();
+            ensure!(
+                light.matches_batch(&self.batch)
+                    && light.engine.has_feature_light_context(&positions),
+                "feature light has different saved context"
+            );
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -8917,20 +8965,75 @@ impl PreparedExistingGenerator {
     /// and active neighborhoods match this reconstructed generation terrain.
     pub fn bind_staged_live_observed_engine(
         &self,
-        batch: &StagedLiveTerrainBatch,
+        batch: &mut StagedLiveTerrainBatch,
         engine: &native_session::worldgen::QueuedGenerationLightEngine,
+        mut check: impl FnMut() -> Result<()>,
     ) -> Result<CapturedQueuedLight> {
         ensure!(
             Arc::ptr_eq(&self.identity, &batch.batch.identity),
             "terrain belongs to another generation capture"
         );
-        let rebound = engine.rebase_generation_terrain(&batch.batch.terrain)?;
-        self.bind_captured_queued_light(
-            &batch.batch,
-            rebound.tracker().clone(),
-            rebound.registered_positions(),
-            rebound.sky_sources().clone(),
-        )
+        ensure!(
+            batch.observed_light_context.is_none(),
+            "saved light context is already attached"
+        );
+        let snapshot = batch.snapshot();
+        let arrivals = batch
+            .batch
+            .sources
+            .iter()
+            .filter_map(|(position, source)| {
+                let pos = native_world::loaded::ChunkPos {
+                    x: position.x,
+                    z: position.z,
+                };
+                (source.is_none() && snapshot.chunks.contains_key(&pos)).then_some(pos)
+            })
+            .collect();
+        let (terrain, rebound, context) =
+            engine.rebase_with_saved_light_context(&batch.batch.terrain, &arrivals, &mut check)?;
+        let registered: Vec<_> = rebound.registered_positions().collect();
+        let candidates = batch.observed_light_candidates(registered.iter().copied())?;
+        let combined = terrain.snapshot();
+        let context: BTreeMap<_, _> = context
+            .into_iter()
+            .map(|position| {
+                let chunk = combined
+                    .chunks
+                    .get(&position)
+                    .context("saved light context is missing")?;
+                Ok((position, Arc::clone(chunk)))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let context = (!context.is_empty()).then_some(ObservedSavedLightContext {
+            world: combined,
+            chunks: context,
+        });
+        check()?;
+        let previous_terrain = std::mem::replace(&mut batch.batch.terrain, terrain);
+        let previous_revision = std::mem::replace(&mut batch.batch.revision, Arc::new(()));
+        let result = (|| {
+            let mut light = self.bind_captured_queued_light(
+                &batch.batch,
+                rebound.tracker().clone(),
+                registered,
+                rebound.sky_sources().clone(),
+            )?;
+            light.engine = rebound;
+            batch.restore_observed_queued_light_stages(&light, candidates)?;
+            Ok(light)
+        })();
+        match result {
+            Ok(light) => {
+                batch.observed_light_context = context;
+                Ok(light)
+            }
+            Err(error) => {
+                batch.batch.terrain = previous_terrain;
+                batch.batch.revision = previous_revision;
+                Err(error)
+            }
+        }
     }
 
     /// Add an observed saved-chunk load to a captured generation revision.
@@ -9083,6 +9186,7 @@ impl PreparedExistingGenerator {
         batch: &mut StagedLiveTerrainBatch,
         position: native_world::loaded::ChunkPos,
     ) -> Result<Vec<bool>> {
+        batch.verify_feature_light(None)?;
         batch.require_ready_features(position)?;
         let context = self.prepare_captured_decoration(
             &batch.batch,
@@ -9139,6 +9243,7 @@ impl PreparedExistingGenerator {
         position: native_world::loaded::ChunkPos,
         light: &mut CapturedQueuedLight,
     ) -> Result<Vec<bool>> {
+        batch.verify_feature_light(Some(light))?;
         batch.require_ready_features(position)?;
         ensure!(
             light.matches_batch(&batch.batch),
@@ -9177,6 +9282,7 @@ impl PreparedExistingGenerator {
     where
         R: native_session::worldgen::MixedOceanRuinPlacement + Clone,
     {
+        batch.verify_feature_light(None)?;
         batch.require_ready_features(position)?;
         let context = self.prepare_captured_decoration(
             &batch.batch,
@@ -9211,6 +9317,7 @@ impl PreparedExistingGenerator {
     where
         R: native_session::worldgen::MixedOceanRuinPlacement + Clone,
     {
+        batch.verify_feature_light(Some(light))?;
         batch.require_ready_features(position)?;
         ensure!(
             light.matches_batch(&batch.batch),
@@ -9301,6 +9408,7 @@ impl PreparedExistingGenerator {
                 -> Result<native_session::worldgen::ocean_ruin::GenerationDifficultyInputs>,
         H: Clone + FnMut() -> Result<bool>,
     {
+        batch.verify_feature_light(light.as_deref())?;
         let (context, structures) = self.prepare_staged_feature_plan(batch, position)?;
         self.run_prepared_staged_features_with_drowned(
             batch,
@@ -9427,6 +9535,7 @@ impl PreparedExistingGenerator {
         light: Option<&mut CapturedQueuedLight>,
         environment: &native_session::loaded::LiveGenerationEnvironment,
     ) -> Result<Vec<bool>> {
+        batch.verify_feature_light(light.as_deref())?;
         let (context, structures) = self.prepare_staged_feature_plan(batch, position)?;
         if let Some(light) = light.as_deref() {
             ensure!(
@@ -11007,6 +11116,7 @@ impl PreparedExistingGenerator {
             feature_order: Vec::new(),
             mineshaft_starts: BTreeMap::new(),
             ocean_starts: BTreeMap::new(),
+            observed_light_context: None,
         })
     }
 
@@ -13559,6 +13669,7 @@ mod tests {
             feature_order: Vec::new(),
             mineshaft_starts: BTreeMap::new(),
             ocean_starts: BTreeMap::new(),
+            observed_light_context: None,
         };
         let all: Vec<_> = neighbors.iter().copied().chain([center]).collect();
         let make_light = |registered: &[ChunkPos]| -> Result<CapturedQueuedLight> {
@@ -17627,6 +17738,7 @@ mod tests {
                         placement: drowned_piece,
                     },
                 )]),
+                observed_light_context: None,
             };
             let dynamic_oceans = staged.ocean_starts.clone();
             let tracker = native_world::generation_light::QueuedSectionLightTracker::fresh(
@@ -17758,6 +17870,7 @@ mod tests {
                 feature_order: Vec::new(),
                 mineshaft_starts: BTreeMap::new(),
                 ocean_starts: dynamic_oceans,
+                observed_light_context: None,
             };
             let dynamic_tracker = native_world::generation_light::QueuedSectionLightTracker::fresh(
                 true,
@@ -17857,6 +17970,7 @@ mod tests {
                 feature_order: Vec::new(),
                 mineshaft_starts: BTreeMap::new(),
                 ocean_starts: BTreeMap::new(),
+                observed_light_context: None,
             };
             let bounds = LightBounds::new(lighting.min_y, lighting.min_y + lighting.height)
                 .context("test light bounds unavailable")?;
@@ -17985,6 +18099,7 @@ mod tests {
             feature_order: Vec::new(),
             mineshaft_starts: BTreeMap::new(),
             ocean_starts: BTreeMap::new(),
+            observed_light_context: None,
         };
         assert!(staged_batch.require_ready_features(target).is_ok());
         let error = actual

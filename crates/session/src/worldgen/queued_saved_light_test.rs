@@ -679,6 +679,33 @@ fn assert_same_light_engine(
 }
 
 #[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25"]
+fn java_proto_chunk_defers_light_checks_until_initialization() {
+    let output = run_java_oracle(
+        "ProtoLightStatusOracle",
+        &[(
+            "ProtoLightStatusOracle.java",
+            include_str!("../../tests/java/ProtoLightStatusOracle.java"),
+        )],
+        None,
+    );
+    let results: Vec<_> = output
+        .lines()
+        .filter(|line| line.starts_with("PROTO "))
+        .collect();
+    assert_eq!(
+        results,
+        [
+            "PROTO minecraft:terrain 0 0",
+            "PROTO minecraft:features 0 0",
+            "PROTO minecraft:initialize_light 2 2",
+            "PROTO minecraft:light 2 2",
+        ],
+        "{output}"
+    );
+}
+
+#[test]
 fn live_snapshot_streaming_checks_history_and_accepts_observed_removal() {
     let terrain = fixture(true);
     let center = ChunkPos { x: 0, z: 0 };
@@ -1465,6 +1492,120 @@ fn session_light_replay_rejects_gaps_and_rolls_back_failed_drains() {
     );
     assert_eq!(replay.sequence(), 0);
     assert!(Arc::ptr_eq(replay.world(), &before));
+}
+
+#[test]
+fn saved_light_context_keeps_new_unlit_arrivals_and_rejects_unsafe_history() {
+    let source = fixture(true);
+    let center = ChunkPos { x: 0, z: 0 };
+    let east = ChunkPos { x: 1, z: 0 };
+    let bounds = crate::loaded::BuildBounds {
+        min_y: 0,
+        max_y: 80,
+    };
+    let engine = QueuedGenerationLightEngine::from_saved_load_sequence(
+        Arc::clone(&source.world),
+        42,
+        bounds,
+        true,
+        &[(center, SavedLightLoadOrder::SeparateDrains)],
+        is_air,
+        || Ok(()),
+    )
+    .unwrap();
+    let mut terrain = source.clone();
+    let world = Arc::make_mut(&mut terrain.world);
+    let mut generated = world.chunks.remove(&center).unwrap().as_ref().clone();
+    generated.position = east;
+    generated.status = Some("minecraft:terrain".into());
+    generated.block_light_correct = false;
+    for section in generated.sections.values_mut() {
+        let section = Arc::make_mut(section);
+        section.block_light = None;
+        section.sky_light = None;
+    }
+    world.chunks.insert(east, Arc::new(generated));
+    let original = terrain.snapshot();
+    let arrivals = BTreeSet::from([east]);
+    assert!(engine.rebase_generation_terrain(&terrain).is_err());
+    let (combined, rebound, context) = engine
+        .rebase_with_saved_light_context(&terrain, &arrivals, || Ok(()))
+        .unwrap();
+    assert_eq!(context, BTreeSet::from([center]));
+    assert!(Arc::ptr_eq(&terrain.world, &original));
+    assert!(!terrain.world.chunks.contains_key(&center));
+    assert!(combined.world.chunks.contains_key(&center));
+    assert!(combined.world.chunks.contains_key(&east));
+    rebound.verify_terrain(&combined).unwrap();
+    assert_same_light_engine(&engine, &rebound, -1..=1, -1..=1, -1..=5);
+    assert!(
+        engine
+            .rebase_with_saved_light_context(&terrain, &BTreeSet::new(), || Ok(()))
+            .is_err()
+    );
+    assert!(
+        engine
+            .rebase_with_saved_light_context(&terrain, &BTreeSet::from([center]), || Ok(()))
+            .is_err()
+    );
+    let mut invalid = terrain.clone();
+    let chunk = Arc::make_mut(
+        Arc::make_mut(&mut invalid.world)
+            .chunks
+            .get_mut(&east)
+            .unwrap(),
+    );
+    Arc::make_mut(chunk.sections.get_mut(&0).unwrap()).block_light =
+        Some(Box::new([1; LIGHT_BYTES]));
+    assert!(
+        engine
+            .rebase_with_saved_light_context(&invalid, &arrivals, || Ok(()))
+            .is_err()
+    );
+    let mut changed = combined.clone();
+    let world = Arc::make_mut(&mut changed.world);
+    let stone = world.intern_state(BlockState {
+        name: "minecraft:stone".into(),
+        properties: BTreeMap::new(),
+    });
+    assert!(world.set_block_id(8, 20, 8, stone).unwrap());
+    assert!(
+        engine
+            .rebase_with_saved_light_context(&changed, &arrivals, || Ok(()))
+            .is_err()
+    );
+    let mut tracker = engine.tracker().clone();
+    tracker
+        .apply_events(&[QueuedLightEvent::Retain {
+            position: east,
+            retain: true,
+        }])
+        .unwrap();
+    let historical = QueuedGenerationLightEngine::new(
+        &source,
+        tracker,
+        engine.registered_positions(),
+        engine.sky_sources().clone(),
+        true,
+        is_air,
+    )
+    .unwrap();
+    assert!(
+        historical
+            .rebase_with_saved_light_context(&terrain, &arrivals, || Ok(()))
+            .is_err()
+    );
+    let mut checkpoints = 0;
+    assert!(
+        engine
+            .rebase_with_saved_light_context(&terrain, &arrivals, || {
+                checkpoints += 1;
+                anyhow::ensure!(checkpoints < 2, "cancelled");
+                Ok(())
+            })
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&terrain.world, &original));
 }
 
 #[test]

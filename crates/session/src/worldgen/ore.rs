@@ -792,6 +792,7 @@ pub struct DecorationRegion<'a> {
     tags: &'a OreBlockTags,
     motion: &'a HeightmapTags,
     writable: BTreeSet<ChunkPos>,
+    light_only_context: BTreeSet<ChunkPos>,
     template_registry: Option<&'a native_resources::block_registry::GeneratedBlockRegistry>,
     template_tags: Option<&'a ruined_portal::PortalUpdateTags>,
     jigsaw_feature_bounds: Option<(i32, i32)>,
@@ -2797,6 +2798,22 @@ impl<'p, 's> PreparedDecoration<'p, 's> {
             }
         }
         let mut region = terrain.decoration_region(&self.tags, &self.motion, writable)?;
+        if let Some(DecorationLightTracking::Queued(engine, _)) = &light_tracking {
+            if let Some(context) = &engine.feature_context {
+                for position in &context.auxiliary {
+                    ensure!(
+                        !region.writable.contains(position)
+                            && !context.generation_world.chunks.contains_key(position),
+                        "feature needs an auxiliary saved-light chunk"
+                    );
+                    region
+                        .world
+                        .restore_chunk_view_from(&context.generation_world, *position)
+                        .context("cannot isolate saved light context")?;
+                }
+                region.light_only_context = context.auxiliary.clone();
+            }
+        }
         region.jigsaw_feature_bounds =
             Some((self.plan.generator_min_y, self.plan.generator_height));
         let guard_inputs = match &light_tracking {
@@ -3363,10 +3380,57 @@ fn feature_sky_sources(
     Ok(sources)
 }
 
+fn unchanged_auxiliary_generation_view(world: &World, baseline: &World, pos: ChunkPos) -> bool {
+    let edits = world.block_edits_snapshot();
+    let original_edits = baseline.block_edits_snapshot();
+    !world.chunks.contains_key(&pos)
+        && !baseline.chunks.contains_key(&pos)
+        && world.missing_chunks.contains(&pos) == baseline.missing_chunks.contains(&pos)
+        && world.saved_fluid_ticks.get(&pos) == baseline.saved_fluid_ticks.get(&pos)
+        && world.saved_block_ticks.get(&pos) == baseline.saved_block_ticks.get(&pos)
+        && world.saved_block_entities.get(&pos) == baseline.saved_block_entities.get(&pos)
+        && world.live_block_entities.get(&pos) == baseline.live_block_entities.get(&pos)
+        && world.saved_chunk_source(pos) == baseline.saved_chunk_source(pos)
+        && world.saved_chunk_activation(pos) == baseline.saved_chunk_activation(pos)
+        && (Arc::ptr_eq(&edits, &original_edits)
+            || world
+                .block_edits_in_chunk(pos)
+                .eq(baseline.block_edits_in_chunk(pos)))
+}
+
 fn finish_decoration_with_light(
     mut region: DecorationRegion<'_>,
     light_tracking: &mut Option<DecorationLightTracking<'_>>,
 ) -> Result<()> {
+    let baseline = if region.light_only_context.is_empty() {
+        None
+    } else if let Some(DecorationLightTracking::Queued(engine, _)) = &*light_tracking {
+        let context = engine
+            .feature_context
+            .as_ref()
+            .context("saved light context is missing")?;
+        ensure!(
+            context.auxiliary == region.light_only_context,
+            "saved light context changed"
+        );
+        Some(&context.generation_world)
+    } else {
+        bail!("saved light context requires queued tracking");
+    };
+    for position in &region.light_only_context {
+        ensure!(
+            unchanged_auxiliary_generation_view(
+                &region.world,
+                baseline.expect("auxiliary context has a baseline"),
+                *position,
+            ),
+            "feature modified auxiliary saved-light inputs"
+        );
+        region
+            .world
+            .restore_chunk_view_from(&region.target.world, *position)
+            .context("cannot restore saved light context")?;
+    }
     let section_plan = match &*light_tracking {
         Some(DecorationLightTracking::Fresh(tracker, _)) => Some(
             tracker.plan_section_statuses(
@@ -3631,6 +3695,30 @@ fn finish_decoration_with_light(
         // input. Unregistered protochunk edits cannot silently change light.
         let mut world = region.world.clone();
         world.chunks = region.target.world.chunks.clone();
+        if let Some(context) = &engine.feature_context {
+            for position in &context.unlit_arrivals {
+                if engine.registered.contains_key(position) {
+                    continue;
+                }
+                let chunk = region
+                    .world
+                    .chunks
+                    .get(position)
+                    .context("unlit feature chunk is missing")?;
+                ensure!(
+                    chunk.position == *position
+                        && chunk.status.as_deref() == Some("minecraft:terrain")
+                        && !chunk.block_light_correct
+                        && chunk
+                            .sections
+                            .values()
+                            .all(|section| section.block_light.is_none()
+                                && section.sky_light.is_none()),
+                    "unlit feature chunk acquired saved light"
+                );
+                world.chunks.insert(*position, Arc::clone(chunk));
+            }
+        }
         for &p in &guard.light_replay_positions {
             let state = region
                 .world
@@ -4041,6 +4129,7 @@ impl CarvedTerrainWorld {
             tags,
             motion,
             writable,
+            light_only_context: BTreeSet::new(),
             template_registry: None,
             template_tags: None,
             jigsaw_feature_bounds: None,
@@ -4314,6 +4403,11 @@ impl DecorationRegion<'_> {
             }
         }
         for pos in affected {
+            // The private context keeps its last published saved arrays. The
+            // queued engine, not these arrays, owns intermediate light changes.
+            if self.light_only_context.contains(&pos) {
+                continue;
+            }
             let Some(chunk) = world.chunks.get_mut(&pos) else {
                 continue;
             };
@@ -10163,6 +10257,25 @@ mod tests {
             generated_poi_changes: Arc::new(BTreeMap::new()),
         };
         (result, tags, motion, feature)
+    }
+
+    #[test]
+    fn auxiliary_generation_view_detects_hidden_data_changes() {
+        let (terrain, _, _, _) = fixture();
+        let baseline = terrain.snapshot();
+        let pos = ChunkPos { x: 2, z: 0 };
+        let mut view = baseline.as_ref().clone();
+        assert!(unchanged_auxiliary_generation_view(&view, &baseline, pos));
+        view.saved_block_entities
+            .insert(pos, native_world::loaded::SavedBlockEntities::Empty);
+        assert!(!unchanged_auxiliary_generation_view(&view, &baseline, pos));
+        view.saved_block_entities.remove(&pos);
+        view.record_block_edit(
+            native_world::loaded::BlockPosition { x: 32, y: 0, z: 0 },
+            None,
+            state("stone"),
+        );
+        assert!(!unchanged_auxiliary_generation_view(&view, &baseline, pos));
     }
 
     #[test]

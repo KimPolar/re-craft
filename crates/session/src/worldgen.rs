@@ -853,6 +853,14 @@ pub struct QueuedGenerationLightEngine {
     observed_world: Arc<native_world::loaded::World>,
     registered: BTreeMap<native_world::loaded::ChunkPos, Arc<native_world::loaded::Chunk>>,
     sky_sources: BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>>,
+    feature_context: Option<QueuedFeatureLightContext>,
+}
+
+#[derive(Clone)]
+struct QueuedFeatureLightContext {
+    generation_world: Arc<native_world::loaded::World>,
+    auxiliary: BTreeSet<native_world::loaded::ChunkPos>,
+    unlit_arrivals: BTreeSet<native_world::loaded::ChunkPos>,
 }
 
 /// Drain boundaries observed while loading saved light and registering the
@@ -1003,6 +1011,7 @@ impl QueuedGenerationLightEngine {
             observed_world: world,
             registered: chunks,
             sky_sources,
+            feature_context: None,
         })
     }
 
@@ -1103,6 +1112,16 @@ impl QueuedGenerationLightEngine {
 
     pub fn sky_sources(&self) -> &BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>> {
         &self.sky_sources
+    }
+
+    /// Check that feature work uses the same auxiliary saved-light inputs.
+    pub fn has_feature_light_context(
+        &self,
+        auxiliary: &BTreeSet<native_world::loaded::ChunkPos>,
+    ) -> bool {
+        self.feature_context
+            .as_ref()
+            .is_some_and(|context| &context.auxiliary == auxiliary)
     }
 
     /// Check that the terrain still matches every registered light input.

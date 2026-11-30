@@ -1047,6 +1047,7 @@ pub(crate) struct StagedMissingTerrain {
 impl StagedMissingTerrain {
     pub fn is_current(&self, streamer: &ChunkStreamer, session: &LoadedSession) -> bool {
         self.observed.is_current(streamer, session)
+            && self.batch.verify_observed_light_context().is_ok()
             && self
                 .light_stamp
                 .as_ref()
@@ -1110,19 +1111,16 @@ impl StagedMissingTerrain {
         engine: &native_session::worldgen::QueuedGenerationLightEngine,
         world: &Arc<World>,
         stamp: native_session::observed_terrain::SessionLightReplayStamp,
+        check: impl FnMut() -> Result<()>,
     ) -> Result<()> {
         anyhow::ensure!(
             self.queued_light.is_none(),
             "observed light is already bound"
         );
         engine.verify_complete_saved_world(world)?;
-        let registered: Vec<_> = engine.registered_positions().collect();
-        let light = self
-            .generator
-            .bind_staged_live_observed_engine(&self.batch, engine)?;
-        let candidates = self.batch.observed_light_candidates(registered)?;
-        self.batch
-            .restore_observed_queued_light_stages(&light, candidates)?;
+        let light =
+            self.generator
+                .bind_staged_live_observed_engine(&mut self.batch, engine, check)?;
         self.queued_light = Some(light);
         self.light_stamp = Some(stamp);
         Ok(())
@@ -1189,17 +1187,18 @@ impl MissingGenerationObservedLightWorker {
             (terrain, engine, world, worker_stamp),
             move |(mut terrain, engine, world, stamp)| {
                 let work = (|| -> Result<()> {
-                    anyhow::ensure!(
-                        !worker_cancelled.load(Ordering::Acquire)
-                            && terrain.observed.stamp.is_current(),
-                        "observed light binding was cancelled or became stale"
-                    );
-                    terrain.bind_verified_observed_engine(&engine, &world, stamp)?;
-                    anyhow::ensure!(
-                        !worker_cancelled.load(Ordering::Acquire)
-                            && terrain.observed.stamp.is_current(),
-                        "observed light binding was cancelled or became stale"
-                    );
+                    let observed = terrain.observed.clone();
+                    let mut check = || -> Result<()> {
+                        anyhow::ensure!(
+                            !worker_cancelled.load(Ordering::Acquire)
+                                && observed.stamp.is_current(),
+                            "observed light binding was cancelled or became stale"
+                        );
+                        Ok(())
+                    };
+                    check()?;
+                    terrain.bind_verified_observed_engine(&engine, &world, stamp, &mut check)?;
+                    check()?;
                     Ok(())
                 })();
                 let outcome = match work {
@@ -1482,14 +1481,16 @@ impl MissingGenerationStagedFeatureWorker {
                         terrain.observed.stamp.is_current(),
                         "staged terrain is stale"
                     );
-                    terrain
+                    let placements = terrain
                         .generator
                         .run_staged_live_features_with_session_environment(
                             &mut terrain.batch,
                             position,
                             terrain.queued_light.as_mut(),
                             &environment,
-                        )
+                        )?;
+                    terrain.batch.refresh_observed_light_context()?;
+                    Ok(placements)
                 })();
                 let outcome = match result {
                     Ok(placements) => StagedMissingFeatureResult::Completed {

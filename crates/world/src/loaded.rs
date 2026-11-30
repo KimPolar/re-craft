@@ -691,6 +691,63 @@ impl World {
         Ok(true)
     }
 
+    /// Restore one chunk's view and sidecars from an earlier world with the
+    /// same append-only registries. Pending block edits must already agree.
+    /// Intended for private views; this does not authorize world publication.
+    pub fn restore_chunk_view_from(&mut self, source: &World, pos: ChunkPos) -> Option<()> {
+        if self.dimension != source.dimension
+            || !self.state_registry_extends(source)
+            || !(Arc::ptr_eq(&self.biomes.entries, &source.biomes.entries)
+                || self.biomes.entries.starts_with(&source.biomes.entries))
+            || (!Arc::ptr_eq(&self.block_edits, &source.block_edits)
+                && !self
+                    .block_edits_in_chunk(pos)
+                    .eq(source.block_edits_in_chunk(pos)))
+        {
+            return None;
+        }
+        fn restore<V: Clone>(
+            target: &mut BTreeMap<ChunkPos, V>,
+            source: &BTreeMap<ChunkPos, V>,
+            pos: ChunkPos,
+        ) {
+            match source.get(&pos) {
+                Some(value) => {
+                    target.insert(pos, value.clone());
+                }
+                None => {
+                    target.remove(&pos);
+                }
+            }
+        }
+        restore(&mut self.chunks, &source.chunks, pos);
+        if source.missing_chunks.contains(&pos) {
+            self.missing_chunks.insert(pos);
+        } else {
+            self.missing_chunks.remove(&pos);
+        }
+        restore(&mut self.saved_fluid_ticks, &source.saved_fluid_ticks, pos);
+        restore(&mut self.saved_block_ticks, &source.saved_block_ticks, pos);
+        restore(
+            &mut self.saved_block_entities,
+            &source.saved_block_entities,
+            pos,
+        );
+        restore(
+            &mut self.live_block_entities,
+            &source.live_block_entities,
+            pos,
+        );
+        if !Arc::ptr_eq(&self.saved_chunk_sources, &source.saved_chunk_sources) {
+            restore(
+                Arc::make_mut(&mut self.saved_chunk_sources),
+                &source.saved_chunk_sources,
+                pos,
+            );
+        }
+        Some(())
+    }
+
     pub fn block(&self, x: i32, y: i32, z: i32) -> Option<&BlockState> {
         self.state(self.block_id(x, y, z)?)
     }
@@ -859,6 +916,64 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_chunk_view_restores_chunks_and_sidecars_without_losing_edits() {
+        let pos = ChunkPos { x: 1, z: -1 };
+        let mut original = World::new("minecraft:overworld");
+        original.intern_state(BlockState {
+            name: "minecraft:air".into(),
+            properties: BTreeMap::new(),
+        });
+        original.missing_chunks.insert(pos);
+        original.remember_saved_chunk_source_with_activation(
+            pos,
+            [1; 32],
+            SavedChunkActivation::Empty,
+        );
+        let mut augmented = original.clone();
+        augmented.missing_chunks.remove(&pos);
+        augmented.chunks.insert(
+            pos,
+            Arc::new(Chunk {
+                position: pos,
+                status: Some("minecraft:full".into()),
+                block_light_correct: true,
+                sections: BTreeMap::new(),
+            }),
+        );
+        augmented.remember_saved_chunk_source(pos, [2; 32]);
+        augmented
+            .saved_block_entities
+            .insert(pos, SavedBlockEntities::Empty);
+        let mut view = augmented.clone();
+        view.restore_chunk_view_from(&original, pos).unwrap();
+        assert!(!view.chunks.contains_key(&pos));
+        assert!(view.missing_chunks.contains(&pos));
+        assert_eq!(view.saved_chunk_source(pos), Some([1; 32]));
+        assert_eq!(
+            view.saved_chunk_activation(pos),
+            Some(&SavedChunkActivation::Empty)
+        );
+        assert!(!view.saved_block_entities.contains_key(&pos));
+        view.restore_chunk_view_from(&augmented, pos).unwrap();
+        assert!(Arc::ptr_eq(&view.chunks[&pos], &augmented.chunks[&pos]));
+        assert!(!view.missing_chunks.contains(&pos));
+        assert_eq!(view.saved_chunk_source(pos), Some([2; 32]));
+        assert_eq!(view.saved_block_entities[&pos], SavedBlockEntities::Empty);
+        let before = Arc::clone(&view.chunks[&pos]);
+        view.record_block_edit(
+            BlockPosition { x: 16, y: 0, z: -1 },
+            None,
+            BlockState {
+                name: "minecraft:stone".into(),
+                properties: BTreeMap::new(),
+            },
+        );
+        assert!(view.restore_chunk_view_from(&original, pos).is_none());
+        assert!(Arc::ptr_eq(&view.chunks[&pos], &before));
+        assert_eq!(view.saved_chunk_source(pos), Some([2; 32]));
+    }
 
     #[test]
     fn world_snapshots_share_registries_until_a_new_value_is_interned() {

@@ -132,6 +132,20 @@ impl QueuedSectionLightTracker {
             .chain(self.forms.keys().map(|(_, position, _)| *position))
     }
 
+    /// Saved data still retained or queued for a column. Materialized layers
+    /// may also exist due to neighboring light propagation and remain intact.
+    pub fn has_pending_saved_data(&self, position: ChunkPos) -> bool {
+        self.retained.contains(&position)
+            || [LightChannel::Block, LightChannel::Sky]
+                .into_iter()
+                .any(|channel| {
+                    self.queued
+                        .range((channel, position, i32::MIN)..=(channel, position, i32::MAX))
+                        .next()
+                        .is_some()
+                })
+    }
+
     /// Whether a covered column has saved data still waiting in either queue.
     pub fn has_queued_data(&self, position: ChunkPos) -> Option<bool> {
         self.valid_position(position, 0)?;

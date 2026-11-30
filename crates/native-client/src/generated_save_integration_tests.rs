@@ -3921,7 +3921,8 @@ fn verify_live_missing_terrain(
     use crate::chunk_stream::{
         MissingGenerationBiomeWorker, MissingGenerationPrepareWorker,
         MissingGenerationStagedAssemblyWorker, MissingGenerationStagedFeatureWorker,
-        MissingGenerationTerrainWorker, StagedMissingFeatureResult,
+        MissingGenerationStagedLightWorker, MissingGenerationTerrainWorker, StagedLightOperation,
+        StagedMissingFeatureResult, StagedMissingLightResult,
     };
     use native_session::ticking_preparation::FullFutureResult;
 
@@ -4058,7 +4059,7 @@ fn verify_live_missing_terrain(
     let mut worker = MissingGenerationStagedAssemblyWorker::start(generated, streamer, session)
         .map_err(|failure| failure.error)?;
     let deadline = Instant::now() + Duration::from_secs(120);
-    let mut staged = loop {
+    let staged = loop {
         runtime.update(session, streamer, Duration::ZERO)?;
         check(runtime, streamer, session)?;
         if let Some(staged) = worker.try_result(streamer, session)? {
@@ -4071,6 +4072,8 @@ fn verify_live_missing_terrain(
         staged.unfinished_features().contains(&target),
         "target features were not pending"
     );
+    let (mut staged, observation, bound) = bind_test_observed_light(staged, streamer, session)?;
+    ensure!(bound, "saved light could not be bound before features");
     let mut completed = Vec::new();
     while let Some(position) = staged.ready_features().first().copied() {
         let mut worker =
@@ -4117,12 +4120,116 @@ fn verify_live_missing_terrain(
     );
     ensure!(completed.contains(&target), "target features did not run");
     eprintln!("prepared live features for {} chunks", completed.len());
+    let mut initialized = Vec::new();
+    loop {
+        let next = staged
+            .snapshot()
+            .chunks
+            .keys()
+            .copied()
+            .find(|&pos| staged.ready_queued_light(pos, StagedLightOperation::Initialize));
+        let Some(position) = next else { break };
+        let mut worker = MissingGenerationStagedLightWorker::start(
+            staged,
+            streamer,
+            session,
+            position,
+            StagedLightOperation::Initialize,
+        )
+        .map_err(|failure| failure.error)?;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        staged = loop {
+            runtime.update(session, streamer, Duration::ZERO)?;
+            check(runtime, streamer, session)?;
+            if let Some(result) = worker.try_result(streamer, session)? {
+                match result {
+                    StagedMissingLightResult::Completed {
+                        terrain,
+                        position: finished,
+                        operation,
+                        visible,
+                    } => {
+                        ensure!(
+                            finished == position
+                                && operation == StagedLightOperation::Initialize
+                                && visible.is_none(),
+                            "unexpected live light initialization result"
+                        );
+                        break terrain;
+                    }
+                    StagedMissingLightResult::Failed { error, .. } => {
+                        return Err(error.context(format!(
+                            "live light initialization failed for {position:?}"
+                        )));
+                    }
+                }
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "live light initialization timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        initialized.push(position);
+    }
+    ensure!(
+        initialized.contains(&target),
+        "target light was not initialized"
+    );
+    eprintln!(
+        "initialized live light for {} generated chunks",
+        initialized.len()
+    );
+    ensure!(
+        staged.ready_queued_light(target, StagedLightOperation::Propagate),
+        "target light dependencies are incomplete"
+    );
+    let mut worker = MissingGenerationStagedLightWorker::start(
+        staged,
+        streamer,
+        session,
+        target,
+        StagedLightOperation::Propagate,
+    )
+    .map_err(|failure| failure.error)?;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let staged = loop {
+        runtime.update(session, streamer, Duration::ZERO)?;
+        check(runtime, streamer, session)?;
+        if let Some(result) = worker.try_result(streamer, session)? {
+            match result {
+                StagedMissingLightResult::Completed {
+                    terrain,
+                    position,
+                    operation,
+                    visible,
+                } => {
+                    ensure!(
+                        position == target
+                            && operation == StagedLightOperation::Propagate
+                            && visible
+                                .is_some_and(|snapshot| snapshot.complete_column(target).is_some()),
+                        "unexpected live light propagation result"
+                    );
+                    break terrain;
+                }
+                StagedMissingLightResult::Failed { error, .. } => {
+                    return Err(error.context("live light propagation failed"));
+                }
+            }
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "live light propagation timed out"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    eprintln!("propagated private live light for {target:?}");
     check(runtime, streamer, session)?;
     ensure!(
         !session.has_resident_or_parked_chunk(target),
         "partial features entered the session"
     );
-    let (staged, observation, bound) = bind_test_observed_light(staged, streamer, session)?;
     ensure!(
         staged.is_current(streamer, session),
         "bound light was stale"

@@ -179,6 +179,87 @@ impl QueuedGenerationLightEngine {
     /// because the observed tracker remains authoritative. This does not prove
     /// that the caller observed all prior engine events.
     pub fn rebase_generation_terrain(&self, terrain: &CarvedTerrainWorld) -> Result<Self> {
+        self.rebase_generation_terrain_checked(terrain, &BTreeSet::new(), || Ok(()))
+    }
+
+    /// Add the saved-world chunks needed by an observed light engine to a
+    /// private generation snapshot. `unlit_arrivals` must contain only chunks
+    /// proven absent from both the captured save and the observed world. The
+    /// caller must establish that these chunks became available after the last
+    /// observed drain and that no other light task was omitted. The returned
+    /// context chunks are light inputs, not generation or publication results.
+    /// Cancellation and validation failures leave both inputs unchanged.
+    pub fn rebase_with_saved_light_context(
+        &self,
+        terrain: &CarvedTerrainWorld,
+        unlit_arrivals: &BTreeSet<ChunkPos>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<(CarvedTerrainWorld, Self, BTreeSet<ChunkPos>)> {
+        self.verify_complete_saved_world(&self.observed_world)?;
+        ensure!(
+            terrain.seed == self.seed
+                && terrain.min_y == self.min_y
+                && terrain.height == self.height
+                && terrain.world.dimension == self.dimension,
+            "generation light terrain differs"
+        );
+        for position in unlit_arrivals {
+            check()?;
+            let chunk = terrain
+                .world
+                .chunks
+                .get(position)
+                .context("unlit arrival is missing from generation terrain")?;
+            ensure!(
+                !self.observed_world.chunks.contains_key(position)
+                    && !self.registered.contains_key(position)
+                    && !self.tracker.active_chunks().contains(position)
+                    && !self.tracker.has_pending_saved_data(*position)
+                    && chunk.position == *position
+                    && chunk.status.as_deref() == Some("minecraft:terrain")
+                    && !chunk.block_light_correct
+                    && chunk.sections.values().all(|section| section.block_light.is_none()
+                        && section.sky_light.is_none()),
+                "unlit arrival is loaded, lit, or has pending saved data at {position:?}"
+            );
+        }
+        let mut result = terrain.clone();
+        let mut context = BTreeSet::new();
+        for position in self.observed_world.chunks.keys() {
+            check()?;
+            if !result.world.chunks.contains_key(position) {
+                ensure!(
+                    Arc::make_mut(&mut result.world)
+                        .import_chunk(&self.observed_world, *position)
+                        .context("cannot import saved light context")?,
+                    "saved light context already exists"
+                );
+                context.insert(*position);
+            }
+        }
+        let mut rebound =
+            self.rebase_generation_terrain_checked(&result, unlit_arrivals, &mut check)?;
+        if !context.is_empty() || !unlit_arrivals.is_empty() {
+            ensure!(
+                self.feature_context.is_none(),
+                "saved light context is already attached"
+            );
+            rebound.feature_context = Some(super::QueuedFeatureLightContext {
+                generation_world: Arc::clone(&terrain.world),
+                auxiliary: context.clone(),
+                unlit_arrivals: unlit_arrivals.clone(),
+            });
+        }
+        check()?;
+        Ok((result, rebound, context))
+    }
+
+    fn rebase_generation_terrain_checked(
+        &self,
+        terrain: &CarvedTerrainWorld,
+        unlit_arrivals: &BTreeSet<ChunkPos>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Self> {
         ensure!(
             terrain.seed == self.seed
                 && terrain.min_y == self.min_y
@@ -196,11 +277,13 @@ impl QueuedGenerationLightEngine {
             extend_coverage(&mut relevant, position, 1)?;
         }
         for position in relevant {
+            check()?;
             match (
                 self.observed_world.chunks.get(&position),
                 terrain.world.chunks.get(&position),
             ) {
                 (None, None) => {}
+                (None, Some(_)) if unlit_arrivals.contains(&position) => {}
                 (Some(before), Some(after)) => {
                     ensure!(
                         same_blocks(

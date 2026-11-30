@@ -180,6 +180,32 @@ fn fixture() -> Result<(
 }
 
 #[test]
+fn auxiliary_light_context_rejects_changed_chunks_and_unrelated_engines() -> Result<()> {
+    let (batch, light, _) = fixture()?;
+    let position = ChunkPos { x: 0, z: 0 };
+    let world = batch.terrain.snapshot();
+    let context = ObservedSavedLightContext {
+        world: Arc::clone(&world),
+        chunks: BTreeMap::from([(position, Arc::clone(&world.chunks[&position]))]),
+    };
+    let mut staged = StagedLiveTerrainBatch {
+        batch,
+        feature_order: Vec::new(),
+        mineshaft_starts: BTreeMap::new(),
+        ocean_starts: BTreeMap::new(),
+        observed_light_context: Some(context),
+    };
+    staged.verify_observed_light_context()?;
+    staged.refresh_observed_light_context()?;
+    assert!(staged.verify_feature_light(None).is_err());
+    assert!(staged.verify_feature_light(Some(&light)).is_err());
+    staged.batch.terrain = fixture()?.0.terrain;
+    assert!(staged.verify_observed_light_context().is_err());
+    assert!(staged.refresh_observed_light_context().is_err());
+    Ok(())
+}
+
+#[test]
 fn captured_saved_arrival_commits_terrain_and_light_together() -> Result<()> {
     let (mut batch, mut light, mut restored) = fixture()?;
     let east = ChunkPos { x: 1, z: 0 };
@@ -523,6 +549,7 @@ fn captured_generator_streams_restored_saved_light() -> Result<()> {
         feature_order: Vec::new(),
         mineshaft_starts: BTreeMap::new(),
         ocean_starts: BTreeMap::new(),
+        observed_light_context: None,
     };
     let mut light = CapturedQueuedLight {
         identity: Arc::clone(&generator.identity),

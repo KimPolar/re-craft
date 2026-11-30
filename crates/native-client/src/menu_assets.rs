@@ -41,6 +41,7 @@ pub struct MenuAssets {
     pub scroller_background: GuiSprite,
     pub background: RgbaImage,
     pub unknown_pack: RgbaImage,
+    pub vanilla_pack: RgbaImage,
     pub select_pack: RgbaImage,
     pub select_pack_highlighted: RgbaImage,
     pub unselect_pack: RgbaImage,
@@ -482,6 +483,12 @@ impl MenuAssets {
         font_options: FontOptions,
     ) -> Result<Self> {
         let mut stack = ResourceStack::open(minecraft_dir)?;
+        let vanilla_pack = stack
+            .vanilla_pack_icon()?
+            .and_then(|bytes| {
+                image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()
+            })
+            .map(|image| image.to_rgba8());
         // Java reads this from the client JAR, not from resource packs.
         let deprecated = stack.read_asset("assets/minecraft/lang/deprecated.json")?;
         for pack in packs {
@@ -561,6 +568,7 @@ impl MenuAssets {
             image("assets/minecraft/textures/gui/sprites/widget/button_disabled.png")?;
         let background = image("assets/minecraft/textures/gui/menu_background.png")?;
         let unknown_pack = image("assets/minecraft/textures/misc/unknown_pack.png")?;
+        let vanilla_pack = vanilla_pack.unwrap_or_else(|| unknown_pack.clone());
         let select_pack =
             image("assets/minecraft/textures/gui/sprites/transferable_list/select.png")?;
         let select_pack_highlighted = image(
@@ -848,6 +856,7 @@ impl MenuAssets {
             scroller_background,
             background,
             unknown_pack,
+            vanilla_pack,
             select_pack,
             select_pack_highlighted,
             unselect_pack,

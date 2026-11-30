@@ -62,6 +62,7 @@ mod mouse_look;
 mod mouse_scroll;
 mod mouse_ui;
 mod orb_render;
+mod pack_icon;
 mod particle_sprites;
 mod player_inventory;
 mod player_preview;

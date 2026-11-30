@@ -293,6 +293,7 @@ struct State {
     pack_draft: Option<Vec<PathBuf>>,
     language: Option<String>,
     available_packs: Vec<PathBuf>,
+    pack_icons: Option<crate::pack_icon::PackIcons>,
     selected_pack: Option<usize>,
     available_pack_scroll: usize,
     selected_pack_scroll: usize,
@@ -516,6 +517,7 @@ impl State {
             pack_draft: None,
             language,
             available_packs: Vec::new(),
+            pack_icons: None,
             selected_pack: None,
             available_pack_scroll: 0,
             selected_pack_scroll: 0,
@@ -667,6 +669,7 @@ impl State {
                 }
                 if let AssetLoadKind::ChangePacks(selected) = load.kind {
                     self.pack_draft = None;
+                    self.clear_pack_icons();
                     self.selected_pack = selected;
                     self.refresh_packs();
                     self.save_settings();
@@ -837,7 +840,31 @@ impl State {
             .available_pack_scroll
             .min(self.available_packs.len().saturating_sub(1));
         self.selected_pack_scroll = self.selected_pack_scroll.min(self.selected_packs().len());
+        self.request_pack_icons();
         true
+    }
+
+    fn clear_pack_icons(&mut self) {
+        if let Some(icons) = self.pack_icons.take() {
+            crate::generation_staging::discard_async(icons);
+        }
+    }
+
+    fn request_pack_icons(&mut self) {
+        if self.pack_icons.is_none() {
+            return;
+        }
+        let paths: Vec<_> = self
+            .available_packs
+            .iter()
+            .chain(self.selected_packs())
+            .cloned()
+            .collect();
+        if let Some(icons) = &mut self.pack_icons {
+            for path in paths {
+                icons.request(&path);
+            }
+        }
     }
 
     fn chosen_world(&self) -> Option<&Path> {
@@ -897,6 +924,8 @@ impl State {
     }
 
     fn begin_pack_selection(&mut self) {
+        self.clear_pack_icons();
+        self.pack_icons = crate::pack_icon::PackIcons::start().ok();
         self.pack_draft = Some(self.packs.clone());
         self.selected_pack = None;
         self.available_pack_scroll = 0;
@@ -904,6 +933,7 @@ impl State {
         self.available_pack_scroll_remainder = 0.0;
         self.selected_pack_scroll_remainder = 0.0;
         self.refresh_packs();
+        self.request_pack_icons();
     }
 
     fn finish_pack_selection(&mut self) {
@@ -912,6 +942,7 @@ impl State {
         };
         if *packs == self.packs {
             self.pack_draft = None;
+            self.clear_pack_icons();
             return;
         }
         self.begin_asset_load(
@@ -936,6 +967,9 @@ impl State {
         self.available_pack_scroll = self
             .available_pack_scroll
             .min(self.available_packs.len().saturating_sub(1));
+        if let Some(icons) = &mut self.pack_icons {
+            icons.request(&path);
+        }
     }
 
     fn remove_selected_pack(&mut self) {
@@ -3855,6 +3889,10 @@ impl<'a> Menu<'a> {
                         assets,
                         rect,
                         &name,
+                        self.state
+                            .pack_icons
+                            .as_ref()
+                            .and_then(|icons| icons.get(path)),
                         false,
                         self.cursor,
                         PackControls::Available,
@@ -3877,6 +3915,10 @@ impl<'a> Menu<'a> {
                         assets,
                         rect,
                         &name,
+                        self.state
+                            .pack_icons
+                            .as_ref()
+                            .and_then(|icons| icons.get(&packs[index])),
                         self.state.selected_pack == Some(index),
                         self.cursor,
                         PackControls::Selected {
@@ -3896,6 +3938,7 @@ impl<'a> Menu<'a> {
                         assets,
                         rect,
                         name,
+                        assets.map(|assets| &assets.vanilla_pack),
                         false,
                         self.cursor,
                         PackControls::Fixed,
@@ -5308,7 +5351,14 @@ impl ApplicationHandler for Menu<'_> {
         }
         self.receive_dialog();
         let old_unicode = self.state.video.force_unicode_font;
-        if self.state.poll_asset_load() | self.state.poll_world_load() | self.state.poll_pack_load()
+        if self.state.poll_asset_load()
+            | self.state.poll_world_load()
+            | self.state.poll_pack_load()
+            | self
+                .state
+                .pack_icons
+                .as_mut()
+                .is_some_and(crate::pack_icon::PackIcons::poll)
         {
             if old_unicode != self.state.video.force_unicode_font {
                 self.update_gui_scale();
@@ -5352,6 +5402,11 @@ impl ApplicationHandler for Menu<'_> {
             || self.state.asset_load.is_some()
             || self.state.world_load.is_some()
             || self.state.pack_load.is_some()
+            || self
+                .state
+                .pack_icons
+                .as_ref()
+                .is_some_and(crate::pack_icon::PackIcons::pending)
             || self
                 .state
                 .creation_folder
@@ -5586,6 +5641,7 @@ fn draw_pack_row(
     assets: Option<&MenuAssets>,
     rect: Rect,
     name: &str,
+    pack_icon: Option<&image::RgbaImage>,
     selected: bool,
     cursor: (i32, i32),
     controls: PackControls,
@@ -5596,7 +5652,7 @@ fn draw_pack_row(
     }
     if let Some(assets) = assets {
         let icon = pack_icon_rect(rect);
-        canvas.image(&assets.unknown_pack, icon);
+        canvas.image(pack_icon.unwrap_or(&assets.unknown_pack), icon);
         if hovered && !matches!(controls, PackControls::Fixed) {
             canvas.fill(icon, [144, 144, 144, 160]);
             let action = pack_icon_action(controls, icon, cursor);
@@ -7804,6 +7860,9 @@ public class GuiScaleOracle {
             r#"{"pack":{"description":"test","min_format":[97,1],"max_format":[97,1]}}"#,
         )
         .unwrap();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([7, 8, 9, 255]))
+            .save(pack.join("pack.png"))
+            .unwrap();
         let mut state = State::new(game, Vec::new());
         state.settings_path = Some(tmp.path().join("settings.json"));
         let (audio, _probe) = crate::audio::Audio::test_channel();
@@ -7830,6 +7889,10 @@ public class GuiScaleOracle {
         assert_eq!(state.packs, vec![pack.clone()]);
         assert!(state.pack_draft.is_none());
         assert!(!Arc::ptr_eq(state.assets.as_ref().unwrap(), &previous));
+        assert_eq!(
+            state.assets.as_ref().unwrap().vanilla_pack,
+            previous.vanilla_pack
+        );
         let saved: Settings =
             serde_json::from_slice(&std::fs::read(state.settings_path.unwrap()).unwrap()).unwrap();
         assert_eq!(saved.resource_packs, vec![pack]);
@@ -7858,6 +7921,49 @@ public class GuiScaleOracle {
             .unwrap();
         assert!(state.poll_pack_load());
         assert_eq!(state.available_packs, vec![selected, other]);
+    }
+
+    #[test]
+    fn pack_scan_loads_list_and_newly_selected_icons_in_background() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("resourcepacks").join("listed");
+        let external = tmp.path().join("external");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir(&external).unwrap();
+        std::fs::write(folder.join("pack.mcmeta"), "{}").unwrap();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([11, 22, 33, 255]))
+            .save(folder.join("pack.png"))
+            .unwrap();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([44, 55, 66, 255]))
+            .save(external.join("pack.png"))
+            .unwrap();
+        let mut state = State::new(tmp.path().to_path_buf(), Vec::new());
+        state.asset_load = None;
+        state.begin_pack_selection();
+        state.add_pack(external.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            state.poll_pack_load();
+            if let Some(icons) = &mut state.pack_icons {
+                icons.poll();
+                if state.pack_load.is_none() && !icons.pending() {
+                    break;
+                }
+            }
+            std::thread::yield_now();
+        }
+        assert!(state.pack_load.is_none());
+        let icons = state.pack_icons.as_ref().unwrap();
+        assert!(!icons.pending());
+        assert_eq!(
+            icons.get(&folder).unwrap().get_pixel(0, 0).0,
+            [11, 22, 33, 255]
+        );
+        assert_eq!(
+            icons.get(&external).unwrap().get_pixel(0, 0).0,
+            [44, 55, 66, 255]
+        );
+        assert!(state.asset_load.is_none());
     }
 
     #[test]
@@ -7952,6 +8058,32 @@ public class GuiScaleOracle {
             .map(PathBuf::from)
             .unwrap_or_else(|| default_minecraft_dir().unwrap());
         let assets = MenuAssets::load(&game, &[]).unwrap();
+        let mut stack = native_resources::packs::ResourceStack::open(&game).unwrap();
+        let vanilla_icon = image::load_from_memory_with_format(
+            &stack.vanilla_pack_icon().unwrap().unwrap(),
+            image::ImageFormat::Png,
+        )
+        .unwrap()
+        .to_rgba8();
+        assert_eq!(assets.vanilla_pack, vanilla_icon);
+        let custom = image::RgbaImage::from_pixel(32, 32, image::Rgba([7, 8, 9, 255]));
+        let mut custom_canvas = Canvas::new(148, 34);
+        draw_pack_row(
+            &mut custom_canvas,
+            Some(&assets),
+            Rect {
+                x: 0,
+                y: 0,
+                w: 148,
+                h: 34,
+            },
+            "test",
+            Some(&custom),
+            false,
+            (-1, -1),
+            PackControls::Available,
+        );
+        assert_eq!(custom_canvas.pixels[2 * 148 + 2], 0xff070809);
         let rect = Rect {
             x: 0,
             y: 0,
@@ -7965,6 +8097,7 @@ public class GuiScaleOracle {
                 Some(&assets),
                 rect,
                 "test",
+                None,
                 false,
                 cursor,
                 PackControls::Selected {

@@ -150,6 +150,11 @@ impl ResourceStack {
         })
     }
 
+    /// The built-in pack's root icon, independent of selected user packs.
+    pub fn vanilla_pack_icon(&mut self) -> Result<Option<Vec<u8>>> {
+        read_zip(&mut self.base, "pack.png")
+    }
+
     /// Packs added later take priority over earlier packs and the vanilla client.
     pub fn push_pack(&mut self, path: &Path) -> Result<()> {
         let pack = if path.is_dir() {

@@ -1051,7 +1051,7 @@ fn save_private_play_session(
     )
     .map_err(|error| error.into_parts().1)?;
     let deadline = Instant::now() + Duration::from_secs(30);
-    let (_frozen, plan) = loop {
+    let (frozen, plan) = loop {
         use native_session::save_capture::PartialSavePlanningPoll;
         match worker.poll() {
             PartialSavePlanningPoll::Pending(next) => worker = next,
@@ -1062,43 +1062,79 @@ fn save_private_play_session(
         ensure!(Instant::now() < deadline, "save planning did not finish");
         std::thread::sleep(Duration::from_millis(5));
     };
-    let resolve = |saved: &native_persistence::palette::BlockState| -> Result<BlockState> {
-        resolve_saved_play_state(&registry, saved)
-    };
-    let mut edits: std::collections::BTreeMap<_, _> = expected
-        .world
-        .loaded()
-        .context("loaded world missing")?
-        .block_edits()
-        .map(|edit| (edit.position, edit.clone()))
-        .collect();
+    let edits = std::sync::Arc::new(std::sync::Mutex::new(
+        expected
+            .world
+            .loaded()
+            .context("loaded world missing")?
+            .block_edits()
+            .map(|edit| (edit.position, edit.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+    ));
+    let worker_edits = std::sync::Arc::clone(&edits);
+    let worker_registry = std::sync::Arc::clone(&registry);
     drop(reader);
-    let mut writer = lock.acquire_write()?;
-    let written = writer.write_plan(plan, |dimension, change| {
-        ensure!(
-            *dimension == DimensionId::parse("overworld")?,
-            "wrong dimension"
-        );
-        let position = BlockPosition {
-            x: change.x,
-            y: change.y,
-            z: change.z,
-        };
-        let edit = edits
-            .remove(&position)
-            .context("unexpected saved block edit")?;
-        ensure!(
-            edit.original.as_ref() == Some(&resolve(&change.expected)?),
-            "original block changed"
-        );
-        ensure!(
-            edit.replacement == resolve(&change.replacement)?,
-            "saved block changed"
-        );
-        Ok(())
-    })?;
+    let mut worker = native_session::save_capture::PartialSaveWriteWorker::start(
+        frozen,
+        plan,
+        move |dimension, change| {
+            ensure!(
+                *dimension == DimensionId::parse("overworld")?,
+                "wrong dimension"
+            );
+            let position = BlockPosition {
+                x: change.x,
+                y: change.y,
+                z: change.z,
+            };
+            let edit = worker_edits
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&position)
+                .context("unexpected saved block edit")?;
+            ensure!(
+                edit.original.as_ref()
+                    == Some(&resolve_saved_play_state(
+                        &worker_registry,
+                        &change.expected
+                    )?),
+                "original block changed"
+            );
+            ensure!(
+                edit.replacement
+                    == resolve_saved_play_state(&worker_registry, &change.replacement)?,
+                "saved block changed"
+            );
+            Ok(())
+        },
+    )
+    .map_err(|error| error.into_parts().1)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut timed_out = false;
+    let (_frozen, written) = loop {
+        use native_session::save_capture::PartialSaveWritePoll;
+        match worker.poll() {
+            PartialSaveWritePoll::Pending(next) => worker = next,
+            PartialSaveWritePoll::Ready { frozen, result } => {
+                let written = result?.context("save write was cancelled")?;
+                ensure!(!timed_out, "save write exceeded its deadline");
+                break (frozen, written);
+            }
+        }
+        if !timed_out && Instant::now() >= deadline {
+            timed_out = true;
+            worker.cancel();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
     ensure!(written.backup_directory.exists(), "save backup is missing");
-    ensure!(edits.is_empty(), "saved plan omitted block edits");
+    ensure!(
+        edits
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty(),
+        "saved plan omitted block edits"
+    );
     Ok(())
 }
 

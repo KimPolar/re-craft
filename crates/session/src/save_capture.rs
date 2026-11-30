@@ -2,13 +2,13 @@
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
     mpsc::{self, Receiver, TryRecvError},
 };
 
 use anyhow::{Context, Result, ensure};
 use native_persistence::{
-    save::{WorldReadStamp, WorldSavePlan, WorldSessionGuard},
+    save::{WorldReadStamp, WorldSavePlan, WorldSaveResult, WorldSessionGuard},
     world::{ChunkPos, DimensionId, SessionSaveSources, WorldReader},
 };
 
@@ -405,6 +405,7 @@ pub struct PartialSavePlanningWorker {
     result: Receiver<Result<Option<WorldSavePlan>>>,
     cancelled: Arc<AtomicBool>,
     stamp: WorldReadStamp,
+    identity: Arc<()>,
 }
 
 #[must_use]
@@ -413,8 +414,23 @@ pub enum PartialSavePlanningPoll {
     Ready {
         frozen: FrozenPartialSave,
         /// `None` means cancellation. A failed or stale plan is never returned.
-        result: Result<Option<WorldSavePlan>>,
+        result: Result<Option<PlannedPartialSave>>,
     },
+}
+
+/// A partial plan tied to the exact world capture used to prepare it. It is
+/// not proof that every gameplay effect is represented or safe to publish.
+pub struct PlannedPartialSave {
+    stamp: WorldReadStamp,
+    identity: Arc<()>,
+    plan: WorldSavePlan,
+}
+
+impl PlannedPartialSave {
+    /// Inspect the prepared plan without separating it from its source.
+    pub fn plan(&self) -> &WorldSavePlan {
+        &self.plan
+    }
 }
 
 impl PartialSavePlanningWorker {
@@ -448,6 +464,7 @@ impl PartialSavePlanningWorker {
             });
         }
 
+        let identity = Arc::clone(frozen.save_identity());
         let frozen = Arc::new(Mutex::new(Some(frozen)));
         let worker_frozen = Arc::clone(&frozen);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -495,6 +512,7 @@ impl PartialSavePlanningWorker {
             result,
             cancelled,
             stamp,
+            identity,
         })
     }
 
@@ -510,7 +528,13 @@ impl PartialSavePlanningWorker {
             Ok(Ok(Some(_))) if !self.stamp.is_current() => {
                 Some(Err(anyhow::anyhow!("save sources became stale")))
             }
-            Ok(result) => Some(result),
+            Ok(Ok(Some(plan))) => Some(Ok(Some(PlannedPartialSave {
+                stamp: self.stamp.clone(),
+                identity: Arc::clone(&self.identity),
+                plan,
+            }))),
+            Ok(Ok(None)) => Some(Ok(None)),
+            Ok(Err(error)) => Some(Err(error)),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!(
                 "save planning worker stopped unexpectedly"
@@ -530,6 +554,201 @@ impl PartialSavePlanningWorker {
 }
 
 impl Drop for PartialSavePlanningWorker {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// A write worker can fail to start without consuming the frozen session.
+pub struct SaveWriteStartError {
+    frozen: Box<FrozenPartialSave>,
+    error: anyhow::Error,
+}
+
+impl SaveWriteStartError {
+    pub fn into_parts(self) -> (FrozenPartialSave, anyhow::Error) {
+        (*self.frozen, self.error)
+    }
+}
+
+impl std::fmt::Debug for SaveWriteStartError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SaveWriteStartError")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+const WRITE_WAITING: u8 = 0;
+const WRITE_CANCELLED: u8 = 1;
+const WRITE_STARTED: u8 = 2;
+const WRITE_FINISHED: u8 = 3;
+
+/// Writes an already prepared partial plan off the window thread. The caller
+/// must independently prove full gameplay coverage before using it for a real
+/// world. The frozen session cannot tick while the worker is retained. Once a
+/// write starts, keep polling until it finishes before closing the world or
+/// exiting; dropping the worker cannot stop the transaction.
+#[must_use]
+pub struct PartialSaveWriteWorker {
+    frozen: Option<FrozenPartialSave>,
+    result: Receiver<Result<Option<WorldSaveResult>>>,
+    phase: Arc<AtomicU8>,
+}
+
+#[must_use]
+pub enum PartialSaveWritePoll {
+    Pending(PartialSaveWriteWorker),
+    Ready {
+        frozen: FrozenPartialSave,
+        /// `None` means the write was cancelled before it started. An error
+        /// after starting can require world transaction recovery.
+        result: Result<Option<WorldSaveResult>>,
+    },
+}
+
+impl PartialSaveWriteWorker {
+    /// The validator must check every block change against the same frozen
+    /// session. This method does not establish complete gameplay-save coverage.
+    pub fn start(
+        frozen: FrozenPartialSave,
+        planned: PlannedPartialSave,
+        validate_change: impl FnMut(&DimensionId, &native_persistence::edit::BlockChange) -> Result<()>
+        + Send
+        + 'static,
+    ) -> std::result::Result<Self, SaveWriteStartError> {
+        Self::start_inner(
+            frozen,
+            planned,
+            || {},
+            move |planned| {
+                let mut writer = planned.stamp.acquire_write_if_current()?;
+                writer.write_plan(planned.plan, validate_change)
+            },
+        )
+    }
+
+    fn start_inner(
+        frozen: FrozenPartialSave,
+        planned: PlannedPartialSave,
+        before_start: impl FnOnce() + Send + 'static,
+        work: impl FnOnce(PlannedPartialSave) -> Result<WorldSaveResult> + Send + 'static,
+    ) -> std::result::Result<Self, SaveWriteStartError> {
+        let valid = (|| -> Result<()> {
+            ensure!(
+                frozen.belongs_to_world(&planned.stamp),
+                "save plan belongs to another world session"
+            );
+            ensure!(
+                Arc::ptr_eq(frozen.save_identity(), &planned.identity),
+                "save plan belongs to another frozen session"
+            );
+            ensure!(planned.stamp.is_current(), "save plan became stale");
+            Ok(())
+        })();
+        if let Err(error) = valid {
+            return Err(SaveWriteStartError {
+                frozen: Box::new(frozen),
+                error,
+            });
+        }
+
+        let phase = Arc::new(AtomicU8::new(WRITE_WAITING));
+        let worker_phase = Arc::clone(&phase);
+        let (send, result) = mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("minecraft-save-write".into())
+            .spawn(move || {
+                before_start();
+                let result = if worker_phase
+                    .compare_exchange(
+                        WRITE_WAITING,
+                        WRITE_STARTED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    work(planned).map(Some)
+                } else {
+                    Ok(None)
+                };
+                worker_phase.store(WRITE_FINISHED, Ordering::Release);
+                let _ = send.send(result);
+            });
+        if let Err(error) = thread {
+            return Err(SaveWriteStartError {
+                frozen: Box::new(frozen),
+                error: error.into(),
+            });
+        }
+        Ok(Self {
+            frozen: Some(frozen),
+            result,
+            phase,
+        })
+    }
+
+    /// Returns true only if the write was prevented from starting. Once it has
+    /// started, keep polling for the actual commit or failure result.
+    pub fn cancel(&self) -> bool {
+        self.phase
+            .compare_exchange(
+                WRITE_WAITING,
+                WRITE_CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Poll without blocking. After a successful partial write, callers must
+    /// not resume gameplay without rebasing the session's saved sources.
+    pub fn poll(mut self) -> PartialSaveWritePoll {
+        let result = match self.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!(
+                "save write worker stopped unexpectedly; world may require recovery"
+            ))),
+        };
+        match result {
+            None => PartialSaveWritePoll::Pending(self),
+            Some(result) => PartialSaveWritePoll::Ready {
+                frozen: self
+                    .frozen
+                    .take()
+                    .expect("writer retains its frozen session"),
+                result,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_test_work(
+        frozen: FrozenPartialSave,
+        planned: PlannedPartialSave,
+        before_start: impl FnOnce() + Send + 'static,
+        work: impl FnOnce(PlannedPartialSave) -> Result<WorldSaveResult> + Send + 'static,
+    ) -> std::result::Result<Self, SaveWriteStartError> {
+        Self::start_inner(frozen, planned, before_start, work)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_test_gate(
+        frozen: FrozenPartialSave,
+        planned: PlannedPartialSave,
+        before_start: impl FnOnce() + Send + 'static,
+    ) -> std::result::Result<Self, SaveWriteStartError> {
+        Self::start_inner(frozen, planned, before_start, |planned| {
+            let mut writer = planned.stamp.acquire_write_if_current()?;
+            writer.write_plan(planned.plan, |_, _| Ok(()))
+        })
+    }
+}
+
+impl Drop for PartialSaveWriteWorker {
     fn drop(&mut self) {
         self.cancel();
     }

@@ -3579,6 +3579,12 @@ impl WorldReadStamp {
         ensure!(self.is_current(), "world read result is stale");
         Ok(WorldReadLease { _guard: guard })
     }
+
+    /// Reserve a writer only if no writer has started since this capture.
+    /// The freshness check and exclusive reservation are one operation.
+    pub fn acquire_write_if_current(&self) -> Result<WorldWriteGuard> {
+        self.session.acquire_exclusive(true, Some(self.epoch))
+    }
 }
 
 struct SessionLock {
@@ -3718,13 +3724,13 @@ impl WorldSessionGuard {
     /// conflicting reads and coordinate the simulation before a gameplay save.
     /// Only the existing lossless rewrite operation is currently available.
     pub fn acquire_write(&self) -> Result<WorldWriteGuard> {
-        self.acquire_exclusive(true)
+        self.acquire_exclusive(true, None)
     }
 
     /// Reserve a coherent source capture without claiming that files changed.
     pub(crate) fn acquire_capture(&self) -> Result<WorldCaptureGuard> {
         Ok(WorldCaptureGuard {
-            _guard: self.acquire_exclusive(false)?,
+            _guard: self.acquire_exclusive(false, None)?,
         })
     }
 
@@ -3735,7 +3741,11 @@ impl WorldSessionGuard {
         self.acquire_capture()?.generation_settings()
     }
 
-    fn acquire_exclusive(&self, invalidates_reads: bool) -> Result<WorldWriteGuard> {
+    fn acquire_exclusive(
+        &self,
+        invalidates_reads: bool,
+        expected_epoch: Option<u64>,
+    ) -> Result<WorldWriteGuard> {
         ensure!(
             self.shared
                 .writer_active
@@ -3747,6 +3757,12 @@ impl WorldSessionGuard {
             root: self.shared.root.clone(),
             session: self.clone(),
         };
+        if let Some(expected) = expected_epoch {
+            ensure!(
+                self.shared.write_epoch.load(Ordering::Acquire) == expected,
+                "world read result is stale"
+            );
+        }
         if invalidates_reads {
             self.shared
                 .write_epoch
@@ -9784,6 +9800,34 @@ mod tests {
         let fresh = session.read_stamp().unwrap();
         assert_ne!(stamp.epoch(), fresh.epoch());
         assert!(fresh.lock_current().is_ok());
+    }
+
+    #[test]
+    fn stamped_writer_rejects_stale_capture_without_reserving_or_invalidating() {
+        let world = test_world();
+        let (region, original, _) = fixture(world.path());
+        let reader = crate::world::WorldReader::open_for_session(
+            world.path(),
+            DimensionId::parse("overworld").unwrap(),
+        )
+        .unwrap();
+        let session = reader.session_guard().unwrap();
+        let stale = session.read_stamp().unwrap();
+        let writer = stale.acquire_write_if_current().unwrap();
+        assert!(!stale.is_current());
+        assert!(session.read_stamp().err().unwrap().is::<WorldIoBusy>());
+        drop(writer);
+
+        let fresh = session.read_stamp().unwrap();
+        assert!(stale.acquire_write_if_current().is_err());
+        assert_eq!(session.read_stamp().unwrap().epoch(), fresh.epoch());
+        assert!(fresh.is_current());
+        assert_eq!(fs::read(region).unwrap(), original);
+
+        let writer = fresh.acquire_write_if_current().unwrap();
+        assert!(!fresh.is_current());
+        drop(writer);
+        assert!(session.read_stamp().is_ok());
     }
 
     #[test]

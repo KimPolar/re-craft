@@ -1125,6 +1125,7 @@ pub struct PartialSessionPoiSaveDraft {
 #[must_use]
 pub struct FrozenPartialSave {
     session: Box<LoadedSession>,
+    identity: Arc<()>,
     paused_commands: VecDeque<PlayerCommand>,
     streaming: DeferredSaveStreaming,
     positions: BTreeSet<native_persistence::world::ChunkPos>,
@@ -1188,7 +1189,12 @@ impl FrozenPartialSave {
             .is_some_and(|session| stamp.belongs_to_session(session))
     }
 
+    pub(crate) fn save_identity(&self) -> &Arc<()> {
+        &self.identity
+    }
+
     pub(crate) fn mark_lighting_failed(&mut self) {
+        self.identity = Arc::new(());
         self.session.save_lighting_failed = true;
     }
 
@@ -1197,6 +1203,8 @@ impl FrozenPartialSave {
     /// chunks if the light work cannot complete from the frozen inputs.
     /// Block-light groups can take work, so poll away from a window thread.
     pub fn poll_lighting(&mut self) -> PartialSaveLighting {
+        // A previously prepared plan cannot outlive further lighting work.
+        self.identity = Arc::new(());
         let revision = self.session.revision;
         self.session.advance_pending_lighting();
         if self.session.revision != revision {
@@ -5998,6 +6006,7 @@ impl LoadedSession {
         };
         Ok(FrozenPartialSave {
             session: Box::new(self),
+            identity: Arc::new(()),
             paused_commands,
             streaming,
             positions,
@@ -38137,7 +38146,7 @@ pub(crate) mod tests {
         mut worker: crate::save_capture::PartialSavePlanningWorker,
     ) -> (
         FrozenPartialSave,
-        anyhow::Result<Option<native_persistence::save::WorldSavePlan>>,
+        anyhow::Result<Option<crate::save_capture::PlannedPartialSave>>,
     ) {
         use crate::save_capture::PartialSavePlanningPoll;
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -38152,6 +38161,40 @@ pub(crate) mod tests {
             );
             std::thread::yield_now();
         }
+    }
+
+    fn wait_save_write(
+        mut worker: crate::save_capture::PartialSaveWriteWorker,
+    ) -> (
+        FrozenPartialSave,
+        anyhow::Result<Option<native_persistence::save::WorldSaveResult>>,
+    ) {
+        use crate::save_capture::PartialSaveWritePoll;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match worker.poll() {
+                PartialSaveWritePoll::Pending(next) => worker = next,
+                PartialSaveWritePoll::Ready { frozen, result } => return (frozen, result),
+            }
+            assert!(std::time::Instant::now() < deadline, "save write timed out");
+            std::thread::yield_now();
+        }
+    }
+
+    fn empty_planned_save(
+        frozen: FrozenPartialSave,
+        reader: &mut native_persistence::world::WorldReader,
+    ) -> (FrozenPartialSave, crate::save_capture::PlannedPartialSave) {
+        let sources = reader
+            .capture_session_save_sources(frozen.source_positions().iter().copied())
+            .unwrap();
+        let worker =
+            crate::save_capture::PartialSavePlanningWorker::start(frozen, sources, |_, _| {
+                Ok(native_persistence::save::WorldSavePlan::new())
+            })
+            .unwrap();
+        let (frozen, result) = wait_save_planning(worker);
+        (frozen, result.unwrap().unwrap())
     }
 
     #[test]
@@ -38846,6 +38889,208 @@ pub(crate) mod tests {
         assert!(matches!(
             session.commands.front(),
             Some(PlayerCommand::StopBreak)
+        ));
+    }
+
+    #[test]
+    fn background_save_write_commits_and_backs_up_a_captured_level() {
+        use crate::save_capture::{PartialSavePlanningWorker, PartialSaveWriteWorker};
+        use native_persistence::save::WorldSavePlan;
+
+        let (directory, mut reader, session) = locked_session_for_save();
+        let guard = reader.session_guard().unwrap();
+        let before = std::fs::read(directory.path().join("level.dat")).unwrap();
+        let frozen = session.freeze_partial_save().unwrap();
+        let sources = reader
+            .capture_session_save_sources(frozen.source_positions().iter().copied())
+            .unwrap();
+        let worker = PartialSavePlanningWorker::start(frozen, sources, |_, sources| {
+            let mut plan = WorldSavePlan::new();
+            plan.add_level_time(sources.level(), 42)?;
+            Ok(plan)
+        })
+        .unwrap();
+        let (frozen, result) = wait_save_planning(worker);
+        let worker = PartialSaveWriteWorker::start(frozen, result.unwrap().unwrap(), |_, _| {
+            anyhow::bail!("unexpected block change")
+        })
+        .unwrap();
+        let (_frozen, result) = wait_save_write(worker);
+        let written = result.unwrap().unwrap();
+        assert_eq!(
+            std::fs::read(written.backup_directory.join("world-data/level.dat")).unwrap(),
+            before
+        );
+        let reopened = native_persistence::world::WorldReader::open_with_session(
+            directory.path(),
+            native_persistence::world::DimensionId::parse("overworld").unwrap(),
+            guard,
+        )
+        .unwrap();
+        assert_eq!(reopened.game_time().unwrap(), 42);
+    }
+
+    #[test]
+    fn background_save_write_cancellation_never_hides_a_started_result() {
+        use crate::save_capture::{PartialSaveWritePoll, PartialSaveWriteWorker};
+        use std::sync::mpsc;
+
+        let (_directory, mut reader, mut session) = locked_session_for_save();
+        session.submit_command(PlayerCommand::StopBreak);
+        let before = session.snapshot();
+        let frozen = session.freeze_partial_save().unwrap();
+        let (frozen, planned) = empty_planned_save(frozen, &mut reader);
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let worker = PartialSaveWriteWorker::start_with_test_work(
+            frozen,
+            planned,
+            move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            },
+            |_| panic!("cancelled write must not start"),
+        )
+        .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(worker.cancel());
+        let PartialSaveWritePoll::Pending(worker) = worker.poll() else {
+            panic!("cancelled worker returned before it stopped")
+        };
+        release_tx.send(()).unwrap();
+        let (frozen, result) = wait_save_write(worker);
+        assert!(result.unwrap().is_none());
+        assert!(Arc::ptr_eq(&before, &frozen.session().snapshot()));
+
+        let (frozen, planned) = empty_planned_save(frozen, &mut reader);
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let worker = PartialSaveWriteWorker::start_with_test_work(
+            frozen,
+            planned,
+            || {},
+            move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                anyhow::bail!("injected write failure")
+            },
+        )
+        .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!worker.cancel());
+        let PartialSaveWritePoll::Pending(worker) = worker.poll() else {
+            panic!("started write returned while still running")
+        };
+        release_tx.send(()).unwrap();
+        let (frozen, result) = wait_save_write(worker);
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("injected write failure")
+        );
+        let session = frozen.resume();
+        assert!(Arc::ptr_eq(&before, &session.snapshot()));
+        assert!(matches!(
+            session.commands.front(),
+            Some(PlayerCommand::StopBreak)
+        ));
+    }
+
+    #[test]
+    fn background_save_write_rejects_foreign_and_changed_worlds() {
+        use crate::save_capture::PartialSaveWriteWorker;
+        use std::sync::mpsc;
+
+        let (directory, mut reader, session) = locked_session_for_save();
+        let (_other_directory, mut other_reader, other_session) = locked_session_for_save();
+        let frozen = session.freeze_partial_save().unwrap();
+        let other = other_session.freeze_partial_save().unwrap();
+        let (_other, foreign) = empty_planned_save(other, &mut other_reader);
+        let (frozen, error) = PartialSaveWriteWorker::start(frozen, foreign, |_, _| Ok(()))
+            .err()
+            .unwrap()
+            .into_parts();
+        assert!(error.to_string().contains("another world"));
+
+        let (frozen, old_session_plan) = empty_planned_save(frozen, &mut reader);
+        let frozen = frozen.resume().freeze_partial_save().unwrap();
+        let (frozen, error) =
+            PartialSaveWriteWorker::start(frozen, old_session_plan, |_, _| Ok(()))
+                .err()
+                .unwrap()
+                .into_parts();
+        assert!(error.to_string().contains("another frozen session"));
+
+        let (mut frozen, old_lighting_plan) = empty_planned_save(frozen, &mut reader);
+        frozen.poll_lighting();
+        let (frozen, error) =
+            PartialSaveWriteWorker::start(frozen, old_lighting_plan, |_, _| Ok(()))
+                .err()
+                .unwrap()
+                .into_parts();
+        assert!(error.to_string().contains("another frozen session"));
+
+        let (frozen, stale) = empty_planned_save(frozen, &mut reader);
+        let guard = reader.session_guard().unwrap();
+        drop(guard.acquire_write().unwrap());
+        let (frozen, error) = PartialSaveWriteWorker::start(frozen, stale, |_, _| Ok(()))
+            .err()
+            .unwrap()
+            .into_parts();
+        assert!(error.to_string().contains("stale"));
+
+        let (frozen, planned) = empty_planned_save(frozen, &mut reader);
+        let level = std::fs::read(directory.path().join("level.dat")).unwrap();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let worker = PartialSaveWriteWorker::start_with_test_gate(frozen, planned, move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        })
+        .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(guard.acquire_write().unwrap());
+        release_tx.send(()).unwrap();
+        let (_frozen, result) = wait_save_write(worker);
+        assert!(result.err().unwrap().to_string().contains("stale"));
+        assert_eq!(
+            std::fs::read(directory.path().join("level.dat")).unwrap(),
+            level
+        );
+        assert!(guard.read_stamp().is_ok());
+    }
+
+    #[test]
+    fn background_save_write_reports_worker_panic_and_returns_session() {
+        use crate::save_capture::PartialSaveWriteWorker;
+
+        let (_directory, mut reader, mut session) = locked_session_for_save();
+        session.submit_command(PlayerCommand::StopUse);
+        let before = session.snapshot();
+        let frozen = session.freeze_partial_save().unwrap();
+        let (frozen, planned) = empty_planned_save(frozen, &mut reader);
+        let worker = PartialSaveWriteWorker::start_with_test_work(
+            frozen,
+            planned,
+            || {},
+            |_| panic!("injected write panic"),
+        )
+        .unwrap();
+        let (frozen, result) = wait_save_write(worker);
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("may require recovery")
+        );
+        let session = frozen.resume();
+        assert!(Arc::ptr_eq(&before, &session.snapshot()));
+        assert!(matches!(
+            session.commands.front(),
+            Some(PlayerCommand::StopUse)
         ));
     }
 

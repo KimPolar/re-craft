@@ -1763,6 +1763,62 @@ pub(crate) fn copy_private_world(
     Ok(())
 }
 
+/// Remove one terrain record from an already copied world for boundary tests.
+fn omit_private_test_terrain_chunk(world: &std::path::Path, target: ChunkPos) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let path = world.join(format!(
+        "dimensions/minecraft/overworld/region/r.{}.{}.mca",
+        target.x.div_euclid(32),
+        target.z.div_euclid(32)
+    ));
+    let mut region = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let index = target.x.rem_euclid(32) + 32 * target.z.rem_euclid(32);
+    let offset = u64::try_from(index)? * 4;
+    region.seek(SeekFrom::Start(offset))?;
+    let mut location = [0; 4];
+    region.read_exact(&mut location)?;
+    ensure!(location != [0; 4], "test neighbor was already missing");
+    region.seek(SeekFrom::Start(offset))?;
+    region.write_all(&[0; 4])?;
+    region.seek(SeekFrom::Start(4096 + offset))?;
+    region.write_all(&[0; 4])?;
+    Ok(())
+}
+
+#[test]
+fn private_terrain_omission_preserves_the_source_and_other_records() -> Result<()> {
+    let parent = tempfile::tempdir()?;
+    let source = parent.path().join("source");
+    let directory = source.join("dimensions/minecraft/overworld/region");
+    std::fs::create_dir_all(&directory)?;
+    let source_region = directory.join("r.-1.1.mca");
+    let mut bytes = vec![0; 12_288];
+    let offset = (31 + 32 * 2) * 4;
+    let neighbor = offset + 4;
+    bytes[offset..offset + 4].copy_from_slice(&[0, 0, 2, 1]);
+    bytes[4096 + offset..4100 + offset].copy_from_slice(&[1, 2, 3, 4]);
+    bytes[neighbor..neighbor + 4].copy_from_slice(&[0, 0, 3, 1]);
+    bytes[4096 + neighbor..4100 + neighbor].copy_from_slice(&[5, 6, 7, 8]);
+    bytes[8192] = 42;
+    std::fs::write(&source_region, &bytes)?;
+
+    let copy = parent.path().join("copy");
+    copy_private_world(&source, &copy)?;
+    let target = ChunkPos { x: -1, z: 34 };
+    omit_private_test_terrain_chunk(&copy, target)?;
+    let copied_region = copy.join("dimensions/minecraft/overworld/region/r.-1.1.mca");
+    assert_eq!(std::fs::read(&source_region)?, bytes);
+    bytes[offset..offset + 4].fill(0);
+    bytes[4096 + offset..4100 + offset].fill(0);
+    assert_eq!(std::fs::read(&copied_region)?, bytes);
+    assert!(omit_private_test_terrain_chunk(&copy, target).is_err());
+    assert_eq!(std::fs::read(&copied_region)?, bytes);
+    Ok(())
+}
+
 #[test]
 fn private_world_copy_can_be_modified_without_changing_its_source() -> Result<()> {
     let parent = tempfile::tempdir()?;
@@ -3212,16 +3268,25 @@ fn saved_holder_stream_waits_for_an_actual_outside_chunk() -> Result<()> {
 #[test]
 #[ignore = "requires the generated seed -1 portal fixture with FULL ticking neighbors"]
 fn live_saved_holder_runtime_processes_real_ticking_callbacks() -> Result<()> {
-    verify_live_saved_holder_runtime(false)
+    verify_live_saved_holder_runtime(false, None)
 }
 
 #[test]
 #[ignore = "requires the generated seed -1 portal fixture, Minecraft 26.3 and Java 25"]
 fn live_saved_holder_runtime_prepares_missing_terrain_after_play() -> Result<()> {
-    verify_live_saved_holder_runtime(true)
+    verify_live_saved_holder_runtime(true, None)
 }
 
-fn verify_live_saved_holder_runtime(generate_after_ticks: bool) -> Result<()> {
+#[test]
+#[ignore = "requires the generated seed -1 portal fixture, Minecraft 26.3 and Java 25"]
+fn live_saved_holder_runtime_prepares_ocean_neighbor_after_play() -> Result<()> {
+    verify_live_saved_holder_runtime(true, Some(ChunkPos { x: 22, z: 20 }))
+}
+
+fn verify_live_saved_holder_runtime(
+    generate_after_ticks: bool,
+    required_target: Option<ChunkPos>,
+) -> Result<()> {
     use native_persistence::nbt::{self, NamedTag, Tag, TagType};
     use native_session::ticking_preparation::TickingFutureState;
 
@@ -3240,6 +3305,9 @@ fn verify_live_saved_holder_runtime(generate_after_ticks: bool) -> Result<()> {
         .tempdir_in(&root)?;
     let path = copy.path().join("world");
     copy_private_world(&fixture, &path)?;
+    if let Some(target) = required_target {
+        omit_private_test_terrain_chunk(&path, target)?;
+    }
     let center = ChunkPos { x: 20, z: 20 };
     let absent = ChunkPos {
         x: 1_000_000,
@@ -3263,6 +3331,7 @@ fn verify_live_saved_holder_runtime(generate_after_ticks: bool) -> Result<()> {
                         element_type: TagType::Compound,
                         values: [center, absent, proto]
                             .into_iter()
+                            .chain(required_target.map(|_| ChunkPos { x: 21, z: 20 }))
                             .map(|position| {
                                 Tag::Compound(vec![
                                     (
@@ -3473,12 +3542,17 @@ fn verify_live_saved_holder_runtime(generate_after_ticks: bool) -> Result<()> {
         assert_ne!(after, before);
     }
     let deadline = Instant::now() + Duration::from_secs(120);
+    let mut other_assignments = Vec::new();
     let assignment = loop {
         runtime.update(&mut session, &mut streamer, Duration::ZERO)?;
         let (bridge, holders) = runtime.generation_parts();
         let deferred: BTreeSet<_> = bridge.deferred_positions().collect();
         if let Some(assignment) = bridge.begin_missing_generation(holders, &streamer, &session)? {
             assert!(deferred.contains(&assignment.position()));
+            if required_target.is_some_and(|target| target != assignment.position()) {
+                other_assignments.push(assignment);
+                continue;
+            }
             break assignment;
         }
         ensure!(
@@ -3521,6 +3595,7 @@ fn verify_live_saved_holder_runtime(generate_after_ticks: bool) -> Result<()> {
             &assignment,
             captured,
             &game,
+            required_target.is_some(),
         )?;
     } else {
         crate::generation_staging::discard_async(captured);
@@ -3531,6 +3606,9 @@ fn verify_live_saved_holder_runtime(generate_after_ticks: bool) -> Result<()> {
         Some(native_session::ticking_preparation::FullFutureResult::Full)
     );
     assert!(bridge.end_missing_generation(assignment, false)?);
+    for assignment in other_assignments {
+        bridge.end_missing_generation(assignment, false)?;
+    }
     bridge.defer_unavailable(4_096);
     assert!(
         bridge
@@ -3559,10 +3637,12 @@ fn verify_live_missing_terrain(
     assignment: &crate::saved_full_stream::MissingHolderGeneration,
     captured: crate::chunk_stream::CapturedMissingGeneration,
     game: &std::path::Path,
+    through_features: bool,
 ) -> Result<()> {
     use crate::chunk_stream::{
         MissingGenerationBiomeWorker, MissingGenerationPrepareWorker,
-        MissingGenerationTerrainWorker,
+        MissingGenerationStagedAssemblyWorker, MissingGenerationStagedFeatureWorker,
+        MissingGenerationTerrainWorker, StagedMissingFeatureResult,
     };
     use native_session::ticking_preparation::FullFutureResult;
 
@@ -3664,23 +3744,131 @@ fn verify_live_missing_terrain(
         !session.has_resident_or_parked_chunk(target),
         "partial terrain entered the session"
     );
-    crate::generation_staging::discard_async(generated);
+    if !through_features {
+        crate::generation_staging::discard_async(generated);
+        return Ok(());
+    }
+    let mut generated = generated;
+    while generated.remaining() > 0 {
+        let remaining = generated.remaining();
+        eprintln!("preparing {remaining} live terrain dependencies");
+        let state = generated.into_checked_state(streamer, session)?;
+        let mut worker = MissingGenerationTerrainWorker::start(
+            state,
+            streamer,
+            session,
+            4,
+            std::collections::BTreeMap::new(),
+        )
+        .map_err(|failure| failure.error)?;
+        let deadline = Instant::now() + Duration::from_secs(180);
+        generated = loop {
+            runtime.update(session, streamer, Duration::ZERO)?;
+            check(runtime, streamer, session)?;
+            if let Some(generated) = worker.try_result(streamer, session)? {
+                break generated;
+            }
+            ensure!(Instant::now() < deadline, "live neighbor terrain timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        ensure!(
+            generated.remaining() < remaining,
+            "live terrain made no progress"
+        );
+    }
+    let mut worker = MissingGenerationStagedAssemblyWorker::start(generated, streamer, session)
+        .map_err(|failure| failure.error)?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut staged = loop {
+        runtime.update(session, streamer, Duration::ZERO)?;
+        check(runtime, streamer, session)?;
+        if let Some(staged) = worker.try_result(streamer, session)? {
+            break staged;
+        }
+        ensure!(Instant::now() < deadline, "live staged assembly timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    ensure!(
+        staged.unfinished_features().contains(&target),
+        "target features were not pending"
+    );
+    let mut completed = Vec::new();
+    while let Some(position) = staged.ready_features().first().copied() {
+        let mut worker =
+            MissingGenerationStagedFeatureWorker::start(staged, streamer, session, position)
+                .map_err(|failure| failure.error)?;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let result = loop {
+            runtime.update(session, streamer, Duration::ZERO)?;
+            check(runtime, streamer, session)?;
+            if let Some(result) = worker.try_result(streamer, session)? {
+                break result;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "live feature generation timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        match result {
+            StagedMissingFeatureResult::Completed {
+                terrain,
+                position: finished,
+                ..
+            } => {
+                ensure!(
+                    finished == position,
+                    "live feature worker returned another chunk"
+                );
+                staged = terrain;
+                completed.push(position);
+                ensure!(
+                    staged.feature_order() == completed,
+                    "live feature order changed"
+                );
+            }
+            StagedMissingFeatureResult::Failed { error, .. } => {
+                return Err(error.context(format!("live features failed for {position:?}")));
+            }
+        }
+    }
+    ensure!(
+        staged.unfinished_features().is_empty(),
+        "live features could not advance"
+    );
+    ensure!(completed.contains(&target), "target features did not run");
+    eprintln!("prepared live features for {} chunks", completed.len());
+    check(runtime, streamer, session)?;
+    ensure!(
+        !session.has_resident_or_parked_chunk(target),
+        "partial features entered the session"
+    );
+    crate::generation_staging::discard_async(staged);
     Ok(())
 }
 
 #[test]
 #[ignore = "requires the generated seed -1 portal fixture and Minecraft 26.3"]
 fn saved_holder_missing_chunk_starts_real_generation_without_completing_early() -> Result<()> {
-    verify_saved_holder_missing_generation(false)
+    verify_saved_holder_missing_generation(false, None)
 }
 
 #[test]
 #[ignore = "requires the private seed -1 portal fixture; kelp and bubble fluid ticks remain incomplete"]
 fn saved_holder_missing_chunk_generates_after_play_ticks() -> Result<()> {
-    verify_saved_holder_missing_generation(true)
+    verify_saved_holder_missing_generation(true, None)
 }
 
-fn verify_saved_holder_missing_generation(advance_ticks: bool) -> Result<()> {
+#[test]
+#[ignore = "requires the private seed -1 portal fixture and missing-neighbor generation"]
+fn saved_holder_generates_specific_ocean_neighbor_after_play_ticks() -> Result<()> {
+    verify_saved_holder_missing_generation(true, Some(ChunkPos { x: 22, z: 20 }))
+}
+
+fn verify_saved_holder_missing_generation(
+    advance_ticks: bool,
+    required_target: Option<ChunkPos>,
+) -> Result<()> {
     use crate::{
         chunk_stream::{
             MissingGenerationBiomeWorker, MissingGenerationPrepareWorker,
@@ -3710,6 +3898,9 @@ fn verify_saved_holder_missing_generation(advance_ticks: bool) -> Result<()> {
         .tempdir_in(&root)?;
     let path = copy.path().join("world");
     copy_private_world(&fixture, &path)?;
+    if let Some(target) = required_target {
+        omit_private_test_terrain_chunk(&path, target)?;
+    }
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
@@ -3752,13 +3943,20 @@ fn verify_saved_holder_missing_generation(advance_ticks: bool) -> Result<()> {
     let mut bridge = SavedFullStream::start(path, dimension, lock, &session, &holders)?;
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut play_ticks = 0;
+    let mut next_tick = Instant::now();
+    let mut other_assignments = Vec::new();
     let generation = loop {
         bridge.service(&mut holders, &mut streamer, &mut session)?;
         bridge.defer_unavailable(4_096);
         bridge.retire_deferred(&mut holders, 32)?;
-        if advance_ticks {
+        if advance_ticks
+            && (required_target.is_none() || play_ticks < 20 || Instant::now() >= next_tick)
+        {
             session.update(Duration::from_millis(50));
             play_ticks += 1;
+            if required_target.is_some() && play_ticks >= 20 {
+                next_tick = Instant::now() + Duration::from_millis(50);
+            }
         }
         let deferred: BTreeSet<_> = bridge.deferred_positions().collect();
         if (!advance_ticks || play_ticks >= 20)
@@ -3769,6 +3967,10 @@ fn verify_saved_holder_missing_generation(advance_ticks: bool) -> Result<()> {
                 deferred.contains(&generation.position()),
                 "generation did not take the request retained by the play queue"
             );
+            if required_target.is_some_and(|target| target != generation.position()) {
+                other_assignments.push(generation);
+                continue;
+            }
             break generation;
         }
         ensure!(
@@ -3778,7 +3980,7 @@ fn verify_saved_holder_missing_generation(advance_ticks: bool) -> Result<()> {
         std::thread::sleep(Duration::from_millis(2));
     };
     let target = generation.position();
-    eprintln!("generating holder-requested missing chunk {target:?}");
+    eprintln!("generating holder-requested missing chunk {target:?} after {play_ticks} ticks");
     assert_ne!(holders.full_result(target), Some(FullFutureResult::Full));
     let mut capture = bridge
         .start_missing_capture(generation, &holders, &streamer, &session)
@@ -3877,6 +4079,9 @@ fn verify_saved_holder_missing_generation(advance_ticks: bool) -> Result<()> {
     assert_ne!(holders.full_result(target), Some(FullFutureResult::Full));
     crate::generation_staging::discard_async(generated);
     assert!(bridge.end_missing_generation(generation, true)?);
+    for assignment in other_assignments {
+        bridge.end_missing_generation(assignment, false)?;
+    }
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         bridge.service(&mut holders, &mut streamer, &mut session)?;

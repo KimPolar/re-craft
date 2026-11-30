@@ -47,6 +47,14 @@ public class BlockLightStatesOracle {
                 entry.addProperty("opacity", state.getLightDampening());
                 entry.addProperty("emission", state.getLightEmission());
                 entry.addProperty("shaped", state.useShapeForLightOcclusion());
+                if (name.equals("minecraft:redstone_lamp")) {
+                    var property = net.minecraft.world.level.block.state.properties.BlockStateProperties.LIT;
+                    var lamp = net.minecraft.world.level.block.Blocks.REDSTONE_LAMP.defaultBlockState();
+                    entry.addProperty("diff_air", LightEngine.hasDifferentLightProperties(net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), state));
+                    entry.addProperty("diff_stone", LightEngine.hasDifferentLightProperties(net.minecraft.world.level.block.Blocks.STONE.defaultBlockState(), state));
+                    entry.addProperty("diff_unlit_lamp", LightEngine.hasDifferentLightProperties(lamp.setValue(property, false), state));
+                    entry.addProperty("diff_lit_lamp", LightEngine.hasDifferentLightProperties(lamp.setValue(property, true), state));
+                }
                 if (block instanceof net.minecraft.world.level.block.FlowerPotBlock) {
                     entry.addProperty("flower_pot", true);
                     entry.addProperty("entity", state.hasBlockEntity());

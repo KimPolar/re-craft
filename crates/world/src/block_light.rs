@@ -948,6 +948,7 @@ pub fn skips_light_check_for_edit(a: &BlockState, b: &BlockState) -> Option<bool
                 | "minecraft:soul_wall_torch"
                 | "minecraft:redstone_torch"
                 | "minecraft:redstone_wall_torch"
+                | "minecraft:redstone_lamp"
         ) || crate::collision::full_glass(state)
             || native_core::leaf::LeafKind::from_id(&state.name).is_some()
     }
@@ -1495,6 +1496,24 @@ mod tests {
                 .map(|v| [("lit".to_owned(), v.to_string())].into())
                 .unwrap_or_default(),
         }
+    }
+
+    #[test]
+    fn redstone_lamp_edits_select_the_correct_light_check() {
+        let unlit = state("redstone_lamp", Some(false));
+        let lit = state("redstone_lamp", Some(true));
+        assert_eq!(skips_light_check_for_edit(&unlit, &lit), Some(false));
+        assert_eq!(
+            skips_light_check_for_edit(&state("stone", None), &unlit),
+            Some(true)
+        );
+        assert_eq!(
+            skips_light_check_for_edit(&state("air", None), &unlit),
+            Some(false)
+        );
+        let mut invalid = lit;
+        invalid.properties.insert("extra".into(), "true".into());
+        assert_eq!(skips_light_check_for_edit(&unlit, &invalid), None);
     }
 
     #[test]
@@ -3146,6 +3165,20 @@ mod tests {
                     "minecraft:dirt_path" | "minecraft:farmland" | "minecraft:snow"
                 );
             assert_eq!(row["shaped"], shaped, "{s:?}");
+            if s.name == "minecraft:redstone_lamp" {
+                for (key, original) in [
+                    ("diff_air", state("air", None)),
+                    ("diff_stone", state("stone", None)),
+                    ("diff_unlit_lamp", state("redstone_lamp", Some(false))),
+                    ("diff_lit_lamp", state("redstone_lamp", Some(true))),
+                ] {
+                    assert_eq!(
+                        row[key].as_bool(),
+                        skips_light_check_for_edit(&original, &s).map(|skip| !skip),
+                        "{key} {s:?}"
+                    );
+                }
+            }
             assert_eq!(
                 row["faces"],
                 serde_json::json!(face_masks(&s).unwrap()),

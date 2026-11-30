@@ -791,6 +791,9 @@ pub fn button_support_face(state: &BlockState, direction: IVec3) -> Option<bool>
     if matches!(id, "air" | "cave_air" | "void_air") {
         return Some(false);
     }
+    if matches!(id, "sulfur_spike" | "pointed_dripstone") {
+        return positioned_speleothem_shape(state, IVec3::ZERO).map(|_| false);
+    }
     if id == "soul_sand" {
         return state.properties.is_empty().then_some(true);
     }
@@ -837,6 +840,13 @@ pub fn multiface_support_face(state: &BlockState, direction: IVec3) -> Option<bo
         IVec3::X | IVec3::NEG_X | IVec3::Y | IVec3::NEG_Y | IVec3::Z | IVec3::NEG_Z
     ) {
         return None;
+    }
+    if matches!(
+        state.name.as_str(),
+        "minecraft:sulfur_spike" | "minecraft:pointed_dripstone"
+    ) {
+        // Their offset collision shape never covers a complete block face.
+        return positioned_speleothem_shape(state, IVec3::ZERO).map(|_| false);
     }
     let shape = block_shape(state)?;
     if covers_full_face(&shape, direction) {
@@ -908,6 +918,45 @@ pub fn merged_face_occludes(from: &[Aabb], to: &[Aabb], direction: IVec3) -> boo
 #[cfg(test)]
 mod face_tests {
     use super::*;
+
+    #[test]
+    fn speleothem_faces_are_not_sturdy() {
+        for name in ["minecraft:sulfur_spike", "minecraft:pointed_dripstone"] {
+            for facing in ["up", "down"] {
+                for thickness in ["tip", "tip_merge", "frustum", "middle", "base"] {
+                    for wet in ["true", "false"] {
+                        let state = BlockState {
+                            name: name.into(),
+                            properties: [
+                                ("vertical_direction".into(), facing.into()),
+                                ("thickness".into(), thickness.into()),
+                                ("waterlogged".into(), wet.into()),
+                            ]
+                            .into_iter()
+                            .collect(),
+                        };
+                        for direction in [
+                            IVec3::X,
+                            IVec3::NEG_X,
+                            IVec3::Y,
+                            IVec3::NEG_Y,
+                            IVec3::Z,
+                            IVec3::NEG_Z,
+                        ] {
+                            assert_eq!(button_support_face(&state, direction), Some(false));
+                            assert_eq!(multiface_support_face(&state, direction), Some(false));
+                        }
+                    }
+                }
+            }
+        }
+        let invalid = BlockState {
+            name: "minecraft:sulfur_spike".into(),
+            properties: Default::default(),
+        };
+        assert_eq!(button_support_face(&invalid, IVec3::Y), None);
+        assert_eq!(multiface_support_face(&invalid, IVec3::Y), None);
+    }
 
     #[test]
     fn multiface_support_uses_collision_as_well_as_sturdy_faces() {

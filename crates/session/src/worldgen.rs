@@ -1036,6 +1036,55 @@ impl QueuedGenerationLightEngine {
         )
     }
 
+    /// Reconstruct an initial saved-world engine from a complete, explicitly
+    /// ordered list of chunk arrivals. The caller must establish that this is
+    /// the actual load and drain order; equal final chunks alone do not prove
+    /// the engine history. `check` permits cancellation between arrivals.
+    pub fn from_saved_load_sequence(
+        world: Arc<native_world::loaded::World>,
+        seed: i64,
+        bounds: crate::loaded::BuildBounds,
+        has_skylight: bool,
+        loads: &[(native_world::loaded::ChunkPos, SavedLightLoadOrder)],
+        mut is_air: impl FnMut(&native_world::loaded::BlockState) -> Option<bool>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Self> {
+        let mut seen = BTreeSet::new();
+        ensure!(
+            loads.len() == world.chunks.len()
+                && loads.iter().all(|(pos, _)| world.chunks.contains_key(pos)
+                    && !world.missing_chunks.contains(pos)
+                    && seen.insert(*pos)),
+            "saved light load sequence does not cover the initial world exactly"
+        );
+        check()?;
+        let mut initial = world.as_ref().clone();
+        initial.chunks.clear();
+        let mut current = Arc::new(initial);
+        let mut engine = Self::fresh_from_world(Arc::clone(&current), seed, bounds, has_skylight)?;
+        for &(position, order) in loads {
+            check()?;
+            let chunk = world
+                .chunks
+                .get(&position)
+                .context("saved light chunk missing")?;
+            let next = Arc::make_mut(&mut current);
+            next.chunks.insert(position, Arc::clone(chunk));
+            next.missing_chunks.remove(&position);
+            engine
+                .load_saved_world_chunk(&current, position, order, &mut is_air)
+                .with_context(|| {
+                    format!(
+                        "cannot restore saved light at {},{}",
+                        position.x, position.z
+                    )
+                })?;
+        }
+        check()?;
+        engine.verify_complete_saved_world(&world)?;
+        Ok(engine)
+    }
+
     pub fn tracker(&self) -> &native_world::generation_light::QueuedSectionLightTracker {
         &self.tracker
     }
@@ -1083,6 +1132,33 @@ impl QueuedGenerationLightEngine {
     /// Check a live snapshot without requiring a generation-stage wrapper.
     pub fn verify_world(&self, world: &Arc<native_world::loaded::World>) -> Result<()> {
         self.validate_world_transition(world, None, None)
+    }
+
+    /// A live saved-world revision must include every loaded FULL chunk and
+    /// its enabled light sources. This checks coverage, not whether the caller
+    /// supplied the real preceding Java load and drain order.
+    pub fn verify_complete_saved_world(
+        &self,
+        world: &Arc<native_world::loaded::World>,
+    ) -> Result<()> {
+        self.verify_world(world)?;
+        ensure!(
+            self.registered.len() == world.chunks.len()
+                && self.tracker.active_chunks().len() == world.chunks.len(),
+            "saved light engine does not cover all loaded chunks"
+        );
+        for (position, chunk) in &world.chunks {
+            ensure!(
+                chunk.position == *position
+                    && chunk.status.as_deref() == Some("minecraft:full")
+                    && chunk.block_light_correct
+                    && !world.missing_chunks.contains(position)
+                    && self.registered.contains_key(position)
+                    && self.tracker.active_chunks().contains(position),
+                "saved light engine is incomplete at {position:?}"
+            );
+        }
+        Ok(())
     }
 
     fn validate_world_transition(

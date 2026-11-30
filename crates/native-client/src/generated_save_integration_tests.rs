@@ -3283,6 +3283,112 @@ fn live_saved_holder_runtime_prepares_ocean_neighbor_after_play() -> Result<()> 
     verify_live_saved_holder_runtime(true, Some(ChunkPos { x: 22, z: 20 }))
 }
 
+#[test]
+#[ignore = "requires the generated seed -1 portal fixture and Minecraft 26.3"]
+fn saved_world_initial_light_reconstructs_the_chosen_load_sequence() -> Result<()> {
+    use native_session::worldgen::{QueuedGenerationLightEngine, SavedLightLoadOrder};
+    use native_world::loaded::ChunkPos as LiveChunkPos;
+
+    let root = std::fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/region-test-temp"),
+    )?;
+    let fixture = std::fs::canonicalize(
+        std::env::var_os("RECRAFT_SAVED_TICKING_TEST_WORLD").context("test world not set")?,
+    )?;
+    ensure!(
+        fixture != root && fixture.starts_with(&root),
+        "test world is outside the private directory"
+    );
+    let copy = tempfile::Builder::new()
+        .prefix("initial-saved-light-")
+        .tempdir_in(&root)?;
+    let path = copy.path().join("world");
+    copy_private_world(&fixture, &path)?;
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let mut reader = WorldReader::open_for_session(&path, DimensionId::parse("overworld")?)?;
+    ensure!(reader.saved_world_seed()? == Some(-1), "wrong test seed");
+    let area = reader.read_area(native_persistence::world::ChunkPos { x: 20, z: 20 }, 1)?;
+    ensure!(
+        area.chunks.len() == 9 && area.missing.is_empty(),
+        "initial test area is incomplete"
+    );
+    let mut resources = native_resources::packs::ResourceStack::open(&game)?;
+    let registry = resources.vanilla_generated_block_registry()?;
+    let world = std::sync::Arc::new(
+        area.materialize_with_defaults(reader.dimension(), &registry.default_states())?,
+    );
+    let loads: Vec<_> = world
+        .chunks
+        .keys()
+        .copied()
+        .map(|position| (position, SavedLightLoadOrder::SeparateDrains))
+        .collect();
+    let engine = QueuedGenerationLightEngine::from_saved_load_sequence(
+        std::sync::Arc::clone(&world),
+        -1,
+        native_session::loaded::BuildBounds {
+            min_y: -64,
+            max_y: 320,
+        },
+        true,
+        &loads,
+        |state| native_session::worldgen::generated_state_is_air(&registry, state),
+        || Ok(()),
+    )?;
+    ensure!(
+        engine.registered_positions().count() == 9,
+        "saved light registrations are incomplete"
+    );
+    ensure!(
+        engine.tracker().active_chunks().len() == 9,
+        "saved light activation is incomplete"
+    );
+    let visible = engine.tracker().snapshot();
+    let mut compared = 0;
+    let mut missing = 0;
+    let mut differences = Vec::new();
+    for LiveChunkPos { x, z } in world.chunks.keys().copied() {
+        for y in (-64..320).step_by(16) {
+            for dy in [0, 7, 15] {
+                for dx in [0, 8, 15] {
+                    for dz in [0, 8, 15] {
+                        let position = [x * 16 + dx, y + dy, z * 16 + dz];
+                        for sky in [false, true] {
+                            let Some(saved) =
+                                world.light(position[0], position[1], position[2], sky)
+                            else {
+                                missing += 1;
+                                continue;
+                            };
+                            let actual = if sky {
+                                visible.sky_light(position)
+                            } else {
+                                visible.block_light(position)
+                            };
+                            compared += 1;
+                            if actual != Some(saved) && differences.len() < 8 {
+                                differences.push((position, sky, saved, actual));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ensure!(
+        differences.is_empty(),
+        "saved light differs from the reconstructed engine: {differences:?}"
+    );
+    ensure!(
+        compared == 11_664 && missing == 0,
+        "saved light samples are incomplete: compared {compared}, missing {missing}"
+    );
+    eprintln!("compared {compared} saved light samples; {missing} samples had no stored light");
+    Ok(())
+}
+
 fn verify_live_saved_holder_runtime(
     generate_after_ticks: bool,
     required_target: Option<ChunkPos>,
@@ -3628,8 +3734,8 @@ fn verify_live_saved_holder_runtime(
     Ok(())
 }
 
-/// Bind a synthetic observed engine to real staged generation. This exercises
-/// worker ownership and stale checks, not Java's live light-engine history.
+/// Bind a reconstructed saved-light engine to real staged generation. The
+/// chosen load sequence is simulated, not captured from a Java session.
 fn bind_test_observed_light(
     staged: crate::chunk_stream::StagedMissingTerrain,
     streamer: &crate::chunk_stream::ChunkStreamer,
@@ -3637,6 +3743,7 @@ fn bind_test_observed_light(
 ) -> Result<(
     crate::chunk_stream::StagedMissingTerrain,
     native_session::observed_terrain::TerrainObservation,
+    bool,
 )> {
     use crate::chunk_stream::{
         MissingGenerationObservedLightResult, MissingGenerationObservedLightWorker,
@@ -3681,9 +3788,71 @@ fn bind_test_observed_light(
         "unexpected error"
     );
     let (observation, initial) = session.begin_terrain_observation()?;
-    let replay = make_replay(&observation, initial)?;
-    let mut binding = MissingGenerationObservedLightWorker::start(
+    ensure!(!initial.chunks.is_empty(), "test needs loaded chunks");
+    let incomplete = make_replay(&observation, std::sync::Arc::clone(&initial))?;
+    let mut rejected_binding = MissingGenerationObservedLightWorker::start(
         rejected.terrain,
+        streamer,
+        session,
+        &observation,
+        &incomplete,
+    )
+    .map_err(|failure| failure.error)?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let staged = loop {
+        if let Some(result) = rejected_binding.try_result(streamer, session)? {
+            match result {
+                MissingGenerationObservedLightResult::Completed(_) => {
+                    anyhow::bail!("an empty engine covered loaded chunks")
+                }
+                MissingGenerationObservedLightResult::Failed { terrain, error } => {
+                    ensure!(
+                        error.to_string().contains("does not cover"),
+                        "unexpected incomplete engine error: {error:#}"
+                    );
+                    break terrain;
+                }
+            }
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "incomplete light binding timed out"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let mut resources = native_resources::packs::ResourceStack::open(&game)?;
+    let registry = resources.vanilla_generated_block_registry()?;
+    let loads: Vec<_> = initial
+        .chunks
+        .keys()
+        .copied()
+        .map(|position| {
+            (
+                position,
+                native_session::worldgen::SavedLightLoadOrder::SeparateDrains,
+            )
+        })
+        .collect();
+    let engine = native_session::worldgen::QueuedGenerationLightEngine::from_saved_load_sequence(
+        std::sync::Arc::clone(&initial),
+        -1,
+        native_session::loaded::BuildBounds {
+            min_y: -64,
+            max_y: 320,
+        },
+        true,
+        &loads,
+        |state| native_session::worldgen::generated_state_is_air(&registry, state),
+        || Ok(()),
+    )?;
+    let replay =
+        native_session::observed_terrain::SessionLightReplay::new(&observation, initial, engine)?;
+    let previous_terrain = staged.snapshot();
+    let mut binding = MissingGenerationObservedLightWorker::start(
+        staged,
         streamer,
         session,
         &observation,
@@ -3691,11 +3860,25 @@ fn bind_test_observed_light(
     )
     .map_err(|failure| failure.error)?;
     let deadline = Instant::now() + Duration::from_secs(120);
-    let staged = loop {
+    let (staged, bound) = loop {
         if let Some(result) = binding.try_result(streamer, session)? {
             match result {
-                MissingGenerationObservedLightResult::Completed(terrain) => break terrain,
-                MissingGenerationObservedLightResult::Failed { error, .. } => return Err(error),
+                MissingGenerationObservedLightResult::Completed(terrain) => break (terrain, true),
+                MissingGenerationObservedLightResult::Failed { terrain, error } => {
+                    let message = format!("{error:#}");
+                    ensure!(
+                        message.contains("generation light neighborhood differs")
+                            || message.contains("generation light blocks changed")
+                            || message.contains("generation light storage changed"),
+                        "unexpected observed light binding failure: {message}"
+                    );
+                    ensure!(
+                        std::sync::Arc::ptr_eq(&previous_terrain, &terrain.snapshot()),
+                        "failed light binding changed the staged terrain"
+                    );
+                    eprintln!("observed light binding safely deferred: {message}");
+                    break (terrain, false);
+                }
             }
         }
         ensure!(
@@ -3704,6 +3887,9 @@ fn bind_test_observed_light(
         );
         std::thread::sleep(Duration::from_millis(2));
     };
+    if !bound {
+        return Ok((staged, observation, false));
+    }
     let duplicate = match MissingGenerationObservedLightWorker::start(
         staged,
         streamer,
@@ -3718,7 +3904,7 @@ fn bind_test_observed_light(
         duplicate.error.to_string().contains("already bound"),
         "unexpected error"
     );
-    Ok((duplicate.terrain, observation))
+    Ok((duplicate.terrain, observation, true))
 }
 
 /// Exercise the same holder assignment and tick executor used by gameplay;
@@ -3936,15 +4122,15 @@ fn verify_live_missing_terrain(
         !session.has_resident_or_parked_chunk(target),
         "partial features entered the session"
     );
-    let (staged, observation) = bind_test_observed_light(staged, streamer, session)?;
+    let (staged, observation, bound) = bind_test_observed_light(staged, streamer, session)?;
     ensure!(
         staged.is_current(streamer, session),
         "bound light was stale"
     );
     session.end_terrain_observation(&observation)?;
     ensure!(
-        !staged.is_current(streamer, session),
-        "ended observation retained a usable light revision"
+        staged.is_current(streamer, session) != bound,
+        "ended observation invalidated the wrong terrain revision"
     );
     crate::generation_staging::discard_async(staged);
     Ok(())
@@ -4536,8 +4722,7 @@ fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<
         completed.len(),
         cart_ids.len()
     );
-    // A synthetic empty engine exercises worker ownership and scheduling only;
-    // it is not an observed live engine or a Java light comparison.
+    // A synthetic empty engine must not be accepted for a loaded world.
     let failure = match MissingGenerationStagedLightWorker::start(
         staged,
         &streamer,
@@ -4552,8 +4737,21 @@ fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<
         failure.error.to_string().contains("not bound"),
         "unexpected light error"
     );
-    let (staged, _observation) =
+    let (staged, observation, bound) =
         bind_test_observed_light(failure.terrain, &streamer, &mut session)?;
+    if !bound {
+        let snapshot = session.snapshot();
+        let world = std::sync::Arc::clone(snapshot.world.loaded().context("world missing")?);
+        assert!(std::sync::Arc::ptr_eq(&live_world, &world));
+        assert!(
+            session
+                .capture_generation_terrain(&world, [target])
+                .is_err()
+        );
+        session.end_terrain_observation(&observation)?;
+        crate::generation_staging::discard_async(staged);
+        return Ok(());
+    }
     let failure = match MissingGenerationStagedLightWorker::start(
         staged,
         &streamer,

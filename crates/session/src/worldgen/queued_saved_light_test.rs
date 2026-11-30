@@ -461,6 +461,17 @@ fn saved_neighbor_arrival_matches_java_with_active_sky_sources() {
             )
             .unwrap();
         accept_load(&mut session, &mut observation, &mut replay, east, order);
+        let rebuilt = QueuedGenerationLightEngine::from_saved_load_sequence(
+            Arc::clone(&full.world),
+            42,
+            bounds,
+            has_sky,
+            &[(center, order), (east, order)],
+            is_air,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_same_light_engine(replay.engine(), &rebuilt, -1..=2, -1..=1, -1..=2);
         compare_capture(
             &mut lines,
             &format!("{index}_after"),
@@ -495,6 +506,176 @@ fn saved_neighbor_arrival_matches_java_with_active_sky_sources() {
         session.end_terrain_observation(&observation).unwrap();
     }
     assert!(lines.next().is_none());
+}
+
+#[test]
+fn saved_light_bootstrap_preserves_explicit_load_order() {
+    use anyhow::bail;
+
+    let terrain = fixture(true);
+    let center = ChunkPos { x: 0, z: 0 };
+    let east = ChunkPos { x: 1, z: 0 };
+    let mut world = terrain.world.as_ref().clone();
+    let mut neighbor = world.chunks[&center].as_ref().clone();
+    neighbor.position = east;
+    world.chunks.insert(east, Arc::new(neighbor));
+    let world = Arc::new(world);
+    let bounds = crate::loaded::BuildBounds {
+        min_y: 0,
+        max_y: 80,
+    };
+    let loads = [
+        (center, SavedLightLoadOrder::SameDrain),
+        (east, SavedLightLoadOrder::SeparateDrains),
+    ];
+    let rebuilt = QueuedGenerationLightEngine::from_saved_load_sequence(
+        Arc::clone(&world),
+        42,
+        bounds,
+        true,
+        &loads,
+        is_air,
+        || Ok(()),
+    )
+    .unwrap();
+    let mut initial = world.as_ref().clone();
+    initial.chunks.clear();
+    let mut current = Arc::new(initial);
+    let mut manual =
+        QueuedGenerationLightEngine::fresh_from_world(Arc::clone(&current), 42, bounds, true)
+            .unwrap();
+    for &(position, order) in &loads {
+        Arc::make_mut(&mut current)
+            .chunks
+            .insert(position, Arc::clone(&world.chunks[&position]));
+        manual
+            .load_saved_world_chunk(&current, position, order, is_air)
+            .unwrap();
+    }
+    assert_same_light_engine(&rebuilt, &manual, -1..=2, -1..=1, -1..=5);
+    assert_eq!(rebuilt.sky_sources(), manual.sky_sources());
+    assert_eq!(
+        rebuilt.registered_positions().collect::<Vec<_>>(),
+        vec![center, east]
+    );
+    rebuilt.verify_complete_saved_world(&world).unwrap();
+    let empty_tracker = QueuedSectionLightTracker::fresh(true, true, []).unwrap();
+    let incomplete = QueuedGenerationLightEngine::new_from_world(
+        Arc::clone(&world),
+        42,
+        bounds,
+        empty_tracker,
+        [],
+        BTreeMap::new(),
+        true,
+        is_air,
+    )
+    .unwrap();
+    incomplete.verify_world(&world).unwrap();
+    assert!(incomplete.verify_complete_saved_world(&world).is_err());
+
+    for invalid in [
+        vec![loads[0]],
+        vec![loads[0], loads[0]],
+        vec![loads[0], (ChunkPos { x: 8, z: 8 }, loads[1].1)],
+    ] {
+        assert!(
+            QueuedGenerationLightEngine::from_saved_load_sequence(
+                Arc::clone(&world),
+                42,
+                bounds,
+                true,
+                &invalid,
+                is_air,
+                || Ok(())
+            )
+            .is_err()
+        );
+    }
+    let mut inconsistent = world.as_ref().clone();
+    inconsistent.missing_chunks.insert(center);
+    assert!(
+        QueuedGenerationLightEngine::from_saved_load_sequence(
+            Arc::new(inconsistent),
+            42,
+            bounds,
+            true,
+            &loads,
+            is_air,
+            || Ok(())
+        )
+        .is_err()
+    );
+    let mut checkpoints = 0;
+    let error = QueuedGenerationLightEngine::from_saved_load_sequence(
+        Arc::clone(&world),
+        42,
+        bounds,
+        true,
+        &loads,
+        is_air,
+        || {
+            checkpoints += 1;
+            if checkpoints == 3 {
+                bail!("cancelled");
+            }
+            Ok(())
+        },
+    )
+    .err()
+    .expect("cancelled bootstrap succeeded");
+    assert!(error.to_string().contains("cancelled"));
+    assert_eq!(world.chunks.len(), 2);
+    assert!(Arc::ptr_eq(
+        &world.chunks[&center],
+        &terrain.world.chunks[&center]
+    ));
+}
+
+fn assert_same_light_engine(
+    left: &QueuedGenerationLightEngine,
+    right: &QueuedGenerationLightEngine,
+    xs: std::ops::RangeInclusive<i32>,
+    zs: std::ops::RangeInclusive<i32>,
+    ys: std::ops::RangeInclusive<i32>,
+) {
+    let (left, right) = (left.tracker(), right.tracker());
+    assert_eq!(left.data_sections(), right.data_sections());
+    assert_eq!(left.active_chunks(), right.active_chunks());
+    for x in xs {
+        for z in zs.clone() {
+            let pos = ChunkPos { x, z };
+            assert_eq!(
+                left.snapshot().same_complete_column(right.snapshot(), pos),
+                Some(true)
+            );
+            for y in ys.clone() {
+                for channel in [LightChannel::Block, LightChannel::Sky] {
+                    for (a, b) in [
+                        (
+                            left.visible_layer(channel, pos, y),
+                            right.visible_layer(channel, pos, y),
+                        ),
+                        (
+                            left.data_layer(channel, pos, y),
+                            right.data_layer(channel, pos, y),
+                        ),
+                    ] {
+                        let summarize = |layer: Option<_>| {
+                            layer.map(|layer: native_world::generation_light::StoredLightLayer| {
+                                (layer.homogeneous_value(), Arc::clone(layer.bytes()))
+                            })
+                        };
+                        assert_eq!(
+                            summarize(a.unwrap()),
+                            summarize(b.unwrap()),
+                            "{pos:?} {y} {channel:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

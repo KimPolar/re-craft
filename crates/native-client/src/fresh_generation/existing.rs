@@ -8901,7 +8901,8 @@ impl PreparedExistingGenerator {
         })
     }
 
-    /// Bind an observed engine to a detached live-terrain batch.
+    /// Build an artificial light view for isolated generation tests.
+    #[cfg(test)]
     pub fn bind_staged_live_queued_light(
         &self,
         batch: &StagedLiveTerrainBatch,
@@ -15402,9 +15403,11 @@ mod tests {
             )
             .expect_err("unavailable neighboring tick terrain was accepted");
         ensure!(
-            unavailable.iter().any(|position| error
-                .to_string()
-                .contains(&format!("generated tick terrain is not resident at {position:?}"))),
+            unavailable
+                .iter()
+                .any(|position| error.to_string().contains(&format!(
+                    "generated tick terrain is not resident at {position:?}"
+                ))),
             "unexpected generated terrain transfer error: {error:#}"
         );
         let after = private.snapshot();

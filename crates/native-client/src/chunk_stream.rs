@@ -1103,49 +1103,19 @@ impl StagedMissingTerrain {
         self.queued_light.is_some() && self.batch.ready_queued_light(position, operation.stage())
     }
 
-    /// The caller must supply a continuously observed light-engine revision.
-    /// The live terrain guard still has to match before and after feature work.
-    pub fn bind_observed_light(
-        &mut self,
-        streamer: &ChunkStreamer,
-        session: &LoadedSession,
-        tracker: native_world::generation_light::QueuedSectionLightTracker,
-        registered: impl IntoIterator<Item = ChunkPos>,
-        sky_sources: BTreeMap<ChunkPos, Arc<[i32; 256]>>,
-    ) -> Result<()> {
-        anyhow::ensure!(
-            self.is_current(streamer, session),
-            "staged terrain is stale"
-        );
-        anyhow::ensure!(
-            self.queued_light.is_none(),
-            "observed light is already bound"
-        );
-        let registered: Vec<_> = registered.into_iter().collect();
-        let light = self.generator.bind_staged_live_queued_light(
-            &self.batch,
-            tracker,
-            registered.iter().copied(),
-            sky_sources,
-        )?;
-        let candidates = self.batch.observed_light_candidates(registered)?;
-        self.batch
-            .restore_observed_queued_light_stages(&light, candidates)?;
-        self.queued_light = Some(light);
-        Ok(())
-    }
-
     /// Bind a previously verified revision. The caller must revalidate its
     /// session stamp before accepting or publishing this detached work.
     fn bind_verified_observed_engine(
         &mut self,
         engine: &native_session::worldgen::QueuedGenerationLightEngine,
+        world: &Arc<World>,
         stamp: native_session::observed_terrain::SessionLightReplayStamp,
     ) -> Result<()> {
         anyhow::ensure!(
             self.queued_light.is_none(),
             "observed light is already bound"
         );
+        engine.verify_complete_saved_world(world)?;
         let registered: Vec<_> = engine.registered_positions().collect();
         let light = self
             .generator
@@ -1210,20 +1180,21 @@ impl MissingGenerationObservedLightWorker {
         };
         let observed = terrain.observed.clone();
         let engine = replay.engine_snapshot();
+        let world = Arc::clone(replay.world());
         let worker_stamp = stamp.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
         let (sender, result) = mpsc::channel();
         crate::generation_staging::spawn_with_payload(
-            (terrain, engine, worker_stamp),
-            move |(mut terrain, engine, stamp)| {
+            (terrain, engine, world, worker_stamp),
+            move |(mut terrain, engine, world, stamp)| {
                 let work = (|| -> Result<()> {
                     anyhow::ensure!(
                         !worker_cancelled.load(Ordering::Acquire)
                             && terrain.observed.stamp.is_current(),
                         "observed light binding was cancelled or became stale"
                     );
-                    terrain.bind_verified_observed_engine(&engine, stamp)?;
+                    terrain.bind_verified_observed_engine(&engine, &world, stamp)?;
                     anyhow::ensure!(
                         !worker_cancelled.load(Ordering::Acquire)
                             && terrain.observed.stamp.is_current(),
@@ -1244,12 +1215,12 @@ impl MissingGenerationObservedLightWorker {
                     .map(|_| ())
             },
         )
-        .map_err(
-            |((terrain, _, _), error)| MissingGenerationObservedLightStartError {
+        .map_err(|((terrain, _, _, _), error)| {
+            MissingGenerationObservedLightStartError {
                 terrain,
                 error: anyhow::Error::new(error).context("cannot start observed light binding"),
-            },
-        )?;
+            }
+        })?;
         Ok(Self {
             observed,
             stamp,

@@ -1429,6 +1429,9 @@ impl GenerationSchedule {
     }
 
     pub(super) fn has_pending_stage(&self, stage: GenerationStage) -> bool {
+        if self.is_complete() {
+            return false;
+        }
         self.required.iter().any(|(pos, &required)| {
             required >= stage && self.completed.get(pos).copied().unwrap_or(Empty) < stage
         })
@@ -2610,6 +2613,12 @@ mod tests {
             .count();
         assert_eq!(plan.unfinished, unfinished);
         assert_eq!(plan.is_complete(), unfinished == 0);
+        for stage in GenerationStage::ALL {
+            let expected = plan.required.iter().any(|(pos, &required)| {
+                required >= stage && plan.completed.get(pos).copied().unwrap_or(Empty) < stage
+            });
+            assert_eq!(plan.has_pending_stage(stage), expected, "stage {stage:?}");
+        }
     }
 
     #[test]
@@ -2801,9 +2810,22 @@ mod tests {
         for _ in 0..repetitions {
             black_box(plan.is_complete());
         }
+        let indexed = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..repetitions {
+            black_box(black_box(&plan).required.iter().any(|(pos, &required)| {
+                required >= StructureStarts
+                    && plan.completed.get(pos).copied().unwrap_or(Empty) < StructureStarts
+            }));
+        }
+        let stage_scan = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..repetitions {
+            black_box(black_box(&plan).has_pending_stage(StructureStarts));
+        }
         eprintln!(
-            "completed schedule: scan {scan:?}, indexed {:?}",
-            start.elapsed()
+            "completed schedule: scan {scan:?}, indexed {indexed:?}; pending stage: scan {stage_scan:?}, fast {:?}",
+            start.elapsed(),
         );
     }
     #[test]

@@ -15,6 +15,10 @@ use std::sync::Arc;
 
 use super::template_entities::template_entities_intersect;
 
+#[cfg(test)]
+#[path = "ruined_portal_restore_tests.rs"]
+mod restore_tests;
+
 /// Access to the selected generation biome's temperature at the portal origin.
 pub trait PortalStartEnvironment: PortalEnvironment {
     fn cold_enough_to_snow(
@@ -43,6 +47,39 @@ pub struct PortalJigsawMarker {
 }
 
 impl PreparedStart {
+    /// Reconstruct an immutable placement start from a saved piece and the
+    /// same active data-pack template used to validate its stored bounds.
+    pub fn from_saved_piece(
+        provider: &mut impl ResourceProvider,
+        chunk: [i32; 2],
+        terrain_adjustment: native_core::beardifier::TerrainAdjustment,
+        piece: &SavedRuinedPortalPiece,
+    ) -> Result<Self> {
+        piece.validate()?;
+        let template = StructureTemplate::load(provider, &piece.template)?
+            .context("saved portal template is missing")?;
+        ensure!(
+            template.data_version == Some(5023),
+            "unsupported saved portal template version"
+        );
+        ensure!(
+            template.size == piece.template_size,
+            "saved portal template size changed"
+        );
+        let point = GenerationPoint {
+            position: piece.position,
+            pivot: [template.size[0] / 2, 0, template.size[2] / 2],
+            bounds: piece.bounds,
+        };
+        Ok(Self {
+            chunk,
+            point,
+            terrain_adjustment,
+            template: Arc::new(template),
+            piece: piece.clone(),
+        })
+    }
+
     fn selected_palette_index(&self) -> Result<usize> {
         let [x, y, z] = self.piece.position;
         let count =

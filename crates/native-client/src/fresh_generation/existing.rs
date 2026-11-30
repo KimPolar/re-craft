@@ -331,6 +331,19 @@ fn ocean_ruin_may_touch_chunk(
     })
 }
 
+/// Ruined portals inherit the no-op structure-level after-place hook. Their
+/// piece is invoked only when its bounds intersect the target chunk.
+fn ruined_portal_may_touch_chunk(
+    target: native_world::loaded::ChunkPos,
+    pieces: &[native_session::worldgen::saved_structure_starts::RestoredStructurePiece],
+) -> Result<bool> {
+    use native_session::worldgen::saved_structure_starts::RestoredStructurePiece;
+    saved_pieces_may_touch_chunk(target, pieces, |piece| match piece {
+        RestoredStructurePiece::RuinedPortal(piece) => Ok(piece.bounds),
+        _ => bail!("ruined portal contains another structure piece type"),
+    })
+}
+
 #[derive(Clone)]
 struct ResumedTreasureStart {
     source: Arc<NamedTag>,
@@ -436,6 +449,7 @@ struct SavedStructurePlan {
     starts: BTreeMap<SavedStructureKey, ResumedTreasureStart>,
     mineshafts: BTreeMap<SavedStructureKey, ResumedMineshaftStart>,
     ocean_ruins: BTreeMap<SavedStructureKey, ResumedOceanStart>,
+    portals: BTreeMap<SavedStructureKey, native_session::worldgen::ruined_portal::PreparedStart>,
     order: Vec<(ResourceId, Vec<SavedStructureKey>)>,
 }
 
@@ -450,7 +464,7 @@ impl SavedStructurePlan {
     ) -> Result<Vec<native_session::worldgen::structure_batch::PlannedStructureDecoration<'_>>>
     {
         ensure!(
-            self.mineshafts.is_empty() && self.ocean_ruins.is_empty(),
+            self.mineshafts.is_empty() && self.ocean_ruins.is_empty() && self.portals.is_empty(),
             "mixed structure plan requires mixed placement"
         );
         let mut planned = Vec::with_capacity(self.order.len());
@@ -515,17 +529,21 @@ impl SavedStructurePlan {
                     self.starts.get(key),
                     self.mineshafts.get(key),
                     self.ocean_ruins.get(key),
+                    self.portals.get(key),
                 ) {
-                    (Some(start), None, None) => {
+                    (Some(start), None, None, None) => {
                         starts.push(PlannedStructureStart::Simple(&start.placement));
                     }
-                    (None, Some(start), None) => {
+                    (None, Some(start), None, None) => {
                         starts.push(PlannedStructureStart::Mineshaft(&start.placement));
                     }
-                    (None, None, Some(start)) => {
+                    (None, None, Some(start), None) => {
                         starts.push(PlannedStructureStart::OceanRuin(&start.placement));
                     }
-                    (None, None, None) => bail!("planned saved structure start is missing"),
+                    (None, None, None, Some(start)) => {
+                        starts.push(PlannedStructureStart::RuinedPortal(start));
+                    }
+                    (None, None, None, None) => bail!("planned saved structure start is missing"),
                     _ => bail!("saved structure start has conflicting types"),
                 }
             }
@@ -555,7 +573,14 @@ impl SavedStructurePlan {
                         || matches!(value, PreparedStructureStart::Mineshaft(_))
                             && self.mineshafts.contains_key(key)
                         || matches!(value, PreparedStructureStart::OceanRuin(_))
-                            && self.ocean_ruins.contains_key(key),
+                            && self.ocean_ruins.contains_key(key)
+                        || matches!(value, PreparedStructureStart::RuinedPortal(updated)
+                            if self.portals.get(key).is_some_and(|original|
+                                original.chunk == updated.chunk
+                                    && original.point == updated.point
+                                    && original.terrain_adjustment == updated.terrain_adjustment
+                                    && original.piece == updated.piece
+                                    && Arc::ptr_eq(&original.template, &updated.template))),
                     "structure update type differs"
                 );
             }
@@ -578,6 +603,9 @@ impl SavedStructurePlan {
                             .expect("validated start")
                             .placement = placement;
                     }
+                    // Portal pieces do not mutate while being placed. They
+                    // are reconstructed from the captured source on retry.
+                    PreparedStructureStart::RuinedPortal(_) => {}
                     _ => unreachable!("validated structure update"),
                 }
             }
@@ -622,6 +650,48 @@ fn execute_captured_mixed<R: native_session::worldgen::MixedOceanRuinPlacement +
         (None, None) => prepared.execute_with_mixed_structure_plan(terrain, structures, placement),
         (Some(_), Some(_)) => bail!("lighting modes are mutually exclusive"),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_captured_mixed_with_mineshaft<
+    R: native_session::worldgen::MixedOceanRuinPlacement + Clone,
+>(
+    prepared: &native_session::worldgen::PreparedDecoration<'_, '_>,
+    terrain: &mut native_session::worldgen::CarvedTerrainWorld,
+    structures: &[native_session::worldgen::structure_batch::PlannedMixedStructureDecoration<'_>],
+    placement: &mut R,
+    needs_mineshaft: bool,
+    known_entities: Option<&Arc<BTreeSet<[i32; 4]>>>,
+    light: Option<&CapturedFeatureLight>,
+    queued: Option<&mut native_session::worldgen::QueuedGenerationLightEngine>,
+    registry: &native_resources::block_registry::GeneratedBlockRegistry,
+) -> Result<(
+    Vec<bool>,
+    Vec<Vec<native_session::worldgen::PreparedStructureStart>>,
+)> {
+    if !needs_mineshaft {
+        return execute_captured_mixed(
+            prepared, terrain, structures, placement, light, queued, registry,
+        );
+    }
+    let known = Arc::clone(known_entities.context("mineshaft entity identity index missing")?);
+    let mut reserved = BTreeSet::new();
+    let mut mixed = native_session::worldgen::MixedMineshaftPlacementContext {
+        other: placement.clone(),
+        blocking_biomes: prepared
+            .mineshaft_blocking_biomes()
+            .context("mineshaft biome tags are missing")?,
+        uuid_factory: move |_: [f64; 3]| -> Result<Option<[i32; 4]>> {
+            let uuid = native_session::worldgen::fresh_entity_uuid_from_entropy()?;
+            reserve_mineshaft_entity_id(&known, &mut reserved, uuid)?;
+            Ok(Some(uuid))
+        },
+    };
+    let result = execute_captured_mixed(
+        prepared, terrain, structures, &mut mixed, light, queued, registry,
+    )?;
+    *placement = mixed.other;
+    Ok(result)
 }
 
 fn partition_structure_sources(
@@ -8140,7 +8210,7 @@ impl PreparedExistingGenerator {
         context: &SavedDecorationContext,
         action: impl FnOnce(&native_session::worldgen::PreparedDecoration<'_, '_>) -> Result<T>,
     ) -> Result<T> {
-        self.with_saved_prepared_decoration_inner(context, false, false, |prepared, _| {
+        self.with_saved_prepared_decoration_inner(context, false, false, |prepared, _, _, _| {
             action(prepared)
         })
     }
@@ -8153,6 +8223,8 @@ impl PreparedExistingGenerator {
         action: impl FnOnce(
             &native_session::worldgen::PreparedDecoration<'_, '_>,
             &native_resources::block_registry::GeneratedBlockRegistry,
+            &BTreeSet<String>,
+            &mut ResourceStack,
         ) -> Result<T>,
     ) -> Result<T> {
         let plan = context.plan(self)?;
@@ -8171,7 +8243,12 @@ impl PreparedExistingGenerator {
             needs_mineshaft,
             needs_structure_edges,
         )?;
-        action(&prepared, &assets.blocks)
+        action(
+            &prepared,
+            &assets.blocks,
+            &assets.block_ids,
+            &mut self.resources,
+        )
     }
 
     /// Resolve referenced starts in registry and saved fastutil order. The
@@ -8210,6 +8287,7 @@ impl PreparedExistingGenerator {
                 starts: BTreeMap::new(),
                 mineshafts: BTreeMap::new(),
                 ocean_ruins: BTreeMap::new(),
+                portals: BTreeMap::new(),
                 order: Vec::new(),
             });
         }
@@ -8242,6 +8320,7 @@ impl PreparedExistingGenerator {
         let mut starts = BTreeMap::new();
         let mut mineshafts = BTreeMap::new();
         let mut ocean_ruins = BTreeMap::new();
+        let mut portals = BTreeMap::new();
         let mut order = Vec::new();
         for entry in schedule.steps().iter().flatten() {
             let Some(sources) = references.order(&entry.id) else {
@@ -8387,6 +8466,29 @@ impl PreparedExistingGenerator {
                             continue;
                         }
                     }
+                    if let [RestoredStructurePiece::RuinedPortal(piece)] = pieces.as_slice() {
+                        if !ruined_portal_may_touch_chunk(
+                            native_world::loaded::ChunkPos {
+                                x: target.x,
+                                z: target.z,
+                            },
+                            pieces,
+                        )? {
+                            continue;
+                        }
+                        let placement = native_session::worldgen::ruined_portal::PreparedStart::from_saved_piece(
+                            &mut self.resources,
+                            [source.x, source.z],
+                            *adjustment,
+                            piece,
+                        )?;
+                        ensure!(
+                            portals.insert(key.clone(), placement).is_none(),
+                            "duplicate saved ruined portal reference"
+                        );
+                        keys.push(key);
+                        continue;
+                    }
                     let [RestoredStructurePiece::BuriedTreasure(bounds)] = pieces.as_slice() else {
                         let kind = match &pieces[0] {
                             RestoredStructurePiece::BuriedTreasure(_) => "buried_treasure",
@@ -8436,6 +8538,7 @@ impl PreparedExistingGenerator {
             starts,
             mineshafts,
             ocean_ruins,
+            portals,
             order,
         })
     }
@@ -9575,6 +9678,9 @@ impl PreparedExistingGenerator {
         let needs_ocean = structures
             .as_ref()
             .is_some_and(|plan| !plan.ocean_ruins.is_empty());
+        let needs_portal = structures
+            .as_ref()
+            .is_some_and(|plan| !plan.portals.is_empty());
         let mut staged_placement = placement.clone();
         if needs_ocean {
             *staged_placement
@@ -9626,46 +9732,41 @@ impl PreparedExistingGenerator {
             self.with_saved_prepared_decoration_inner(
                 context,
                 needs_mineshaft,
-                needs_ocean,
-                |prepared, registry| {
+                needs_ocean || needs_portal,
+                |prepared, registry, blocks, resources| {
                     if let Some(structures) = &structures {
-                        if needs_mineshaft || needs_ocean {
+                        if needs_mineshaft || needs_ocean || needs_portal {
                             let planned = structures.planned_mixed()?;
-                            let (features, updates) = if needs_mineshaft {
-                                let known = Arc::clone(
-                                    known_structure_entities
-                                        .as_ref()
-                                        .context("mineshaft entity identity index missing")?,
-                                );
-                                let mut reserved = BTreeSet::new();
-                                let mut mixed = native_session::worldgen::MixedMineshaftPlacementContext {
-                                    other: staged_placement.clone(),
-                                    blocking_biomes: prepared
-                                        .mineshaft_blocking_biomes()
-                                        .context("mineshaft biome tags are missing")?,
-                                    uuid_factory: move |_: [f64; 3]| -> Result<Option<[i32; 4]>> {
-                                        let uuid = native_session::worldgen::fresh_entity_uuid_from_entropy()?;
-                                        reserve_mineshaft_entity_id(&known, &mut reserved, uuid)?;
-                                        Ok(Some(uuid))
-                                    },
-                                };
-                                let result = execute_captured_mixed(
+                            let (features, updates) = if needs_portal {
+                                let mut portals =
+                                    native_session::worldgen::MixedPortalPlacementContext::load(
+                                        staged_placement.clone(),
+                                        &planned,
+                                        resources,
+                                        blocks,
+                                        registry,
+                                    )?;
+                                let result = execute_captured_mixed_with_mineshaft(
                                     prepared,
                                     &mut batch.terrain,
                                     &planned,
-                                    &mut mixed,
+                                    &mut portals,
+                                    needs_mineshaft,
+                                    known_structure_entities.as_ref(),
                                     light,
                                     queued.as_deref_mut(),
                                     registry,
                                 )?;
-                                staged_placement = mixed.other;
+                                staged_placement = portals.other;
                                 result
                             } else {
-                                execute_captured_mixed(
+                                execute_captured_mixed_with_mineshaft(
                                     prepared,
                                     &mut batch.terrain,
                                     &planned,
                                     &mut staged_placement,
+                                    needs_mineshaft,
+                                    known_structure_entities.as_ref(),
                                     light,
                                     queued.as_deref_mut(),
                                     registry,
@@ -12911,6 +13012,10 @@ fn capture_scheduled_context(
 mod saved_light_test;
 
 #[cfg(test)]
+#[path = "existing_saved_portal_tests.rs"]
+mod saved_portal_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use native_persistence::nbt::{JavaString, TagType};
@@ -14067,6 +14172,7 @@ mod tests {
             starts: BTreeMap::new(),
             mineshafts: BTreeMap::from([(key.clone(), resumed)]),
             ocean_ruins: BTreeMap::new(),
+            portals: BTreeMap::new(),
             order: vec![(id, vec![key.clone()])],
         };
         let mixed = plan.planned_mixed()?;
@@ -17204,6 +17310,15 @@ mod tests {
             assert_eq!(starts[&key].original, original);
             assert_eq!(starts[&key].references, 2);
             assert!(Arc::ptr_eq(&world, &batch.terrain().snapshot()));
+
+            super::saved_portal_tests::exercise_captured_portal_execution(
+                &mut actual,
+                &batch,
+                &mine_context,
+                target,
+                second,
+                lighting.min_y + lighting.height - 40,
+            )?;
 
             // Resume a saved ocean start against the same captured terrain.
             // The probe writes both terrain and an entity before succeeding or

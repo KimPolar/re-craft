@@ -276,22 +276,32 @@ fn food_ticks_match_vanilla_with_mocked_damage() {
             properties["ticks"].as_i64().unwrap() as i32,
             "{id}"
         );
-        assert_eq!(properties["always"], false, "{id}");
+        assert_eq!(properties["always"], food.can_always_eat, "{id}");
         assert_eq!(
             properties["effects"],
-            if id == "minecraft:rotten_flesh" { 1 } else { 0 },
+            i32::from(matches!(
+                id.as_str(),
+                "minecraft:rotten_flesh"
+                    | "minecraft:chicken"
+                    | "minecraft:poisonous_potato"
+                    | "minecraft:spider_eye"
+                    | "minecraft:honey_bottle"
+            )),
             "{id}"
         );
         assert_eq!(
             properties["remainder"].as_bool().unwrap(),
             matches!(
                 id.as_str(),
-                "minecraft:mushroom_stew" | "minecraft:rabbit_stew" | "minecraft:beetroot_soup"
+                "minecraft:mushroom_stew"
+                    | "minecraft:rabbit_stew"
+                    | "minecraft:beetroot_soup"
+                    | "minecraft:honey_bottle"
             ),
             "{id}"
         );
     }
-    assert_eq!(tested_foods, 31);
+    assert_eq!(tested_foods, 35);
     let results: Value = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
     for (case, ticks) in cases.iter().zip(results.as_array().unwrap()) {
         let difficulty = match case["difficulty"].as_str().unwrap() {
@@ -303,7 +313,7 @@ fn food_ticks_match_vanilla_with_mocked_damage() {
         let rules = SurvivalRules {
             difficulty,
             natural_health_regeneration: case["regen"].as_bool().unwrap(),
-            fall_damage: true,
+            ..SurvivalRules::default()
         };
         let mut vitals = PlayerVitals {
             health: case["health"].as_f64().unwrap() as f32,

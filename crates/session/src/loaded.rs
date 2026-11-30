@@ -2183,6 +2183,7 @@ pub struct LoadedSession {
     unresolved_stalactite_lifecycle: bool,
     unresolved_lichen_shape: bool,
     unresolved_door_shape: bool,
+    unresolved_door_power: bool,
     // Java's level counter is shared by block and fluid schedule calls.
     next_sub_tick: i64,
     fluid_chunks_seen: BTreeSet<ChunkPos>,
@@ -6420,6 +6421,10 @@ impl LoadedSession {
             "door neighbor effects are not yet fully tracked for saving"
         );
         anyhow::ensure!(
+            !self.unresolved_door_power,
+            "door redstone effects are not yet fully tracked for saving"
+        );
+        anyhow::ensure!(
             !self.unresolved_seagrass_shape,
             "seagrass neighbor or fluid effects are not yet fully tracked for saving"
         );
@@ -8993,6 +8998,7 @@ impl LoadedSession {
         let unresolved = [
             (self.unresolved_lichen_shape, "lichen shape"),
             (self.unresolved_door_shape, "door shape"),
+            (self.unresolved_door_power, "door redstone"),
             (self.unresolved_fence_shape, "fence shape"),
             (self.unresolved_leaf_shape, "leaf shape"),
             (self.unresolved_leaf_decay, "leaf decay"),
@@ -11474,6 +11480,7 @@ impl LoadedSession {
             unresolved_stalactite_lifecycle: false,
             unresolved_lichen_shape: false,
             unresolved_door_shape: false,
+            unresolved_door_power: false,
             next_sub_tick: 0,
             fluid_chunks_seen,
             sand_ticks: BTreeMap::new(),
@@ -14097,7 +14104,7 @@ impl LoadedSession {
                                 IVec3::X,
                             ] {
                                 if let Some(neighbor) = add(center, direction) {
-                                    self.update_lamp(neighbor);
+                                    self.update_signal_consumer(neighbor, next);
                                 }
                             }
                         }
@@ -14195,6 +14202,15 @@ impl LoadedSession {
         let Some(relative) = subtract(position, self.origin) else {
             return;
         };
+        let Cell::State(source) = cell(
+            &self.world,
+            self.origin,
+            self.bounds,
+            relative,
+            self.states[0],
+        ) else {
+            return;
+        };
         for origin in [Some(relative), add(relative, IVec3::NEG_Y)]
             .into_iter()
             .flatten()
@@ -14208,7 +14224,7 @@ impl LoadedSession {
                 IVec3::X,
             ] {
                 if let Some(neighbor) = add(origin, direction) {
-                    self.update_lamp(neighbor);
+                    self.update_signal_consumer(neighbor, source);
                 }
             }
         }
@@ -14876,6 +14892,10 @@ impl LoadedSession {
         ensure!(
             !self.unresolved_door_shape,
             "door neighbor effects are not yet fully tracked for saving"
+        );
+        ensure!(
+            !self.unresolved_door_power,
+            "door redstone effects are not yet fully tracked for saving"
         );
         ensure!(
             !self.unresolved_seagrass_shape,
@@ -23542,6 +23562,109 @@ impl LoadedSession {
         }
     }
 
+    fn update_door_power(&mut self, relative: IVec3, id: BlockStateId, source: BlockStateId) {
+        let Some(state) = self.world.state(id) else {
+            return;
+        };
+        let is_door = native_world::collision::door_open(state).is_some();
+        if !is_door && native_world::collision::trapdoor_state(state).is_none() {
+            return;
+        }
+        let Some(source) = self.world.state(source) else {
+            self.unresolved_door_power = true;
+            return;
+        };
+        let same_source = source.name == state.name;
+        if is_door && same_source {
+            return;
+        }
+        let signal = self.lamp_power(relative);
+        let signal = if is_door {
+            let direction = match state.properties.get("half").map(String::as_str) {
+                Some("lower") => IVec3::Y,
+                Some("upper") => IVec3::NEG_Y,
+                _ => {
+                    self.unresolved_door_power = true;
+                    return;
+                }
+            };
+            let other = add(relative, direction).and_then(|pos| self.lamp_power(pos));
+            match (signal, other) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            }
+        } else {
+            signal
+        };
+        let Some(powered) = signal else {
+            self.unresolved_door_power = true;
+            return;
+        };
+        let Some(action) = crate::door_power::evaluate(state, powered, same_source) else {
+            return;
+        };
+        if !self.can_sync_door_pair(relative, &action.state) {
+            self.unresolved_door_power = true;
+            return;
+        }
+        let next = self.intern_block(action.state);
+        if self.check_block_set(relative, next, true, false).is_none() {
+            self.unresolved_door_power = true;
+            return;
+        }
+        let Some(position) = add(self.origin, relative) else {
+            self.unresolved_door_power = true;
+            return;
+        };
+        if let Some(sound) = action.sound {
+            self.push_door_sound(position, sound);
+        }
+        if let Some(event) = action.game_event {
+            self.dispatch_vibration(
+                event,
+                position.as_dvec3() + DVec3::splat(0.5),
+                None,
+                None,
+                None,
+            );
+        }
+        if !self.set_with_shape_updates(relative, next) {
+            self.unresolved_door_power = true;
+            return;
+        }
+        if action.waterlogged {
+            if let Some(water) = self.simulated_fluid(next) {
+                self.schedule_fluid(relative, water, self.fluid_settings().delay(water.kind));
+            } else {
+                self.unresolved_door_power = true;
+            }
+        }
+    }
+
+    /// Dispatch a known neighbor callback to the supported redstone consumers.
+    fn update_signal_consumer(&mut self, relative: IVec3, source: BlockStateId) {
+        let Cell::State(id) = cell(
+            &self.world,
+            self.origin,
+            self.bounds,
+            relative,
+            self.states[0],
+        ) else {
+            return;
+        };
+        let Some(state) = self.world.state(id) else {
+            return;
+        };
+        if redstone_lamp_lit(state).is_some() {
+            self.update_lamp(relative);
+        } else if native_world::collision::door_open(state).is_some()
+            || native_world::collision::trapdoor_state(state).is_some()
+        {
+            self.update_door_power(relative, id, source);
+        }
+    }
+
     fn enqueue_saved_soil(&mut self, ticks: &[SavedBlockTick]) {
         self.generated_block_order = None;
         for (index, tick) in ticks.iter().enumerate() {
@@ -23903,6 +24026,56 @@ impl LoadedSession {
         true
     }
 
+    /// Preflight the other door half before a shape-changing update so an
+    /// unsupported dependent block cannot leave the two halves inconsistent.
+    fn can_sync_door_pair(&mut self, relative: IVec3, next: &BlockState) -> bool {
+        if native_world::collision::door_open(next).is_none() {
+            return true;
+        }
+        let direction = match next.properties.get("half").map(String::as_str) {
+            Some("lower") => IVec3::Y,
+            Some("upper") => IVec3::NEG_Y,
+            _ => return false,
+        };
+        let Some(pair) = add(relative, direction) else {
+            return false;
+        };
+        let Cell::State(pair_id) =
+            cell(&self.world, self.origin, self.bounds, pair, self.states[0])
+        else {
+            return false;
+        };
+        let Some(pair_state) = self.world.state(pair_id).cloned() else {
+            return false;
+        };
+        if native_world::collision::door_open(&pair_state).is_none() {
+            return !pair_state.name.ends_with("_door");
+        }
+        if pair_state.properties.get("half") == next.properties.get("half") {
+            return false;
+        }
+        let Some(next_pair) = native_world::door::update_shape(&pair_state, -direction, next, None)
+        else {
+            return false;
+        };
+        let next_pair = self.intern_block(next_pair);
+        next_pair == pair_id || self.check_block_set(pair, next_pair, true, false).is_some()
+    }
+
+    fn push_door_sound(&mut self, position: IVec3, sound: &'static str) {
+        let pitch = self.level_random.next_float() * 0.1 + 0.9;
+        let sequence = self.next_sound_sequence();
+        if self.door_sounds.len() == 4096 {
+            self.door_sounds.pop_front();
+        }
+        self.door_sounds.push_back(DoorSoundEvent {
+            position,
+            sound,
+            pitch,
+            sequence,
+        });
+    }
+
     fn use_door(&mut self, relative: IVec3) -> bool {
         let Cell::State(old) = cell(
             &self.world,
@@ -23916,34 +24089,8 @@ impl LoadedSession {
         let Some(action) = self.world.state(old).and_then(crate::door_use::hand_use) else {
             return false;
         };
-        // A door's other half is updated synchronously by the shape callback.
-        // Check it first so an unsupported dependent block cannot leave the
-        // two halves in different states after the clicked half is changed.
-        if native_world::collision::door_open(&action.state).is_some() {
-            let direction = match action.state.properties.get("half").map(String::as_str) {
-                Some("lower") => IVec3::Y,
-                Some("upper") => IVec3::NEG_Y,
-                _ => return true,
-            };
-            if let Some(pair) = add(relative, direction)
-                && let Cell::State(pair_id) =
-                    cell(&self.world, self.origin, self.bounds, pair, self.states[0])
-                && let Some(pair_state) = self.world.state(pair_id).cloned()
-                && native_world::collision::door_open(&pair_state).is_some()
-                && pair_state.properties.get("half") != action.state.properties.get("half")
-            {
-                let Some(next_pair) =
-                    native_world::door::update_shape(&pair_state, -direction, &action.state, None)
-                else {
-                    return true;
-                };
-                let next_pair = self.intern_block(next_pair);
-                if next_pair != pair_id
-                    && self.check_block_set(pair, next_pair, true, false).is_none()
-                {
-                    return true;
-                }
-            }
+        if !self.can_sync_door_pair(relative, &action.state) {
+            return true;
         }
         let next = self.intern_block(action.state);
         if !self.set_with_shape_updates(relative, next) {
@@ -23962,17 +24109,7 @@ impl LoadedSession {
             &self.breathing_effects,
         );
         if let Some(position) = add(self.origin, relative) {
-            let pitch = self.level_random.next_float() * 0.1 + 0.9;
-            let sequence = self.next_sound_sequence();
-            if self.door_sounds.len() == 4096 {
-                self.door_sounds.pop_front();
-            }
-            self.door_sounds.push_back(DoorSoundEvent {
-                position,
-                sound: action.sound,
-                pitch,
-                sequence,
-            });
+            self.push_door_sound(position, action.sound);
             self.dispatch_vibration(
                 if action.opening {
                     "minecraft:block_open"
@@ -24938,7 +25075,7 @@ impl LoadedSession {
                                 IVec3::X,
                             ] {
                                 if let Some(neighbor) = add(center, direction) {
-                                    self.update_lamp(neighbor);
+                                    self.update_signal_consumer(neighbor, next);
                                 }
                             }
                         }
@@ -27220,16 +27357,7 @@ impl LoadedSession {
                 ) {
                     self.schedule_water_bubble_check(neighbor, id);
                 }
-                if let Cell::State(id) = cell(
-                    &self.world,
-                    self.origin,
-                    self.bounds,
-                    neighbor,
-                    self.states[0],
-                ) && self.world.state(id).and_then(redstone_lamp_lit).is_some()
-                {
-                    self.update_lamp(neighbor);
-                }
+                self.update_signal_consumer(neighbor, old);
             }
         }
         // BlockBehaviour.UPDATE_SHAPE_ORDER: west, east, north, south, down, up.
@@ -27513,7 +27641,7 @@ impl LoadedSession {
                     IVec3::X,
                 ] {
                     if let Some(neighbor) = add(support, direction) {
-                        self.update_lamp(neighbor);
+                        self.update_signal_consumer(neighbor, if index == 0 { old } else { new });
                     }
                 }
             }
@@ -54296,6 +54424,327 @@ pub(crate) mod tests {
                 ("waterlogged", if waterlogged { "true" } else { "false" }),
             ],
         )
+    }
+
+    fn install_power_test_door(session: &mut LoadedSession, lower: IVec3, name: &str, open: bool) {
+        let low = session.intern_block(test_door(name, "lower", open, false));
+        let high = session.intern_block(test_door(name, "upper", open, false));
+        assert!(session.set_with_notify(lower + IVec3::NEG_Y, session.states[3], false));
+        assert!(session.set_with_notify(lower, low, false));
+        assert!(session.set_with_notify(lower + IVec3::Y, high, false));
+    }
+
+    #[test]
+    fn redstone_block_opens_and_closes_both_door_halves() {
+        for name in [
+            "minecraft:oak_door",
+            "minecraft:iron_door",
+            "minecraft:copper_door",
+        ] {
+            for upper in [false, true] {
+                let mut session = session();
+                session.set_random_tick_speed(0);
+                session.level_random = native_core::random::LegacyRandom::new(42);
+                let lower = IVec3::new(8, 5, 8);
+                install_power_test_door(&mut session, lower, name, false);
+                let source = lower + IVec3::X + if upper { IVec3::Y } else { IVec3::ZERO };
+                let redstone = session.intern_block(state("minecraft:redstone_block", &[]));
+                for (new_id, expected) in [(redstone, true), (session.states[0], false)] {
+                    assert!(session.set(source, new_id));
+                    for part in [lower, lower + IVec3::Y] {
+                        let pos = session.origin + part;
+                        let state = session.world.block(pos.x, pos.y, pos.z).unwrap();
+                        assert_eq!(
+                            state.properties["open"] == "true",
+                            expected,
+                            "{name} upper={upper}"
+                        );
+                        assert_eq!(
+                            state.properties["powered"] == "true",
+                            expected,
+                            "{name} upper={upper}"
+                        );
+                    }
+                    let sounds = session.take_door_sounds();
+                    assert_eq!(sounds.len(), 1, "{name} upper={upper}");
+                    assert!(
+                        sounds[0]
+                            .sound
+                            .ends_with(if expected { ".open" } else { ".close" })
+                    );
+                }
+                assert!(!session.unresolved_door_power);
+                assert!(!session.unresolved_door_shape);
+            }
+        }
+    }
+
+    #[test]
+    fn either_door_half_keeps_both_halves_powered() {
+        let mut session = session();
+        let lower = IVec3::new(8, 5, 8);
+        install_power_test_door(&mut session, lower, "minecraft:oak_door", false);
+        let lower_source = lower + IVec3::X;
+        let upper_source = lower + IVec3::Y + IVec3::NEG_X;
+        let redstone = session.intern_block(state("minecraft:redstone_block", &[]));
+        for (source, id, expected, sounds) in [
+            (lower_source, redstone, true, 1),
+            (upper_source, redstone, true, 0),
+            (lower_source, session.states[0], true, 0),
+            (upper_source, session.states[0], false, 1),
+        ] {
+            assert!(session.set(source, id));
+            for part in [lower, lower + IVec3::Y] {
+                let position = session.origin + part;
+                let block = session
+                    .world
+                    .block(position.x, position.y, position.z)
+                    .unwrap();
+                assert_eq!(block.properties["powered"] == "true", expected);
+                assert_eq!(block.properties["open"] == "true", expected);
+            }
+            assert_eq!(session.take_door_sounds().len(), sounds);
+        }
+        assert!(!session.unresolved_door_power);
+    }
+
+    #[test]
+    fn lever_powers_doors_directly_and_through_its_support() {
+        for indirect in [false, true] {
+            let mut session = session();
+            session.set_random_tick_speed(0);
+            let lower = IVec3::new(8, 5, 8);
+            let lever = lower + IVec3::X * if indirect { 2 } else { 1 };
+            let support = if indirect {
+                lower + IVec3::X
+            } else {
+                lever + IVec3::X
+            };
+            assert!(session.set_with_notify(support, session.states[3], false));
+            install_power_test_door(&mut session, lower, "minecraft:iron_door", false);
+            let mut lever_state =
+                stone_button_state(if indirect { IVec3::X } else { IVec3::NEG_X }, 0.0).unwrap();
+            lever_state.name = "minecraft:lever".into();
+            let id = session.intern_block(lever_state);
+            assert!(session.set(lever, id));
+            for expected in [true, false] {
+                assert!(session.use_lever(lever));
+                for part in [lower, lower + IVec3::Y] {
+                    let pos = session.origin + part;
+                    let state = session.world.block(pos.x, pos.y, pos.z).unwrap();
+                    assert_eq!(
+                        state.properties["open"] == "true",
+                        expected,
+                        "indirect={indirect}"
+                    );
+                    assert_eq!(
+                        state.properties["powered"] == "true",
+                        expected,
+                        "indirect={indirect}"
+                    );
+                }
+                let door = session.take_door_sounds();
+                let lever = session.take_lever_sounds();
+                assert_eq!(door.len(), 1);
+                assert_eq!(lever.len(), 1);
+                assert!(door[0].sequence < lever[0].sequence);
+            }
+            assert!(!session.unresolved_door_power);
+        }
+    }
+
+    #[test]
+    fn door_power_preserves_manual_open_until_power_changes() {
+        let mut session = session();
+        let lower = IVec3::new(8, 5, 8);
+        install_power_test_door(&mut session, lower, "minecraft:oak_door", true);
+        let source = lower + IVec3::X;
+        let redstone = session.intern_block(state("minecraft:redstone_block", &[]));
+        assert!(session.set_with_notify(source, redstone, false));
+        let Cell::State(id) = cell(
+            &session.world,
+            session.origin,
+            session.bounds,
+            lower,
+            session.states[0],
+        ) else {
+            panic!("door missing")
+        };
+        session.update_door_power(lower, id, id);
+        assert!(session.take_door_sounds().is_empty());
+        session.update_door_power(lower, id, redstone);
+        for part in [lower, lower + IVec3::Y] {
+            let pos = session.origin + part;
+            let block = session.world.block(pos.x, pos.y, pos.z).unwrap();
+            assert_eq!(block.properties["open"], "true");
+            assert_eq!(block.properties["powered"], "true");
+        }
+        assert!(session.take_door_sounds().is_empty());
+        assert!(session.set(source, session.states[0]));
+        assert_eq!(session.take_door_sounds().len(), 1);
+    }
+
+    #[test]
+    fn powered_waterlogged_trapdoors_schedule_water_and_sound() {
+        for name in [
+            "minecraft:oak_trapdoor",
+            "minecraft:iron_trapdoor",
+            "minecraft:copper_trapdoor",
+        ] {
+            let mut session = session();
+            let position = IVec3::new(8, 5, 8);
+            let trapdoor = session.intern_block(test_trapdoor(name, false, true));
+            assert!(session.set_with_notify(position, trapdoor, false));
+            let source = position + IVec3::X;
+            let redstone = session.intern_block(state("minecraft:redstone_block", &[]));
+            assert!(session.set(source, redstone));
+            let pos = session.origin + position;
+            let block = session.world.block(pos.x, pos.y, pos.z).unwrap();
+            assert_eq!(block.properties["open"], "true");
+            assert_eq!(block.properties["powered"], "true");
+            assert_eq!(block.properties["waterlogged"], "true");
+            assert!(session.fluid_pending.iter().any(|tick| tick.x == pos.x
+                && tick.y == pos.y
+                && tick.z == pos.z
+                && tick.kind == FluidKind::Water
+                && tick.source));
+            assert_eq!(
+                session.fluid_ticks.keys().next().unwrap().0,
+                session.scheduled_tick() + 5
+            );
+            assert_eq!(session.take_door_sounds().len(), 1);
+            assert!(!session.unresolved_door_power);
+        }
+    }
+
+    #[test]
+    fn redstone_door_and_trapdoor_open_events_have_no_player_source() {
+        for trapdoor in [false, true] {
+            let (mut session, sensor) =
+                splash_test_session(false, crate::sculk_sensor::Phase::Inactive, 0, false);
+            let ids = BTreeSet::from([
+                "minecraft:air".into(),
+                "minecraft:stone".into(),
+                "minecraft:sculk_sensor".into(),
+                "minecraft:iron_door".into(),
+                "minecraft:iron_trapdoor".into(),
+                "minecraft:redstone_block".into(),
+            ]);
+            let blocks = native_resources::game_event_tags::VibrationBlockTags::load(
+                &mut BlockEventPacks {
+                    dampens: false,
+                    occludes: false,
+                },
+                &ids,
+            )
+            .unwrap();
+            let events = native_resources::game_event_tags::GameEventTags::new(
+                BTreeSet::from([
+                    "minecraft:block_open".into(),
+                    "minecraft:block_close".into(),
+                ]),
+                BTreeSet::new(),
+            );
+            session.set_vibration_tags(Arc::new(events), Arc::new(blocks));
+            let position = IVec3::new(8, 2, 6);
+            if trapdoor {
+                let id =
+                    session.intern_block(test_trapdoor("minecraft:iron_trapdoor", false, false));
+                assert!(session.set_with_notify(position, id, false));
+            } else {
+                install_power_test_door(&mut session, position, "minecraft:iron_door", false);
+            }
+            let redstone = session.intern_block(state("minecraft:redstone_block", &[]));
+            assert!(session.set(position + IVec3::X, redstone));
+            let event = &session.sculk_listeners[&sensor.to_array()]
+                .vibration
+                .pending()
+                .unwrap()
+                .1;
+            assert_eq!(event.event, "minecraft:block_open");
+            assert_eq!(event.source, None);
+            assert_eq!(
+                event.position,
+                (session.origin + position).as_dvec3() + DVec3::splat(0.5)
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_door_redstone_marks_save_unresolved() {
+        let mut session = session();
+        let lower = IVec3::new(8, 5, 8);
+        install_power_test_door(&mut session, lower, "minecraft:oak_door", false);
+        let unknown = session.intern_block(state("minecraft:observer", &[]));
+        assert!(session.set_with_notify(lower + IVec3::Z, unknown, false));
+        assert!(session.set(lower + IVec3::X, session.states[3]));
+        assert!(session.unresolved_door_power);
+        assert!(session.validate_generation_stage_block_readiness().is_err());
+        let pos = session.origin + lower;
+        assert_eq!(
+            session.world.block(pos.x, pos.y, pos.z).unwrap().properties["open"],
+            "false"
+        );
+        assert!(session.take_door_sounds().is_empty());
+    }
+
+    #[test]
+    fn trapped_chest_power_opens_and_closes_a_trapdoor() {
+        let (mut session, chest, _) = trapped_chest_fixture();
+        let chest = chest - session.origin;
+        let trap = chest + IVec3::NEG_X;
+        let id = session.intern_block(test_trapdoor("minecraft:iron_trapdoor", false, false));
+        assert!(session.set_with_notify(trap, id, false));
+        assert!(session.try_open_saved_chest(chest));
+        let position = session.origin + trap;
+        let block = session
+            .world
+            .block(position.x, position.y, position.z)
+            .unwrap();
+        assert_eq!(block.properties["open"], "true");
+        assert_eq!(block.properties["powered"], "true");
+        assert_eq!(session.take_door_sounds().len(), 1);
+        assert!(Arc::make_mut(&mut session.inventory).toggle());
+        session.collect_closed_chest();
+        let block = session
+            .world
+            .block(position.x, position.y, position.z)
+            .unwrap();
+        assert_eq!(block.properties["open"], "false");
+        assert_eq!(block.properties["powered"], "false");
+        assert_eq!(session.take_door_sounds().len(), 1);
+    }
+
+    #[test]
+    fn sensor_cooldown_removes_power_from_a_trapdoor() {
+        let mut session = session();
+        let sensor_position = IVec3::new(4, 2, 4);
+        let sensor = crate::sculk_sensor::Sensor {
+            phase: crate::sculk_sensor::Phase::Active,
+            power: 8,
+            waterlogged: false,
+            facing: None,
+        };
+        let id = session.intern_block(sensor.to_block().unwrap());
+        assert!(session.set_with_notify(sensor_position, id, false));
+        let trap = sensor_position + IVec3::X;
+        let mut state = test_trapdoor("minecraft:oak_trapdoor", true, false);
+        state.properties.insert("powered".into(), "true".into());
+        let id = session.intern_block(state);
+        assert!(session.set_with_notify(trap, id, false));
+        let absolute = session.origin + sensor_position;
+        session.enqueue_saved_sensors(&[SavedBlockTick {
+            block: "minecraft:sculk_sensor".into(),
+            position: absolute.to_array(),
+            delay: 0,
+            priority: 0,
+        }]);
+        session.advance_block_ticks();
+        let pos = session.origin + trap;
+        let block = session.world.block(pos.x, pos.y, pos.z).unwrap();
+        assert_eq!(block.properties["open"], "false");
+        assert_eq!(block.properties["powered"], "false");
+        assert_eq!(session.take_door_sounds().len(), 1);
     }
 
     #[test]

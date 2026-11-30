@@ -27,6 +27,7 @@ pub mod consume_particles;
 mod custom_tool;
 pub mod distance_updates;
 pub mod door_placement;
+pub mod door_power;
 mod door_use;
 mod equipment_attributes;
 mod fire_contact;

@@ -26,8 +26,37 @@ pub(crate) fn hand_use(state: &BlockState) -> Option<DoorUse> {
     if family == "iron" {
         return None;
     }
-    let trapdoor = suffix == "_trapdoor";
+    let sound = sound(state, opening)?;
+    let mut next = state.clone();
+    next.properties.insert("open".into(), opening.to_string());
+    Some(DoorUse {
+        state: next,
+        opening,
+        waterlogged,
+        sound,
+    })
+}
+
+/// The same block-set sounds are used by hand and redstone activation.
+pub(crate) fn sound(state: &BlockState, opening: bool) -> Option<&'static str> {
+    let (suffix, trapdoor) = if collision::trapdoor_state(state).is_some() {
+        ("_trapdoor", true)
+    } else if collision::door_open(state).is_some() {
+        ("_door", false)
+    } else {
+        return None;
+    };
+    let family = state
+        .name
+        .strip_prefix("minecraft:")?
+        .strip_suffix(suffix)?;
     let sounds = match family {
+        "iron" => [
+            "minecraft:block.iron_door.open",
+            "minecraft:block.iron_door.close",
+            "minecraft:block.iron_trapdoor.open",
+            "minecraft:block.iron_trapdoor.close",
+        ],
         "bamboo" => [
             "minecraft:block.bamboo_wood_door.open",
             "minecraft:block.bamboo_wood_door.close",
@@ -66,14 +95,7 @@ pub(crate) fn hand_use(state: &BlockState) -> Option<DoorUse> {
             "minecraft:block.wooden_trapdoor.close",
         ],
     };
-    let mut next = state.clone();
-    next.properties.insert("open".into(), opening.to_string());
-    Some(DoorUse {
-        state: next,
-        opening,
-        waterlogged,
-        sound: sounds[usize::from(trapdoor) * 2 + usize::from(!opening)],
-    })
+    Some(sounds[usize::from(trapdoor) * 2 + usize::from(!opening)])
 }
 
 #[cfg(test)]

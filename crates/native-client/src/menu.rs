@@ -1724,7 +1724,10 @@ impl<'a> Menu<'a> {
         &self,
         buttons: &[Button],
         cursor: (i32, i32),
-    ) -> (Option<ButtonId>, Option<(bool, usize)>) {
+    ) -> (
+        Option<ButtonId>,
+        Option<(bool, usize, Option<PackIconAction>)>,
+    ) {
         let button = buttons
             .iter()
             .find(|button| button.active && self.button_contains(button, cursor))
@@ -1735,7 +1738,7 @@ impl<'a> Menu<'a> {
                 .game_rules_ui
                 .as_ref()
                 .and_then(|ui| ui.hovered_rule(w, h, cursor));
-            return (button, rule.map(|index| (false, index)));
+            return (button, rule.map(|index| (false, index, None)));
         }
         if self.state.screen != Screen::Packs || cursor.1 < 43 {
             return (button, None);
@@ -1750,14 +1753,83 @@ impl<'a> Menu<'a> {
         let row = row as usize;
         let hovered = if (w / 2 - 153..w / 2 - 5).contains(&cursor.0) {
             let index = self.state.available_pack_scroll + row;
-            (index < self.state.available_packs.len()).then_some((true, index))
+            (index < self.state.available_packs.len()).then(|| {
+                let icon = pack_icon_rect(pack_row_rect(w, row, true));
+                (
+                    true,
+                    index,
+                    pack_icon_action(PackControls::Available, icon, cursor),
+                )
+            })
         } else if (w / 2 + 5..w / 2 + 153).contains(&cursor.0) {
             let index = self.state.selected_pack_scroll + row;
-            (index < self.state.selected_packs().len()).then_some((false, index))
+            let count = self.state.selected_packs().len();
+            (index < count).then(|| {
+                let actual = count - 1 - index;
+                let controls = PackControls::Selected {
+                    can_move_up: actual + 1 < count,
+                    can_move_down: actual > 0,
+                };
+                let icon = pack_icon_rect(pack_row_rect(w, row, false));
+                (false, index, pack_icon_action(controls, icon, cursor))
+            })
         } else {
             None
         };
         (button, hovered)
+    }
+
+    fn click_pack_row(&mut self, cursor: (i32, i32)) -> bool {
+        if self.state.screen != Screen::Packs || self.state.asset_load.is_some() || cursor.1 < 43 {
+            return false;
+        }
+        let (width, height) = self.logical_size();
+        let row = ((cursor.1 - 43) / 36) as usize;
+        if row >= (height - 125).max(0) as usize / 36 {
+            return false;
+        }
+        let available = pack_row_rect(width, row, true);
+        if available.contains(cursor.0, cursor.1) {
+            let index = self.state.available_pack_scroll + row;
+            if let Some(path) = self.state.available_packs.get(index).cloned() {
+                if pack_icon_action(PackControls::Available, pack_icon_rect(available), cursor)
+                    == Some(PackIconAction::Select)
+                {
+                    self.state.add_pack(path);
+                }
+                self.focused = None;
+                return true;
+            }
+            return false;
+        }
+        let selected = pack_row_rect(width, row, false);
+        if !selected.contains(cursor.0, cursor.1) {
+            return false;
+        }
+        let visual = self.state.selected_pack_scroll + row;
+        let count = self.state.selected_packs().len();
+        if visual == count {
+            self.state.selected_pack = None;
+            self.focused = None;
+            return true;
+        }
+        if visual > count {
+            return false;
+        }
+        let index = count - 1 - visual;
+        self.state.selected_pack = Some(index);
+        let controls = PackControls::Selected {
+            can_move_up: index + 1 < count,
+            can_move_down: index > 0,
+        };
+        match pack_icon_action(controls, pack_icon_rect(selected), cursor) {
+            Some(PackIconAction::Unselect) => self.state.remove_selected_pack(),
+            Some(PackIconAction::MoveUp) => self.state.move_selected_pack(true),
+            Some(PackIconAction::MoveDown) => self.state.move_selected_pack(false),
+            Some(PackIconAction::Select) | None => {}
+        }
+        self.focused = None;
+        true
     }
 
     fn button_contains(&self, button: &Button, cursor: (i32, i32)) -> bool {
@@ -3776,12 +3848,7 @@ impl<'a> Menu<'a> {
                     .take(visible)
                     .enumerate()
                 {
-                    let rect = Rect {
-                        x: left.x + 1,
-                        y: left.y + row as i32 * 36,
-                        w: left.w - 2,
-                        h: 34,
-                    };
+                    let rect = pack_row_rect(lw, row, true);
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     draw_pack_row(
                         &mut canvas,
@@ -3789,8 +3856,8 @@ impl<'a> Menu<'a> {
                         rect,
                         &name,
                         false,
-                        rect.contains(self.cursor.0, self.cursor.1),
-                        true,
+                        self.cursor,
+                        PackControls::Available,
                     );
                 }
                 let packs = self.state.selected_packs();
@@ -3800,12 +3867,7 @@ impl<'a> Menu<'a> {
                     .take(visible)
                     .enumerate()
                 {
-                    let rect = Rect {
-                        x: right.x + 1,
-                        y: right.y + row as i32 * 36,
-                        w: right.w - 2,
-                        h: 34,
-                    };
+                    let rect = pack_row_rect(lw, row, false);
                     let name = packs[index]
                         .file_name()
                         .unwrap_or_default()
@@ -3816,22 +3878,28 @@ impl<'a> Menu<'a> {
                         rect,
                         &name,
                         self.state.selected_pack == Some(index),
-                        rect.contains(self.cursor.0, self.cursor.1),
-                        false,
+                        self.cursor,
+                        PackControls::Selected {
+                            can_move_up: index + 1 < packs.len(),
+                            can_move_down: index > 0,
+                        },
                     );
                 }
                 let default_row = packs.len().saturating_sub(self.state.selected_pack_scroll);
                 if default_row < visible {
-                    let rect = Rect {
-                        x: right.x + 1,
-                        y: right.y + default_row as i32 * 36,
-                        w: right.w - 2,
-                        h: 34,
-                    };
+                    let rect = pack_row_rect(lw, default_row, false);
                     let name = assets.map_or("Default", |a| {
                         a.translate("resourcePack.vanilla.name", "Default")
                     });
-                    draw_pack_row(&mut canvas, assets, rect, name, false, false, false);
+                    draw_pack_row(
+                        &mut canvas,
+                        assets,
+                        rect,
+                        name,
+                        false,
+                        self.cursor,
+                        PackControls::Fixed,
+                    );
                 }
             }
             #[cfg(debug_assertions)]
@@ -4414,25 +4482,9 @@ impl ApplicationHandler for Menu<'_> {
                                 self.do_button(ButtonId::PlayWorld, event_loop);
                             }
                         }
-                    } else if self.state.screen == Screen::Packs
-                        && self.cursor.1 >= 43
-                        && self.cursor.1 < h - 82
-                    {
-                        let row = ((self.cursor.1 - 43) / 36) as usize;
-                        if self.cursor.0 >= w / 2 - 154 && self.cursor.0 < w / 2 - 4 {
-                            let index = self.state.available_pack_scroll + row;
-                            if let Some(path) = self.state.available_packs.get(index).cloned() {
-                                self.state.add_pack(path);
-                            }
-                        } else if self.cursor.0 >= w / 2 + 4 && self.cursor.0 < w / 2 + 154 {
-                            let index = self.state.selected_pack_scroll + row;
-                            if index < self.state.selected_packs().len() {
-                                self.state.selected_pack =
-                                    Some(self.state.selected_packs().len() - 1 - index);
-                                if self.cursor.0 < w / 2 + 39 {
-                                    self.do_button(ButtonId::RemovePack, event_loop);
-                                }
-                            }
+                    } else if self.state.screen == Screen::Packs {
+                        if !self.click_pack_row(self.cursor) {
+                            self.focused = None;
                         }
                     } else {
                         if let Some(field) = self.creation_field() {
@@ -5469,37 +5521,130 @@ fn clip_text(canvas: &Canvas, assets: Option<&MenuAssets>, text: &str, width: i3
     result
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PackIconAction {
+    Select,
+    Unselect,
+    MoveUp,
+    MoveDown,
+}
+
+#[derive(Clone, Copy)]
+enum PackControls {
+    Available,
+    Selected {
+        can_move_up: bool,
+        can_move_down: bool,
+    },
+    Fixed,
+}
+
+fn pack_row_rect(width: i32, row: usize, available: bool) -> Rect {
+    Rect {
+        x: width / 2 + if available { -153 } else { 5 },
+        y: 43 + row as i32 * 36,
+        w: 148,
+        h: 34,
+    }
+}
+
+fn pack_icon_rect(row: Rect) -> Rect {
+    Rect {
+        x: row.x + 1,
+        y: row.y + 1,
+        w: 32,
+        h: 32,
+    }
+}
+
+fn pack_icon_action(
+    controls: PackControls,
+    icon: Rect,
+    cursor: (i32, i32),
+) -> Option<PackIconAction> {
+    if !icon.contains(cursor.0, cursor.1) {
+        return None;
+    }
+    let x = cursor.0 - icon.x;
+    let y = cursor.1 - icon.y;
+    match controls {
+        PackControls::Available => Some(PackIconAction::Select),
+        PackControls::Selected { .. } if x < 16 => Some(PackIconAction::Unselect),
+        PackControls::Selected {
+            can_move_up: true, ..
+        } if y < 16 => Some(PackIconAction::MoveUp),
+        PackControls::Selected {
+            can_move_down: true,
+            ..
+        } if y >= 16 => Some(PackIconAction::MoveDown),
+        PackControls::Selected { .. } | PackControls::Fixed => None,
+    }
+}
+
 fn draw_pack_row(
     canvas: &mut Canvas,
     assets: Option<&MenuAssets>,
     rect: Rect,
     name: &str,
     selected: bool,
-    hovered: bool,
-    available: bool,
+    cursor: (i32, i32),
+    controls: PackControls,
 ) {
+    let hovered = rect.contains(cursor.0, cursor.1);
     if selected || hovered {
         canvas.fill(rect, [100, 100, 100, 255]);
     }
     if let Some(assets) = assets {
-        let icon = if hovered {
-            if available {
-                &assets.select_pack
-            } else {
-                &assets.unselect_pack
+        let icon = pack_icon_rect(rect);
+        canvas.image(&assets.unknown_pack, icon);
+        if hovered && !matches!(controls, PackControls::Fixed) {
+            canvas.fill(icon, [144, 144, 144, 160]);
+            let action = pack_icon_action(controls, icon, cursor);
+            match controls {
+                PackControls::Available => canvas.image(
+                    if action == Some(PackIconAction::Select) {
+                        &assets.select_pack_highlighted
+                    } else {
+                        &assets.select_pack
+                    },
+                    icon,
+                ),
+                PackControls::Selected {
+                    can_move_up,
+                    can_move_down,
+                } => {
+                    canvas.image(
+                        if action == Some(PackIconAction::Unselect) {
+                            &assets.unselect_pack_highlighted
+                        } else {
+                            &assets.unselect_pack
+                        },
+                        icon,
+                    );
+                    if can_move_up {
+                        canvas.image(
+                            if action == Some(PackIconAction::MoveUp) {
+                                &assets.move_pack_up_highlighted
+                            } else {
+                                &assets.move_pack_up
+                            },
+                            icon,
+                        );
+                    }
+                    if can_move_down {
+                        canvas.image(
+                            if action == Some(PackIconAction::MoveDown) {
+                                &assets.move_pack_down_highlighted
+                            } else {
+                                &assets.move_pack_down
+                            },
+                            icon,
+                        );
+                    }
+                }
+                PackControls::Fixed => {}
             }
-        } else {
-            &assets.unknown_pack
-        };
-        canvas.image(
-            icon,
-            Rect {
-                x: rect.x + 1,
-                y: rect.y + 1,
-                w: 32,
-                h: 32,
-            },
-        );
+        }
     }
     canvas.text(
         assets,
@@ -7713,6 +7858,237 @@ public class GuiScaleOracle {
             .unwrap();
         assert!(state.poll_pack_load());
         assert_eq!(state.available_packs, vec![selected, other]);
+    }
+
+    #[test]
+    fn pack_icon_clicks_select_remove_and_reorder_the_draft() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = State::new(tmp.path().to_path_buf(), Vec::new());
+        state.asset_load = None;
+        let a = tmp.path().join("a.zip");
+        let b = tmp.path().join("b.zip");
+        let c = tmp.path().join("c.zip");
+        let d = tmp.path().join("d.zip");
+        state.packs = vec![a.clone(), b.clone(), c.clone()];
+        state.pack_draft = Some(state.packs.clone());
+        state.available_packs = vec![d.clone()];
+        state.screen = Screen::Packs;
+        let mut menu = Menu::new(&mut state);
+        menu.size = (320, 240);
+        menu.scale = 1;
+
+        let available = pack_row_rect(320, 0, true);
+        let available_icon = pack_icon_rect(available);
+        assert!(menu.click_pack_row((available.x + 40, available.y + 4)));
+        assert_eq!(
+            menu.state.selected_packs(),
+            &[a.clone(), b.clone(), c.clone()]
+        );
+        assert!(menu.click_pack_row((available_icon.x, available_icon.y)));
+        assert_eq!(
+            menu.state.selected_packs(),
+            &[a.clone(), b.clone(), c.clone(), d.clone()]
+        );
+
+        let top = pack_icon_rect(pack_row_rect(320, 0, false));
+        assert!(menu.click_pack_row((top.x + 16, top.y)));
+        assert_eq!(
+            menu.state.selected_packs(),
+            &[a.clone(), b.clone(), c.clone(), d.clone()]
+        );
+        assert!(menu.click_pack_row((top.x + 16, top.y + 16)));
+        assert_eq!(
+            menu.state.selected_packs(),
+            &[a.clone(), b.clone(), d.clone(), c.clone()]
+        );
+        let second = pack_icon_rect(pack_row_rect(320, 1, false));
+        assert!(menu.click_pack_row((second.x + 16, second.y)));
+        assert_eq!(
+            menu.state.selected_packs(),
+            &[a.clone(), b.clone(), c.clone(), d.clone()]
+        );
+        assert!(menu.click_pack_row((top.x, top.y)));
+        assert_eq!(
+            menu.state.selected_packs(),
+            &[a.clone(), b.clone(), c.clone()]
+        );
+        assert_eq!(menu.state.available_packs, vec![d]);
+
+        menu.state.selected_pack_scroll = 1;
+        let fixed = pack_icon_rect(pack_row_rect(320, 2, false));
+        assert!(menu.click_pack_row((fixed.x, fixed.y)));
+        assert!(menu.state.selected_pack.is_none());
+        assert_eq!(menu.state.packs, vec![a, b, c]);
+        assert!(!menu.click_pack_row((fixed.x, fixed.y + 33)));
+    }
+
+    #[test]
+    fn pack_icon_hover_changes_when_the_pointer_crosses_a_control() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = State::new(tmp.path().to_path_buf(), Vec::new());
+        state.asset_load = None;
+        state.packs = vec![tmp.path().join("a"), tmp.path().join("b")];
+        state.pack_draft = Some(state.packs.clone());
+        state.screen = Screen::Packs;
+        let mut menu = Menu::new(&mut state);
+        menu.size = (320, 240);
+        menu.scale = 1;
+        let icon = pack_icon_rect(pack_row_rect(320, 0, false));
+        let buttons = menu.buttons();
+        let remove = menu.hover_target(&buttons, (icon.x + 2, icon.y + 2));
+        let down = menu.hover_target(&buttons, (icon.x + 18, icon.y + 20));
+        let text = menu.hover_target(&buttons, (icon.x + 40, icon.y + 2));
+        assert_eq!(remove.1.unwrap().2, Some(PackIconAction::Unselect));
+        assert_eq!(down.1.unwrap().2, Some(PackIconAction::MoveDown));
+        assert_eq!(text.1.unwrap().2, None);
+        assert_ne!(remove, down);
+        assert_ne!(down, text);
+    }
+
+    #[test]
+    #[ignore = "requires locally installed Minecraft 26.3 assets"]
+    fn pack_icon_controls_use_the_installed_hover_sprites() {
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_minecraft_dir().unwrap());
+        let assets = MenuAssets::load(&game, &[]).unwrap();
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 148,
+            h: 34,
+        };
+        let render = |cursor| {
+            let mut canvas = Canvas::new(148, 34);
+            draw_pack_row(
+                &mut canvas,
+                Some(&assets),
+                rect,
+                "test",
+                false,
+                cursor,
+                PackControls::Selected {
+                    can_move_up: true,
+                    can_move_down: true,
+                },
+            );
+            canvas.pixels
+        };
+        let unselect = render((2, 2));
+        let up = render((20, 2));
+        let down = render((20, 20));
+        let no_control = render((40, 2));
+        assert_ne!(unselect, up);
+        assert_ne!(up, down);
+        assert_ne!(down, no_control);
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java 26.3 and Java 25 JDK"]
+    fn pack_icon_hit_regions_match_java() {
+        use std::process::Command;
+
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_minecraft_dir().unwrap());
+        let _verified = native_resources::packs::ResourceStack::open(&game).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("PackHitOracle.java");
+        std::fs::write(
+            &source,
+            r#"
+import net.minecraft.client.gui.components.SelectableEntry;
+public class PackHitOracle implements SelectableEntry {
+  public static void main(String[] args) {
+    var entry = new PackHitOracle();
+    for (int x = -1; x <= 32; x++) for (int y = -1; y <= 32; y++) {
+      int mask = (entry.mouseOverIcon(x, y, 32) ? 1 : 0)
+          | (entry.mouseOverLeftHalf(x, y, 32) ? 2 : 0)
+          | (entry.mouseOverTopRightQuarter(x, y, 32) ? 4 : 0)
+          | (entry.mouseOverBottomRightQuarter(x, y, 32) ? 8 : 0);
+      System.out.println(mask);
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+        let cp = std::env::join_paths([game.join("versions/26.3/26.3.jar"), temp.path().into()])
+            .unwrap();
+        let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+            .or_else(|| std::env::var_os("JAVA_HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
+                    "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon",
+                )
+            })
+            .join("bin");
+        let compile = Command::new(java.join("javac.exe"))
+            .arg("-classpath")
+            .arg(&cp)
+            .arg(source)
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let output = Command::new(java.join("java.exe"))
+            .arg("-classpath")
+            .arg(cp)
+            .arg("PackHitOracle")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let mut lines = stdout.lines();
+        let icon = Rect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 32,
+        };
+        for x in -1..=32 {
+            for y in -1..=32 {
+                let mask: u8 = lines.next().unwrap().parse().unwrap();
+                assert_eq!(
+                    pack_icon_action(PackControls::Available, icon, (x, y)),
+                    (mask & 1 != 0).then_some(PackIconAction::Select)
+                );
+                for can_move_up in [false, true] {
+                    for can_move_down in [false, true] {
+                        let expected = if mask & 2 != 0 {
+                            Some(PackIconAction::Unselect)
+                        } else if mask & 4 != 0 && can_move_up {
+                            Some(PackIconAction::MoveUp)
+                        } else if mask & 8 != 0 && can_move_down {
+                            Some(PackIconAction::MoveDown)
+                        } else {
+                            None
+                        };
+                        assert_eq!(
+                            pack_icon_action(
+                                PackControls::Selected {
+                                    can_move_up,
+                                    can_move_down
+                                },
+                                icon,
+                                (x, y)
+                            ),
+                            expected,
+                            "x={x}, y={y}, up={can_move_up}, down={can_move_down}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(lines.next().is_none());
     }
 
     #[test]

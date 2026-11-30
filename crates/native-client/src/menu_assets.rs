@@ -42,7 +42,13 @@ pub struct MenuAssets {
     pub background: RgbaImage,
     pub unknown_pack: RgbaImage,
     pub select_pack: RgbaImage,
+    pub select_pack_highlighted: RgbaImage,
     pub unselect_pack: RgbaImage,
+    pub unselect_pack_highlighted: RgbaImage,
+    pub move_pack_up: RgbaImage,
+    pub move_pack_up_highlighted: RgbaImage,
+    pub move_pack_down: RgbaImage,
+    pub move_pack_down_highlighted: RgbaImage,
     pub hotbar: RgbaImage,
     pub hotbar_selection: RgbaImage,
     pub hotbar_offhand_left: RgbaImage,
@@ -557,8 +563,24 @@ impl MenuAssets {
         let unknown_pack = image("assets/minecraft/textures/misc/unknown_pack.png")?;
         let select_pack =
             image("assets/minecraft/textures/gui/sprites/transferable_list/select.png")?;
+        let select_pack_highlighted = image(
+            "assets/minecraft/textures/gui/sprites/transferable_list/select_highlighted.png",
+        )?;
         let unselect_pack =
             image("assets/minecraft/textures/gui/sprites/transferable_list/unselect.png")?;
+        let unselect_pack_highlighted = image(
+            "assets/minecraft/textures/gui/sprites/transferable_list/unselect_highlighted.png",
+        )?;
+        let move_pack_up =
+            image("assets/minecraft/textures/gui/sprites/transferable_list/move_up.png")?;
+        let move_pack_up_highlighted = image(
+            "assets/minecraft/textures/gui/sprites/transferable_list/move_up_highlighted.png",
+        )?;
+        let move_pack_down =
+            image("assets/minecraft/textures/gui/sprites/transferable_list/move_down.png")?;
+        let move_pack_down_highlighted = image(
+            "assets/minecraft/textures/gui/sprites/transferable_list/move_down_highlighted.png",
+        )?;
         let hotbar = image("assets/minecraft/textures/gui/sprites/hud/hotbar.png")?;
         let hotbar_selection =
             image("assets/minecraft/textures/gui/sprites/hud/hotbar_selection.png")?;
@@ -827,7 +849,13 @@ impl MenuAssets {
             background,
             unknown_pack,
             select_pack,
+            select_pack_highlighted,
             unselect_pack,
+            unselect_pack_highlighted,
+            move_pack_up,
+            move_pack_up_highlighted,
+            move_pack_down,
+            move_pack_down_highlighted,
             hotbar,
             hotbar_selection,
             hotbar_offhand_left,

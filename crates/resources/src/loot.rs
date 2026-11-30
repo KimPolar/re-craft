@@ -862,6 +862,30 @@ impl BlockLootTables {
                         .map(|wood| wood.id().strip_prefix("minecraft:").unwrap()),
                 )
                 .map(str::to_owned)
+                .chain(native_core::wood::Planks::ALL.into_iter().map(|planks| {
+                    format!(
+                        "{}_trapdoor",
+                        planks
+                            .id()
+                            .strip_prefix("minecraft:")
+                            .and_then(|name| name.strip_suffix("_planks"))
+                            .expect("vanilla planks have a block family")
+                    )
+                }))
+                .chain(
+                    [
+                        "iron_trapdoor",
+                        "copper_trapdoor",
+                        "exposed_copper_trapdoor",
+                        "weathered_copper_trapdoor",
+                        "oxidized_copper_trapdoor",
+                        "waxed_copper_trapdoor",
+                        "waxed_exposed_copper_trapdoor",
+                        "waxed_weathered_copper_trapdoor",
+                        "waxed_oxidized_copper_trapdoor",
+                    ]
+                    .map(str::to_owned),
+                )
                 .chain(native_core::stairs::ITEMS.iter().map(|name| {
                     format!("{}_slab", name.strip_suffix("_stairs").expect("stair item"))
                 }))

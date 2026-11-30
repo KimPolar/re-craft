@@ -2,6 +2,10 @@
 //! No edits are written to disk. Unimplemented collision states act as barriers.
 
 #[cfg(test)]
+#[path = "loaded_trapdoor_mining_tests.rs"]
+mod trapdoor_mining_tests;
+
+#[cfg(test)]
 #[path = "loaded_frosted_ice_tests.rs"]
 mod frosted_ice_save_tests;
 
@@ -21350,6 +21354,8 @@ impl LoadedSession {
         let snow = matches!(name.as_str(), "minecraft:snow" | "minecraft:snow_block");
         let stair = crate::stair_items::is_stair_item(&name);
         let slab = crate::slab_mining::material(&name).is_some();
+        let trapdoor = crate::door_placement::item_kind(&name)
+            == Some(crate::door_placement::DoorItem::Trapdoor);
         let lodestone = name == "minecraft:lodestone";
         let honey = name == "minecraft:honey_block";
         let ladder = name == "minecraft:ladder";
@@ -21365,6 +21371,15 @@ impl LoadedSession {
                 .world
                 .state(id)
                 .and_then(native_world::collision::ladder_state)
+                .is_none()
+        {
+            return;
+        }
+        if trapdoor
+            && self
+                .world
+                .state(id)
+                .and_then(native_world::collision::trapdoor_state)
                 .is_none()
         {
             return;
@@ -21401,7 +21416,7 @@ impl LoadedSession {
         {
             return;
         }
-        if (snow || stair || slab || lodestone || honey || crop || ladder)
+        if (snow || stair || slab || trapdoor || lodestone || honey || crop || ladder)
             && self.game_mode != GameMode::Creative
             && properties.is_none()
         {
@@ -21410,6 +21425,7 @@ impl LoadedSession {
         let checked = snow
             || stair
             || slab
+            || trapdoor
             || lodestone
             || honey
             || crop
@@ -21444,7 +21460,7 @@ impl LoadedSession {
                     .get("waterlogged")
                     .is_some_and(|value| value == "true")
             }))
-            || ((stair || ladder)
+            || ((stair || ladder || trapdoor)
                 && self
                     .simulated_fluid(id)
                     .is_some_and(|fluid| fluid.kind == FluidKind::Water))

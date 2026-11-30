@@ -122,6 +122,10 @@ pub enum Material {
         hardness_tenths: u8,
         tool: StairTool,
     },
+    Trapdoor {
+        hardness_tenths: u8,
+        tool: StairTool,
+    },
     Unbreakable,
 }
 
@@ -138,6 +142,20 @@ impl Material {
         }
         if let Some(material) = crate::stair_mining::material(name) {
             return Some(material);
+        }
+        if crate::door_placement::item_kind(name) == Some(crate::door_placement::DoorItem::Trapdoor)
+        {
+            let (hardness_tenths, tool) = if name == "minecraft:iron_trapdoor" {
+                (50, StairTool::Pickaxe)
+            } else if name.ends_with("copper_trapdoor") {
+                (30, StairTool::StonePickaxe)
+            } else {
+                (30, StairTool::Axe)
+            };
+            return Some(Self::Trapdoor {
+                hardness_tenths,
+                tool,
+            });
         }
         match name {
             "minecraft:grass_block" | "minecraft:mycelium" | "minecraft:farmland" => {
@@ -256,6 +274,9 @@ impl Material {
             }
             | Self::Slab {
                 hardness_tenths, ..
+            }
+            | Self::Trapdoor {
+                hardness_tenths, ..
             } => f32::from(hardness_tenths) / 10.0,
             Self::Ore { deepslate, .. } => {
                 if deepslate {
@@ -284,6 +305,10 @@ impl Material {
                     ..
                 }
                 | Self::Slab {
+                    tool: StairTool::Pickaxe | StairTool::StonePickaxe,
+                    ..
+                }
+                | Self::Trapdoor {
                     tool: StairTool::Pickaxe | StairTool::StonePickaxe,
                     ..
                 }
@@ -419,6 +444,10 @@ pub fn mining_properties(material: Material, item: Option<&ItemStack>) -> Option
                     tool: StairTool::Pickaxe | StairTool::StonePickaxe,
                     ..
                 }
+                | Material::Trapdoor {
+                    tool: StairTool::Pickaxe | StairTool::StonePickaxe,
+                    ..
+                }
         ),
         "axe" => matches!(
             material,
@@ -434,6 +463,10 @@ pub fn mining_properties(material: Material, item: Option<&ItemStack>) -> Option
                     ..
                 }
                 | Material::Slab {
+                    tool: StairTool::Axe,
+                    ..
+                }
+                | Material::Trapdoor {
                     tool: StairTool::Axe,
                     ..
                 }
@@ -463,6 +496,10 @@ pub fn mining_properties(material: Material, item: Option<&ItemStack>) -> Option
                         ..
                     }
                     | Material::Slab {
+                        tool: StairTool::StonePickaxe,
+                        ..
+                    }
+                    | Material::Trapdoor {
                         tool: StairTool::StonePickaxe,
                         ..
                     } => !matches!(tier, "wooden" | "golden"),

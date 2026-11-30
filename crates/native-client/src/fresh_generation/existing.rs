@@ -4016,14 +4016,6 @@ impl PreparedExistingGenerator {
             "light belongs to another terrain revision"
         );
         ensure!(
-            !self.generate_structures,
-            "new structure data is not prepared"
-        );
-        ensure!(
-            batch.generated_starts.is_empty(),
-            "generated structure starts are not prepared for saving"
-        );
-        ensure!(
             light.activated.contains(&key)
                 && batch
                     .schedule
@@ -4046,6 +4038,41 @@ impl PreparedExistingGenerator {
             .entities
             .as_ref()
             .map(|value| Arc::clone(&value.document));
+        let references = batch
+            .generated_references
+            .get(&key)
+            .context("generated structure references are missing")?;
+        let structure_data = if self.generate_structures {
+            let starts = batch
+                .generated_starts
+                .get(&key)
+                .context("generated structure starts are missing")?;
+            ensure!(
+                starts.position() == key,
+                "generated structure source differs"
+            );
+            ensure!(
+                references.original.is_none(),
+                "new chunk has saved structure references"
+            );
+            let rebuilt =
+                self.collect_captured_references(&batch.schedule, key, &batch.generated_starts)?;
+            ensure!(
+                rebuilt.original.is_none()
+                    && rebuilt.references.membership() == references.references.membership()
+                    && references.references.membership().keys().all(|id| {
+                        rebuilt.references.order(id) == references.references.order(id)
+                    }),
+                "generated structure references differ from captured starts"
+            );
+            Some(starts.structure_data(&references.references)?)
+        } else {
+            ensure!(
+                batch.generated_starts.is_empty(),
+                "generated structure starts conflict with disabled generation"
+            );
+            None
+        };
         let biome_ids: BTreeSet<_> = self
             .resources
             .list_data("worldgen/biome")?
@@ -4135,11 +4162,11 @@ impl PreparedExistingGenerator {
                 entities,
             },
         )?;
-        let references = batch
-            .generated_references
-            .get(&key)
-            .context("generated structure references are missing")?;
-        merge_generated_structure_references(&mut document, references)?;
+        if let Some(structures) = structure_data {
+            replace_unique_root_field(&mut document, "structures", structures)?;
+        } else {
+            merge_generated_structure_references(&mut document, references)?;
+        }
         replace_unique_root_field(
             &mut document,
             "Status",
@@ -15289,7 +15316,7 @@ mod tests {
         std::fs::write(root.join("level.dat"), gzip.finish()?)?;
 
         let mut schedule = GenerationSchedule::new();
-        schedule.request(target, GenerationStage::Features)?;
+        schedule.request(target, GenerationStage::Light)?;
         let mut reader = WorldReader::open_for_session(root, DimensionId::parse("overworld")?)?;
         let mut actual = prepare_existing_generator_for_schedule(&mut reader, &schedule, &game)?;
         assert!(actual.generate_structures);
@@ -15501,6 +15528,104 @@ mod tests {
             Some("minecraft:chest")
         );
         assert!(light.matches_batch(&batch));
+        let chest_bounds = after.bounds;
+        let remaining_features: Vec<_> = batch
+            .schedule
+            .requirements()
+            .filter_map(|(position, required)| {
+                (required >= GenerationStage::Features
+                    && batch.schedule.completed(position) < Some(GenerationStage::Features))
+                .then_some(position)
+            })
+            .collect();
+        for position in remaining_features {
+            let context = actual.prepare_captured_decoration(
+                &batch,
+                native_persistence::world::ChunkPos {
+                    x: position.x,
+                    z: position.z,
+                },
+            )?;
+            actual.run_captured_features_with_queued_light(&mut batch, &context, &mut light)?;
+        }
+        let mut initial = actual.begin_captured_initial_light(&batch)?;
+        let initial_positions: Vec<_> = batch
+            .schedule
+            .requirements()
+            .filter_map(|(position, required)| {
+                (required >= GenerationStage::InitializeLight
+                    && batch.schedule.completed(position) < Some(GenerationStage::InitializeLight))
+                .then_some(position)
+            })
+            .collect();
+        for position in initial_positions {
+            actual.initialize_captured_light(&mut batch, &mut initial, position)?;
+        }
+        let mut staged_light = actual.seal_captured_light(&batch, initial)?;
+        actual.propagate_captured_light(&mut batch, &mut staged_light, target)?;
+        let saved_pos = native_persistence::world::ChunkPos {
+            x: target.x,
+            z: target.z,
+        };
+        let draft = actual.draft_captured_new_lit_chunk(&batch, &staged_light, saved_pos, 42)?;
+        assert!(!draft.has_entity_free_feature_coverage());
+        let bytes = native_persistence::nbt::write(draft.document())?;
+        let roundtrip = native_persistence::nbt::read(&bytes)?;
+        let structures = roundtrip
+            .value
+            .get("structures")
+            .context("structure data missing")?;
+        let restored =
+            native_session::worldgen::saved_structure_starts::restore_saved_structure_starts(
+                target,
+                structures.get("starts"),
+                |id| {
+                    Ok((id == &treasure).then(|| {
+                        json!({
+                            "type":"minecraft:buried_treasure", "terrain_adaptation":"beard_thin"
+                        })
+                    }))
+                },
+            )?;
+        let native_session::worldgen::saved_structure_starts::RestoredStructureStart::Present {
+            pieces,
+            ..
+        } = &restored[&treasure]
+        else {
+            bail!("generated treasure start did not round-trip")
+        };
+        assert!(matches!(pieces.as_slice(),
+            [native_session::worldgen::saved_structure_starts::RestoredStructurePiece::BuriedTreasure(bounds)]
+            if *bounds == chest_bounds));
+        assert_eq!(
+            structures.get("References"),
+            Some(&batch.generated_references[&target].references.to_tag())
+        );
+
+        let starts = batch
+            .generated_starts
+            .remove(&target)
+            .context("generated start missing")?;
+        assert!(
+            actual
+                .draft_captured_new_lit_chunk(&batch, &staged_light, saved_pos, 42)
+                .is_err()
+        );
+        batch.generated_starts.insert(target, starts);
+        let references = batch
+            .generated_references
+            .remove(&target)
+            .context("generated references missing")?;
+        batch.generated_references.insert(target, CapturedGeneratedReferences {
+            original: None,
+            references: native_session::worldgen::structure_references::collect_ordered_structure_references(target, |_| Ok(Vec::new()))?,
+        });
+        assert!(
+            actual
+                .draft_captured_new_lit_chunk(&batch, &staged_light, saved_pos, 42)
+                .is_err()
+        );
+        batch.generated_references.insert(target, references);
         Ok(())
     }
 

@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{
     SavedSwampHutPiece,
     structure_batch::{
-        JigsawStarts, MineshaftStarts, OceanRuinStarts, RuinedPortalStarts, ShipwreckStarts,
-        SimpleStarts, TerrainStartKey,
+        JigsawStarts, MineshaftStarts, OceanRuinStarts, PlannedStructureStart, RuinedPortalStarts,
+        ShipwreckStarts, SimpleStarts, TerrainStartKey,
     },
     structure_references::{
         OrderedStructureReferences, StructureStartBounds, collect_ordered_structure_references,
@@ -524,99 +524,115 @@ pub(super) fn pack_structure_data_with_shipwrecks(
     references: &OrderedStructureReferences,
     huts: &BTreeMap<TerrainStartKey, SavedSwampHutPiece>,
 ) -> Result<Tag> {
-    let mut packed_starts = Vec::with_capacity(starts.len());
+    let starts = starts
+        .iter()
+        .map(|(id, start)| (id, PlannedStructureStart::Simple(start)))
+        .chain(
+            ocean
+                .iter()
+                .map(|(id, start)| (id, PlannedStructureStart::OceanRuin(start))),
+        )
+        .chain(
+            mineshafts
+                .iter()
+                .map(|(id, start)| (id, PlannedStructureStart::Mineshaft(start))),
+        )
+        .chain(
+            jigsaws
+                .iter()
+                .map(|(id, start)| (id, PlannedStructureStart::Jigsaw(start))),
+        )
+        .chain(
+            portals
+                .iter()
+                .map(|(id, start)| (id, PlannedStructureStart::RuinedPortal(start))),
+        )
+        .chain(
+            shipwrecks
+                .iter()
+                .map(|(id, start)| (id, PlannedStructureStart::Shipwreck(start))),
+        );
+    pack_mixed_structure_data(pos, starts, references, huts)
+}
+
+/// Pack captured starts without cloning their templates or pieces. Hut state
+/// is not retained by captured starts and must therefore fail closed.
+pub(super) fn pack_captured_structure_data(
+    pos: ChunkPos,
+    starts: &BTreeMap<ResourceId, super::PreparedStructureStart>,
+    references: &OrderedStructureReferences,
+) -> Result<Tag> {
+    pack_mixed_structure_data(
+        pos,
+        starts.iter().map(|(id, start)| (id, start.planned())),
+        references,
+        &BTreeMap::new(),
+    )
+}
+
+fn pack_mixed_structure_data<'a>(
+    pos: ChunkPos,
+    starts: impl IntoIterator<Item = (&'a ResourceId, PlannedStructureStart<'a>)>,
+    references: &OrderedStructureReferences,
+    huts: &BTreeMap<TerrainStartKey, SavedSwampHutPiece>,
+) -> Result<Tag> {
+    let mut packed_starts = Vec::new();
+    let mut seen = BTreeSet::new();
     for (id, start) in starts {
-        let hut = validate_start(pos, id, start, huts)?;
+        ensure!(seen.insert(id), "duplicate structure start");
         let name = format!("{}:{}", id.namespace, id.path);
-        let p = start.bounds.min;
-        let piece = if let Some(hut) = hut {
-            hut.to_tag()?
-        } else {
-            Tag::Compound(vec![
-                ("id".into(), Tag::String("minecraft:btp".into())),
-                (
-                    "BB".into(),
-                    Tag::IntArray(vec![p[0], p[1], p[2], p[0], p[1], p[2]]),
-                ),
-                ("O".into(), Tag::Int(-1)),
-                ("GD".into(), Tag::Int(0)),
-            ])
+        let value = match start {
+            PlannedStructureStart::Simple(start) => {
+                let hut = validate_start(pos, id, start, huts)?;
+                let p = start.bounds.min;
+                let piece = if let Some(hut) = hut {
+                    hut.to_tag()?
+                } else {
+                    Tag::Compound(vec![
+                        ("id".into(), Tag::String("minecraft:btp".into())),
+                        (
+                            "BB".into(),
+                            Tag::IntArray(vec![p[0], p[1], p[2], p[0], p[1], p[2]]),
+                        ),
+                        ("O".into(), Tag::Int(-1)),
+                        ("GD".into(), Tag::Int(0)),
+                    ])
+                };
+                Tag::Compound(vec![
+                    ("id".into(), Tag::String(name.as_str().into())),
+                    ("ChunkX".into(), Tag::Int(pos.x)),
+                    ("ChunkZ".into(), Tag::Int(pos.z)),
+                    ("references".into(), Tag::Int(0)),
+                    (
+                        "Children".into(),
+                        Tag::List {
+                            element_type: TagType::Compound,
+                            values: vec![piece],
+                        },
+                    ),
+                ])
+            }
+            PlannedStructureStart::OceanRuin(start) => {
+                validate_ocean_start(pos, start)?;
+                Tag::Compound(vec![
+                    ("id".into(), Tag::String(name.as_str().into())),
+                    ("ChunkX".into(), Tag::Int(pos.x)),
+                    ("ChunkZ".into(), Tag::Int(pos.z)),
+                    ("references".into(), Tag::Int(0)),
+                    (
+                        "Children".into(),
+                        Tag::List {
+                            element_type: TagType::Compound,
+                            values: start.saved_piece_tags()?,
+                        },
+                    ),
+                ])
+            }
+            PlannedStructureStart::Mineshaft(start) => validate_mineshaft_start(pos, id, start)?,
+            PlannedStructureStart::Jigsaw(start) => validate_jigsaw_start(pos, id, start)?,
+            PlannedStructureStart::RuinedPortal(start) => validate_portal_start(pos, id, start)?,
+            PlannedStructureStart::Shipwreck(start) => validate_shipwreck_start(pos, id, start)?,
         };
-        let value = Tag::Compound(vec![
-            ("id".into(), Tag::String(name.as_str().into())),
-            ("ChunkX".into(), Tag::Int(pos.x)),
-            ("ChunkZ".into(), Tag::Int(pos.z)),
-            ("references".into(), Tag::Int(0)),
-            (
-                "Children".into(),
-                Tag::List {
-                    element_type: TagType::Compound,
-                    values: vec![piece],
-                },
-            ),
-        ]);
-        packed_starts.push((name.as_str().into(), value));
-    }
-    for (id, start) in ocean {
-        ensure!(!starts.contains_key(id), "duplicate structure start");
-        validate_ocean_start(pos, start)?;
-        let name = format!("{}:{}", id.namespace, id.path);
-        let value = Tag::Compound(vec![
-            ("id".into(), Tag::String(name.as_str().into())),
-            ("ChunkX".into(), Tag::Int(pos.x)),
-            ("ChunkZ".into(), Tag::Int(pos.z)),
-            ("references".into(), Tag::Int(0)),
-            (
-                "Children".into(),
-                Tag::List {
-                    element_type: TagType::Compound,
-                    values: start.saved_piece_tags()?,
-                },
-            ),
-        ]);
-        packed_starts.push((name.as_str().into(), value));
-    }
-    for (id, start) in mineshafts {
-        ensure!(
-            !starts.contains_key(id) && !ocean.contains_key(id),
-            "duplicate structure start"
-        );
-        let value = validate_mineshaft_start(pos, id, start)?;
-        let name = format!("{}:{}", id.namespace, id.path);
-        packed_starts.push((name.as_str().into(), value));
-    }
-    for (id, start) in jigsaws {
-        ensure!(
-            !starts.contains_key(id) && !ocean.contains_key(id) && !mineshafts.contains_key(id),
-            "duplicate structure start"
-        );
-        let value = validate_jigsaw_start(pos, id, start)?;
-        let name = format!("{}:{}", id.namespace, id.path);
-        packed_starts.push((name.as_str().into(), value));
-    }
-    for (id, start) in portals {
-        ensure!(
-            !starts.contains_key(id)
-                && !ocean.contains_key(id)
-                && !mineshafts.contains_key(id)
-                && !jigsaws.contains_key(id),
-            "duplicate structure start"
-        );
-        let value = validate_portal_start(pos, id, start)?;
-        let name = format!("{}:{}", id.namespace, id.path);
-        packed_starts.push((name.as_str().into(), value));
-    }
-    for (id, start) in shipwrecks {
-        ensure!(
-            !starts.contains_key(id)
-                && !ocean.contains_key(id)
-                && !mineshafts.contains_key(id)
-                && !jigsaws.contains_key(id)
-                && !portals.contains_key(id),
-            "duplicate structure start"
-        );
-        let value = validate_shipwreck_start(pos, id, start)?;
-        let name = format!("{}:{}", id.namespace, id.path);
         packed_starts.push((name.as_str().into(), value));
     }
     let mut packed_references = Vec::with_capacity(references.membership().len());
@@ -721,6 +737,17 @@ mod tests {
             &refs,
             &BTreeMap::new(),
         )?;
+        assert_eq!(
+            pack_captured_structure_data(
+                pos,
+                &BTreeMap::from([(
+                    id.clone(),
+                    super::super::PreparedStructureStart::Shipwreck(start.clone())
+                )]),
+                &refs,
+            )?,
+            draft
+        );
         assert_eq!(
             draft
                 .get("starts")
@@ -1139,6 +1166,17 @@ mod tests {
             &BTreeMap::new(),
         )?;
         assert_eq!(
+            pack_captured_structure_data(
+                pos,
+                &BTreeMap::from([(
+                    id.clone(),
+                    super::super::PreparedStructureStart::RuinedPortal(start.clone())
+                )]),
+                &references,
+            )?,
+            data
+        );
+        assert_eq!(
             data.get("starts")
                 .and_then(|starts| starts.get("minecraft:ruined_portal")),
             Some(&start.to_tag(&id)?)
@@ -1297,6 +1335,17 @@ mod tests {
             &BTreeMap::new(),
         )?;
         assert_eq!(
+            pack_captured_structure_data(
+                pos,
+                &BTreeMap::from([(
+                    id.clone(),
+                    super::super::PreparedStructureStart::Jigsaw(start.clone())
+                )]),
+                &refs,
+            )?,
+            draft
+        );
+        assert_eq!(
             draft
                 .get("starts")
                 .and_then(|tag| tag.get("example:jigsaw")),
@@ -1409,6 +1458,17 @@ mod tests {
             &refs,
             &BTreeMap::new(),
         )?;
+        assert_eq!(
+            pack_captured_structure_data(
+                pos,
+                &BTreeMap::from([(
+                    id.clone(),
+                    super::super::PreparedStructureStart::Mineshaft(start.clone())
+                )]),
+                &refs,
+            )?,
+            packed
+        );
         assert_eq!(
             packed
                 .get("starts")
@@ -1693,6 +1753,17 @@ mod tests {
             &refs,
             &BTreeMap::new(),
         )?;
+        assert_eq!(
+            pack_captured_structure_data(
+                pos,
+                &BTreeMap::from([(
+                    id.clone(),
+                    super::super::PreparedStructureStart::OceanRuin(start.clone())
+                )]),
+                &refs,
+            )?,
+            tag
+        );
         let Some(Tag::List { values, .. }) = tag
             .get("starts")
             .and_then(|v| v.get("example:ruin"))
@@ -1785,6 +1856,17 @@ mod tests {
                     .collect()
             })
             .unwrap();
+            assert!(
+                pack_captured_structure_data(
+                    pos,
+                    &BTreeMap::from([(
+                        id.clone(),
+                        super::super::PreparedStructureStart::Simple(start.clone())
+                    )]),
+                    &references,
+                )
+                .is_err()
+            );
             for witch in [false, true] {
                 for cat in [false, true] {
                     let state = SwampHutState {

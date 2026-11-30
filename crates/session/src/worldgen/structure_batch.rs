@@ -155,6 +155,15 @@ impl CapturedStructureStarts {
             .terrain_pieces()
     }
 
+    /// Encode retained starts and supplied ordered references for a private
+    /// chunk draft. The caller must verify reference sources and save safety.
+    pub fn structure_data(
+        &self,
+        references: &OrderedStructureReferences,
+    ) -> Result<native_persistence::nbt::Tag> {
+        super::structure_data::pack_captured_structure_data(self.position, &self.starts, references)
+    }
+
     /// Retain successful decoration changes without changing the reference
     /// bounds captured before decoration. Every update is validated before a
     /// new revision is returned; the original remains untouched on failure.
@@ -2632,6 +2641,29 @@ mod tests {
             updated.reference_bounds()[0].bounds,
             captured.reference_bounds()[0].bounds
         );
+        let references = collect_ordered_structure_references(pos, |source| {
+            Ok(if source == pos {
+                captured.reference_bounds().to_vec()
+            } else {
+                Vec::new()
+            })
+        })?;
+        let data = updated.structure_data(&references)?;
+        let piece = data
+            .get("starts")
+            .and_then(|starts| starts.get("minecraft:buried_treasure"))
+            .and_then(|start| start.get("Children"))
+            .context("captured treasure piece is missing")?;
+        let native_persistence::nbt::Tag::List { values, .. } = piece else {
+            bail!("captured treasure children are not a list")
+        };
+        assert_eq!(
+            values[0].get("BB"),
+            Some(&native_persistence::nbt::Tag::IntArray(vec![
+                41, 62, -7, 41, 62, -7
+            ]))
+        );
+        assert_eq!(data.get("References"), Some(&references.to_tag()));
 
         let mut wrong = moved;
         wrong.chunk[0] += 1;
@@ -2657,10 +2689,16 @@ mod tests {
             captured
                 .with_decoration_updates(&BTreeMap::from([(
                     id.clone(),
-                    PreparedStructureStart::Simple(wrong),
+                    PreparedStructureStart::Simple(wrong.clone()),
                 )]))
                 .is_err()
         );
+        let unsupported = CapturedStructureStarts {
+            position: pos,
+            starts: BTreeMap::from([(id.clone(), PreparedStructureStart::Simple(wrong))]),
+            bounds: captured.bounds.clone(),
+        };
+        assert!(unsupported.structure_data(&references).is_err());
         let PreparedStructureStart::Simple(unchanged) = &captured.starts()[&id] else {
             unreachable!()
         };

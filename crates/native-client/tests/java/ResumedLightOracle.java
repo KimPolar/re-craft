@@ -1,8 +1,10 @@
 import com.mojang.serialization.Codec;
+import com.google.gson.JsonParser;
 import java.io.DataInput;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Objects;
+import java.util.TreeMap;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.*;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -15,13 +17,19 @@ import net.minecraft.world.level.*;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.chunk.*;
 import net.minecraft.world.level.chunk.storage.SerializableChunkData;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 
 /** Read and rewrite a disposable resumed light draft with Java 26.3. */
 public class ResumedLightOracle {
+    private static <T extends Comparable<T>> String propertyValue(BlockState state, Property<T> property) {
+        return property.getName(state.getValue(property));
+    }
+
     public static void main(String[] args) throws Exception {
+        var out = System.out;
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         var lookup = VanillaRegistries.createWorldLookup().lookupOrThrow(Registries.BIOME);
@@ -48,7 +56,52 @@ public class ResumedLightOracle {
         var parsed = SerializableChunkData.parse(height, factory, original);
         if (parsed == null || parsed.chunkStatus() != (fullStatus ? ChunkStatus.FULL : spawnStatus ? ChunkStatus.SPAWN : ChunkStatus.LIGHT)) throw new AssertionError("status");
         var rewritten = parsed.write();
-        if (fullStatus && args.length > 4 && args[4].equals("block")) {
+        if (fullStatus && args.length > 4 && args[4].equals("blocks")) {
+            if (args.length != 6) throw new AssertionError("blocks arguments");
+            var reparsed = SerializableChunkData.parse(height, factory, rewritten);
+            if (reparsed == null || reparsed.sectionData().size() != parsed.sectionData().size())
+                throw new AssertionError("rewritten sections changed");
+            for (var before : parsed.sectionData()) {
+                var after = reparsed.sectionData().stream()
+                        .filter(section -> section.y() == before.y()).findFirst().orElseThrow();
+                if ((before.chunkSection() == null) != (after.chunkSection() == null))
+                    throw new AssertionError("section changed: " + before.y());
+                if (before.chunkSection() != null) {
+                    for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++)
+                        if (before.chunkSection().getBlockState(x, y, z) != after.chunkSection().getBlockState(x, y, z))
+                            throw new AssertionError("block changed during Java round trip");
+                    for (int y = 0; y < 4; y++) for (int z = 0; z < 4; z++) for (int x = 0; x < 4; x++)
+                        if (!before.chunkSection().getNoiseBiome(x, y, z).equals(after.chunkSection().getNoiseBiome(x, y, z)))
+                            throw new AssertionError("biome changed during Java round trip");
+                }
+            }
+            for (var key : new String[]{"structures", "block_entities", "block_ticks", "fluid_ticks", "Heightmaps", "PostProcessing"})
+                if (!Objects.equals(original.get(key), rewritten.get(key)))
+                    throw new AssertionError("chunk field changed during Java round trip: " + key);
+            var cases = JsonParser.parseString(Files.readString(Path.of(args[5]))).getAsJsonArray();
+            if (cases.size() == 0) throw new AssertionError("no played block edits");
+            for (var element : cases) {
+                var test = element.getAsJsonObject();
+                int x = test.get("x").getAsInt(), y = test.get("y").getAsInt(), z = test.get("z").getAsInt();
+                if (Math.floorDiv(x, 16) != original.getIntOr("xPos", Integer.MAX_VALUE)
+                        || Math.floorDiv(z, 16) != original.getIntOr("zPos", Integer.MAX_VALUE))
+                    throw new AssertionError("edited block is outside the chunk");
+                var section = reparsed.sectionData().stream()
+                        .filter(candidate -> candidate.y() == Math.floorDiv(y, 16)).findFirst().orElseThrow();
+                if (section.chunkSection() == null) throw new AssertionError("edited block section missing");
+                var block = section.chunkSection().getBlockState(Math.floorMod(x, 16), Math.floorMod(y, 16), Math.floorMod(z, 16));
+                if (!BuiltInRegistries.BLOCK.getKey(block.getBlock()).toString().equals(test.get("name").getAsString()))
+                    throw new AssertionError("edited block differs at " + x + "," + y + "," + z + ": " + block);
+                var actualProperties = new TreeMap<String, String>();
+                for (var property : block.getProperties()) actualProperties.put(property.getName(), propertyValue(block, property));
+                var expectedProperties = new TreeMap<String, String>();
+                for (var property : test.getAsJsonObject("properties").entrySet())
+                    expectedProperties.put(property.getKey(), property.getValue().getAsString());
+                if (!actualProperties.equals(expectedProperties))
+                    throw new AssertionError("edited block properties differ at " + x + "," + y + "," + z + ": " + actualProperties);
+            }
+            out.println("VERIFIED_BLOCKS " + cases.size());
+        } else if (fullStatus && args.length > 4 && args[4].equals("block")) {
             if (args.length != 9) throw new AssertionError("block arguments");
             int x = Integer.parseInt(args[5]), y = Integer.parseInt(args[6]), z = Integer.parseInt(args[7]);
             if (Math.floorDiv(x, 16) != original.getIntOr("xPos", Integer.MAX_VALUE)

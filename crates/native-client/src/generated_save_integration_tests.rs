@@ -1778,6 +1778,331 @@ fn private_world_files(
 }
 
 #[test]
+#[ignore = "requires a private generated 26.3 world"]
+fn shared_world_save_context_preserves_played_changes() -> Result<()> {
+    use native_session::save_flow::{SaveFlowOutcome, SaveFlowPoll};
+
+    let fixture = private_play_save_world()?;
+    let original_fixture = private_world_files(&fixture)?;
+    let (_copy, path) = private_play_save_copy()?;
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let dimension = DimensionId::parse("overworld")?;
+    let reader = WorldReader::open_for_session(&path, dimension.clone())?;
+    ensure!(reader.saved_world_seed()? == Some(-1), "wrong test seed");
+    ensure!(
+        reader.fluid_game_rules()?.random_tick_speed == 0,
+        "random ticks are enabled"
+    );
+    let lock = reader
+        .session_guard()
+        .context("test world lock is missing")?;
+    drop(reader);
+    let options = crate::ViewOptions {
+        dimension: None,
+        chunk: None,
+        radius: 1,
+        smoke_test: false,
+        block_report: None,
+        play: true,
+        video: crate::menu_settings::VideoSettings::default(),
+    };
+    let crate::PreparedWorld::Play(prepared) =
+        crate::prepare_world_with_session(&path, &game, &[], options, None, Some(lock.clone()))?
+    else {
+        anyhow::bail!("test world did not open for play");
+    };
+    let crate::PreparedPlayWorld {
+        mut session,
+        mut resources,
+        mut streamer,
+        holder_runtime,
+        ..
+    } = *prepared;
+    let mut runtime = holder_runtime.context("saved holder runtime is missing")?;
+    session.submit_command(PlayerCommand::Look {
+        yaw: 0.25,
+        pitch: -0.1,
+    });
+    session.submit_command(PlayerCommand::Move {
+        forward: 1.0,
+        strafe: 0.0,
+        jump: false,
+    });
+    advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+    session.submit_command(PlayerCommand::Move {
+        forward: 0.0,
+        strafe: 0.0,
+        jump: false,
+    });
+    for _ in 0..40 {
+        let next = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < next {
+            runtime.update(&mut session, &mut streamer, Duration::ZERO)?;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !runtime.service_with_limit(&mut session, &mut streamer, 64)? {
+        ensure!(
+            Instant::now() < deadline,
+            "saved holder executor did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let expected = session.snapshot();
+    let edits: Vec<_> = expected
+        .world
+        .loaded()
+        .context("loaded terrain missing")?
+        .block_edits()
+        .cloned()
+        .collect();
+    ensure!(
+        !edits.is_empty(),
+        "fixture produced no recorded block edits"
+    );
+    drop(runtime);
+    drop(streamer);
+
+    // Even an identical second capture is not the snapshot used by the live
+    // session. Reject it before the frozen state or world can be changed.
+    let copy_before_rejection = private_world_files(&path)?;
+    let reader = WorldReader::open_with_session(&path, dimension.clone(), lock.clone())?;
+    let other_packs = reader.capture_world_data_packs()?;
+    let selection = other_packs.selection();
+    let selection = native_resources::datapacks::DataPackSettings {
+        enabled: selection.enabled.clone(),
+        disabled: selection.disabled.clone(),
+        enabled_features: selection.enabled_features.clone(),
+    };
+    let mut other_resources = native_resources::packs::ResourceStack::open(&game)?;
+    other_resources
+        .configure_snapshot_data(std::sync::Arc::clone(other_packs.packs()), &selection)?;
+    let rejected = crate::world_save::WorldSaveContext::prepare(
+        path.clone(),
+        dimension.clone(),
+        lock.clone(),
+        &session,
+        &mut other_resources,
+    );
+    ensure!(rejected.is_err(), "another data-pack capture was accepted");
+    drop(reader);
+    assert_eq!(private_world_files(&path)?, copy_before_rejection);
+
+    let context = crate::world_save::WorldSaveContext::prepare(
+        path.clone(),
+        dimension.clone(),
+        lock.clone(),
+        &session,
+        &mut resources,
+    )?;
+    let options = crate::ViewOptions {
+        dimension: None,
+        chunk: None,
+        radius: 1,
+        smoke_test: false,
+        block_report: None,
+        play: true,
+        video: crate::menu_settings::VideoSettings::default(),
+    };
+    let crate::PreparedWorld::Play(other) =
+        crate::prepare_world_with_session(&path, &game, &[], options, None, Some(lock.clone()))?
+    else {
+        anyhow::bail!("second test session did not open");
+    };
+    let crate::PreparedPlayWorld {
+        session: other_session,
+        streamer: other_streamer,
+        holder_runtime: other_runtime,
+        ..
+    } = *other;
+    drop(other_runtime);
+    drop(other_streamer);
+    let other_snapshot = other_session.snapshot();
+    let (returned, error) = match context.start(other_session, 1, |_| Ok(())) {
+        Ok(_) => anyhow::bail!("save context accepted a different session snapshot"),
+        Err(error) => error.into_parts(),
+    };
+    ensure!(
+        format!("{error:#}").contains("data packs"),
+        "unexpected rejection: {error:#}"
+    );
+    assert!(std::sync::Arc::ptr_eq(
+        &returned.snapshot(),
+        &other_snapshot
+    ));
+    drop(returned);
+    let mut flow = context
+        .start(session, 1, |_| anyhow::bail!("unexpected POI change"))
+        .map_err(|error| error.into_parts().1)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut timed_out = false;
+    let saved = loop {
+        match flow.poll() {
+            SaveFlowPoll::Pending(next) => flow = next,
+            SaveFlowPoll::Ready { frozen, result } => {
+                drop(frozen);
+                break match result? {
+                    SaveFlowOutcome::Saved(result) => result,
+                    SaveFlowOutcome::Cancelled => anyhow::bail!("save was cancelled"),
+                    SaveFlowOutcome::UnsettledLighting { .. } => {
+                        anyhow::bail!("save lighting did not settle")
+                    }
+                };
+            }
+        }
+        if !timed_out && Instant::now() >= deadline {
+            timed_out = true;
+            flow.cancel();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    ensure!(!timed_out, "save exceeded its deadline");
+    ensure!(saved.backup_directory.is_dir(), "save backup is missing");
+    let mut reader = WorldReader::open_with_session(&path, dimension, lock)?;
+    let registry = resources.vanilla_generated_block_registry()?;
+    let mut chunks = std::collections::BTreeMap::new();
+    for edit in &edits {
+        let pos = edit.position.chunk();
+        if let std::collections::btree_map::Entry::Vacant(entry) = chunks.entry(pos) {
+            entry.insert(
+                reader
+                    .read_chunk(pos.x, pos.z)?
+                    .context("saved edited chunk missing")?,
+            );
+        }
+        let saved = chunks[&pos]
+            .block(edit.position.x, edit.position.y, edit.position.z)
+            .context("saved block missing")?;
+        ensure!(
+            resolve_saved_play_state(&registry, saved)? == edit.replacement,
+            "saved block differs at {:?}",
+            edit.position
+        );
+    }
+    verify_played_edits_with_java(&game, &chunks, &edits)?;
+    ensure!(
+        reader.game_time()? == expected.game_time as i64,
+        "saved game time differs"
+    );
+    assert_eq!(private_world_files(&fixture)?, original_fixture);
+    eprintln!("validated and reopened {} played block edits", edits.len());
+    Ok(())
+}
+
+/// Compare every edited state and its containing chunk with Java's actual
+/// 26.3 chunk codec. Inputs are temporary NBT copies, never the source world.
+fn verify_played_edits_with_java(
+    game: &std::path::Path,
+    chunks: &std::collections::BTreeMap<ChunkPos, native_persistence::world::LoadedChunk>,
+    edits: &[native_world::loaded::BlockEdit],
+) -> Result<()> {
+    use std::process::Command;
+
+    let temp = tempfile::tempdir()?;
+    let version = game.join("versions/26.3");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(version.join("26.3.json"))?)?;
+    ensure!(manifest["id"] == "26.3", "wrong Minecraft version");
+    let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+    for library in manifest["libraries"]
+        .as_array()
+        .context("libraries missing")?
+    {
+        if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+            let path = game.join("libraries").join(path);
+            if path.is_file() {
+                paths.push(path);
+            }
+        }
+    }
+    let classpath = std::env::join_paths(paths)?;
+    let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+        .or_else(|| std::env::var_os("JAVA_HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
+                "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon",
+            )
+        })
+        .join("bin");
+    let source = temp.path().join("ResumedLightOracle.java");
+    std::fs::write(
+        &source,
+        include_str!("../tests/java/ResumedLightOracle.java"),
+    )?;
+    let compiled = Command::new(java.join("javac.exe"))
+        .arg("-cp")
+        .arg(&classpath)
+        .arg(source)
+        .output()?;
+    ensure!(
+        compiled.status.success(),
+        "Java played-chunk oracle failed to compile: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let mut checked = 0;
+    for (position, chunk) in chunks {
+        let cases: Vec<_> = edits
+            .iter()
+            .filter(|edit| edit.position.chunk() == *position)
+            .map(|edit| {
+                serde_json::json!({
+                    "x": edit.position.x, "y": edit.position.y, "z": edit.position.z,
+                    "name": &edit.replacement.name, "properties": &edit.replacement.properties,
+                })
+            })
+            .collect();
+        ensure!(!cases.is_empty(), "edited chunk has no recorded edits");
+        let chunk_file = temp
+            .path()
+            .join(format!("chunk-{}-{}.nbt", position.x, position.z));
+        let cases_file = temp
+            .path()
+            .join(format!("edits-{}-{}.json", position.x, position.z));
+        std::fs::write(
+            &chunk_file,
+            native_persistence::nbt::write(&chunk.document)?,
+        )?;
+        std::fs::write(&cases_file, serde_json::to_vec(&cases)?)?;
+        let result = Command::new(java.join("java.exe"))
+            .arg("-cp")
+            .arg(&classpath)
+            .arg("ResumedLightOracle")
+            .arg(chunk_file)
+            .args(["-64", "384", "status:full", "blocks"])
+            .arg(cases_file)
+            .output()?;
+        ensure!(
+            result.status.success(),
+            "Java rejected played chunk {position:?}: {}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let stdout = std::str::from_utf8(&result.stdout)?;
+        ensure!(
+            stdout
+                .lines()
+                .any(|line| line == format!("VERIFIED_BLOCKS {}", cases.len())),
+            "Java did not report every edited block at {position:?}: {stdout}"
+        );
+        checked += cases.len();
+    }
+    ensure!(
+        checked == edits.len(),
+        "some edited blocks were not checked by Java"
+    );
+    eprintln!(
+        "Java 26.3 checked {checked} played block edits across {} chunks",
+        chunks.len()
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a private generated 26.3 test world"]
 fn saved_play_preserves_fixture_on_success_or_rejection() -> Result<()> {
     let fixture = private_play_save_world()?;

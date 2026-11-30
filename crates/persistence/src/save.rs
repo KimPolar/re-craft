@@ -1731,6 +1731,30 @@ impl WorldSavePlan {
         self.chunks.len() + self.generated_chunks.len() + self.treasure_sources.len()
     }
 
+    /// Inspect every recorded block edit in an existing-chunk plan before a
+    /// write starts. Generated terrain and treasure replacements require a
+    /// separate coverage proof and are rejected by this method.
+    pub fn visit_existing_block_changes(
+        &self,
+        mut visit: impl FnMut(&DimensionId, &crate::edit::BlockChange) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            self.generated_chunks.is_empty() && self.treasure_sources.is_empty(),
+            "generated terrain requires separate block coverage validation"
+        );
+        for chunk in &self.chunks {
+            let changes = chunk.draft.changed_block_states();
+            ensure!(
+                chunk.draft.changed_blocks == changes.len(),
+                "chunk draft change count is inconsistent"
+            );
+            for change in changes {
+                visit(&chunk.dimension, change)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Prepare timing-only changes on a worker. Every captured terrain entry
     /// and preview must be covered exactly once, with identical original NBT.
     /// Unknown fields and all source, entity, POI and dependency data remain
@@ -8877,6 +8901,60 @@ mod tests {
             )
             .unwrap();
         draft
+    }
+
+    #[test]
+    fn existing_block_changes_can_be_checked_before_any_write() {
+        let overworld = DimensionId::parse("overworld").unwrap();
+        let nether = DimensionId::parse("the_nether").unwrap();
+        let first = ChunkPos { x: 0, z: 0 };
+        let second = ChunkPos { x: 1, z: 0 };
+        let mut plan = WorldSavePlan::new();
+        plan.add_chunk(
+            overworld.clone(),
+            block_draft(
+                &editable_chunk(0),
+                first,
+                "minecraft:stone",
+                "minecraft:dirt",
+            ),
+            1,
+        )
+        .unwrap();
+        plan.add_chunk(
+            nether.clone(),
+            block_draft(
+                &editable_chunk(1),
+                second,
+                "minecraft:stone",
+                "minecraft:dirt",
+            ),
+            1,
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        plan.visit_existing_block_changes(|dimension, change| {
+            seen.push((dimension.clone(), change.x, change.y, change.z));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, vec![(overworld.clone(), 0, 0, 0), (nether, 16, 0, 0)]);
+        assert!(
+            plan.visit_existing_block_changes(|_, _| anyhow::bail!("rejected edit"))
+                .is_err()
+        );
+        let third = ChunkPos { x: 3, z: 0 };
+        plan.add_generated_chunk(overworld, third, &editable_chunk(3), None, None, 1)
+            .unwrap();
+        let mut visited = false;
+        assert!(
+            plan.visit_existing_block_changes(|_, _| {
+                visited = true;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!visited);
     }
 
     fn fixture(root: &Path) -> (PathBuf, Vec<u8>, Vec<u8>) {

@@ -106,6 +106,7 @@ mod weather_render;
 mod window_test;
 mod world_banner;
 mod world_creation;
+mod world_save;
 
 #[cfg(test)]
 use std::collections::BTreeSet;

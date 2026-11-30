@@ -96,6 +96,10 @@ impl ChunkDraft {
         self.position
     }
 
+    pub(crate) fn changed_block_states(&self) -> &[BlockChange] {
+        &self.changed_block_states
+    }
+
     /// Inventory-only chest changes validated so far; these are not yet
     /// authorized for an independent world write.
     pub fn checked_chest_inventory_count(&self) -> usize {

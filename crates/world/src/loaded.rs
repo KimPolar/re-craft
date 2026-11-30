@@ -363,6 +363,12 @@ impl World {
         self.block_edits.values()
     }
 
+    /// Share a stable view of recorded edits with background work. Later
+    /// mutations use copy-on-write and cannot change this snapshot.
+    pub fn block_edits_snapshot(&self) -> Arc<BTreeMap<BlockPosition, BlockEdit>> {
+        Arc::clone(&self.block_edits)
+    }
+
     pub fn block_edits_in_chunk(&self, pos: ChunkPos) -> impl Iterator<Item = &BlockEdit> {
         self.block_edits
             .values()
@@ -1452,10 +1458,14 @@ mod tests {
         assert_eq!(edit.original, Some(world.state(air).unwrap().clone()));
         assert_eq!(edit.replacement, *world.state(stone).unwrap());
         assert_eq!(world.dirty_chunk_positions(), BTreeSet::from([pos]));
+        let edits = world.block_edits_snapshot();
+        assert!(Arc::ptr_eq(&edits, &world.block_edits_snapshot()));
         let edited_snapshot = world.clone();
         assert!(world.set_block_id(-1, -1, 0, air).unwrap());
         assert_eq!(world.block_id(-1, -1, 0), Some(air));
         assert_eq!(world.block_edits().count(), 0);
+        assert_eq!(edits.len(), 1);
+        assert!(!Arc::ptr_eq(&edits, &world.block_edits_snapshot()));
         assert_eq!(edited_snapshot.block_edits().count(), 1);
         assert_eq!(
             edited_snapshot.block_edits().next().unwrap().replacement,

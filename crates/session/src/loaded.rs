@@ -8637,6 +8637,32 @@ impl LoadedSession {
         Ok(())
     }
 
+    /// Require save resources to come from the immutable data-pack snapshot
+    /// that initialized this session and its currently held world lock.
+    pub fn verify_save_data_packs(
+        &self,
+        snapshot: &Arc<native_resources::datapack_snapshot::DataPackSnapshot>,
+        selection: &native_resources::datapacks::DataPackSettings,
+        session: &native_persistence::save::WorldSessionGuard,
+    ) -> anyhow::Result<()> {
+        let packs = self
+            .world_data_packs
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("session has no captured world data packs"))?;
+        anyhow::ensure!(
+            packs.stamp().belongs_to_session(session) && packs.stamp().is_current(),
+            "save data packs belong to another or stale world session"
+        );
+        anyhow::ensure!(
+            Arc::ptr_eq(packs.packs(), snapshot)
+                && packs.selection().enabled == selection.enabled
+                && packs.selection().disabled == selection.disabled
+                && packs.selection().enabled_features == selection.enabled_features,
+            "save resources differ from the session data packs"
+        );
+        Ok(())
+    }
+
     fn mark_tick_chunk_dirty(&mut self, x: i32, z: i32) {
         self.tick_dirty_chunks.insert(ChunkPos {
             x: x.div_euclid(16),

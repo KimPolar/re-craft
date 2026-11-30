@@ -87,30 +87,48 @@ fn played_lodestone_poi_round_trips_through_java() -> Result<()> {
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
-    let (target, ticks) =
+    let (first_target, first_ticks) =
         crate::generated_save_integration_tests::play_and_save_lodestone(&world_path, &game)?;
+    // Reopen the save and add another POI, exercising validation of the
+    // existing lodestone record as well as creation of a new one.
+    let (second_target, second_ticks) =
+        crate::generated_save_integration_tests::play_and_save_lodestone(&world_path, &game)?;
+    ensure!(
+        first_target != second_target,
+        "the second placement replaced the first"
+    );
+    ensure!(
+        (first_target.x.div_euclid(16), first_target.z.div_euclid(16))
+            == (
+                second_target.x.div_euclid(16),
+                second_target.z.div_euclid(16)
+            ),
+        "the second placement did not revisit the first POI chunk"
+    );
     round_trip_world(&world_path, temp.path(), &game, true)?;
     let mut reader = native_persistence::world::WorldReader::open(
         &world_path,
         native_persistence::world::DimensionId::parse("overworld")?,
     )?;
-    let poi = reader
-        .read_poi_chunk(target.x.div_euclid(16), target.z.div_euclid(16))?
-        .context("rewritten lodestone POI chunk is missing")?;
-    ensure!(
-        poi.sections
-            .get(&target.y.div_euclid(16))
-            .is_some_and(|section| section.valid
-                && section.records.iter().any(|record| {
-                    record.position == target.to_array()
-                        && record.type_id.matches("minecraft:lodestone")
-                        && record.free_tickets == 0
-                })),
-        "Java did not preserve the lodestone POI"
-    );
+    for target in [first_target, second_target] {
+        let poi = reader
+            .read_poi_chunk(target.x.div_euclid(16), target.z.div_euclid(16))?
+            .context("rewritten lodestone POI chunk is missing")?;
+        ensure!(
+            poi.sections
+                .get(&target.y.div_euclid(16))
+                .is_some_and(|section| section.valid
+                    && section.records.iter().any(|record| {
+                        record.position == target.to_array()
+                            && record.type_id.matches("minecraft:lodestone")
+                            && record.free_tickets == 0
+                    })),
+            "Java did not preserve the lodestone POI"
+        );
+    }
     let player = reader.read_player()?.context("saved player is missing")?;
     let expected_hurt = 30_000_i16
-        .checked_sub(i16::try_from(ticks)?)
+        .checked_sub(i16::try_from(first_ticks + second_ticks)?)
         .context("too many test ticks")?;
     ensure!(
         player.value.get("HurtTime") == Some(&native_persistence::nbt::Tag::Short(expected_hurt)),

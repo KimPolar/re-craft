@@ -101,15 +101,12 @@ impl WorldSaveContext {
         })
     }
 
-    /// Start a partial save without blocking on lighting or disk I/O. The POI
-    /// validator must reject every type not verified for the active registry.
+    /// Start a partial save without blocking on lighting or disk I/O. Existing
+    /// POI types must be recognized by the built-in 26.3 registry.
     pub fn start(
         &self,
         session: LoadedSession,
         timestamp: u32,
-        validate_poi_type: impl FnMut(&native_persistence::nbt::JavaString) -> Result<()>
-        + Send
-        + 'static,
     ) -> std::result::Result<PartialSaveFlow, WorldSaveStartError> {
         let check = (|| -> Result<()> {
             session.verify_save_data_packs(&self.snapshot, &self.selection, &self.guard)?;
@@ -214,6 +211,15 @@ impl WorldSaveContext {
     }
 }
 
+fn validate_poi_type(id: &native_persistence::nbt::JavaString) -> Result<()> {
+    let id = String::from_utf16(&id.0).context("invalid POI type identifier")?;
+    ensure!(
+        native_world::poi::is_builtin_type(&id),
+        "unknown 26.3 POI type {id:?}"
+    );
+    Ok(())
+}
+
 fn resolve_saved_state(
     registry: &GeneratedBlockRegistry,
     saved: &native_persistence::palette::BlockState,
@@ -301,6 +307,93 @@ mod tests {
         palette,
         world::ChunkPos,
     };
+
+    #[test]
+    fn saved_poi_types_are_checked_before_planning() {
+        use native_persistence::nbt::JavaString;
+
+        assert!(validate_poi_type(&JavaString::from("minecraft:home")).is_ok());
+        assert!(validate_poi_type(&JavaString::from(":meeting")).is_ok());
+        for id in ["custom:home", "minecraft:unknown", "minecraft:home:extra"] {
+            assert!(validate_poi_type(&JavaString::from(id)).is_err(), "{id}");
+        }
+        assert!(validate_poi_type(&JavaString(vec![0xd800])).is_err());
+    }
+
+    #[test]
+    fn poi_draft_rejects_unknown_existing_records_without_mutation() -> Result<()> {
+        use native_persistence::{
+            poi::{PoiBlockChange, draft_ordered_poi_notifications},
+            world::SavedPoiChunk,
+        };
+
+        let position = ChunkPos { x: 0, z: 0 };
+        let source = |id: &str| {
+            SavedPoiChunk::from_document(
+                NamedTag {
+                    name: "".into(),
+                    value: Tag::Compound(vec![
+                        ("DataVersion".into(), Tag::Int(5023)),
+                        (
+                            "Sections".into(),
+                            Tag::Compound(vec![(
+                                "0".into(),
+                                Tag::Compound(vec![
+                                    ("Valid".into(), Tag::Byte(1)),
+                                    (
+                                        "Records".into(),
+                                        Tag::List {
+                                            element_type: TagType::Compound,
+                                            values: vec![Tag::Compound(vec![
+                                                ("pos".into(), Tag::IntArray(vec![0, 4, 0])),
+                                                ("type".into(), Tag::String(id.into())),
+                                            ])],
+                                        },
+                                    ),
+                                ]),
+                            )]),
+                        ),
+                    ]),
+                },
+                position,
+            )
+        };
+        let change = PoiBlockChange {
+            position: [1, 4, 0],
+            expected: BlockState {
+                name: "minecraft:air".into(),
+                properties: BTreeMap::new(),
+            },
+            replacement: BlockState {
+                name: "minecraft:lodestone".into(),
+                properties: BTreeMap::new(),
+            },
+        };
+        let known = source("minecraft:home")?;
+        let draft = draft_ordered_poi_notifications(
+            Some(&known),
+            position,
+            std::slice::from_ref(&change),
+            |_| Ok(()),
+            validate_poi_type,
+        )?;
+        assert!(draft.document().is_some());
+
+        let unknown = source("mod:custom_poi")?;
+        let before = native_persistence::nbt::write(&unknown.document)?;
+        assert!(
+            draft_ordered_poi_notifications(
+                Some(&unknown),
+                position,
+                &[change],
+                |_| Ok(()),
+                validate_poi_type,
+            )
+            .is_err()
+        );
+        assert_eq!(native_persistence::nbt::write(&unknown.document)?, before);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the installed Minecraft 26.3 client"]

@@ -13,6 +13,43 @@ pub struct PoiType {
     pub valid_range: u8,
 }
 
+/// Built-in 26.3 POI registry, in identifier order. POI types are not a
+/// data-pack registry; unknown types must not be silently rewritten.
+pub const BUILTIN_TYPE_NAMES: &[&str] = &[
+    "armorer",
+    "bee_nest",
+    "beehive",
+    "butcher",
+    "cartographer",
+    "cleric",
+    "farmer",
+    "fisherman",
+    "fletcher",
+    "home",
+    "leatherworker",
+    "librarian",
+    "lightning_rod",
+    "lodestone",
+    "mason",
+    "meeting",
+    "nether_portal",
+    "shepherd",
+    "test_instance",
+    "toolsmith",
+    "weaponsmith",
+];
+
+/// Whether Java's built-in POI registry can resolve this identifier. Like
+/// Java's Identifier codec, an omitted or empty namespace means `minecraft`.
+pub fn is_builtin_type(id: &str) -> bool {
+    let name = match id.split_once(':') {
+        None => id,
+        Some(("" | "minecraft", name)) => name,
+        Some(_) => return false,
+    };
+    BUILTIN_TYPE_NAMES.binary_search(&name).is_ok()
+}
+
 /// Returns the POI type of a canonical, registered vanilla block state.
 pub fn for_state(state: &BlockState) -> Option<PoiType> {
     let id = state.name.strip_prefix("minecraft:")?;
@@ -104,6 +141,28 @@ mod tests {
     }
 
     #[test]
+    fn poi_type_identifiers_reject_unknown_or_malformed_names() {
+        assert!(BUILTIN_TYPE_NAMES.windows(2).all(|pair| pair[0] < pair[1]));
+        for name in BUILTIN_TYPE_NAMES {
+            assert!(is_builtin_type(name));
+            assert!(is_builtin_type(&format!("minecraft:{name}")));
+            assert!(is_builtin_type(&format!(":{name}")));
+        }
+        for name in [
+            "",
+            ":",
+            "minecraft:",
+            "other:home",
+            "minecraft:home:extra",
+            "Minecraft:home",
+            "minecraft:Home",
+            "minecraft:not_a_poi",
+        ] {
+            assert!(!is_builtin_type(name), "{name:?}");
+        }
+    }
+
+    #[test]
     #[cfg(target_os = "windows")]
     #[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
     fn every_registered_state_matches_java_poi_registry() {
@@ -146,11 +205,33 @@ mod tests {
             .arg(&cp)
             .arg(&source));
         let output = temp.path().join("states.json");
+        let registry_output = temp.path().join("registry.json");
         run(Command::new(java.join("java.exe"))
             .arg("-classpath")
             .arg(&cp)
             .arg("PoiTypesOracle")
-            .arg(&output));
+            .arg(&output)
+            .arg(&registry_output));
+        let registry: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(registry_output).unwrap()).unwrap();
+        let names: std::collections::BTreeSet<_> = registry["types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.as_str().unwrap())
+            .collect();
+        let expected: std::collections::BTreeSet<_> = BUILTIN_TYPE_NAMES
+            .iter()
+            .map(|name| format!("minecraft:{name}"))
+            .collect();
+        assert_eq!(names, expected.iter().map(String::as_str).collect());
+        for (id, java_result) in registry["samples"].as_object().unwrap() {
+            assert_eq!(
+                is_builtin_type(id),
+                java_result.as_bool().unwrap(),
+                "{id:?}"
+            );
+        }
         let rows: Vec<serde_json::Value> =
             serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
         assert!(rows.len() > 10_000);

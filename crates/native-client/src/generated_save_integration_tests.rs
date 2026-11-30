@@ -986,6 +986,44 @@ fn resolve_saved_play_state(
     Ok(BlockState { name, properties })
 }
 
+/// Drive the client's prepared save adapter, retaining the frozen session
+/// until a background write has either completed or failed.
+fn save_prepared_private_session(
+    context: &crate::world_save::WorldSaveContext,
+    session: native_session::loaded::LoadedSession,
+) -> Result<native_persistence::save::WorldSaveResult> {
+    use native_session::save_flow::{SaveFlowOutcome, SaveFlowPoll};
+
+    let mut flow = context
+        .start(session, 1)
+        .map_err(|error| error.into_parts().1)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut timed_out = false;
+    let saved = loop {
+        match flow.poll() {
+            SaveFlowPoll::Pending(next) => flow = next,
+            SaveFlowPoll::Ready { frozen, result } => {
+                drop(frozen);
+                break match result? {
+                    SaveFlowOutcome::Saved(saved) => saved,
+                    SaveFlowOutcome::Cancelled => anyhow::bail!("save was cancelled"),
+                    SaveFlowOutcome::UnsettledLighting { .. } => {
+                        anyhow::bail!("save lighting did not settle")
+                    }
+                };
+            }
+        }
+        if !timed_out && Instant::now() >= deadline {
+            timed_out = true;
+            flow.cancel();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    ensure!(!timed_out, "save exceeded its deadline");
+    ensure!(saved.backup_directory.is_dir(), "save backup is missing");
+    Ok(saved)
+}
+
 /// Freeze a private play session and write only changes whose captured source
 /// and canonical block states are still known. Used for repeated save cycles.
 fn save_private_play_session(
@@ -1449,10 +1487,14 @@ pub(crate) fn play_and_save_lodestone(
     drop(runtime);
     drop(streamer);
     drop(reader);
-    save_private_play_session(path, &lock, session, &mut resources, &snapshot, |id| {
-        ensure!(id.matches("minecraft:lodestone"), "unexpected POI type");
-        Ok(())
-    })?;
+    let context = crate::world_save::WorldSaveContext::prepare(
+        path.to_path_buf(),
+        dimension.clone(),
+        lock.clone(),
+        &session,
+        &mut resources,
+    )?;
+    save_prepared_private_session(&context, session)?;
     let mut reader = WorldReader::open_with_session(path, dimension, lock)?;
     let chunk = reader
         .read_chunk(target.x.div_euclid(16), target.z.div_euclid(16))?
@@ -1780,8 +1822,6 @@ fn private_world_files(
 #[test]
 #[ignore = "requires a private generated 26.3 world"]
 fn shared_world_save_context_preserves_played_changes() -> Result<()> {
-    use native_session::save_flow::{SaveFlowOutcome, SaveFlowPoll};
-
     let fixture = private_play_save_world()?;
     let original_fixture = private_world_files(&fixture)?;
     let (_copy, path) = private_play_save_copy()?;
@@ -1922,7 +1962,7 @@ fn shared_world_save_context_preserves_played_changes() -> Result<()> {
     drop(other_runtime);
     drop(other_streamer);
     let other_snapshot = other_session.snapshot();
-    let (returned, error) = match context.start(other_session, 1, |_| Ok(())) {
+    let (returned, error) = match context.start(other_session, 1) {
         Ok(_) => anyhow::bail!("save context accepted a different session snapshot"),
         Err(error) => error.into_parts(),
     };
@@ -1935,33 +1975,7 @@ fn shared_world_save_context_preserves_played_changes() -> Result<()> {
         &other_snapshot
     ));
     drop(returned);
-    let mut flow = context
-        .start(session, 1, |_| anyhow::bail!("unexpected POI change"))
-        .map_err(|error| error.into_parts().1)?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut timed_out = false;
-    let saved = loop {
-        match flow.poll() {
-            SaveFlowPoll::Pending(next) => flow = next,
-            SaveFlowPoll::Ready { frozen, result } => {
-                drop(frozen);
-                break match result? {
-                    SaveFlowOutcome::Saved(result) => result,
-                    SaveFlowOutcome::Cancelled => anyhow::bail!("save was cancelled"),
-                    SaveFlowOutcome::UnsettledLighting { .. } => {
-                        anyhow::bail!("save lighting did not settle")
-                    }
-                };
-            }
-        }
-        if !timed_out && Instant::now() >= deadline {
-            timed_out = true;
-            flow.cancel();
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    ensure!(!timed_out, "save exceeded its deadline");
-    ensure!(saved.backup_directory.is_dir(), "save backup is missing");
+    save_prepared_private_session(&context, session)?;
     let mut reader = WorldReader::open_with_session(&path, dimension, lock)?;
     let registry = resources.vanilla_generated_block_registry()?;
     let mut chunks = std::collections::BTreeMap::new();

@@ -1,4 +1,5 @@
 import com.google.gson.*;
+import com.mojang.serialization.JsonOps;
 import java.nio.file.*;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
@@ -27,5 +28,23 @@ public class PoiTypesOracle {
             }
         }
         Files.writeString(Path.of(args[0]), new Gson().toJson(rows));
+        JsonObject registry = new JsonObject();
+        JsonArray types = new JsonArray();
+        for (var poi : BuiltInRegistries.POINT_OF_INTEREST_TYPE) {
+            types.add(BuiltInRegistries.POINT_OF_INTEREST_TYPE.getKey(poi).toString());
+        }
+        registry.add("types", types);
+        JsonObject samples = new JsonObject();
+        for (String id : new String[] {
+            "home", ":home", "minecraft:home", "", ":", "minecraft:",
+            "other:home", "minecraft:home:extra", "Minecraft:home", "minecraft:Home",
+            "minecraft:not_a_poi"
+        }) {
+            boolean present = BuiltInRegistries.POINT_OF_INTEREST_TYPE.byNameCodec()
+                .parse(JsonOps.INSTANCE, new JsonPrimitive(id)).result().isPresent();
+            samples.addProperty(id, present);
+        }
+        registry.add("samples", samples);
+        Files.writeString(Path.of(args[1]), new Gson().toJson(registry));
     }
 }

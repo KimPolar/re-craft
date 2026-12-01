@@ -5205,7 +5205,7 @@ impl GeneratedBlockView<'_> {
             self.block_drops
                 .as_mut()
                 .context("short grass destruction requires block drops")?
-                .drop_block(target, &old)?;
+                .drop_water_washed_short_grass(target, &old)?;
         }
         self.apply_water_change(target, &old, &next)
     }

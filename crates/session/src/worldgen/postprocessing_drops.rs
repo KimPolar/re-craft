@@ -74,6 +74,7 @@ impl Eq for GeneratedBlockDestroyEvent {}
 /// a validated generation batch with complete entity coverage.
 pub struct InertGeneratedDestroyEvents {
     events: Arc<Vec<GeneratedBlockDestroyEvent>>,
+    water_washed_grass: Arc<Vec<([i32; 3], BlockState)>>,
 }
 
 /// Only accept materialized block entities whose matching vanilla block and
@@ -167,6 +168,7 @@ pub struct GeneratedBlockDrops {
     item_order: Arc<Vec<(ChunkPos, usize)>>,
     uuids: Arc<BTreeSet<[i32; 4]>>,
     destroy_events: Arc<Vec<GeneratedBlockDestroyEvent>>,
+    water_washed_grass: Arc<Vec<([i32; 3], BlockState)>>,
     operations: u64,
 }
 
@@ -191,6 +193,7 @@ impl GeneratedBlockDrops {
             item_order: Arc::new(Vec::new()),
             uuids: Arc::new(BTreeSet::new()),
             destroy_events: Arc::new(Vec::new()),
+            water_washed_grass: Arc::new(Vec::new()),
             operations: 0,
         }
     }
@@ -324,6 +327,21 @@ impl GeneratedBlockDrops {
         self.operations
     }
 
+    /// WaterFluid.beforeDestroyingBlock drops this plant without a destroy event.
+    pub(super) fn drop_water_washed_short_grass(
+        &mut self,
+        pos: IVec3,
+        state: &BlockState,
+    ) -> Result<()> {
+        ensure!(
+            state.name == "minecraft:short_grass" && state.properties.is_empty(),
+            "unsupported water-washed drop state"
+        );
+        self.drop_block(pos, state)?;
+        Arc::make_mut(&mut self.water_washed_grass).push((pos.to_array(), state.clone()));
+        Ok(())
+    }
+
     /// Events have not yet been delivered to game-event listeners.
     pub fn destroy_events(&self) -> &[GeneratedBlockDestroyEvent] {
         &self.destroy_events
@@ -331,7 +349,16 @@ impl GeneratedBlockDrops {
 
     pub(crate) fn verify_inert_proof(&self, proof: &InertGeneratedDestroyEvents) -> bool {
         Arc::ptr_eq(&self.destroy_events, &proof.events)
-            && u64::try_from(self.destroy_events.len()).ok() == Some(self.operations)
+            && Arc::ptr_eq(&self.water_washed_grass, &proof.water_washed_grass)
+            && self.accounted_drop_operations()
+    }
+
+    fn accounted_drop_operations(&self) -> bool {
+        self.destroy_events
+            .len()
+            .checked_add(self.water_washed_grass.len())
+            .and_then(|count| u64::try_from(count).ok())
+            == Some(self.operations)
     }
 
     pub(crate) fn certify_inert_events(
@@ -339,12 +366,12 @@ impl GeneratedBlockDrops {
         mut complete_inert_source: impl FnMut(ChunkPos) -> Result<bool>,
     ) -> Result<InertGeneratedDestroyEvents> {
         ensure!(
-            !self.destroy_events.is_empty(),
-            "no generated destroy events"
+            self.operations != 0,
+            "no generated drop operations"
         );
         ensure!(
-            u64::try_from(self.destroy_events.len()).ok() == Some(self.operations),
-            "generated drop operations differ from destroy events"
+            self.accounted_drop_operations(),
+            "generated drop operations lack verified event handling"
         );
         let mut checked = BTreeSet::new();
         for event in self.destroy_events.iter() {
@@ -386,6 +413,7 @@ impl GeneratedBlockDrops {
         }
         Ok(InertGeneratedDestroyEvents {
             events: Arc::clone(&self.destroy_events),
+            water_washed_grass: Arc::clone(&self.water_washed_grass),
         })
     }
 
@@ -542,6 +570,7 @@ mod tests {
                 "data/minecraft/loot_table/blocks/ladder.json" => Some(br#"{"type":"minecraft:block","random_sequence":"example:ladder","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:ladder","condition":{"type":"minecraft:random_chance","chance":1.0}}]}]}"#.to_vec()),
                 "data/minecraft/loot_table/blocks/snow.json" => Some(br#"{"type":"minecraft:block","pools":[{"rolls":1,"condition":{"type":"example:unsupported"},"entries":[{"type":"minecraft:item","name":"minecraft:stick"}]}]}"#.to_vec()),
                 "data/minecraft/loot_table/blocks/stone.json" => Some(br#"{"type":"minecraft:block","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone","condition":{"type":"minecraft:random_chance","chance":1.0}}]}]}"#.to_vec()),
+                "data/minecraft/loot_table/blocks/short_grass.json" => Some(br#"{"type":"minecraft:block","pools":[]}"#.to_vec()),
                 _ => None,
             })
         }
@@ -879,6 +908,55 @@ mod tests {
         changed.drop_block(IVec3::new(2, 5, 1), &ladder()).unwrap();
         assert!(!changed.verify_inert_proof(&proof));
         assert!(changed.certify_inert_events(|_| Ok(true)).is_err());
+
+        let grass = BlockState {
+            name: "minecraft:short_grass".into(),
+            properties: BTreeMap::new(),
+        };
+        let mut mixed = drops.clone();
+        mixed
+            .drop_water_washed_short_grass(IVec3::new(2, 5, 1), &grass)
+            .unwrap();
+        assert!(!mixed.verify_inert_proof(&proof));
+        assert!(mixed.certify_inert_events(|_| Ok(false)).is_err());
+        let mixed_proof = mixed.certify_inert_events(|_| Ok(true)).unwrap();
+        assert!(mixed.verify_inert_proof(&mixed_proof));
+    }
+
+    #[test]
+    fn water_washed_drop_proofs_bind_the_exact_checkpoint() {
+        let base = fixture(true);
+        assert!(base.certify_inert_events(|_| Ok(true)).is_err());
+        let grass = BlockState {
+            name: "minecraft:short_grass".into(),
+            properties: BTreeMap::new(),
+        };
+        let mut first = base.clone();
+        let mut second = base.clone();
+        first
+            .drop_water_washed_short_grass(IVec3::new(1, 5, 1), &grass)
+            .unwrap();
+        second
+            .drop_water_washed_short_grass(IVec3::new(2, 5, 1), &grass)
+            .unwrap();
+        let proof = first
+            .certify_inert_events(|_| panic!("no destroy listeners should be checked"))
+            .unwrap();
+        assert!(first.verify_inert_proof(&proof));
+        assert!(!second.verify_inert_proof(&proof));
+        let mut unaccounted = first.clone();
+        unaccounted
+            .drop_block(IVec3::new(3, 5, 1), &ladder())
+            .unwrap();
+        assert!(!unaccounted.verify_inert_proof(&proof));
+        assert!(unaccounted.certify_inert_events(|_| Ok(true)).is_err());
+        let mut invalid = base;
+        assert!(
+            invalid
+                .drop_water_washed_short_grass(IVec3::ZERO, &ladder())
+                .is_err()
+        );
+        assert_eq!(invalid.operations(), 0);
     }
 
     #[test]

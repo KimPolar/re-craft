@@ -121,6 +121,9 @@ fn trace(case: &str) -> Result<Vec<String>> {
         drops.operations() == 1 && drops.destroy_events().is_empty(),
         "unexpected grass drop callback"
     );
+    let proof = drops.certify_inert_events(|_| bail!("unexpected destroy listener check"))?;
+    result.ensure_inert_drops_for_region_draft(&proof)?;
+    assert!(result.ensure_drops_integrated_for_save().is_err());
     ensure!(
         drops.records(chunk).is_empty(),
         "synthetic grass table returned drops"

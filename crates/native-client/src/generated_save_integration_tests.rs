@@ -2366,6 +2366,54 @@ fn append_private_biome_stage(
     )
 }
 
+/// Add a saved terrain-stage chunk with explicit air and biome palettes.
+fn append_private_terrain_stage(world: &std::path::Path, position: ChunkPos) -> Result<()> {
+    use native_persistence::nbt::{NamedTag, Tag, TagType};
+
+    let palette = |name: &str| {
+        Tag::Compound(vec![(
+            "palette".into(),
+            Tag::List {
+                element_type: TagType::String,
+                values: vec![Tag::String(name.into())],
+            },
+        )])
+    };
+    let document = NamedTag {
+        name: "".into(),
+        value: Tag::Compound(vec![
+            ("DataVersion".into(), Tag::Int(5023)),
+            ("xPos".into(), Tag::Int(position.x)),
+            ("zPos".into(), Tag::Int(position.z)),
+            ("Status".into(), Tag::String("minecraft:terrain".into())),
+            (
+                "structures".into(),
+                Tag::Compound(vec![
+                    ("starts".into(), Tag::Compound(vec![])),
+                    ("References".into(), Tag::Compound(vec![])),
+                ]),
+            ),
+            (
+                "sections".into(),
+                Tag::List {
+                    element_type: TagType::Compound,
+                    values: (-4..20)
+                        .map(|y| {
+                            Tag::Compound(vec![
+                                ("Y".into(), Tag::Byte(y)),
+                                ("block_states".into(), palette("minecraft:air")),
+                                ("biomes".into(), palette("minecraft:plains")),
+                            ])
+                        })
+                        .collect(),
+                },
+            ),
+            ("example:retain".into(), Tag::String("unchanged".into())),
+        ]),
+    };
+    append_private_chunk(world, position, &document)
+}
+
 fn append_private_chunk(
     world: &std::path::Path,
     position: ChunkPos,
@@ -3603,10 +3651,14 @@ fn verify_live_saved_holder_runtime(
     let added_source = ChunkPos { x: 34, z: 20 };
     let saved_biome_source = ChunkPos { x: 26, z: 20 };
     let saved_reference_source = ChunkPos { x: 26, z: 21 };
+    let saved_terrain_source = ChunkPos { x: 25, z: 20 };
+    let complete_terrain_source = ChunkPos { x: 25, z: 22 };
     if extra_saved_source {
         append_private_structure_start(&path, added_source)?;
         append_private_biome_stage(&path, saved_biome_source, true)?;
         append_private_biome_stage(&path, saved_reference_source, false)?;
+        append_private_biome_stage(&path, saved_terrain_source, true)?;
+        append_private_terrain_stage(&path, complete_terrain_source)?;
     }
     let center = ChunkPos { x: 20, z: 20 };
     let absent = ChunkPos {
@@ -3672,20 +3724,25 @@ fn verify_live_saved_holder_runtime(
         None
     };
     let neighbor_sources_before = if extra_saved_source {
-        [saved_biome_source, saved_reference_source]
-            .into_iter()
-            .map(|position| {
-                Ok((
-                    position,
-                    nbt::fingerprint(
-                        &reader
-                            .read_chunk(position.x, position.z)?
-                            .context("saved biome-stage source missing")?
-                            .document,
-                    )?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?
+        [
+            saved_biome_source,
+            saved_reference_source,
+            saved_terrain_source,
+            complete_terrain_source,
+        ]
+        .into_iter()
+        .map(|position| {
+            Ok((
+                position,
+                nbt::fingerprint(
+                    &reader
+                        .read_chunk(position.x, position.z)?
+                        .context("saved biome-stage source missing")?
+                        .document,
+                )?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?
     } else {
         Vec::new()
     };
@@ -4145,6 +4202,194 @@ fn bind_test_observed_light(
         "unexpected error"
     );
     Ok((duplicate.terrain, observation, true))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn verify_expanded_neighbor_terrain(
+    runtime: &mut crate::saved_holder_runtime::SavedHolderRuntime,
+    streamer: &mut crate::chunk_stream::ChunkStreamer,
+    session: &mut native_session::loaded::LoadedSession,
+    check: &impl Fn(
+        &mut crate::saved_holder_runtime::SavedHolderRuntime,
+        &crate::chunk_stream::ChunkStreamer,
+        &native_session::loaded::LoadedSession,
+    ) -> Result<()>,
+    prepared: crate::chunk_stream::PreparedMissingNeighborStarts,
+    post_inputs: crate::chunk_stream::MissingGenerationPostprocessingInputs,
+    advanced_tick: bool,
+    expected_saved_source: Option<ChunkPos>,
+    game: &std::path::Path,
+) -> Result<(
+    crate::chunk_stream::PreparedMissingNeighborStarts,
+    crate::chunk_stream::MissingGenerationPostprocessingInputs,
+)> {
+    use crate::chunk_stream::{
+        MissingGenerationPausedTickReplayResult, MissingGenerationPausedTickReplayWorker,
+        MissingGenerationPostprocessingInputs, MissingNeighborStartPreparationResult,
+        MissingNeighborTerrainWorker,
+    };
+    let before_terrain = prepared.terrain_snapshot();
+    let failure = match MissingNeighborTerrainWorker::start(
+        prepared,
+        streamer,
+        session,
+        post_inputs.clone(),
+        0,
+        std::collections::BTreeMap::new(),
+    ) {
+        Ok(_) => anyhow::bail!("zero-sized neighbor terrain batch was accepted"),
+        Err(failure) => failure,
+    };
+    let mut prepared = failure.prepared;
+    let mut post_inputs = post_inputs;
+    let mut before_count = 0;
+    let mut batches = 0;
+    loop {
+        let mut terrain_worker = MissingNeighborTerrainWorker::start(
+            prepared,
+            streamer,
+            session,
+            post_inputs.clone(),
+            2,
+            std::collections::BTreeMap::new(),
+        )
+        .map_err(|failure| failure.error)?;
+        if advanced_tick && batches == 0 {
+            advance_saved_play_tick(runtime, session, streamer)?;
+            post_inputs = MissingGenerationPostprocessingInputs::capture(session)?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let (result, needs_replay) = loop {
+            runtime.update(session, streamer, Duration::ZERO)?;
+            check(runtime, streamer, session)?;
+            if let Some(result) = terrain_worker.try_result(streamer, session, &post_inputs)? {
+                match result {
+                    MissingNeighborStartPreparationResult::Completed(result) => {
+                        break (result, false);
+                    }
+                    MissingNeighborStartPreparationResult::NeedsTickReplay(result) => {
+                        break (result, true);
+                    }
+                }
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "neighbor terrain preparation timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        ensure!(
+            needs_replay == (advanced_tick && batches == 0),
+            "wrong neighbor terrain timing result"
+        );
+        prepared = if needs_replay {
+            let (paused, live) = result.into_replay_parts(streamer, session, &post_inputs)?;
+            let mut replay = MissingGenerationPausedTickReplayWorker::start(
+                paused,
+                streamer,
+                session,
+                post_inputs.clone(),
+            )
+            .map_err(|failure| failure.error)?;
+            let deadline = Instant::now() + Duration::from_secs(180);
+            let replayed = loop {
+                runtime.update(session, streamer, Duration::ZERO)?;
+                check(runtime, streamer, session)?;
+                if let Some(result) = replay.try_result(streamer, session, &post_inputs)? {
+                    match result {
+                        MissingGenerationPausedTickReplayResult::Completed(replayed) => {
+                            break replayed;
+                        }
+                        MissingGenerationPausedTickReplayResult::Failed { error, .. } => {
+                            return Err(error);
+                        }
+                        _ => anyhow::bail!("neighbor terrain tick replay returned another result"),
+                    }
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "neighbor terrain tick replay timed out"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let (paused, replayed_ticks) = replayed
+                .into_checked_parts(streamer, session, &post_inputs)
+                .map_err(|failure| failure.error)?;
+            crate::generation_staging::discard_async(replayed_ticks);
+            live.bind_replayed(paused, streamer, session, post_inputs.clone())?
+        } else {
+            result
+        };
+        ensure!(
+            Arc::ptr_eq(&before_terrain, &prepared.terrain_snapshot()),
+            "neighbor terrain replaced the completed snapshot"
+        );
+        let terrain = prepared
+            .prepared_terrain()
+            .context("neighbor terrain draft missing")?;
+        let count = terrain.generated().len() + terrain.resumed().len();
+        ensure!(
+            count > before_count && count - before_count <= 2,
+            "neighbor terrain batch did not respect its limit"
+        );
+        before_count = count;
+        batches += 1;
+        if terrain.remaining() == 0 {
+            break;
+        }
+    }
+    let terrain = prepared
+        .prepared_terrain()
+        .context("neighbor terrain draft missing")?;
+    ensure!(
+        batches > 1 && !terrain.generated().is_empty(),
+        "neighbor terrain did not resume in bounded batches"
+    );
+    if expected_saved_source.is_some() {
+        let resumed = ChunkPos { x: 25, z: 20 };
+        ensure!(
+            terrain.resumed().contains(&resumed) && terrain.resumed_terrain(resumed).is_some(),
+            "saved biome-stage terrain was not resumed"
+        );
+        let saved = ChunkPos { x: 25, z: 22 };
+        ensure!(
+            terrain
+                .saved()
+                .iter()
+                .any(|&(position, stage)| position == saved
+                    && stage == native_session::worldgen::schedule::GenerationStage::Terrain),
+            "saved completed terrain was not retained"
+        );
+    }
+    let unstructured = *terrain
+        .unstructured()
+        .iter()
+        .find(|position| position.z <= 18)
+        .context("no independent unstructured neighbor terrain")?;
+    let generated = terrain
+        .new_terrain(unstructured)
+        .context("new neighbor terrain missing")?;
+    compare_private_generated_terrain_with_java(game, unstructured, generated)?;
+    eprintln!(
+        "prepared {} new, {} resumed and {} saved neighbor terrain chunks in {batches} batches; unstructured {unstructured:?}",
+        terrain.generated().len(),
+        terrain.resumed().len(),
+        terrain.saved().len()
+    );
+    let failure = match MissingNeighborTerrainWorker::start(
+        prepared,
+        streamer,
+        session,
+        post_inputs.clone(),
+        2,
+        std::collections::BTreeMap::new(),
+    ) {
+        Ok(_) => anyhow::bail!("completed neighbor terrain was prepared twice"),
+        Err(failure) => failure,
+    };
+    let prepared = failure.prepared;
+    Ok((prepared, post_inputs))
 }
 
 /// Exercise the same holder assignment and tick executor used by gameplay;
@@ -5192,6 +5437,17 @@ fn verify_live_missing_terrain(
                 Err(failure) => failure,
             };
             let prepared = failure.prepared;
+            let (prepared, post_inputs) = verify_expanded_neighbor_terrain(
+                runtime,
+                streamer,
+                session,
+                &check,
+                prepared,
+                post_inputs,
+                advanced_tick,
+                expected_saved_source,
+                game,
+            )?;
             let (paused, live) = prepared.into_checked_parts(streamer, session, &post_inputs)?;
             ensure!(
                 paused.waiting_neighbor() == Some(position),
@@ -5951,6 +6207,202 @@ fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<
             std::thread::sleep(Duration::from_millis(2));
         }
     }
+    Ok(())
+}
+
+fn compare_private_generated_terrain_with_java(
+    game: &std::path::Path,
+    target: ChunkPos,
+    actual: &native_session::worldgen::MaterializedTerrain,
+) -> Result<()> {
+    use std::{collections::BTreeMap, process::Command};
+
+    let oracle = tempfile::tempdir()?;
+    let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+        .or_else(|| std::env::var_os("JAVA_HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
+            "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon",
+        )).join("bin");
+    let version = game.join("versions/26.3");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(version.join("26.3.json"))?)?;
+    ensure!(manifest["id"] == "26.3", "wrong Minecraft version");
+    let mut paths = vec![version.join("26.3.jar"), oracle.path().to_path_buf()];
+    for library in manifest["libraries"]
+        .as_array()
+        .context("libraries missing")?
+    {
+        if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+            let path = game.join("libraries").join(path);
+            if path.is_file() {
+                paths.push(path);
+            }
+        }
+    }
+    let classpath = std::env::join_paths(paths)?;
+    let source = oracle.path().join("TerrainChunkOracle.java");
+    std::fs::write(
+        &source,
+        include_str!("../../session/tests/java/TerrainChunkOracle.java"),
+    )?;
+    let compiled = Command::new(java.join("javac.exe"))
+        .arg("-classpath")
+        .arg(&classpath)
+        .arg(source)
+        .output()?;
+    ensure!(
+        compiled.status.success(),
+        "Java terrain oracle compilation failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let output = Command::new(java.join("java.exe"))
+        .arg("-classpath")
+        .arg(classpath)
+        .arg("TerrainChunkOracle")
+        .args([
+            "overworld".to_owned(),
+            "-1".to_owned(),
+            target.x.to_string(),
+            target.z.to_string(),
+        ])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "Java terrain oracle failed: {} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = std::str::from_utf8(&output.stdout)?;
+    let mut palette = Vec::new();
+    let mut columns = BTreeMap::new();
+    let mut marks = None;
+    let mut ordered = BTreeMap::new();
+    let mut carvers = false;
+    for line in output.lines() {
+        if let Some(stage) = line.strip_prefix("S ") {
+            carvers = stage == "carvers";
+        } else if let Some(line) = line.strip_prefix("L ") {
+            let (index, value) = line.split_once(' ').context("invalid Java block palette")?;
+            ensure!(
+                index.parse::<usize>()? == palette.len(),
+                "invalid Java palette index"
+            );
+            let (name, properties) = value.split_once('|').context("invalid Java block state")?;
+            let properties = properties
+                .split(';')
+                .filter(|entry| !entry.is_empty())
+                .map(|entry| {
+                    let (key, value) = entry
+                        .split_once('=')
+                        .context("invalid Java block property")?;
+                    Ok((key.to_owned(), value.to_owned()))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            palette.push(BlockState {
+                name: name.to_owned(),
+                properties,
+            });
+        } else if carvers {
+            if let Some(line) = line.strip_prefix("P ") {
+                let mut fields = line.splitn(3, ' ');
+                let x: i32 = fields.next().context("Java column X missing")?.parse()?;
+                let z: i32 = fields.next().context("Java column Z missing")?.parse()?;
+                let values = fields
+                    .next()
+                    .context("Java column data missing")?
+                    .split(',')
+                    .map(str::parse)
+                    .collect::<std::result::Result<Vec<usize>, _>>()?;
+                ensure!(
+                    (0..16).contains(&x)
+                        && (0..16).contains(&z)
+                        && columns.insert((x, z), values).is_none(),
+                    "invalid Java terrain column"
+                );
+            } else if line == "F" || line.starts_with("F ") {
+                let words = line
+                    .split_whitespace()
+                    .skip(1)
+                    .map(|word| u64::from_str_radix(word, 16))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                ensure!(
+                    marks.replace(words).is_none(),
+                    "duplicate Java terrain marks"
+                );
+            } else if let Some(line) = line.strip_prefix("O ") {
+                let mut fields = line.split_whitespace();
+                let section: usize = fields
+                    .next()
+                    .context("Java mark section missing")?
+                    .parse()?;
+                let values = fields
+                    .map(|value| value.parse::<u16>().map(|value| value as i16))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                ensure!(
+                    ordered.insert(section, values).is_none(),
+                    "duplicate Java mark section"
+                );
+            }
+        }
+    }
+    ensure!(
+        actual.min_y() == -64 && actual.height() == 384 && columns.len() == 256,
+        "Java terrain dimensions or columns differ"
+    );
+    let marks = marks.context("Java terrain marks missing")?;
+    let height = actual.height() as usize;
+    for z in 0..16i32 {
+        for x in 0..16i32 {
+            let column = columns
+                .get(&(x, z))
+                .context("Java terrain column missing")?;
+            ensure!(column.len() == height, "Java terrain column height differs");
+            for (y, &index) in column.iter().enumerate() {
+                let block = actual
+                    .world()
+                    .block(
+                        target.x * 16 + x,
+                        actual.min_y() + y as i32,
+                        target.z * 16 + z,
+                    )
+                    .context("generated terrain block missing")?;
+                ensure!(
+                    Some(block) == palette.get(index),
+                    "terrain differs at {target:?} ({x}, {}, {z}): Rust {block:?}, Java {:?}",
+                    actual.min_y() + y as i32,
+                    palette.get(index)
+                );
+                let index = ((z as usize * 16 + x as usize) * height) + y;
+                let marked = marks
+                    .get(index / 64)
+                    .is_some_and(|word| word & (1u64 << (index % 64)) != 0);
+                ensure!(
+                    actual.fluid_postprocessing().get(index) == Some(&marked),
+                    "terrain fluid mark differs at {target:?} ({x}, {}, {z})",
+                    actual.min_y() + y as i32
+                );
+            }
+        }
+    }
+    let sections = actual
+        .carver_postprocessing()
+        .context("ordered carver marks missing")?
+        .sections();
+    for (index, section) in sections.iter().enumerate() {
+        ensure!(
+            section.as_slice() == ordered.get(&index).map(Vec::as_slice).unwrap_or(&[]),
+            "ordered terrain marks differ in section {index}"
+        );
+    }
+    ensure!(
+        ordered.keys().all(|&index| index < sections.len()),
+        "unexpected Java mark section"
+    );
+    eprintln!(
+        "compared {} terrain blocks and fluid marks with Java for {target:?}",
+        256 * height
+    );
     Ok(())
 }
 

@@ -923,6 +923,7 @@ type CapturedGeneratedStarts = BTreeMap<
     Arc<native_session::worldgen::structure_batch::CapturedStructureStarts>,
 >;
 
+#[derive(Clone)]
 struct CapturedGeneratedReferences {
     original: Option<Tag>,
     references: native_session::worldgen::structure_references::OrderedStructureReferences,
@@ -966,6 +967,94 @@ pub(crate) struct CapturedNeighborBiomes {
     pub references: Vec<native_world::loaded::ChunkPos>,
     pub generated: Vec<native_world::loaded::ChunkPos>,
     pub restored: Vec<native_world::loaded::ChunkPos>,
+}
+
+/// Additional terrain prepared without changing the terrain revision that a
+/// paused postprocessing pass has already read. Saved full terrain is recorded
+/// separately from new and resumed protochunks until it can be safely joined.
+pub(crate) struct CapturedNeighborTerrain {
+    identity: Arc<()>,
+    revision: Arc<()>,
+    original_stages: Vec<(
+        native_world::loaded::ChunkPos,
+        native_session::worldgen::schedule::GenerationStage,
+    )>,
+    work: CapturedBiomeSchedule,
+    generated: Vec<native_world::loaded::ChunkPos>,
+    resumed: Vec<native_world::loaded::ChunkPos>,
+    saved: Vec<(
+        native_world::loaded::ChunkPos,
+        native_session::worldgen::schedule::GenerationStage,
+    )>,
+    #[cfg(test)]
+    unstructured: Vec<native_world::loaded::ChunkPos>,
+    remaining: usize,
+}
+
+impl CapturedNeighborTerrain {
+    pub fn matches_batch(&self, batch: &CapturedTerrainBatch) -> bool {
+        Arc::ptr_eq(&self.identity, &batch.identity)
+            && Arc::ptr_eq(&self.revision, &batch.revision)
+            && self
+                .work
+                .schedule
+                .requirements()
+                .eq(batch.schedule.requirements())
+            && self
+                .original_stages
+                .iter()
+                .all(|&(position, stage)| batch.schedule.completed(position) == Some(stage))
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    pub fn generated(&self) -> &[native_world::loaded::ChunkPos] {
+        &self.generated
+    }
+
+    pub fn resumed(&self) -> &[native_world::loaded::ChunkPos] {
+        &self.resumed
+    }
+
+    pub fn saved(
+        &self,
+    ) -> &[(
+        native_world::loaded::ChunkPos,
+        native_session::worldgen::schedule::GenerationStage,
+    )] {
+        &self.saved
+    }
+
+    #[cfg(test)]
+    pub fn unstructured(&self) -> &[native_world::loaded::ChunkPos] {
+        &self.unstructured
+    }
+
+    #[cfg(test)]
+    pub fn new_terrain(
+        &self,
+        position: native_world::loaded::ChunkPos,
+    ) -> Option<&native_session::worldgen::MaterializedTerrain> {
+        self.work
+            .new_terrain_chunk(native_persistence::world::ChunkPos {
+                x: position.x,
+                z: position.z,
+            })
+    }
+
+    #[cfg(test)]
+    pub fn resumed_terrain(
+        &self,
+        position: native_world::loaded::ChunkPos,
+    ) -> Option<&ResumedSavedTerrain> {
+        self.work
+            .terrain_chunk(native_persistence::world::ChunkPos {
+                x: position.x,
+                z: position.z,
+            })
+    }
 }
 
 /// Caller-verified initial visible light for one frozen mixed terrain revision.
@@ -8793,6 +8882,201 @@ impl PreparedExistingGenerator {
             generated,
             restored: restored_positions,
         })
+    }
+
+    /// Generate the newly needed terrain into a detached schedule. The live
+    /// batch and its completed spawn/postprocessing proofs remain untouched.
+    /// Repeated calls continue the same draft in bounded chunks. On failure the
+    /// caller must discard the private generator and partial draft.
+    pub fn prepare_captured_neighbor_terrain(
+        &mut self,
+        batch: &CapturedTerrainBatch,
+        restored: &RestoredSavedTerrain,
+        evaluator: &mut native_resources::density::DensityEvaluator,
+        previous: Option<CapturedNeighborTerrain>,
+        focus: native_world::loaded::ChunkPos,
+        limit: usize,
+        structure_orders: &BTreeMap<native_world::loaded::ChunkPos, Vec<ResourceId>>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<CapturedNeighborTerrain> {
+        use native_session::worldgen::schedule::GenerationStage;
+
+        check()?;
+        ensure!(
+            limit > 0,
+            "neighbor terrain generation limit must be positive"
+        );
+        ensure!(
+            Arc::ptr_eq(&self.identity, &batch.identity),
+            "neighbor terrain belongs to another generation capture"
+        );
+        self.validate_restored_capture(restored)?;
+        self.context.packs().verify()?;
+        ensure!(
+            batch
+                .schedule
+                .required(focus)
+                .is_some_and(|stage| stage >= GenerationStage::Terrain),
+            "neighbor terrain target is not required"
+        );
+        let mut draft = match previous {
+            Some(draft) => {
+                ensure!(
+                    draft.matches_batch(batch),
+                    "neighbor terrain draft is stale"
+                );
+                ensure!(
+                    draft.remaining > 0,
+                    "neighbor terrain draft is already complete"
+                );
+                draft
+            }
+            None => {
+                let original_stages = batch
+                    .schedule
+                    .requirements()
+                    .map(|(position, _)| {
+                        Ok((
+                            position,
+                            batch
+                                .schedule
+                                .completed(position)
+                                .context("neighbor schedule entry missing")?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                CapturedNeighborTerrain {
+                    identity: Arc::clone(&self.identity),
+                    revision: Arc::clone(&batch.revision),
+                    original_stages,
+                    work: CapturedBiomeSchedule {
+                        identity: Arc::clone(&self.identity),
+                        schedule: batch.schedule.clone(),
+                        biomes: batch.biomes.clone(),
+                        terrain: BTreeMap::new(),
+                        new_terrain: BTreeMap::new(),
+                        generated_references: batch.generated_references.clone(),
+                        generated_starts: batch.generated_starts.clone(),
+                    },
+                    generated: Vec::new(),
+                    resumed: Vec::new(),
+                    saved: Vec::new(),
+                    #[cfg(test)]
+                    unstructured: Vec::new(),
+                    remaining: 0,
+                }
+            }
+        };
+        let mut seen = BTreeSet::new();
+        let positions: Vec<_> = std::iter::once(focus)
+            .chain(
+                draft
+                    .work
+                    .schedule
+                    .requirements()
+                    .filter_map(|(position, required)| {
+                        (required >= GenerationStage::Terrain).then_some(position)
+                    }),
+            )
+            .filter(|position| seen.insert(*position))
+            .collect();
+        let mut completed = 0;
+        let mut remaining = 0;
+        let original_world = batch.terrain.snapshot();
+        for position in positions {
+            check()?;
+            if draft
+                .work
+                .schedule
+                .completed(position)
+                .is_some_and(|stage| stage >= GenerationStage::Terrain)
+            {
+                continue;
+            }
+            let key = native_persistence::world::ChunkPos {
+                x: position.x,
+                z: position.z,
+            };
+            ensure!(
+                !batch.sources.contains_key(&key) && !original_world.chunks.contains_key(&position),
+                "neighbor terrain would replace an existing chunk"
+            );
+            ensure!(
+                draft
+                    .work
+                    .schedule
+                    .ready(position, GenerationStage::Terrain),
+                "neighbor terrain dependencies are incomplete"
+            );
+            let input = self.captured_terrain_input(&draft.work, position)?;
+            let (resume, keys) = match input {
+                CapturedTerrainInput::Saved { stage } => {
+                    ensure!(
+                        restored.world.chunks.contains_key(&position)
+                            && restored.heightmaps.contains_key(&position)
+                            && restored.postprocessing.contains_key(&position),
+                        "saved neighbor terrain was not restored"
+                    );
+                    if !draft.saved.iter().any(|(saved, _)| *saved == position) {
+                        draft.saved.push((position, stage));
+                    }
+                    continue;
+                }
+                CapturedTerrainInput::New { structure_keys } => (false, structure_keys),
+                CapturedTerrainInput::Resume { structure_keys } => (true, structure_keys),
+            };
+            if completed == limit {
+                remaining += 1;
+                continue;
+            }
+            let inferred;
+            let order = if let Some(order) = structure_orders.get(&position) {
+                let actual: BTreeSet<_> = order.iter().cloned().collect();
+                let expected: BTreeSet<_> = keys.iter().cloned().collect();
+                ensure!(
+                    order.len() == actual.len() && actual == expected,
+                    "neighbor structure order does not cover references exactly"
+                );
+                order.as_slice()
+            } else if keys.len() <= 1 {
+                keys.as_slice()
+            } else {
+                inferred = self
+                    .unambiguous_captured_terrain_order(&draft.work, position)?
+                    .with_context(|| {
+                        format!(
+                            "Java structure order is required for neighbor terrain {},{}",
+                            position.x, position.z
+                        )
+                    })?;
+                inferred.as_slice()
+            };
+            if resume {
+                self.run_captured_saved_terrain(&mut draft.work, evaluator, position, order)?;
+                draft.resumed.push(position);
+            } else {
+                self.run_captured_new_terrain_with_structure_order(
+                    &mut draft.work,
+                    evaluator,
+                    position,
+                    order,
+                )?;
+                draft.generated.push(position);
+                #[cfg(test)]
+                if keys.is_empty() {
+                    draft.unstructured.push(position);
+                }
+            }
+            completed += 1;
+        }
+        draft.remaining = remaining;
+        check()?;
+        self.context.packs().verify()?;
+        ensure!(
+            draft.matches_batch(batch),
+            "neighbor terrain inputs changed during preparation"
+        );
+        Ok(draft)
     }
 
     /// Build a source-bound partial structure draft. No status, terrain,

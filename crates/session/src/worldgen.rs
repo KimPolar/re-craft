@@ -3753,6 +3753,7 @@ impl QuartBiomeChunk {
 
 /// Biome chunks actually generated or loaded for the surrounding region.
 /// All entries must come from the same active data packs as the generator.
+#[derive(Clone)]
 pub struct BiomeNeighborhood {
     seed: i64,
     zoom_seed: i64,
@@ -10264,6 +10265,26 @@ mod tests {
             }
         }
         assert!(different, "fixture must cross a zoomed biome boundary");
+    }
+
+    #[test]
+    fn cloned_biome_neighborhood_shares_existing_chunks_but_not_new_entries() {
+        let biome = ResourceId::parse("minecraft:plains").unwrap();
+        let first = Arc::new(
+            QuartBiomeChunk::from_values([0, 0], 42, 0, 16, vec![biome.clone(); 64]).unwrap(),
+        );
+        let mut original = BiomeNeighborhood::new(42, 0, 16).unwrap();
+        original.insert(Arc::clone(&first)).unwrap();
+        let mut expanded = original.clone();
+        assert!(Arc::ptr_eq(expanded.chunk([0, 0]).unwrap(), &first));
+        expanded
+            .insert(Arc::new(
+                QuartBiomeChunk::from_values([1, 0], 42, 0, 16, vec![biome; 64]).unwrap(),
+            ))
+            .unwrap();
+        assert!(expanded.chunk([1, 0]).is_some());
+        assert!(original.chunk([1, 0]).is_none());
+        assert!(Arc::ptr_eq(original.chunk([0, 0]).unwrap(), &first));
     }
 
     #[test]

@@ -4078,6 +4078,7 @@ pub(crate) struct PreparedNeighborLiveInputs {
     saved: Vec<SavedChunkPos>,
     starts: Vec<ChunkPos>,
     biomes: Option<crate::fresh_generation::existing::CapturedNeighborBiomes>,
+    terrain_draft: Option<Box<crate::fresh_generation::existing::CapturedNeighborTerrain>>,
 }
 
 impl PreparedNeighborLiveInputs {
@@ -4104,7 +4105,7 @@ impl PreparedNeighborLiveInputs {
         inputs: MissingGenerationPostprocessingInputs,
     ) -> Result<PreparedMissingNeighborStarts> {
         let prepared = PreparedMissingNeighborStarts {
-            paused,
+            paused: Box::new(paused),
             inputs,
             live: self,
         };
@@ -4120,7 +4121,7 @@ impl PreparedNeighborLiveInputs {
 /// Later worker stages may also add references and biome volumes; terrain,
 /// light and spawn still need to be completed independently.
 pub(crate) struct PreparedMissingNeighborStarts {
-    paused: PausedMissingPostprocessing,
+    paused: Box<PausedMissingPostprocessing>,
     inputs: MissingGenerationPostprocessingInputs,
     live: PreparedNeighborLiveInputs,
 }
@@ -4166,6 +4167,11 @@ impl PreparedMissingNeighborStarts {
                             && batch.biomes().chunk([position.x, position.z]).is_some()
                     })
             })
+            && self
+                .live
+                .terrain_draft
+                .as_ref()
+                .is_none_or(|draft| draft.matches_batch(batch))
     }
 
     pub fn is_current(
@@ -4230,6 +4236,24 @@ impl PreparedMissingNeighborStarts {
             .cloned()
     }
 
+    #[cfg(test)]
+    pub(crate) fn prepared_terrain(
+        &self,
+    ) -> Option<&crate::fresh_generation::existing::CapturedNeighborTerrain> {
+        self.live.terrain_draft.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terrain_snapshot(&self) -> Arc<native_world::loaded::World> {
+        self.paused
+            .spawned
+            .initialized
+            .state
+            .batch
+            .terrain()
+            .snapshot()
+    }
+
     pub fn into_checked_parts(
         self,
         streamer: &ChunkStreamer,
@@ -4240,7 +4264,7 @@ impl PreparedMissingNeighborStarts {
             crate::generation_staging::discard_async(self);
             anyhow::bail!("prepared neighbor starts are stale");
         }
-        Ok((self.paused, self.live))
+        Ok((*self.paused, self.live))
     }
 
     pub fn into_replay_parts(
@@ -4253,7 +4277,7 @@ impl PreparedMissingNeighborStarts {
             crate::generation_staging::discard_async(self);
             anyhow::bail!("prepared neighbor starts cannot replay current ticks");
         }
-        Ok((self.paused, self.live))
+        Ok((*self.paused, self.live))
     }
 }
 
@@ -4411,8 +4435,9 @@ impl MissingNeighborStartPreparationWorker {
                             saved,
                             starts,
                             biomes: None,
+                            terrain_draft: None,
                         },
-                        paused,
+                        paused: Box::new(paused),
                         inputs: worker_inputs,
                     })
                 })();
@@ -4616,6 +4641,151 @@ impl MissingNeighborBiomeWorker {
 }
 
 impl Drop for MissingNeighborBiomeWorker {
+    fn drop(&mut self) {
+        self.cancel();
+        crate::generation_staging::discard_receiver(&mut self.result);
+    }
+}
+
+pub(crate) struct MissingNeighborTerrainStartError {
+    pub prepared: PreparedMissingNeighborStarts,
+    pub error: anyhow::Error,
+}
+
+/// Prepare additional terrain in bounded batches without replacing the
+/// terrain snapshot retained by an interrupted postprocessing pass.
+pub(crate) struct MissingNeighborTerrainWorker {
+    observed: MissingGenerationTargets,
+    inputs: MissingGenerationPostprocessingInputs,
+    cancelled: Arc<AtomicBool>,
+    result: Receiver<Result<PreparedMissingNeighborStarts>>,
+    finished: bool,
+}
+
+impl MissingNeighborTerrainWorker {
+    pub fn start(
+        prepared: PreparedMissingNeighborStarts,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: MissingGenerationPostprocessingInputs,
+        limit: usize,
+        structure_orders: BTreeMap<ChunkPos, Vec<native_resources::packs::ResourceId>>,
+    ) -> std::result::Result<Self, MissingNeighborTerrainStartError> {
+        if !prepared.is_current(streamer, session, &inputs)
+            || prepared.live.biomes.is_none()
+            || prepared
+                .live
+                .terrain_draft
+                .as_ref()
+                .is_some_and(|draft| draft.remaining() == 0)
+            || limit == 0
+        {
+            return Err(MissingNeighborTerrainStartError {
+                prepared,
+                error: anyhow::anyhow!(
+                    "neighbor terrain inputs are stale, incomplete or already prepared, or limit is zero"
+                ),
+            });
+        }
+        let observed = prepared.paused.spawned.initialized.state.observed.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let (sender, result) = mpsc::channel();
+        crate::generation_staging::spawn_with_payload(
+            (prepared, structure_orders),
+            move |(mut prepared, structure_orders)| {
+                let work = (|| -> Result<_> {
+                    let state = &mut prepared.paused.spawned.initialized.state;
+                    let stamp = state.observed.stamp.clone();
+                    let check = || -> Result<()> {
+                        anyhow::ensure!(
+                            !worker_cancelled.load(Ordering::Acquire) && stamp.is_current(),
+                            "neighbor terrain preparation was cancelled or became stale"
+                        );
+                        Ok(())
+                    };
+                    let draft = state.generator.prepare_captured_neighbor_terrain(
+                        &state.batch,
+                        &state.restored,
+                        &mut state.evaluator,
+                        prepared.live.terrain_draft.take().map(|draft| *draft),
+                        prepared.live.neighbor,
+                        limit,
+                        &structure_orders,
+                        &check,
+                    )?;
+                    check()?;
+                    prepared.live.terrain_draft = Some(Box::new(draft));
+                    Ok(prepared)
+                })();
+                let _ = sender.send(work);
+            },
+            |task| {
+                thread::Builder::new()
+                    .name("missing-neighbor-terrain".into())
+                    .spawn(task)
+                    .map(|_| ())
+            },
+        )
+        .map_err(|((prepared, _), error)| MissingNeighborTerrainStartError {
+            prepared,
+            error: anyhow::Error::new(error).context("cannot start neighbor terrain preparation"),
+        })?;
+        Ok(Self {
+            observed,
+            inputs,
+            cancelled,
+            result,
+            finished: false,
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn try_result(
+        &mut self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> Result<Option<MissingNeighborStartPreparationResult>> {
+        if self.finished {
+            return Ok(None);
+        }
+        let result = match self.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                self.finished = true;
+                anyhow::bail!("neighbor terrain preparation stopped unexpectedly");
+            }
+        };
+        self.finished = true;
+        let prepared = result?;
+        if self.cancelled.load(Ordering::Acquire)
+            || !self.observed.is_current(streamer, session)
+            || prepared.inputs != self.inputs
+        {
+            crate::generation_staging::discard_async(prepared);
+            anyhow::bail!("neighbor terrain preparation was cancelled or became stale");
+        }
+        if prepared.is_current(streamer, session, inputs) {
+            Ok(Some(MissingNeighborStartPreparationResult::Completed(
+                prepared,
+            )))
+        } else if prepared.can_replay_ticks(streamer, session, inputs) {
+            Ok(Some(
+                MissingNeighborStartPreparationResult::NeedsTickReplay(prepared),
+            ))
+        } else {
+            crate::generation_staging::discard_async(prepared);
+            anyhow::bail!("live inputs changed during neighbor terrain preparation");
+        }
+    }
+}
+
+impl Drop for MissingNeighborTerrainWorker {
     fn drop(&mut self) {
         self.cancel();
         crate::generation_staging::discard_receiver(&mut self.result);

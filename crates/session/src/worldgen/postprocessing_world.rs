@@ -3231,7 +3231,7 @@ enum DryBlock {
     Mushroom,
     Leaves,
     LeafLitter,
-    ShortGrass,
+    Vegetation,
     Snowy,
     WallTorch,
 }
@@ -3508,9 +3508,12 @@ fn leaf_distance(state: &BlockState) -> Result<Option<u8>> {
 }
 
 fn supported_postprocessing_block(state: &BlockState) -> Result<DryBlock> {
-    if state.name == "minecraft:short_grass" {
-        ensure!(state.properties.is_empty(), "invalid generated short grass state");
-        return Ok(DryBlock::ShortGrass);
+    if matches!(
+        state.name.as_str(),
+        "minecraft:short_grass" | "minecraft:fern" | "minecraft:dandelion" | "minecraft:poppy"
+    ) {
+        ensure!(state.properties.is_empty(), "invalid generated vegetation state");
+        return Ok(DryBlock::Vegetation);
     }
     if state.name == "minecraft:leaf_litter" {
         ensure!(
@@ -6234,7 +6237,7 @@ impl GeneratedBlockView<'_> {
         }
         if matches!(
             supported_postprocessing_block(&old)?,
-            DryBlock::LeafLitter | DryBlock::ShortGrass
+            DryBlock::LeafLitter | DryBlock::Vegetation
         ) {
             ensure!(
                 native_world::block_light::same_light_behavior(&old, next) == Some(true)
@@ -7020,7 +7023,7 @@ impl ShapeEdgeWorld for GeneratedBlockView<'_> {
                     });
                 }
             }
-            DryBlock::ShortGrass if direction == [0, -1, 0] => {
+            DryBlock::Vegetation if direction == [0, -1, 0] => {
                 let tags = self.vegetation_tags.context("vegetation support tag unavailable")?;
                 let below = self.read([pos[0], pos[1].wrapping_sub(1), pos[2]])?;
                 if !tags.contains(
@@ -7076,7 +7079,7 @@ impl ShapeEdgeWorld for GeneratedBlockView<'_> {
                     }
                 }
             }
-            DryBlock::Plain | DryBlock::Mushroom | DryBlock::ShortGrass => {}
+            DryBlock::Plain | DryBlock::Mushroom | DryBlock::Vegetation => {}
         }
         Ok(state.clone())
     }

@@ -59,6 +59,7 @@ fn state(name: &str) -> BlockState {
 }
 
 fn setup(
+    plant: &'static str,
     support: &'static str,
     tagged: bool,
     isolated: bool,
@@ -76,7 +77,7 @@ fn setup(
     .as_mut()
     .context("block states missing")?
     .fill(fill);
-    let grass = world.intern_state(state("short_grass"));
+    let grass = world.intern_state(state(plant));
     let support_state = world.intern_state(state(support));
     world.set_block_id(8, 8, 8, grass)?;
     world.set_block_id(8, 7, 8, support_state)?;
@@ -96,6 +97,9 @@ fn setup(
         "water",
         "oak_slab",
         "short_grass",
+        "fern",
+        "dandelion",
+        "poppy",
     ]
     .into_iter()
     .map(|id| format!("minecraft:{id}"))
@@ -116,8 +120,8 @@ fn setup(
     Ok((stage, chunk))
 }
 
-fn grass_case(support: &'static str, tagged: bool) -> Result<String> {
-    let (mut stage, chunk) = setup(support, tagged, false)?;
+fn grass_case(plant: &'static str, support: &'static str, tagged: bool) -> Result<String> {
+    let (mut stage, chunk) = setup(plant, support, tagged, false)?;
     let original = Arc::clone(&stage.source);
     let tags = Arc::clone(
         stage
@@ -133,10 +137,10 @@ fn grass_case(support: &'static str, tagged: bool) -> Result<String> {
         .block(8, 8, 8)
         .context("grass result missing")?;
     let removed = !tagged;
-    assert_eq!(*after, state(if removed { "air" } else { "short_grass" }));
+    assert_eq!(*after, state(if removed { "air" } else { plant }));
     assert_eq!(
         *original.block(8, 8, 8).context("source missing")?,
-        state("short_grass")
+        state(plant)
     );
     assert_eq!(result.edits.len(), usize::from(removed));
     assert!(result.light_checks.is_empty());
@@ -149,8 +153,8 @@ fn grass_case(support: &'static str, tagged: bool) -> Result<String> {
             .context("result tags missing")?
     ));
     Ok(format!(
-        "{support} {tagged} {} {} {} 0 0 0 {}",
-        if removed { "air" } else { "short_grass" },
+        "{plant} {support} {tagged} {} {} {} 0 0 0 {}",
+        if removed { "air" } else { plant },
         usize::from(removed),
         if removed { 276 } else { -1 },
         LegacyRandom::new(-17).next_int(),
@@ -158,14 +162,16 @@ fn grass_case(support: &'static str, tagged: bool) -> Result<String> {
 }
 
 #[test]
-fn marked_short_grass_uses_active_support_tag_and_guards_missing_inputs() -> Result<()> {
-    assert!(grass_case("stone", true)?.contains("short_grass 0 -1"));
-    assert!(grass_case("dirt", false)?.contains("air 1 276"));
-    let mut invalid = state("short_grass");
-    invalid.properties.insert("extra".into(), "true".into());
-    assert!(supported_postprocessing_block(&invalid).is_err());
+fn marked_vegetation_uses_active_support_tag_and_guards_missing_inputs() -> Result<()> {
+    for plant in ["short_grass", "fern", "dandelion", "poppy"] {
+        assert!(grass_case(plant, "stone", true)?.contains(&format!("{plant} 0 -1")));
+        assert!(grass_case(plant, "dirt", false)?.contains("air 1 276"));
+        let mut invalid = state(plant);
+        invalid.properties.insert("extra".into(), "true".into());
+        assert!(supported_postprocessing_block(&invalid).is_err());
+    }
     for missing_tag in [false, true] {
-        let (mut stage, chunk) = setup("air", false, true)?;
+        let (mut stage, chunk) = setup("short_grass", "air", false, true)?;
         if missing_tag {
             stage.set_vegetation_tags(None);
         }
@@ -182,24 +188,26 @@ fn marked_short_grass_uses_active_support_tag_and_guards_missing_inputs() -> Res
 #[cfg(target_os = "windows")]
 #[test]
 #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
-fn marked_short_grass_postprocessing_matches_java() -> Result<()> {
+fn marked_vegetation_postprocessing_matches_java() -> Result<()> {
     let actual = super::tests::java_results(
         "GeneratedShortGrassPostprocessingOracle",
         include_str!("../../tests/java/GeneratedShortGrassPostprocessingOracle.java"),
     );
     let mut expected = Vec::new();
-    for support in [
-        "stone",
-        "air",
-        "dirt",
-        "grass_block",
-        "farmland",
-        "oak_leaves",
-        "water",
-        "oak_slab",
-    ] {
-        for tagged in [false, true] {
-            expected.push(grass_case(support, tagged)?);
+    for plant in ["short_grass", "fern", "dandelion", "poppy"] {
+        for support in [
+            "stone",
+            "air",
+            "dirt",
+            "grass_block",
+            "farmland",
+            "oak_leaves",
+            "water",
+            "oak_slab",
+        ] {
+            for tagged in [false, true] {
+                expected.push(grass_case(plant, support, tagged)?);
+            }
         }
     }
     assert_eq!(actual, expected);

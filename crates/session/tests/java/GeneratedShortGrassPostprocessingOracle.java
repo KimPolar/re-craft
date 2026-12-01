@@ -74,17 +74,19 @@ public class GeneratedShortGrassPostprocessingOracle {
         var level = (FakeLevel) unsafe.allocateInstance(FakeLevel.class);
         var chunk = (FakeChunk) unsafe.allocateInstance(FakeChunk.class);
         set(chunk, "upgradeData", unsafe.allocateInstance(FakeUpgrade.class));
-        var grass = Blocks.SHORT_GRASS.defaultBlockState();
-        if (!grass.getFluidState().isEmpty() || grass.hasBlockEntity() || PoiTypes.hasPoi(grass)
-                || grass.getPostProcessPos(null, POS) != null
-                || LightEngine.hasDifferentLightProperties(grass, Blocks.AIR.defaultBlockState())) {
-            throw new AssertionError("unsupported short grass side effects");
-        }
         var bind = Holder.Reference.class.getDeclaredMethod("bindTags", Collection.class);
         bind.setAccessible(true);
         var supports = List.of(Blocks.STONE, Blocks.AIR, Blocks.DIRT, Blocks.GRASS_BLOCK,
                 Blocks.FARMLAND, Blocks.OAK_LEAVES, Blocks.WATER, Blocks.OAK_SLAB);
         out.println("BEGIN_RESULT");
+        for (var plant : List.of(Blocks.SHORT_GRASS, Blocks.FERN, Blocks.DANDELION, Blocks.POPPY)) {
+        var grass = plant.defaultBlockState();
+        if (plant.getStateDefinition().getPossibleStates().size() != 1
+                || !grass.getFluidState().isEmpty() || grass.hasBlockEntity() || PoiTypes.hasPoi(grass)
+                || grass.getPostProcessPos(null, POS) != null
+                || LightEngine.hasDifferentLightProperties(grass, Blocks.AIR.defaultBlockState())) {
+            throw new AssertionError("unsupported vegetation side effects: " + grass);
+        }
         for (var support : supports) for (boolean tagged : List.of(false, true)) {
             bind.invoke(support.builtInRegistryHolder(), tagged ? List.of(BlockTags.SUPPORTS_VEGETATION) : List.of());
             states.clear(); states.put(POS, grass); states.put(POS.below(), support.defaultBlockState());
@@ -100,10 +102,11 @@ public class GeneratedShortGrassPostprocessingOracle {
             chunk.postProcessGeneration(level);
             var after = states.get(POS);
             if (!after.isAir() && after != grass) throw new AssertionError("short grass state changed");
-            out.printf("%s %s %s %d %d %d %d %d %d%n",
-                BuiltInRegistries.BLOCK.getKey(support).getPath(), tagged,
+            out.printf("%s %s %s %s %d %d %d %d %d %d%n",
+                BuiltInRegistries.BLOCK.getKey(plant).getPath(), BuiltInRegistries.BLOCK.getKey(support).getPath(), tagged,
                 BuiltInRegistries.BLOCK.getKey(after.getBlock()).getPath(), writes, flags,
                 tickAttempts, blockTicks.pack(100).size(), fluidTicks.pack(100).size(), random.nextInt());
+        }
         }
         out.println("END_RESULT");
     }

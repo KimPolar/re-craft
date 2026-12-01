@@ -1117,15 +1117,41 @@ pub struct PlayerStateDraft(PlayerInventoryDraft);
 pub struct NewPlayerStateDraft {
     uuid: [i32; 4],
     draft: PlayerStateDraft,
+    required_random_sequences: Option<native_persistence::random_sequences::RandomSequences>,
 }
 
 impl NewPlayerStateDraft {
     pub(crate) fn from_session(uuid: [i32; 4], draft: PlayerStateDraft) -> Self {
-        Self { uuid, draft }
+        Self {
+            uuid,
+            draft,
+            required_random_sequences: None,
+        }
     }
 
+    pub(crate) fn from_session_with_random_sequences(
+        uuid: [i32; 4],
+        draft: PlayerStateDraft,
+        sequences: native_persistence::random_sequences::RandomSequences,
+    ) -> Self {
+        Self {
+            uuid,
+            draft,
+            required_random_sequences: Some(sequences),
+        }
+    }
+
+    /// This player document is an intermediate draft; required random streams
+    /// and all other world changes must be committed in the same transaction.
     pub fn document(&self) -> &NamedTag {
         self.draft.document()
+    }
+
+    /// These streams must be committed together with the new world.
+    pub fn required_random_sequences(
+        &self,
+    ) -> Option<&native_persistence::random_sequences::RandomSequences> {
+        self.required_random_sequences.as_ref()
     }
 
     /// Add the player and level identity to a partial world transaction.
@@ -1136,6 +1162,10 @@ impl NewPlayerStateDraft {
         level_source: &NamedTag,
         game_time: i64,
     ) -> Result<()> {
+        ensure!(
+            self.required_random_sequences.is_none(),
+            "generated random sequences require a coordinated world save"
+        );
         plan.add_new_singleplayer(self.uuid, level_source, game_time, self.document(), |_| {
             Ok(())
         })
@@ -1154,7 +1184,7 @@ pub fn draft_new_player_state(
 ) -> Result<NewPlayerStateDraft> {
     let source = new_player_source(uuid, enchantment_seed, state.game_mode, flying)?;
     let draft = draft_player_state(&source, state, inventory)?;
-    Ok(NewPlayerStateDraft { uuid, draft })
+    Ok(NewPlayerStateDraft::from_session(uuid, draft))
 }
 
 pub(crate) fn new_player_source(

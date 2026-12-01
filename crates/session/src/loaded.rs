@@ -1959,6 +1959,7 @@ pub struct LoadedSession {
     initial_game_time_set: bool,
     generated_ticks_installed: bool,
     generated_drops_installed: bool,
+    generated_drop_sequence_baseline: Option<Vec<u8>>,
     level_time_source: Option<Arc<native_persistence::nbt::NamedTag>>,
     biome_climates: Option<Arc<BTreeMap<String, native_resources::biome_climate::BiomeClimate>>>,
     generator_sea_level: Option<i32>,
@@ -4040,6 +4041,34 @@ impl LoadedSession {
             self.player_uuid == Some(*uuid),
             "new player identity changed"
         );
+        if self.generated_drop_sequence_baseline.is_some() {
+            let sequences = self
+                .random_sequences
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("generated random sequences are missing"))?;
+            anyhow::ensure!(
+                self.generated_drops_installed
+                    && self.saved_world_session.is_none()
+                    && self.tick == 0
+                    && self.accumulated == Duration::ZERO
+                    && self.chest_dirty_chunks.is_empty()
+                    && sequences.data.is_dirty()
+                    && sequences.data.source().is_none()
+                    && self.world_seed == Some(sequences.world_seed),
+                "changed random sequences require a coordinated world save"
+            );
+            let current = native_persistence::nbt::write(&sequences.data.draft()?)?;
+            anyhow::ensure!(
+                self.generated_drop_sequence_baseline.as_ref() == Some(&current),
+                "generated random sequences changed after the initial checkpoint"
+            );
+            let draft = self.draft_player_state_inner(source)?;
+            return Ok(crate::player_data::NewPlayerStateDraft::from_session_with_random_sequences(
+                *uuid,
+                draft,
+                sequences.data.clone(),
+            ));
+        }
         let draft = self.draft_player_state(source)?;
         Ok(crate::player_data::NewPlayerStateDraft::from_session(
             *uuid, draft,
@@ -11297,6 +11326,7 @@ impl LoadedSession {
             initial_game_time_set: false,
             generated_ticks_installed: false,
             generated_drops_installed: false,
+            generated_drop_sequence_baseline: None,
             level_time_source: None,
             biome_climates: None,
             generator_sea_level: None,
@@ -12361,6 +12391,14 @@ impl LoadedSession {
             "generated block destroy events require listener integration"
         );
 
+        let sequence_baseline = if drops.random_sequences().is_dirty()
+            && drops.random_sequences().source().is_none()
+        {
+            Some(native_persistence::nbt::write(&drops.random_sequences().draft()?)?)
+        } else {
+            None
+        };
+
         let mut prepared = Vec::new();
         let mut saved_items = Vec::new();
         let mut activated_chunks = BTreeSet::new();
@@ -12478,6 +12516,7 @@ impl LoadedSession {
             world_seed: drops.world_seed(),
             data: drops.random_sequences().clone(),
         });
+        self.generated_drop_sequence_baseline = sequence_baseline;
         self.generated_drops_installed = true;
         Ok(())
     }
@@ -76952,6 +76991,68 @@ pub(crate) mod tests {
         );
         assert_ne!(session.motion.position, position);
         session.set_player_uuid(Some([1, 2, 3, 4]));
+        assert!(session.draft_new_player_state().is_err());
+    }
+
+    #[test]
+    fn new_player_draft_keeps_generated_random_sequences_coordinated() {
+        use crate::worldgen::postprocessing_drops::GeneratedBlockDrops;
+        use native_core::random::{LegacyRandom, XoroshiroRandom};
+        use native_persistence::{
+            nbt::{NamedTag, Tag},
+            random_sequences::RandomSequences,
+        };
+
+        let mut sequences = RandomSequences::read(None).unwrap();
+        let mut random = sequences.get("minecraft:blocks/short_grass", 42).unwrap();
+        random.next_long();
+        sequences
+            .set("minecraft:blocks/short_grass", &random)
+            .unwrap();
+        let expected = sequences.draft().unwrap();
+        let drops = GeneratedBlockDrops::new(
+            test_ladder_loot(),
+            42,
+            sequences.clone(),
+            LegacyRandom::new(1),
+            XoroshiroRandom::new(2),
+            true,
+        );
+        let mut session = session();
+        session.install_initial_generated_drops(&drops).unwrap();
+        session.set_new_player_last_death().unwrap();
+        session.initialize_new_player().unwrap();
+        let player_source = session.new_player_source.as_ref().unwrap().1.clone();
+        assert!(session.draft_player_state(&player_source).is_err());
+        let draft = session.draft_new_player_state().unwrap();
+        assert_eq!(
+            draft.required_random_sequences().unwrap().draft().unwrap(),
+            expected
+        );
+        let mut plan = native_persistence::save::WorldSavePlan::new();
+        let level = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![]),
+        };
+        assert!(draft.add_to_save_plan(&mut plan, &level, 0).is_err());
+        assert!(!plan.has_random_sequences());
+
+        random.next_long();
+        session
+            .random_sequences
+            .as_mut()
+            .unwrap()
+            .data
+            .set("minecraft:blocks/short_grass", &random)
+            .unwrap();
+        assert!(session.draft_new_player_state().is_err());
+        session.random_sequences.as_mut().unwrap().data = RandomSequences::read(None).unwrap();
+        assert!(session.draft_new_player_state().is_err());
+        session.random_sequences.as_mut().unwrap().data = sequences;
+        session.world_seed = Some(43);
+        assert!(session.draft_new_player_state().is_err());
+        session.world_seed = Some(42);
+        session.tick = 1;
         assert!(session.draft_new_player_state().is_err());
     }
 

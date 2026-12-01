@@ -1023,6 +1023,128 @@ fn pending_beehive_promotion_requires_a_valid_state() -> Result<()> {
     Ok(())
 }
 
+fn converted_feature_mark_trace() -> Result<Vec<String>> {
+    use crate::worldgen::postprocessing::PostprocessingTask;
+    use native_resources::disk_feature::DiskWorld;
+
+    let (mut terrain, mut stage, chunk) = fixture(true, "none");
+    terrain.height = 32;
+    let world = Arc::make_mut(&mut terrain.world);
+    let second = Arc::clone(&world.chunks[&chunk].sections[&0]);
+    Arc::make_mut(world.chunks.get_mut(&chunk).unwrap())
+        .sections
+        .insert(1, second);
+    terrain.postprocessing.insert(
+        chunk,
+        vec![false; 2 * native_world::loaded::BLOCK_COUNT].into(),
+    );
+    let tags = ore_tags();
+    let motion = height_tags();
+    let mut region = terrain.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    for pos in [
+        [1, 8, 1],
+        [2, 8, 1],
+        [4, 8, 1],
+        [4, 8, 1],
+        [3, 24, 1],
+        [5, 24, 1],
+    ] {
+        DiskWorld::mark_postprocessing(&mut region, pos)?;
+    }
+    region.finish()?;
+    let marks = Arc::clone(terrain.feature_postprocessing.get(&chunk).unwrap());
+    let xs = |marks: &native_core::postprocessing::PostProcessing, section: usize| {
+        marks.sections()[section]
+            .iter()
+            .map(|offset| marks.unpack(section, *offset, chunk.x, chunk.z).unwrap()[0].to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut rows = vec![
+        format!("proto0 {}", xs(&marks, 0)),
+        format!("proto1 {}", xs(&marks, 1)),
+    ];
+    let bounds = HeightBounds {
+        min_y: 0,
+        max_y: 32,
+    };
+    let heights = [8; 256];
+    let data = encode_generated_heightmaps(
+        bounds,
+        &GeneratedHeightmaps {
+            world_surface: Some(&heights),
+            ocean_floor: Some(&heights),
+            motion_blocking: Some(&heights),
+            motion_blocking_no_leaves: Some(&heights),
+            ..Default::default()
+        },
+    )?;
+    stage.max_y = 32;
+    stage.heightmaps.insert(
+        chunk,
+        FullHeightmaps::from_converted(bounds, &generated_full_heightmaps(bounds, &data)?)?,
+    );
+    stage
+        .region
+        .tasks
+        .insert(chunk, PostprocessingTask::new(Arc::clone(&marks), chunk));
+    stage.source = terrain.snapshot();
+    stage.world = terrain.snapshot();
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    for pos in [[6, 8, 1], [6, 8, 1], [7, 24, 1]] {
+        DiskWorld::mark_postprocessing(&mut region, pos)?;
+    }
+    region.finish()?;
+    let after = input.terrain.feature_postprocessing.get(&chunk).unwrap();
+    assert!(Arc::ptr_eq(&marks, after));
+    rows.push(format!("full0 {}", xs(after, 0)));
+    rows.push(format!("full1 {}", xs(after, 1)));
+    assert_eq!(input.block_writes()?.len(), 0);
+    assert!(input.has_current_block_snapshot(&terrain, &stage));
+    assert!(input.has_current_tick_snapshot(&stage));
+    assert!(input.has_current_block_entity_snapshot(&stage));
+
+    while !stage.poll(chunk, 64)? {}
+    let mut late = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region = late.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    DiskWorld::mark_postprocessing(&mut region, [8, 8, 1])?;
+    region.finish()?;
+    assert!(Arc::ptr_eq(
+        &marks,
+        &late.terrain.feature_postprocessing[&chunk]
+    ));
+    rows.push("after_clear 0".into());
+    Ok(rows)
+}
+
+#[test]
+fn converted_feature_postprocessing_marks_are_ignored() -> Result<()> {
+    assert_eq!(
+        converted_feature_mark_trace()?,
+        [
+            "proto0 1,2,4,4",
+            "proto1 3,5",
+            "full0 1,2,4,4",
+            "full1 3,5",
+            "after_clear 0"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn converted_feature_postprocessing_marks_match_java() -> Result<()> {
+    let java = super::tests::java_results(
+        "ConvertedFeatureMarkOracle",
+        include_str!("../../tests/java/ConvertedFeatureMarkOracle.java"),
+    );
+    assert_eq!(converted_feature_mark_trace()?, java);
+    Ok(())
+}
+
 #[test]
 fn captured_block_entity_snapshot_detects_content_and_map_history_changes() -> Result<()> {
     use native_persistence::nbt::Tag;

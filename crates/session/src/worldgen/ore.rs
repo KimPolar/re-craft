@@ -8311,6 +8311,11 @@ impl DiskWorld for DecorationRegion<'_> {
                 self.world.chunks.contains_key(&pos),
                 "postprocessing chunk is missing"
             );
+            // LevelChunk inherits ChunkAccess's warning-only implementation;
+            // only ProtoChunk records new postprocessing marks in 26.3.
+            if self.target.converted_feature_chunks.contains(&pos) {
+                return Ok(());
+            }
             if !self.feature_marks.contains_key(&pos) {
                 let marks = native_core::postprocessing::PostProcessing::new(
                     self.target.min_y,

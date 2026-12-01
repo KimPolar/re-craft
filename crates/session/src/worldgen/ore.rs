@@ -7393,6 +7393,8 @@ impl native_resources::tree_leaf_update::ShapeEdgeWorld for DecorationRegion<'_>
                             .get("honey_level")
                             .is_some_and(|v| v == "0"))
                     || (state.properties.is_empty()
+                        && (state.name == "minecraft:raw_gold_block" || generated_ore_state(state)?))
+                    || (state.properties.is_empty()
                         && matches!(
                             state.name.as_str(),
                             "minecraft:air"
@@ -26181,7 +26183,7 @@ mod tests {
     }
 
     #[test]
-    fn tree_edge_clay_is_inert_and_rejects_invalid_state() {
+    fn tree_edge_clay_and_ores_are_inert_and_reject_invalid_states() {
         use native_resources::tree_leaf_update::ShapeEdgeWorld;
         let (mut terrain, tags, motion, _) = fixture();
         let center = ChunkPos { x: 0, z: 0 };
@@ -26189,38 +26191,46 @@ mod tests {
             .decoration_region(&tags, &motion, BTreeSet::from([center]))
             .unwrap();
         let pos = [8, 8, 8];
-        let mut clay = state("clay");
-        assert_eq!(
-            ShapeEdgeWorld::update_shape(
-                &mut region,
-                pos,
-                &clay,
-                [1, 0, 0],
-                [9, 8, 8],
-                &state("stone"),
-            )
-            .unwrap(),
-            clay
-        );
-        assert!(region.world.saved_block_ticks.is_empty());
-        assert!(region.world.saved_fluid_ticks.is_empty());
-        clay.properties.insert("unexpected".into(), "true".into());
-        assert!(
-            ShapeEdgeWorld::update_shape(
-                &mut region,
-                pos,
-                &clay,
-                [1, 0, 0],
-                [9, 8, 8],
-                &state("stone"),
-            )
-            .is_err()
-        );
+        for name in [
+            "clay",
+            "coal_ore",
+            "deepslate_coal_ore",
+            "raw_iron_block",
+            "raw_gold_block",
+        ] {
+            let mut block = state(name);
+            assert_eq!(
+                ShapeEdgeWorld::update_shape(
+                    &mut region,
+                    pos,
+                    &block,
+                    [1, 0, 0],
+                    [9, 8, 8],
+                    &state("stone"),
+                )
+                .unwrap(),
+                block
+            );
+            assert!(region.world.saved_block_ticks.is_empty());
+            assert!(region.world.saved_fluid_ticks.is_empty());
+            block.properties.insert("unexpected".into(), "true".into());
+            assert!(
+                ShapeEdgeWorld::update_shape(
+                    &mut region,
+                    pos,
+                    &block,
+                    [1, 0, 0],
+                    [9, 8, 8],
+                    &state("stone"),
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]
     #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
-    fn tree_edge_falling_and_clay_updates_match_java() {
+    fn tree_edge_falling_clay_and_ore_updates_match_java() {
         use native_resources::tree_leaf_update::ShapeEdgeWorld;
         use std::{path::PathBuf, process::Command};
         let game = std::env::var_os("MINECRAFT_DIR")
@@ -26275,7 +26285,14 @@ mod tests {
         let mut region = terrain
             .decoration_region(&tags, &motion, BTreeSet::from([center]))
             .unwrap();
-        let names = ["sand", "red_sand", "gravel", "clay"];
+        let names = [
+            "sand", "red_sand", "gravel", "clay", "coal_ore", "deepslate_coal_ore",
+            "iron_ore", "deepslate_iron_ore", "copper_ore", "deepslate_copper_ore",
+            "gold_ore", "deepslate_gold_ore", "emerald_ore", "deepslate_emerald_ore",
+            "lapis_ore", "deepslate_lapis_ore", "diamond_ore", "deepslate_diamond_ore",
+            "nether_gold_ore", "nether_quartz_ore", "raw_iron_block", "raw_copper_block",
+            "raw_gold_block",
+        ];
         let neighbors = ["air", "stone", "oak_log"];
         let mut count = 0;
         for line in output.lines().filter_map(|line| line.strip_prefix("F ")) {
@@ -26311,7 +26328,7 @@ mod tests {
                 parts[3].parse::<bool>().unwrap(),
                 "{line}"
             );
-            if names[kind] == "clay" {
+            if kind >= 3 {
                 assert_eq!(parts[4], "-", "{line}");
                 assert!(region.world.saved_block_ticks.is_empty(), "{line}");
                 assert!(region.world.saved_fluid_ticks.is_empty(), "{line}");
@@ -26326,7 +26343,7 @@ mod tests {
             }
             count += 1;
         }
-        assert_eq!(count, 4 * 6 * 3);
+        assert_eq!(count, names.len() * 6 * 3);
     }
 
     #[test]

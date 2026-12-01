@@ -2,12 +2,20 @@ use std::{fs, io::Write, path::PathBuf, process::Command};
 
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, write::GzEncoder};
+use glam::DVec3;
 use native_persistence::{
     anvil,
     level_data::{NewLevelData, NewWorldDifficulty, NewWorldGameType, draft_new_level_data},
     nbt::{self, NamedTag, Tag},
     save::{WorldSavePlan, WorldWriteGuard},
     world::{DimensionId, RespawnData, WorldReader},
+};
+use native_session::{
+    GameMode,
+    experience::Experience,
+    inventory::PlayerInventory,
+    player_data::{PlayerSaveState, SavedPlayerMotion, draft_new_player_state},
+    survival::PlayerVitals,
 };
 
 fn data_fields(document: &mut NamedTag) -> Result<&mut Vec<(nbt::JavaString, Tag)>> {
@@ -87,7 +95,7 @@ fn java_level_storage_opens_and_saves_rust_metadata() -> Result<()> {
         game_time: 123,
         initialized: true,
         last_played_ms: 123456789,
-        singleplayer_uuid: Some([1, 2, 3, 4]),
+        singleplayer_uuid: None,
         packs: None,
         server_brands: &["vanilla".into()],
         was_modded: false,
@@ -184,9 +192,29 @@ fn java_level_storage_opens_and_saves_rust_metadata() -> Result<()> {
     assert_eq!(fs::read(world.join("level.dat"))?, java_level_bytes);
     assert_eq!(fs::read(world.join("level.dat_old"))?, java_backup_bytes);
 
+    let uuid = [1, 2, 3, 4];
+    let player_state = PlayerSaveState {
+        position: DVec3::new(12.5, 72.0, -17.5),
+        motion: SavedPlayerMotion {
+            velocity: DVec3::ZERO,
+            on_ground: true,
+            fall_distance: 0.0,
+        },
+        yaw: 30.0,
+        pitch: -10.0,
+        dimension: "minecraft:overworld".into(),
+        game_mode: GameMode::Survival,
+        vitals: PlayerVitals::default(),
+        experience: Experience::default(),
+        score: 0,
+    };
+    let player =
+        draft_new_player_state(uuid, 55, &player_state, &PlayerInventory::default(), false)?;
     let mut plan = WorldSavePlan::new();
-    plan.add_level_time(&java_saved, 456)?;
+    player.add_to_save_plan(&mut plan, &java_saved, 456)?;
     let written = guard.write_plan(plan, |_, _| Ok(()))?;
+    let player_path = world.join("players/data/00000001-0000-0002-0000-000300000004.dat");
+    assert_eq!(written.player_paths, vec![player_path.canonicalize()?]);
     let mut rust_backup = nbt::read_gzip(fs::File::open(
         written.backup_directory.join("world-data/level.dat"),
     )?)?;
@@ -206,9 +234,14 @@ fn java_level_storage_opens_and_saves_rust_metadata() -> Result<()> {
     let (_, mut rust_saved) = anvil::read_level_document(&world)?;
     assert_eq!(WorldReader::validate_level_game_time(&rust_saved)?, 456);
     replace_field(&mut expected, "Time", Tag::Long(456))?;
+    data_fields(&mut expected)?.push(("singleplayer_uuid".into(), Tag::IntArray(uuid.to_vec())));
     canonicalize(&mut rust_saved.value);
     canonicalize(&mut expected.value);
     assert_eq!(rust_saved, expected);
+    let reader = WorldReader::open(&world, DimensionId::parse("minecraft:overworld")?)?;
+    assert_eq!(reader.singleplayer_uuid_words()?, Some(uuid));
+    assert_eq!(reader.read_player()?.as_ref(), Some(player.document()));
+    drop(reader);
     let checked = Command::new(java.join("java.exe"))
         .arg("-cp")
         .arg(&classpath)
@@ -226,5 +259,20 @@ fn java_level_storage_opens_and_saves_rust_metadata() -> Result<()> {
         String::from_utf8_lossy(&checked.stdout).contains("LEVEL_STORAGE_RUST_WRITE_OK"),
         "Java Rust-write verification result missing"
     );
+    let reader = WorldReader::open(&world, DimensionId::parse("minecraft:overworld")?)?;
+    let java_player = reader.read_player()?.context("Java-saved player missing")?;
+    assert_eq!(
+        native_session::player_data::read_saved_position(&java_player)?,
+        Some(DVec3::new(13.5, 72.0, -17.5))
+    );
+    assert_eq!(reader.singleplayer_uuid_words()?, Some(uuid));
+    drop(reader);
+    let mut player_backup = nbt::read_gzip(fs::File::open(
+        world.join("players/data/00000001-0000-0002-0000-000300000004.dat_old"),
+    )?)?;
+    let mut expected_player = player.document().clone();
+    canonicalize(&mut player_backup.value);
+    canonicalize(&mut expected_player.value);
+    assert_eq!(player_backup, expected_player);
     Ok(())
 }

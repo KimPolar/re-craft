@@ -102,6 +102,7 @@ fn terrain(seed: i64) -> CarvedTerrainWorld {
         height: 32,
         completed_decoration: BTreeSet::new(),
         has_published_light: false,
+        converted_feature_chunks: Arc::new(BTreeSet::new()),
         ore_ocean_floor_heights: BTreeMap::new(),
         feature_world_surface_heights: BTreeMap::new(),
         final_heightmaps: BTreeMap::new(),

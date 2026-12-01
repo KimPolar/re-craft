@@ -1,11 +1,15 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use anyhow::Result;
 use native_persistence::heightmap::{
     BlockHeightFlags, FullHeightmaps, GeneratedHeightmaps, HeightBounds,
     encode_generated_heightmaps, generated_full_heightmaps,
 };
-use native_resources::{heightmap_tags::HeightmapTags, packs::ResourceProvider};
+use native_resources::{
+    heightmap_tags::HeightmapTags,
+    ore_feature::{OreBlockTags, OreVein, OreVeinWorld, OreWorld},
+    packs::ResourceProvider,
+};
 use native_world::loaded::{BlockPosition, BlockState, ChunkPos};
 
 use super::{GeneratedPostprocessing, tests};
@@ -30,11 +34,31 @@ impl ResourceProvider for Tags {
 }
 
 fn height_tags() -> HeightmapTags {
-    let registry = ["minecraft:air", "minecraft:stone", "minecraft:water"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let registry = [
+        "minecraft:air",
+        "minecraft:stone",
+        "minecraft:water",
+        "minecraft:ancient_debris",
+        "minecraft:diamond_ore",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
     HeightmapTags::load(&mut Tags, &registry).unwrap()
+}
+
+fn ore_tags() -> OreBlockTags {
+    let registry = [
+        "minecraft:air",
+        "minecraft:stone",
+        "minecraft:water",
+        "minecraft:ancient_debris",
+        "minecraft:diamond_ore",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    OreBlockTags::load(&mut Tags, &registry, &BTreeSet::new()).unwrap()
 }
 
 fn converted_maps() -> FullHeightmaps {
@@ -189,13 +213,189 @@ fn feature_heightmap_trace() -> Vec<String> {
             .unwrap()[0];
         lines.push(format!("{primed} ordered {ocean_absent} {surface} {ocean}"));
     }
+    lines.extend(feature_write_trace());
+    lines.push(converted_ore_trace());
+    lines
+}
+
+fn converted_ore_trace() -> String {
+    let (terrain, stage, pos) = fixture(true, "none");
+    let mut input = terrain
+        .captured_postprocessing_feature_input(&stage)
+        .unwrap();
+    let tags = ore_tags();
+    let motion = height_tags();
+    let feature = OreVein::decode(
+        &serde_json::json!({
+            "type": "minecraft:ore",
+            "size": 33,
+            "discard_chance_on_air_exposure": 0.0,
+            "targets": [{
+                "target": { "predicate_type": "minecraft:block_match", "block": "minecraft:stone" },
+                "state": "minecraft:diamond_ore"
+            }]
+        }),
+        &mut |value| {
+            Ok(BlockState {
+                name: value.as_str().unwrap().to_owned(),
+                properties: Default::default(),
+            })
+        },
+    )
+    .unwrap();
+    let mut random = native_core::random::DecorationRandom::new(123);
+    let mut region = input
+        .decoration_region(&tags, &motion, BTreeSet::from([pos]))
+        .unwrap();
+    let placed = region.place(&feature, &mut random, [8, 4, 8]).unwrap();
+    region.finish().unwrap();
+    let ocean_primed = input
+        .terrain()
+        .worldgen_heightmap(pos, WorldgenHeightmapKind::OceanFloor)
+        .is_some();
+    let surface_primed = input
+        .terrain()
+        .worldgen_heightmap(pos, WorldgenHeightmapKind::WorldSurface)
+        .is_some();
+    let world = input.terrain().snapshot();
+    let mut positions = Vec::new();
+    for x in 0..16 {
+        for y in 0..8 {
+            for z in 0..16 {
+                if world.block(x, y, z).unwrap().name == "minecraft:diamond_ore" {
+                    positions.push(format!("{x},{y},{z}"));
+                }
+            }
+        }
+    }
+    format!(
+        "ore {placed} {} {ocean_primed} {surface_primed} {}",
+        random.next_long(),
+        positions.join(";")
+    )
+}
+
+fn feature_write_trace() -> Vec<String> {
+    use native_resources::mob_spawn_placement::MobSpawnHeightmap as Kind;
+    let tags = ore_tags();
+    let motion = height_tags();
+    let mut lines = Vec::new();
+    for case in [
+        "direct",
+        "one_map",
+        "direct_then_set",
+        "set",
+        "primed",
+        "same",
+    ] {
+        let (terrain, stage, pos) = fixture(true, "none");
+        let mut input = terrain
+            .captured_postprocessing_feature_input(&stage)
+            .unwrap();
+        if case == "one_map" {
+            input
+                .prime_worldgen_heightmap(pos, WorldgenHeightmapKind::WorldSurface, &motion)
+                .unwrap();
+        } else if case == "primed" {
+            input.prime_worldgen_heightmaps(pos, &motion).unwrap();
+        }
+        let stone = BlockState {
+            name: "minecraft:stone".into(),
+            properties: Default::default(),
+        };
+        let debris = BlockState {
+            name: "minecraft:ancient_debris".into(),
+            properties: Default::default(),
+        };
+        let mut region = input
+            .decoration_region(&tags, &motion, BTreeSet::from([pos]))
+            .unwrap();
+        match case {
+            "direct" | "one_map" => region.set_section_block([0, 12, 0], &stone).unwrap(),
+            "direct_then_set" => {
+                region.set_section_block([0, 12, 0], &stone).unwrap();
+                assert!(region.set_block([0, 7, 0], &debris, 2).unwrap());
+            }
+            "set" | "primed" => assert!(region.set_block([0, 12, 0], &debris, 2).unwrap()),
+            "same" => {
+                region.set_section_block([0, 12, 0], &debris).unwrap();
+                assert!(region.set_block([0, 12, 0], &debris, 2).unwrap());
+            }
+            _ => unreachable!(),
+        }
+        region.finish().unwrap();
+        let surface_absent = input
+            .terrain()
+            .worldgen_heightmap(pos, WorldgenHeightmapKind::WorldSurface)
+            .is_none();
+        let ocean_absent = input
+            .terrain()
+            .worldgen_heightmap(pos, WorldgenHeightmapKind::OceanFloor)
+            .is_none();
+        input.prime_worldgen_heightmaps(pos, &motion).unwrap();
+        let (surface, ocean) = input.terrain().worldgen_heightmaps(pos).unwrap();
+        let maps: Vec<_> = [
+            Kind::WorldSurface,
+            Kind::OceanFloor,
+            Kind::MotionBlocking,
+            Kind::MotionBlockingNoLeaves,
+        ]
+        .into_iter()
+        .map(|kind| {
+            input
+                .terrain()
+                .primed_mob_spawn_height(0, 0, kind)
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+        lines.push(format!(
+            "write {case} {surface_absent} {ocean_absent} {} {} {} {} {} {}",
+            surface[0], ocean[0], maps[0], maps[1], maps[2], maps[3]
+        ));
+        assert_eq!(
+            terrain.snapshot().block(0, 12, 0).unwrap().name,
+            "minecraft:air"
+        );
+    }
+    let (terrain, stage, pos) = fixture(true, "none");
+    let mut input = terrain
+        .captured_postprocessing_feature_input(&stage)
+        .unwrap();
+    let mut region = input
+        .decoration_region(&tags, &motion, BTreeSet::from([pos]))
+        .unwrap();
+    region
+        .record_generated_entity(
+            [0, 8, 0],
+            crate::worldgen::GeneratedEntityRecord::Saved(native_persistence::nbt::Tag::Compound(
+                vec![],
+            )),
+        )
+        .unwrap();
+    region.finish().unwrap();
+    lines.push(format!(
+        "entity full {}",
+        input
+            .terrain()
+            .recorded_generated_entities(pos)
+            .unwrap()
+            .is_empty()
+    ));
     lines
 }
 
 #[test]
 fn converted_feature_input_preserves_stale_full_maps_and_recalculates_worldgen_maps() {
+    let mut trace = feature_heightmap_trace();
+    let ore = trace.pop().expect("ore placement trace");
+    assert!(ore.starts_with("ore true 7882559469615681306 true false "));
     assert_eq!(
-        feature_heightmap_trace(),
+        ore.split_whitespace().nth(5).unwrap().split(';').count(),
+        85
+    );
+    assert_eq!(
+        trace,
         [false, true]
             .into_iter()
             .flat_map(|primed| [
@@ -208,8 +408,53 @@ fn converted_feature_input_preserves_stale_full_maps_and_recalculates_worldgen_m
                     .into_iter()
                     .map(|primed| format!("{primed} ordered true 8 13"))
             )
+            .chain(
+                [
+                    "write direct true true 13 13 8 8 8 8",
+                    "write one_map false true 8 13 8 8 8 8",
+                    "write direct_then_set true true 13 13 8 7 7 7",
+                    "write set true true 13 8 13 8 8 8",
+                    "write primed false false 8 8 13 8 8 8",
+                    "write same true true 13 8 8 8 8 8",
+                    "entity full true",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+            )
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn converted_feature_entity_records_preserve_existing_and_protochunk_entries() -> Result<()> {
+    use crate::worldgen::GeneratedEntityRecord;
+    use native_persistence::nbt::Tag;
+    let (mut terrain, stage, original) = fixture(true, "none");
+    let old = Tag::Compound(vec![("marker".into(), Tag::Int(1))]);
+    Arc::make_mut(&mut terrain.generated_entities).insert(original, Arc::new(vec![old.clone()]));
+    let neighbor = ChunkPos { x: 1, z: 0 };
+    let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+    append.insert(&tests::append_chunk(neighbor, 42))?;
+    let (terrain, stage, _) = append.finish()?;
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let tags = ore_tags();
+    let motion = height_tags();
+    let mut region =
+        input.decoration_region(&tags, &motion, BTreeSet::from([original, neighbor]))?;
+    let added = Tag::Compound(vec![("marker".into(), Tag::Int(2))]);
+    region.record_generated_entity([0, 5, 0], GeneratedEntityRecord::Saved(added.clone()))?;
+    region.record_generated_entity([16, 5, 0], GeneratedEntityRecord::Saved(added.clone()))?;
+    region.finish()?;
+    assert_eq!(
+        input.terrain().recorded_generated_entities(original)?,
+        &[old]
+    );
+    assert_eq!(
+        input.terrain().recorded_generated_entities(neighbor)?,
+        &[added]
+    );
+    assert!(terrain.recorded_generated_entities(neighbor)?.is_empty());
+    Ok(())
 }
 
 #[test]
@@ -249,6 +494,8 @@ fn converted_feature_input_shares_unchanged_chunks_and_rejects_stale_sources() -
         .insert(neighbor, Arc::new([4; 256]));
     let input = terrain.captured_postprocessing_feature_input(&stage)?;
     assert!(input.has_current_block_snapshot(&terrain, &stage));
+    assert!(input.terrain().is_converted_feature_chunk(original));
+    assert!(!input.terrain().is_converted_feature_chunk(neighbor));
     assert!(Arc::ptr_eq(
         &terrain.snapshot().chunks[&neighbor],
         &input.terrain().snapshot().chunks[&neighbor]

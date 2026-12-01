@@ -4271,6 +4271,16 @@ impl DecorationRegion<'_> {
         block_position: [i32; 3],
         record: super::GeneratedEntityRecord,
     ) -> Result<()> {
+        let destination = chunk(block_position);
+        if self.target.converted_feature_chunks.contains(&destination) {
+            // LevelChunk.addEntity is a no-op. WorldGenRegion still returns
+            // success, and does not serialize the entity into a protochunk.
+            if !self.world.chunks.contains_key(&destination) {
+                self.failed = true;
+                bail!("generated entity destination chunk is missing");
+            }
+            return Ok(());
+        }
         let result = super::stage_generated_entity(
             &self.world,
             &mut self.generated_entities,
@@ -4749,7 +4759,10 @@ impl DecorationRegion<'_> {
     // ProtoChunk returns before writing ordinary air into an all-air section.
     // Other air states still go through the normal block and heightmap path.
     fn set_proto_block(&mut self, p: [i32; 3], state: &BlockState) -> Result<()> {
-        if state.name == "minecraft:air" && state.properties.is_empty() {
+        let converted = self.target.converted_feature_chunks.contains(&chunk(p));
+        if (converted && is_air(state))
+            || (state.name == "minecraft:air" && state.properties.is_empty())
+        {
             if self.section_has_only_air(p)? {
                 return Ok(());
             }
@@ -4758,6 +4771,10 @@ impl DecorationRegion<'_> {
             .world
             .block(p[0], p[1], p[2])
             .context("generation POI source block is missing")?;
+        // LevelChunk returns before touching heightmaps on an identical state.
+        if converted && original == state {
+            return Ok(());
+        }
         let changed_poi = native_world::poi::change(original, state).map(|_| original.clone());
         self.set_section_block(p, state)?;
         self.update_final_heightmaps(p, state)?;
@@ -9392,9 +9409,12 @@ impl OreVeinWorld for DecorationRegion<'_> {
                 "generated monster-room entity replacement is not supported"
             );
         }
-        // Preserve both original maps before the first direct write in this
-        // chunk; untouched neighbors need no heightmap scan.
-        self.prime_heightmaps(chunk(p), WORLDGEN_HEIGHTMAPS)?;
+        // Terrain protochunks carry the maps primed during noise generation.
+        // Conversion discards them, and a direct section write must not prime
+        // either map before a later read from the converted LevelChunk.
+        if !self.target.converted_feature_chunks.contains(&chunk(p)) {
+            self.prime_heightmaps(chunk(p), WORLDGEN_HEIGHTMAPS)?;
+        }
         if unchanged_registered {
             return Ok(());
         }
@@ -10328,6 +10348,7 @@ mod tests {
             height: 16,
             completed_decoration: BTreeSet::new(),
             has_published_light: false,
+            converted_feature_chunks: Arc::new(BTreeSet::new()),
             ore_ocean_floor_heights: BTreeMap::new(),
             feature_world_surface_heights: BTreeMap::new(),
             final_heightmaps: BTreeMap::new(),
@@ -19755,6 +19776,78 @@ mod tests {
     }
 
     #[test]
+    fn converted_ore_placement_primes_only_the_queried_map() {
+        let (mut terrain, tags, motion, feature) = fixture();
+        let pos = ChunkPos { x: 0, z: 0 };
+        terrain.converted_feature_chunks = Arc::new(BTreeSet::from([pos]));
+        terrain.final_heightmaps.insert(
+            pos,
+            Arc::new(FinalHeightmaps {
+                values: Box::new([[8; 256]; 4]),
+                primed: FINAL_HEIGHTMAPS,
+            }),
+        );
+        let original = terrain.snapshot();
+        let mut region = terrain
+            .decoration_region(&tags, &motion, BTreeSet::from([pos]))
+            .unwrap();
+        assert!(
+            region
+                .place(&feature, &mut DecorationRandom::new(123), [8, 4, 8])
+                .unwrap()
+        );
+        // Ore placement consults OCEAN_FLOOR_WG before writing sections.
+        assert!(region.heights.contains_key(&pos));
+        assert!(!region.surface_heights.contains_key(&pos));
+        region.finish().unwrap();
+        let current = terrain.snapshot();
+        assert!((0..16).any(|x| (0..8).any(|y| {
+            (0..16).any(|z| current.block(x, y, z).unwrap().name == "minecraft:diamond_ore")
+        })));
+        assert_eq!(original.block(8, 4, 8).unwrap().name, "minecraft:stone");
+    }
+
+    #[test]
+    fn converted_air_write_preserves_an_empty_section_and_its_maps() {
+        let (mut terrain, tags, motion, _) = fixture();
+        let pos = ChunkPos { x: 0, z: 0 };
+        terrain.converted_feature_chunks = Arc::new(BTreeSet::from([pos]));
+        terrain.final_heightmaps.insert(
+            pos,
+            Arc::new(FinalHeightmaps {
+                values: Box::new([[0; 256]; 4]),
+                primed: FINAL_HEIGHTMAPS,
+            }),
+        );
+        let world = Arc::make_mut(&mut terrain.world);
+        let cave = world.intern_state(state("cave_air"));
+        Arc::make_mut(
+            Arc::make_mut(world.chunks.get_mut(&pos).unwrap())
+                .sections
+                .get_mut(&0)
+                .unwrap(),
+        )
+        .blocks
+        .as_mut()
+        .unwrap()
+        .fill(cave);
+        let before = terrain.snapshot();
+        let mut region = terrain
+            .decoration_region(&tags, &motion, BTreeSet::from([pos]))
+            .unwrap();
+        region.set_proto_block([0, 0, 0], &state("air")).unwrap();
+        assert_eq!(region.raw_read([0, 0, 0]).unwrap(), state("cave_air"));
+        assert!(!region.heights.contains_key(&pos));
+        assert!(!region.surface_heights.contains_key(&pos));
+        assert_eq!(region.final_height(0, 0, 0).unwrap(), 0);
+        region.finish().unwrap();
+        assert!(Arc::ptr_eq(
+            &before.chunks[&pos],
+            &terrain.snapshot().chunks[&pos]
+        ));
+    }
+
+    #[test]
     fn proto_air_write_skips_an_empty_section_without_priming() {
         let (mut terrain, tags, motion, _) = fixture();
         let center = ChunkPos { x: 0, z: 0 };
@@ -28322,6 +28415,76 @@ mod tests {
             })
             .unwrap_or_else(|err| panic!("{name}: {err:#}"));
         }
+    }
+
+    #[test]
+    fn prepared_ore_batch_runs_on_detached_converted_feature_input() -> Result<()> {
+        use super::super::chunk_ticks::{ChunkTicks, ConvertedChunkTicks, RegionTicks};
+        use super::super::postprocessing::{ConvertedPostprocessingRegion, PostprocessingTask};
+        use native_persistence::heightmap::{
+            FullHeightmaps, GeneratedHeightmaps, HeightBounds, encode_generated_heightmaps,
+            generated_full_heightmaps,
+        };
+
+        let (mut data, schedule, neighborhood) = scheduled_fixture(None);
+        let plan = fixture_plan(&schedule, &neighborhood);
+        let prepared =
+            PreparedDecoration::load(&mut data, &plan, &batch_registry(), &mut resolve_test)?;
+        let (terrain, _, _, _) = fixture();
+        let before = terrain.snapshot();
+        let pos = ChunkPos { x: 0, z: 0 };
+        let marks = Arc::new(
+            native_core::postprocessing::PostProcessing::new(0, 16)
+                .context("test postprocessing bounds")?,
+        );
+        let tasks = BTreeMap::from([(pos, PostprocessingTask::new(marks, pos))]);
+        let ticks = ConvertedChunkTicks {
+            blocks: ChunkTicks::from_saved(pos, vec![])?,
+            fluids: ChunkTicks::from_saved(pos, vec![])?,
+        };
+        let region = ConvertedPostprocessingRegion {
+            tasks,
+            ticks: RegionTicks::new(BTreeMap::from([(pos, ticks)]), 0, 0)?,
+        };
+        let bounds = HeightBounds { min_y: 0, max_y: 16 };
+        let heights = [8; 256];
+        let encoded = encode_generated_heightmaps(
+            bounds,
+            &GeneratedHeightmaps {
+                world_surface: Some(&heights),
+                ocean_floor: Some(&heights),
+                motion_blocking: Some(&heights),
+                motion_blocking_no_leaves: Some(&heights),
+                ..Default::default()
+            },
+        )?;
+        let maps =
+            FullHeightmaps::from_converted(bounds, &generated_full_heightmaps(bounds, &encoded)?)?;
+        let stage = super::super::GeneratedPostprocessing::new(
+            terrain.snapshot(),
+            0,
+            16,
+            region,
+            None,
+            None,
+            BTreeMap::from([(pos, maps)]),
+            None,
+        );
+        let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+        assert!(input.execute_prepared(&prepared, true).is_err());
+        assert!(Arc::ptr_eq(&before, &input.terrain().snapshot()));
+        let results = input.execute_prepared(&prepared, false)?;
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().any(|&placed| placed));
+        let after = input.terrain().snapshot();
+        assert!((0..16).any(|x| {
+            (0..16).any(|z| (0..8).any(|y| after.block(x, y, z) != before.block(x, y, z)))
+        }));
+        assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+        assert!(input.has_current_block_snapshot(&terrain, &stage));
+        assert!(input.execute_prepared(&prepared, false).is_err());
+        assert!(Arc::ptr_eq(&after, &input.terrain().snapshot()));
+        Ok(())
     }
 
     #[test]

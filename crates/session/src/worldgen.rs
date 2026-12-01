@@ -260,6 +260,9 @@ pub struct CarvedTerrainWorld {
     // Once light has been published, clearing chunk arrays cannot recreate the
     // fresh engine's earlier allocation and propagation history.
     has_published_light: bool,
+    // FULL chunks in a detached feature input use LevelChunk write semantics.
+    // This does not by itself reconcile their live side effects.
+    converted_feature_chunks: Arc<BTreeSet<native_world::loaded::ChunkPos>>,
     // Direct feature section writes do not update Java's primed heightmap.
     ore_ocean_floor_heights: BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>>,
     feature_world_surface_heights: BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>>,
@@ -2597,6 +2600,12 @@ impl CarvedTerrainWorld {
         .map(AsRef::as_ref)
     }
 
+    /// Whether this detached feature candidate represents an already
+    /// converted LevelChunk at the given position.
+    pub fn is_converted_feature_chunk(&self, pos: native_world::loaded::ChunkPos) -> bool {
+        self.converted_feature_chunks.contains(&pos)
+    }
+
     /// Encode the currently present maps without priming or recomputing them.
     /// This is one component of a future chunk save, not permission to save it.
     pub fn generated_heightmap_data(
@@ -2658,6 +2667,7 @@ impl CarvedTerrainWorld {
             height,
             completed_decoration: std::collections::BTreeSet::new(),
             has_published_light: false,
+            converted_feature_chunks: Arc::new(BTreeSet::new()),
             ore_ocean_floor_heights: BTreeMap::new(),
             feature_world_surface_heights: BTreeMap::new(),
             final_heightmaps: BTreeMap::new(),

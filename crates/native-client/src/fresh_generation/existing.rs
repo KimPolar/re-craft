@@ -10162,7 +10162,10 @@ impl PreparedExistingGenerator {
         // whether each individual heightmap was absent.
         let previous_terrain = positions
             .iter()
-            .any(|&position| world.terrain.worldgen_heightmaps(position).is_none())
+            .any(|&position| {
+                !world.terrain.is_converted_feature_chunk(position)
+                    && world.terrain.worldgen_heightmaps(position).is_none()
+            })
             .then(|| world.terrain.clone());
         let priming = (|| -> Result<()> {
             let tags = self
@@ -10170,7 +10173,9 @@ impl PreparedExistingGenerator {
                 .as_ref()
                 .expect("heightmap tags initialized");
             for &position in &positions {
-                if world.terrain.worldgen_heightmaps(position).is_none() {
+                if !world.terrain.is_converted_feature_chunk(position)
+                    && world.terrain.worldgen_heightmaps(position).is_none()
+                {
                     world.terrain.ensure_worldgen_heightmaps(position, tags)?;
                 }
             }
@@ -11323,7 +11328,9 @@ impl PreparedExistingGenerator {
                 .as_ref()
                 .expect("heightmap tags initialized");
             for position in positions {
-                if batch.terrain.worldgen_heightmaps(position).is_none() {
+                if !batch.terrain.is_converted_feature_chunk(position)
+                    && batch.terrain.worldgen_heightmaps(position).is_none()
+                {
                     batch.terrain.ensure_worldgen_heightmaps(position, tags)?;
                 }
             }

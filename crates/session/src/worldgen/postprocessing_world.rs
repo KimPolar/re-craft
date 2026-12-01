@@ -429,6 +429,28 @@ impl CapturedPostprocessingFeatureInput {
         &self.terrain
     }
 
+    /// Execute feature placement on this detached candidate. Converted chunk
+    /// block and heightmap writes use LevelChunk rules; callers must still
+    /// reconcile block entities, light, ticks, POIs and live-world effects.
+    pub fn decoration_region<'a>(
+        &'a mut self,
+        tags: &'a native_resources::ore_feature::OreBlockTags,
+        motion: &'a native_resources::heightmap_tags::HeightmapTags,
+        writable: BTreeSet<ChunkPos>,
+    ) -> Result<super::DecorationRegion<'a>> {
+        self.terrain.decoration_region(tags, motion, writable)
+    }
+
+    /// Run a complete prepared feature schedule on this private candidate.
+    /// Callers must still reconcile converted chunk side effects before use.
+    pub fn execute_prepared(
+        &mut self,
+        prepared: &super::PreparedDecoration<'_, '_>,
+        structures_enabled: bool,
+    ) -> Result<Vec<bool>> {
+        prepared.execute(&mut self.terrain, structures_enabled)
+    }
+
     /// Prime generation maps from the blocks visible at this checkpoint.
     /// A converted chunk has no generation maps until they are requested.
     pub fn prime_worldgen_heightmaps(
@@ -494,6 +516,7 @@ impl super::CarvedTerrainWorld {
 
         let mut terrain = self.clone();
         terrain.world = Arc::clone(&stage.world);
+        terrain.converted_feature_chunks = Arc::new(stage.region.tasks.keys().copied().collect());
         for (&pos, maps) in &stage.heightmaps {
             ensure!(
                 terrain.world.chunks.contains_key(&pos),

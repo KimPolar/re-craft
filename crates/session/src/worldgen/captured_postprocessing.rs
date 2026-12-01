@@ -72,6 +72,7 @@ pub(super) struct CapturedPostprocessingTags {
     aquatic: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     leaf: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     snow: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
+    vegetation: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     fence: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     wall: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     bubble: Option<Arc<native_resources::fluid_tags::BubbleColumnTags>>,
@@ -114,6 +115,7 @@ impl CapturedPostprocessingTags {
                 ],
             )?,
             snow: load_tags(provider, &["minecraft:snow"])?,
+            vegetation: load_tags(provider, &["minecraft:supports_vegetation"])?,
             fence: load_tags(
                 provider,
                 &[
@@ -149,6 +151,7 @@ impl CapturedPostprocessingTags {
         stage.set_aquatic_tags(self.aquatic);
         stage.set_leaf_tags(self.leaf);
         stage.set_snow_tags(self.snow);
+        stage.set_vegetation_tags(self.vegetation);
         stage.set_fence_tags(self.fence);
         stage.set_wall_tags(self.wall);
         stage.set_bubble_tags(self.bubble);

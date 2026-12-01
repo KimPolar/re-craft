@@ -45,6 +45,10 @@ mod torch_shape_tests;
 mod litter_shape_tests;
 
 #[cfg(test)]
+#[path = "postprocessing_world_short_grass_tests.rs"]
+mod short_grass_shape_tests;
+
+#[cfg(test)]
 #[path = "postprocessing_world_grass_tests.rs"]
 mod grass_water_tests;
 
@@ -684,6 +688,7 @@ pub struct GeneratedPostprocessing {
     aquatic_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     leaf_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     snow_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
+    vegetation_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     fence_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     wall_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     speleothem_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
@@ -1835,6 +1840,7 @@ pub struct PostprocessedGeneratedRegion {
     pub(super) aquatic_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     pub(super) leaf_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     pub(super) snow_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
+    pub(super) vegetation_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     pub(super) fence_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     pub(super) wall_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     pub(super) speleothem_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
@@ -2388,6 +2394,7 @@ impl GeneratedPostprocessing {
             aquatic_tags: None,
             leaf_tags: None,
             snow_tags: None,
+            vegetation_tags: None,
             fence_tags: None,
             wall_tags: None,
             speleothem_tags: None,
@@ -2515,6 +2522,7 @@ impl GeneratedPostprocessing {
         stage.leaf_tags = completed.leaf_tags.clone();
         stage.aquatic_tags = completed.aquatic_tags.clone();
         stage.snow_tags = completed.snow_tags.clone();
+        stage.vegetation_tags = completed.vegetation_tags.clone();
         stage.fence_tags = completed.fence_tags.clone();
         stage.wall_tags = completed.wall_tags.clone();
         stage.speleothem_tags = completed.speleothem_tags.clone();
@@ -2688,6 +2696,13 @@ impl GeneratedPostprocessing {
         tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     ) {
         self.snow_tags = tags;
+    }
+
+    pub(super) fn set_vegetation_tags(
+        &mut self,
+        tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
+    ) {
+        self.vegetation_tags = tags;
     }
 
     pub(super) fn set_fence_tags(
@@ -2929,6 +2944,7 @@ impl GeneratedPostprocessing {
             aquatic_tags: self.aquatic_tags.as_deref(),
             leaf_tags: self.leaf_tags.as_deref(),
             snow_tags: self.snow_tags.as_deref(),
+            vegetation_tags: self.vegetation_tags.as_deref(),
             fence_tags: self.fence_tags.as_deref(),
             wall_tags: self.wall_tags.as_deref(),
             speleothem_tags: self.speleothem_tags.as_deref(),
@@ -3026,6 +3042,7 @@ impl GeneratedPostprocessing {
             aquatic_tags: self.aquatic_tags.as_deref(),
             leaf_tags: self.leaf_tags.as_deref(),
             snow_tags: self.snow_tags.as_deref(),
+            vegetation_tags: self.vegetation_tags.as_deref(),
             fence_tags: self.fence_tags.as_deref(),
             wall_tags: self.wall_tags.as_deref(),
             speleothem_tags: self.speleothem_tags.as_deref(),
@@ -3096,6 +3113,7 @@ impl GeneratedPostprocessing {
             aquatic_tags: self.aquatic_tags,
             leaf_tags: self.leaf_tags,
             snow_tags: self.snow_tags,
+            vegetation_tags: self.vegetation_tags,
             fence_tags: self.fence_tags,
             wall_tags: self.wall_tags,
             speleothem_tags: self.speleothem_tags,
@@ -3134,6 +3152,7 @@ struct GeneratedBlockView<'a> {
     aquatic_tags: Option<&'a native_resources::ore_feature::OreBlockTags>,
     leaf_tags: Option<&'a native_resources::ore_feature::OreBlockTags>,
     snow_tags: Option<&'a native_resources::ore_feature::OreBlockTags>,
+    vegetation_tags: Option<&'a native_resources::ore_feature::OreBlockTags>,
     fence_tags: Option<&'a native_resources::ore_feature::OreBlockTags>,
     wall_tags: Option<&'a native_resources::ore_feature::OreBlockTags>,
     speleothem_tags: Option<&'a native_resources::ore_feature::OreBlockTags>,
@@ -3212,6 +3231,7 @@ enum DryBlock {
     Mushroom,
     Leaves,
     LeafLitter,
+    ShortGrass,
     Snowy,
     WallTorch,
 }
@@ -3488,6 +3508,10 @@ fn leaf_distance(state: &BlockState) -> Result<Option<u8>> {
 }
 
 fn supported_postprocessing_block(state: &BlockState) -> Result<DryBlock> {
+    if state.name == "minecraft:short_grass" {
+        ensure!(state.properties.is_empty(), "invalid generated short grass state");
+        return Ok(DryBlock::ShortGrass);
+    }
     if state.name == "minecraft:leaf_litter" {
         ensure!(
             native_world::collision::valid_leaf_litter(state),
@@ -6208,28 +6232,31 @@ impl GeneratedBlockView<'_> {
             );
             return self.write_postprocessed_state(pos, &old, next);
         }
-        if matches!(supported_postprocessing_block(&old)?, DryBlock::LeafLitter) {
+        if matches!(
+            supported_postprocessing_block(&old)?,
+            DryBlock::LeafLitter | DryBlock::ShortGrass
+        ) {
             ensure!(
                 native_world::block_light::same_light_behavior(&old, next) == Some(true)
                     && native_world::sky_light::same_sky_behavior(&old, next) == Some(true),
-                "leaf litter removal changes light behavior"
+                "plant removal changes light behavior"
             );
             let chunk = ChunkPos {
                 x: pos[0].div_euclid(16),
                 z: pos[2].div_euclid(16),
             };
             let section = i8::try_from(pos[1].div_euclid(16))
-                .context("leaf litter section out of range")?;
+                .context("plant section out of range")?;
             let blocks = self
                 .world
                 .chunks
                 .get(&chunk)
                 .and_then(|chunk| chunk.sections.get(&section))
                 .and_then(|section| section.blocks.as_ref())
-                .context("leaf litter section unavailable")?;
+                .context("plant section unavailable")?;
             let mut nonempty = 0;
             for id in blocks.iter() {
-                let block = self.world.state(*id).context("leaf litter section state missing")?;
+                let block = self.world.state(*id).context("plant section state missing")?;
                 if !matches!(
                     block.name.as_str(),
                     "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
@@ -6240,7 +6267,7 @@ impl GeneratedBlockView<'_> {
                     }
                 }
             }
-            ensure!(nonempty >= 2, "leaf litter removal requires light section allocation update");
+            ensure!(nonempty >= 2, "plant removal requires light section allocation update");
             return self.write_postprocessed_state(pos, &old, next);
         }
         ensure!(
@@ -6993,6 +7020,19 @@ impl ShapeEdgeWorld for GeneratedBlockView<'_> {
                     });
                 }
             }
+            DryBlock::ShortGrass if direction == [0, -1, 0] => {
+                let tags = self.vegetation_tags.context("vegetation support tag unavailable")?;
+                let below = self.read([pos[0], pos[1].wrapping_sub(1), pos[2]])?;
+                if !tags.contains(
+                    &native_resources::packs::ResourceId::parse("minecraft:supports_vegetation")?,
+                    &below.name,
+                )? {
+                    return Ok(BlockState {
+                        name: "minecraft:air".into(),
+                        properties: Default::default(),
+                    });
+                }
+            }
             DryBlock::Leaves => {
                 if state.properties["waterlogged"] == "true" {
                     self.schedule_contained_water(pos)?;
@@ -7036,7 +7076,7 @@ impl ShapeEdgeWorld for GeneratedBlockView<'_> {
                     }
                 }
             }
-            DryBlock::Plain | DryBlock::Mushroom => {}
+            DryBlock::Plain | DryBlock::Mushroom | DryBlock::ShortGrass => {}
         }
         Ok(state.clone())
     }

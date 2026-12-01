@@ -493,6 +493,7 @@ struct DecorationConfig {
     aquatic_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     leaf_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     snow_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
+    vegetation_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     fence_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     wall_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     speleothem_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
@@ -2286,6 +2287,13 @@ impl FreshTerrainBatch {
         )
         .ok()
         .map(Arc::new);
+        let vegetation_tags = native_resources::ore_feature::OreBlockTags::load(
+            provider,
+            &block_registry,
+            &BTreeSet::from([ResourceId::parse("minecraft:supports_vegetation")?]),
+        )
+        .ok()
+        .map(Arc::new);
         let fence_tags = native_resources::ore_feature::OreBlockTags::load(
             provider,
             &block_registry,
@@ -2341,6 +2349,7 @@ impl FreshTerrainBatch {
             aquatic_tags,
             leaf_tags,
             snow_tags,
+            vegetation_tags,
             fence_tags,
             wall_tags,
             speleothem_tags,
@@ -3248,6 +3257,11 @@ impl FreshTerrainBatch {
                 .as_ref()
                 .and_then(|config| config.snow_tags.clone()),
         );
+        stage.set_vegetation_tags(
+            self.decoration
+                .as_ref()
+                .and_then(|config| config.vegetation_tags.clone()),
+        );
         stage.set_fence_tags(
             self.decoration
                 .as_ref()
@@ -3430,6 +3444,7 @@ impl FreshTerrainBatch {
         stage.set_leaf_tags(config.leaf_tags.clone());
         stage.set_aquatic_tags(config.aquatic_tags.clone());
         stage.set_snow_tags(config.snow_tags.clone());
+        stage.set_vegetation_tags(config.vegetation_tags.clone());
         stage.set_fence_tags(config.fence_tags.clone());
         stage.set_wall_tags(config.wall_tags.clone());
         stage.set_speleothem_tags(config.speleothem_tags.clone());

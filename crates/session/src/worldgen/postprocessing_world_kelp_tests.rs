@@ -125,6 +125,7 @@ pub(super) fn update_twice(
         aquatic_tags: stage.aquatic_tags.as_deref(),
         leaf_tags: stage.leaf_tags.as_deref(),
         snow_tags: stage.snow_tags.as_deref(),
+        vegetation_tags: stage.vegetation_tags.as_deref(),
         fence_tags: stage.fence_tags.as_deref(),
         wall_tags: stage.wall_tags.as_deref(),
         speleothem_tags: stage.speleothem_tags.as_deref(),

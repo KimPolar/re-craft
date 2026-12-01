@@ -40,7 +40,15 @@ fn shape(state: &BlockState) -> Result<Shape> {
             Some("true" | "false")
         )
     };
-    if mob_spawn_leaf_waterlogged(state).is_some() {
+    let generated_log = matches!(
+        state.name.as_str(),
+        "minecraft:oak_log" | "minecraft:dark_oak_log" | "minecraft:birch_log"
+    ) && state.properties.len() == 1
+        && matches!(
+            state.properties.get("axis").map(String::as_str),
+            Some("x" | "y" | "z")
+        );
+    if mob_spawn_leaf_waterlogged(state).is_some() || generated_log {
         return Ok(Shape {
             boxes: None,
             large: false,
@@ -202,6 +210,22 @@ mod tests {
         }
     }
     #[test]
+    fn generated_logs_are_full_collision_only_for_valid_axes() {
+        for name in ["oak_log", "dark_oak_log", "birch_log"] {
+            for axis in ["x", "y", "z"] {
+                let block = state(name, &[("axis", axis)]);
+                let shape = shape(&block).unwrap();
+                assert!(shape.canonical_full);
+                assert!(!shape.large);
+                assert!(shape.boxes.is_none());
+            }
+            assert!(shape(&state(name, &[])).is_err());
+            assert!(shape(&state(name, &[("axis", "invalid")])).is_err());
+            assert!(shape(&state(name, &[("axis", "y"), ("extra", "true")])).is_err());
+        }
+        assert!(shape(&state("unknown_log", &[("axis", "y")])).is_err());
+    }
+    #[test]
     fn full_face_and_fence_overhang_are_distinguished() {
         let air = state("air", &[]);
         let stone = state("stone", &[]);
@@ -262,7 +286,7 @@ mod tests {
     fn generated_block_collision_matches_java_iterator() {
         use serde_json::{Value, json};
         use std::{path::PathBuf, process::Command};
-        let states = [
+        let mut states = vec![
             state("stone", &[]),
             state("glass", &[]),
             state("dirt", &[]),
@@ -340,6 +364,11 @@ mod tests {
             state("stone_slab", &[("type", "top"), ("waterlogged", "false")]),
             state("oak_slab", &[("type", "double"), ("waterlogged", "false")]),
         ];
+        for name in ["oak_log", "dark_oak_log", "birch_log"] {
+            for axis in ["x", "y", "z"] {
+                states.push(state(name, &[("axis", axis)]));
+            }
+        }
         let mut cases = Vec::new();
         let mut inputs = Vec::new();
         for block in &states {

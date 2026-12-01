@@ -34,6 +34,7 @@ public class MonsterRoomBlockOracle {
    expandedNames.add(prefix + "copper_grate");
   }
   expandedNames.addAll(List.of("moss_carpet","short_grass","tall_grass","fern","large_fern","azalea","flowering_azalea","oak_log","birch_log","dark_oak_log","brown_mushroom_block","red_mushroom_block","mushroom_stem"));
+  expandedNames.addAll(List.of("seagrass","tall_seagrass"));
   expandedNames.addAll(List.of("rail","powered_rail","detector_rail","activator_rail","cobweb","torch","wall_torch","soul_torch","soul_wall_torch","lantern","soul_lantern","oak_slab","oak_stairs"));
   var supportNames=new HashSet<>(List.of("rail","powered_rail","detector_rail","activator_rail","cobweb","torch","wall_torch","soul_torch","soul_wall_torch","lantern","soul_lantern","raw_iron_block","raw_copper_block"));
   for(var block:BuiltInRegistries.BLOCK) if(block instanceof net.minecraft.world.level.block.FenceBlock

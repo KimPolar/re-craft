@@ -6424,6 +6424,23 @@ impl FallenFeatureWorld for DecorationRegion<'_> {
 }
 
 // Only state families independently checked against 26.3 are accepted here.
+fn monster_room_read_flags(state: &BlockState) -> Result<(bool, bool)> {
+    if matches!(
+        state.name.as_str(),
+        "minecraft:seagrass" | "minecraft:tall_seagrass"
+    ) {
+        ensure!(
+            matches!(
+                simple_plant_kind(state)?,
+                SimplePlantKind::Seagrass | SimplePlantKind::TallSeagrass
+            ),
+            "invalid monster-room aquatic vegetation"
+        );
+        return Ok((false, false));
+    }
+    monster_block_flags(state)
+}
+
 pub(super) fn monster_block_flags(state: &BlockState) -> Result<(bool, bool)> {
     let name = state.name.as_str();
     if generated_raw_ore_block(state)? {
@@ -6765,10 +6782,10 @@ impl native_resources::monster_room::MonsterRoomWorld for DecorationRegion<'_> {
         OreWorld::block(self, pos)
     }
     fn is_solid(&mut self, state: &BlockState) -> Result<bool> {
-        Ok(monster_block_flags(state)?.0)
+        Ok(monster_room_read_flags(state)?.0)
     }
     fn is_solid_render(&mut self, state: &BlockState) -> Result<bool> {
-        Ok(monster_block_flags(state)?.1)
+        Ok(monster_room_read_flags(state)?.1)
     }
     fn is_air(&mut self, state: &BlockState) -> Result<bool> {
         Ok(is_air(state))
@@ -23533,6 +23550,35 @@ mod tests {
     }
 
     #[test]
+    fn monster_room_reads_aquatic_vegetation_without_enabling_replacement() {
+        use native_resources::monster_room::MonsterRoomWorld;
+        let (mut terrain, tags, motion, _) = fixture();
+        let mut short = state("seagrass");
+        assert_eq!(monster_room_read_flags(&short).unwrap(), (false, false));
+        short.properties.insert("unexpected".into(), "true".into());
+        assert!(monster_room_read_flags(&short).is_err());
+        for half in ["upper", "lower"] {
+            let mut tall = state("tall_seagrass");
+            tall.properties.insert("half".into(), half.into());
+            assert_eq!(monster_room_read_flags(&tall).unwrap(), (false, false));
+        }
+        let mut invalid = state("tall_seagrass");
+        invalid.properties.insert("half".into(), "invalid".into());
+        assert!(monster_room_read_flags(&invalid).is_err());
+
+        let world = Arc::make_mut(&mut terrain.world);
+        let seagrass = world.intern_state(state("seagrass"));
+        world.set_block_id(8, 8, 8, seagrass).unwrap();
+        let before = terrain.snapshot();
+        let writable = before.chunks.keys().copied().collect();
+        let mut region = terrain.decoration_region(&tags, &motion, writable).unwrap();
+        assert!(!MonsterRoomWorld::is_solid(&mut region, &state("seagrass")).unwrap());
+        assert!(MonsterRoomWorld::set_block(&mut region, [8, 8, 8], RoomBlock::CaveAir).is_err());
+        drop(region);
+        assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+    }
+
+    #[test]
     fn monster_room_handles_mineshaft_lights_rails_and_webs() {
         let (mut terrain, tags, motion, _) = fixture();
         let writable = terrain.snapshot().chunks.keys().copied().collect();
@@ -23676,7 +23722,7 @@ mod tests {
                 parts[2].parse::<bool>().unwrap(),
                 parts[3].parse::<bool>().unwrap(),
             );
-            assert_eq!(monster_block_flags(&block).unwrap(), expected, "{line}");
+            assert_eq!(monster_room_read_flags(&block).unwrap(), expected, "{line}");
             if generation_non_sturdy_structure(&block)
                 || jigsaw::jigsaw_wood(&block)
                 || native_world::collision::door_open(&block).is_some()

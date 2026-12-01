@@ -265,6 +265,8 @@ pub struct CarvedTerrainWorld {
     converted_feature_chunks: Arc<BTreeSet<native_world::loaded::ChunkPos>>,
     // Captured only for detached work that may later be reconciled.
     feature_write_journal: Option<FeatureWriteJournal>,
+    // Converted chunks keep their live tick containers during later features.
+    feature_tick_context: Option<Arc<FeatureTickContext>>,
     // Direct feature section writes do not update Java's primed heightmap.
     ore_ocean_floor_heights: BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>>,
     feature_world_surface_heights: BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>>,
@@ -322,6 +324,12 @@ pub struct CapturedFeatureBlockWrite {
 struct FeatureWriteJournal {
     last: Option<Arc<FeatureWriteSegment>>,
     len: usize,
+}
+
+#[derive(Clone)]
+struct FeatureTickContext {
+    ticks: chunk_ticks::RegionTicks,
+    fast_lava: Option<bool>,
 }
 
 struct FeatureWriteSegment {
@@ -2749,6 +2757,7 @@ impl CarvedTerrainWorld {
             has_published_light: false,
             converted_feature_chunks: Arc::new(BTreeSet::new()),
             feature_write_journal: None,
+            feature_tick_context: None,
             ore_ocean_floor_heights: BTreeMap::new(),
             feature_world_surface_heights: BTreeMap::new(),
             final_heightmaps: BTreeMap::new(),

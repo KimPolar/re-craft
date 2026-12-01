@@ -775,6 +775,221 @@ fn captured_generation_history_rejects_stale_or_incomplete_postprocessing() -> R
     Ok(())
 }
 
+fn converted_feature_tick_trace() -> Result<Vec<String>> {
+    use crate::worldgen::chunk_ticks::{IndexedRegionQueue, RegionTicks, TickRegistry};
+    use native_resources::packs::ResourceId;
+    use native_resources::{
+        lake_feature::LakeWorld, simple_block_feature::SimpleBlockWorld,
+        spring_feature::SpringWorld, tree_leaf_update::ShapeEdgeWorld,
+    };
+
+    let (terrain, stage, original) = fixture(true, "none");
+    let neighbor = ChunkPos { x: 1, z: 0 };
+    let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+    append.insert(&tests::append_chunk(neighbor, 42))?;
+    let (terrain, mut stage, _) = append.finish()?;
+    stage.region.ticks.begin_generated_replay()?;
+    let original_ticks = stage.ticks().activated_snapshot();
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let tags = ore_tags();
+    let motion = height_tags();
+    let stone = BlockState {
+        name: "minecraft:stone".into(),
+        properties: Default::default(),
+    };
+    let sand = BlockState {
+        name: "minecraft:sand".into(),
+        properties: Default::default(),
+    };
+    let water = BlockState {
+        name: "minecraft:water".into(),
+        properties: [("level".into(), "0".into())].into(),
+    };
+    let mut region =
+        input.decoration_region(&tags, &motion, BTreeSet::from([original, neighbor]))?;
+    SimpleBlockWorld::schedule_simple_tick(&mut region, [16, 4, 0])?;
+    SimpleBlockWorld::schedule_simple_tick(&mut region, [16, 4, 0])?;
+    LakeWorld::schedule_lake_air_tick(&mut region, [0, 10, 0])?;
+    LakeWorld::schedule_lake_air_tick(&mut region, [0, 10, 0])?;
+    SpringWorld::schedule_spring_tick(
+        &mut region,
+        [1, 9, 0],
+        &ResourceId::parse("minecraft:water")?,
+    )?;
+    SpringWorld::schedule_spring_tick(
+        &mut region,
+        [17, 9, 0],
+        &ResourceId::parse("minecraft:water")?,
+    )?;
+    SimpleBlockWorld::schedule_simple_tick(&mut region, [2, 3, 0])?;
+    ShapeEdgeWorld::update_shape(&mut region, [3, 3, 0], &water, [1, 0, 0], [4, 3, 0], &stone)?;
+    ShapeEdgeWorld::update_shape(&mut region, [4, 3, 0], &sand, [1, 0, 0], [5, 3, 0], &stone)?;
+    // This request duplicates a pending FULL tick and still consumes order.
+    ShapeEdgeWorld::update_shape(&mut region, [8, 8, 8], &sand, [1, 0, 0], [9, 8, 8], &stone)?;
+    region.finish()?;
+    assert_eq!(input.ticks().next_sub_tick(), 2);
+    assert_eq!(stage.ticks().activated_snapshot(), original_ticks);
+    assert!(input.has_current_tick_snapshot(&stage));
+
+    // A new generation region starts its own counter at zero.
+    let mut region =
+        input.decoration_region(&tags, &motion, BTreeSet::from([original, neighbor]))?;
+    LakeWorld::schedule_lake_air_tick(&mut region, [5, 10, 0])?;
+    region.finish()?;
+    assert_eq!(input.ticks().next_sub_tick(), 2);
+    let rebased = input.ticks().rebase_generated(200, 700)?;
+    assert_eq!(rebased.next_sub_tick(), 700);
+    assert!(
+        rebased.activated_snapshot().chunks[&original]
+            .fluids
+            .iter()
+            .any(|tick| tick.position == [3, 3, 0] && tick.trigger == 205 && tick.sub_tick == 7)
+    );
+    let live = RegionTicks::from_indexed_queues(
+        &IndexedRegionQueue::default(),
+        &IndexedRegionQueue::default(),
+        200,
+        700,
+    )?;
+    let (replayed, history) = input.ticks().replay_generated_on(live)?;
+    assert_eq!(replayed.activated_snapshot(), rebased.activated_snapshot());
+    assert_eq!(history.attempts.len(), 8);
+
+    let snapshot = input.ticks().activated_snapshot();
+    let mut failed =
+        input.decoration_region(&tags, &motion, BTreeSet::from([original, neighbor]))?;
+    LakeWorld::schedule_lake_air_tick(&mut failed, [6, 10, 0])?;
+    assert!(
+        OreWorld::set_block(
+            &mut failed,
+            [0, 12, 0],
+            &BlockState {
+                name: "minecraft:diamond_ore".into(),
+                properties: Default::default()
+            },
+            2
+        )
+        .is_err()
+    );
+    assert!(failed.finish().is_err());
+    assert_eq!(input.ticks().activated_snapshot(), snapshot);
+
+    let mut changed_stage = stage.clone();
+    changed_stage
+        .region
+        .ticks
+        .schedule(TickRegistry::Fluid, "water", [7, 7, 7], 5, 0)?;
+    assert!(input.has_current_block_snapshot(&terrain, &changed_stage));
+    assert!(!input.has_current_tick_snapshot(&changed_stage));
+
+    let entries = |ticks: &[crate::worldgen::chunk_ticks::ScheduledTick]| {
+        ticks
+            .iter()
+            .map(|tick| {
+                let [x, y, z] = tick.position;
+                format!(
+                    "{}@{x},{y},{z}:{}:{}",
+                    tick.kind, tick.trigger, tick.sub_tick
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(";")
+    };
+    let chunk = &snapshot.chunks[&original];
+    let world = input.terrain().snapshot();
+    let proto_blocks = world.saved_block_ticks[&neighbor]
+        .iter()
+        .map(|tick| {
+            let [x, y, z] = tick.position;
+            format!("{}@{x},{y},{z}:{}", tick.block, tick.delay)
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    let proto_fluids = world.saved_fluid_ticks[&neighbor]
+        .iter()
+        .map(|tick| {
+            let [x, y, z] = tick.position;
+            format!("{}@{x},{y},{z}:{}", tick.fluid, tick.delay)
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    let mut trace = vec![
+        format!("blocks {}", entries(&chunk.blocks)),
+        format!("fluids {}", entries(&chunk.fluids)),
+        format!("proto_blocks {proto_blocks}"),
+        format!("proto_fluids {proto_fluids}"),
+    ];
+    let lava = BlockState {
+        name: "minecraft:lava".into(),
+        properties: [("level".into(), "0".into())].into(),
+    };
+    for fast_lava in [false, true] {
+        let (terrain, mut stage, position) = fixture(true, "none");
+        stage.set_lava_rules(super::GeneratedLavaRules {
+            fast_lava,
+            source_conversion: false,
+        })?;
+        let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+        let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([position]))?;
+        ShapeEdgeWorld::update_shape(&mut region, [3, 3, 0], &lava, [1, 0, 0], [4, 3, 0], &stone)?;
+        region.finish()?;
+        let snapshot = input.ticks().activated_snapshot();
+        let tick = &snapshot.chunks[&position].fluids[0];
+        trace.push(format!(
+            "lava {fast_lava} {} {}",
+            tick.trigger, tick.sub_tick
+        ));
+        let mut changed = stage.clone();
+        changed.set_lava_rules(super::GeneratedLavaRules {
+            fast_lava: !fast_lava,
+            source_conversion: false,
+        })?;
+        assert!(!input.has_current_tick_snapshot(&changed));
+    }
+    let (terrain, stage, position) = fixture(true, "none");
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([position]))?;
+    assert!(
+        ShapeEdgeWorld::update_shape(&mut region, [3, 3, 0], &lava, [1, 0, 0], [4, 3, 0], &stone)
+            .is_err()
+    );
+    drop(region);
+    assert_eq!(
+        input.ticks().activated_snapshot(),
+        stage.ticks().activated_snapshot()
+    );
+    Ok(trace)
+}
+
+#[test]
+fn converted_feature_tick_schedules_preserve_both_counters_and_rollback() -> Result<()> {
+    assert_eq!(
+        converted_feature_tick_trace()?,
+        [
+            "blocks minecraft:sand@8,8,8:100:-1;minecraft:cave_air@5,10,0:100:0;minecraft:cave_air@0,10,0:100:2;minecraft:stone@2,3,0:101:6;minecraft:sand@4,3,0:102:8",
+            "fluids minecraft:water@1,9,0:100:4;minecraft:water@3,3,0:105:7",
+            "proto_blocks minecraft:diamond_block@16,4,0:0",
+            "proto_fluids minecraft:water@17,9,0:0",
+            "lava false 130 0",
+            "lava true 110 0",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn converted_feature_tick_schedules_match_java() -> Result<()> {
+    assert_eq!(
+        tests::java_results(
+            "ConvertedFeatureTickOracle",
+            include_str!("../../tests/java/ConvertedFeatureTickOracle.java"),
+        ),
+        converted_feature_tick_trace()?
+    );
+    Ok(())
+}
+
 #[test]
 fn converted_feature_entity_records_preserve_existing_and_protochunk_entries() -> Result<()> {
     use crate::worldgen::GeneratedEntityRecord;

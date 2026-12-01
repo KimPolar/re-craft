@@ -820,6 +820,8 @@ pub struct DecorationRegion<'a> {
     generated_entities: Arc<BTreeMap<ChunkPos, Arc<Vec<native_persistence::nbt::Tag>>>>,
     poi_changes: Arc<BTreeMap<ChunkPos, Arc<Vec<native_persistence::poi::PoiBlockChange>>>>,
     feature_writes: Option<Vec<super::CapturedFeatureBlockWrite>>,
+    feature_ticks: Option<Arc<super::FeatureTickContext>>,
+    worldgen_sub_tick: i64,
     chunk_set_block: bool,
     pending_monster_spawners: usize,
     light_guard: Option<DecorationLightGuard<'a>>,
@@ -4213,6 +4215,7 @@ impl CarvedTerrainWorld {
         let generated_entities = self.generated_entities.clone();
         let poi_changes = self.generated_poi_changes.clone();
         let feature_writes = self.feature_write_journal.as_ref().map(|_| Vec::new());
+        let feature_ticks = self.feature_tick_context.clone();
         Ok(DecorationRegion {
             target: self,
             world,
@@ -4247,6 +4250,8 @@ impl CarvedTerrainWorld {
             generated_entities,
             poi_changes,
             feature_writes,
+            feature_ticks,
+            worldgen_sub_tick: 0,
             chunk_set_block: false,
             pending_monster_spawners: 0,
             light_guard: None,
@@ -4549,6 +4554,7 @@ impl DecorationRegion<'_> {
         self.target.generated_entities = self.generated_entities;
         self.target.generated_poi_changes = self.poi_changes;
         self.target.feature_write_journal = feature_write_journal;
+        self.target.feature_tick_context = self.feature_ticks;
         Ok(Arc::clone(&self.target.world))
     }
 
@@ -5507,12 +5513,38 @@ fn tree_edge_plant(state: &BlockState) -> Result<Option<SimplePlantKind>> {
 }
 
 impl DecorationRegion<'_> {
-    fn schedule_generation_block_tick(&mut self, pos: [i32; 3], block: &str) -> Result<()> {
+    fn schedule_generation_block_tick(
+        &mut self,
+        pos: [i32; 3],
+        block: &str,
+        delay: i32,
+    ) -> Result<()> {
         let chunk = chunk(pos);
         ensure!(
             self.world.chunks.contains_key(&chunk),
             "generation block tick chunk is missing"
         );
+        let sub_tick = self.worldgen_sub_tick;
+        self.worldgen_sub_tick = self.worldgen_sub_tick.wrapping_add(1);
+        if self.target.converted_feature_chunks.contains(&chunk) {
+            let context = self
+                .feature_ticks
+                .as_mut()
+                .context("converted feature ticks are missing")?;
+            ensure!(
+                context.ticks.chunk(chunk).is_some(),
+                "converted block tick container is missing"
+            );
+            Arc::make_mut(context).ticks.schedule_worldgen(
+                super::chunk_ticks::TickRegistry::Block,
+                block,
+                pos,
+                delay,
+                0,
+                sub_tick,
+            )?;
+            return Ok(());
+        }
         let keys = self.block_tick_keys.entry(chunk).or_insert_with(|| {
             self.world
                 .saved_block_ticks
@@ -5536,6 +5568,87 @@ impl DecorationRegion<'_> {
                 });
         }
         Ok(())
+    }
+
+    fn schedule_generation_fluid_tick(
+        &mut self,
+        pos: [i32; 3],
+        fluid: &str,
+        delay: i32,
+    ) -> Result<()> {
+        let chunk = chunk(pos);
+        ensure!(
+            self.world.chunks.contains_key(&chunk),
+            "generation fluid tick chunk is missing"
+        );
+        let sub_tick = self.worldgen_sub_tick;
+        self.worldgen_sub_tick = self.worldgen_sub_tick.wrapping_add(1);
+        if self.target.converted_feature_chunks.contains(&chunk) {
+            let context = self
+                .feature_ticks
+                .as_mut()
+                .context("converted feature ticks are missing")?;
+            ensure!(
+                context.ticks.chunk(chunk).is_some(),
+                "converted fluid tick container is missing"
+            );
+            Arc::make_mut(context).ticks.schedule_worldgen(
+                super::chunk_ticks::TickRegistry::Fluid,
+                fluid,
+                pos,
+                delay,
+                0,
+                sub_tick,
+            )?;
+            return Ok(());
+        }
+        let keys = self.fluid_tick_keys.entry(chunk).or_insert_with(|| {
+            self.world
+                .saved_fluid_ticks
+                .get(&chunk)
+                .into_iter()
+                .flatten()
+                .map(|tick| (tick.position, tick.fluid.clone()))
+                .collect()
+        });
+        if keys.insert((pos, fluid.to_owned())) {
+            self.world
+                .saved_fluid_ticks
+                .entry(chunk)
+                .or_default()
+                .push(SavedFluidTick {
+                    fluid: fluid.to_owned(),
+                    position: pos,
+                    delay: 0,
+                    priority: 0,
+                });
+        }
+        Ok(())
+    }
+
+    fn schedule_shape_fluid_tick(&mut self, pos: [i32; 3], fluid: &str) -> Result<()> {
+        let delay = match fluid {
+            "minecraft:water" | "minecraft:flowing_water" => 5,
+            "minecraft:lava" | "minecraft:flowing_lava" => {
+                if self.target.converted_feature_chunks.contains(&chunk(pos)) {
+                    if self
+                        .feature_ticks
+                        .as_ref()
+                        .and_then(|context| context.fast_lava)
+                        .context("converted feature lava delay is unavailable")?
+                    {
+                        10
+                    } else {
+                        30
+                    }
+                } else {
+                    // ProtoChunkTicks discards this delay.
+                    0
+                }
+            }
+            _ => bail!("unsupported generation shape fluid"),
+        };
+        self.schedule_generation_fluid_tick(pos, fluid, delay)
     }
 
     fn update_generated_kelp_shape(
@@ -5567,7 +5680,7 @@ impl DecorationRegion<'_> {
             let survives = !self.tags.contains(kelp_forbidden_tag(), &below.name)?
                 && (is_kelp || generation_face_sturdy(&below, [0, 1, 0])?);
             if !survives {
-                self.schedule_generation_block_tick(pos, &state.name)?;
+                self.schedule_generation_block_tick(pos, &state.name, 1)?;
             } else if !body {
                 let above = OreWorld::block(self, [pos[0], pos[1].wrapping_add(1), pos[2]])?;
                 if matches!(
@@ -5607,7 +5720,7 @@ impl DecorationRegion<'_> {
                 });
             }
         }
-        SpringWorld::schedule_spring_tick(self, pos, &ResourceId::parse("minecraft:water")?)?;
+        self.schedule_shape_fluid_tick(pos, "minecraft:water")?;
         Ok(state.clone())
     }
 
@@ -6800,11 +6913,7 @@ impl native_resources::tree_leaf_update::ShapeEdgeWorld for DecorationRegion<'_>
                 .get("waterlogged")
                 .is_some_and(|v| v == "true")
             {
-                SpringWorld::schedule_spring_tick(
-                    self,
-                    pos,
-                    &ResourceId::parse("minecraft:water")?,
-                )?;
+                self.schedule_shape_fluid_tick(pos, "minecraft:water")?;
             }
             let neighbor_distance = if self.tags.contains(tree_decay_tag(), &neighbor.name)? {
                 0
@@ -6820,7 +6929,7 @@ impl native_resources::tree_leaf_update::ShapeEdgeWorld for DecorationRegion<'_>
             };
             let own = state.properties["distance"].parse::<u8>()?;
             if neighbor_distance + 1 != 1 || own != 1 {
-                SimpleBlockWorld::schedule_simple_tick(self, pos)?;
+                self.schedule_generation_block_tick(pos, &state.name, 1)?;
             }
         } else if matches!(state.name.as_str(), "minecraft:water" | "minecraft:lava") {
             use native_world::fluid::{FluidKind, FluidState};
@@ -6843,7 +6952,7 @@ impl native_resources::tree_leaf_update::ShapeEdgeWorld for DecorationRegion<'_>
                 (FluidKind::Lava, false) => "minecraft:flowing_lava",
             };
             if fluid.source || neighbor_fluid.is_some_and(|f| f.source) {
-                SpringWorld::schedule_spring_tick(self, pos, &ResourceId::parse(id)?)?;
+                self.schedule_shape_fluid_tick(pos, id)?;
             }
             if direction == [0, -1, 0]
                 && fluid.source
@@ -6858,7 +6967,7 @@ impl native_resources::tree_leaf_update::ShapeEdgeWorld for DecorationRegion<'_>
                 if self.tags.contains(&down, &neighbor.name)?
                     || self.tags.contains(&up, &neighbor.name)?
                 {
-                    SimpleBlockWorld::schedule_simple_tick(self, pos)?;
+                    self.schedule_generation_block_tick(pos, &state.name, 20)?;
                 }
             }
         } else if state.properties.is_empty()
@@ -6867,7 +6976,7 @@ impl native_resources::tree_leaf_update::ShapeEdgeWorld for DecorationRegion<'_>
                 "minecraft:sand" | "minecraft:red_sand" | "minecraft:gravel"
             )
         {
-            SimpleBlockWorld::schedule_simple_tick(self, pos)?;
+            self.schedule_generation_block_tick(pos, &state.name, 2)?;
         } else if tree_mushroom_block(state)? {
             if neighbor.name == state.name {
                 ensure!(
@@ -6935,11 +7044,7 @@ impl native_resources::tree_leaf_update::ShapeEdgeWorld for DecorationRegion<'_>
                     properties: BTreeMap::new(),
                 });
             }
-            SpringWorld::schedule_spring_tick(
-                self,
-                pos,
-                &ResourceId::parse("minecraft:water")?,
-            )?;
+            self.schedule_shape_fluid_tick(pos, "minecraft:water")?;
         } else if state.name == "minecraft:chest" {
             ensure!(
                 state.properties.len() == 3
@@ -6966,11 +7071,7 @@ impl native_resources::tree_leaf_update::ShapeEdgeWorld for DecorationRegion<'_>
                 "adjacent tree edge chest updates are not yet supported"
             );
             if state.properties.get("waterlogged").map(String::as_str) == Some("true") {
-                SpringWorld::schedule_spring_tick(
-                    self,
-                    pos,
-                    &ResourceId::parse("minecraft:water")?,
-                )?;
+                self.schedule_shape_fluid_tick(pos, "minecraft:water")?;
             }
         } else if let Some(kind) = tree_edge_plant(state)? {
             if matches!(kind, SimplePlantKind::Double) {
@@ -8547,7 +8648,7 @@ impl SimpleBlockWorld for DecorationRegion<'_> {
             // WorldGenTickAccess uses the chunk at the position even if a
             // preceding setBlock was rejected by the feature write radius.
             let block = self.block(pos)?.name;
-            self.schedule_generation_block_tick(pos, &block)
+            self.schedule_generation_block_tick(pos, &block, 1)
         })();
         if result.is_err() {
             self.failed = true;
@@ -8587,36 +8688,8 @@ impl SpringWorld for DecorationRegion<'_> {
     }
 
     fn schedule_spring_tick(&mut self, pos: [i32; 3], fluid: &ResourceId) -> Result<()> {
-        let result = (|| {
-            let chunk = chunk(pos);
-            ensure!(
-                self.world.chunks.contains_key(&chunk),
-                "generation tick chunk is missing"
-            );
-            let fluid = format!("{}:{}", fluid.namespace, fluid.path);
-            let keys = self.fluid_tick_keys.entry(chunk).or_insert_with(|| {
-                self.world
-                    .saved_fluid_ticks
-                    .get(&chunk)
-                    .into_iter()
-                    .flatten()
-                    .map(|tick| (tick.position, tick.fluid.clone()))
-                    .collect()
-            });
-            if keys.insert((pos, fluid.clone())) {
-                self.world
-                    .saved_fluid_ticks
-                    .entry(chunk)
-                    .or_default()
-                    .push(SavedFluidTick {
-                        fluid,
-                        position: pos,
-                        delay: 0,
-                        priority: 0,
-                    });
-            }
-            Ok(())
-        })();
+        let fluid = format!("{}:{}", fluid.namespace, fluid.path);
+        let result = self.schedule_generation_fluid_tick(pos, &fluid, 0);
         if result.is_err() {
             self.failed = true;
         }
@@ -8846,36 +8919,7 @@ impl LakeWorld for DecorationRegion<'_> {
         result
     }
     fn schedule_lake_air_tick(&mut self, pos: [i32; 3]) -> Result<()> {
-        let result = (|| {
-            let chunk = chunk(pos);
-            ensure!(
-                self.world.chunks.contains_key(&chunk),
-                "generation tick chunk is missing"
-            );
-            let block = "minecraft:cave_air".to_owned();
-            let keys = self.block_tick_keys.entry(chunk).or_insert_with(|| {
-                self.world
-                    .saved_block_ticks
-                    .get(&chunk)
-                    .into_iter()
-                    .flatten()
-                    .map(|tick| (tick.position, tick.block.clone()))
-                    .collect()
-            });
-            if keys.insert((pos, block.clone())) {
-                self.world
-                    .saved_block_ticks
-                    .entry(chunk)
-                    .or_default()
-                    .push(SavedBlockTick {
-                        block,
-                        position: pos,
-                        delay: 0,
-                        priority: 0,
-                    });
-            }
-            Ok(())
-        })();
+        let result = self.schedule_generation_block_tick(pos, "minecraft:cave_air", 0);
         if result.is_err() {
             self.failed = true;
         }
@@ -10381,6 +10425,7 @@ mod tests {
             has_published_light: false,
             converted_feature_chunks: Arc::new(BTreeSet::new()),
             feature_write_journal: None,
+            feature_tick_context: None,
             ore_ocean_floor_heights: BTreeMap::new(),
             feature_world_surface_heights: BTreeMap::new(),
             final_heightmaps: BTreeMap::new(),

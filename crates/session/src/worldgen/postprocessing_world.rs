@@ -420,6 +420,7 @@ pub struct CapturedPostprocessingFeatureInput {
     source: Arc<World>,
     processed: Arc<World>,
     converted: BTreeSet<ChunkPos>,
+    source_ticks: Arc<super::FeatureTickContext>,
 }
 
 /// The block-writing operation that produced a transition in a captured
@@ -506,6 +507,27 @@ impl CapturedPostprocessingFeatureInput {
     /// unchanged unconverted terrain. The snapshot shares immutable chunks.
     pub fn terrain(&self) -> &super::CarvedTerrainWorld {
         &self.terrain
+    }
+
+    /// Converted queues after feature schedules. Protochunk ticks remain in
+    /// `terrain()`; all other effects and live ordering require reconciliation.
+    pub fn ticks(&self) -> &RegionTicks {
+        &self
+            .terrain
+            .feature_tick_context
+            .as_ref()
+            .expect("captured feature tick context")
+            .ticks
+    }
+
+    /// Check the captured tick queues and lava-delay rule independently of
+    /// block, light, entity and other postprocessing dependencies.
+    pub fn has_current_tick_snapshot(&self, stage: &GeneratedPostprocessing) -> bool {
+        !stage.failed
+            && Arc::ptr_eq(&self.source, &stage.source)
+            && self.converted.iter().eq(stage.region.tasks.keys())
+            && stage.region.ticks == self.source_ticks.ticks
+            && stage.lava_rules.map(|rules| rules.fast_lava) == self.source_ticks.fast_lava
     }
 
     /// Validate block transitions against the captured and resulting worlds,
@@ -713,11 +735,24 @@ impl super::CarvedTerrainWorld {
             stage.region.tasks.keys().eq(stage.heightmaps.keys()),
             "converted chunk heightmap coverage differs"
         );
+        ensure!(
+            stage
+                .region
+                .tasks
+                .keys()
+                .all(|pos| stage.region.ticks.chunk(*pos).is_some()),
+            "converted chunk tick containers are missing"
+        );
 
         let mut terrain = self.clone();
         terrain.world = Arc::clone(&stage.world);
         terrain.converted_feature_chunks = Arc::new(stage.region.tasks.keys().copied().collect());
         terrain.feature_write_journal = Some(super::FeatureWriteJournal::default());
+        let source_ticks = Arc::new(super::FeatureTickContext {
+            ticks: stage.region.ticks.clone(),
+            fast_lava: stage.lava_rules.map(|rules| rules.fast_lava),
+        });
+        terrain.feature_tick_context = Some(Arc::clone(&source_ticks));
         for (&pos, maps) in &stage.heightmaps {
             ensure!(
                 terrain.world.chunks.contains_key(&pos),
@@ -754,6 +789,7 @@ impl super::CarvedTerrainWorld {
             source: Arc::clone(&self.world),
             processed: Arc::clone(&stage.world),
             converted: stage.region.tasks.keys().copied().collect(),
+            source_ticks,
         })
     }
 

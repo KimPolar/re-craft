@@ -144,6 +144,89 @@ fn materialize_pending_block_entity(
     }
 }
 
+fn validate_unique_entity_fields(tag: &native_persistence::nbt::Tag) -> Result<()> {
+    use native_persistence::nbt::Tag;
+    match tag {
+        Tag::Compound(fields) => {
+            let mut names = BTreeSet::new();
+            for (name, value) in fields {
+                ensure!(names.insert(&name.0), "duplicate saved block entity field");
+                validate_unique_entity_fields(value)?;
+            }
+        }
+        Tag::List { values, .. } => {
+            for value in values {
+                validate_unique_entity_fields(value)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn materialize_saved_beehive(
+    pos: [i32; 3],
+    state: &BlockState,
+    original: &native_persistence::nbt::Tag,
+) -> Result<native_persistence::nbt::Tag> {
+    use native_persistence::nbt::{Tag, TagType};
+    validate_beehive_state(state)?;
+    validate_unique_entity_fields(original)?;
+    let Tag::Compound(fields) = original else {
+        bail!("invalid saved beehive")
+    };
+    ensure!(
+        fields.iter().all(
+            |(name, _)| ["id", "x", "y", "z", "bees", "components", "flower_pos"]
+                .iter()
+                .any(|allowed| name.matches(allowed))
+        ),
+        "unsupported saved beehive field"
+    );
+    ensure!(
+        matches!(original.get("id"), Some(Tag::String(id)) if id.matches("minecraft:beehive"))
+            && original.get("x") == Some(&Tag::Int(pos[0]))
+            && original.get("y") == Some(&Tag::Int(pos[1]))
+            && original.get("z") == Some(&Tag::Int(pos[2]))
+            && matches!(original.get("components"), Some(Tag::Compound(components)) if components.is_empty()),
+        "unsupported saved beehive metadata"
+    );
+    match original.get("flower_pos") {
+        None => {}
+        Some(Tag::IntArray(position)) if position.len() == 3 => {}
+        _ => bail!("unsupported saved beehive flower position"),
+    }
+    let Some(Tag::List {
+        element_type,
+        values,
+    }) = original.get("bees")
+    else {
+        bail!("saved beehive occupants are missing")
+    };
+    ensure!(
+        (*element_type == TagType::End && values.is_empty())
+            || (*element_type == TagType::Compound && !values.is_empty()),
+        "invalid saved beehive occupant list"
+    );
+    for occupant in values {
+        let Tag::Compound(fields) = occupant else {
+            bail!("invalid saved beehive occupant")
+        };
+        ensure!(
+            fields.len() == 3
+                && matches!(occupant.get("ticks_in_hive"), Some(Tag::Int(_)))
+                && matches!(occupant.get("min_ticks_in_hive"), Some(Tag::Int(_)))
+                && matches!(occupant.get("entity_data"), Some(Tag::Compound(_)))
+                && matches!(
+                    occupant.get("entity_data").and_then(|data| data.get("id")),
+                    Some(Tag::String(id)) if id.matches("minecraft:bee")
+                ),
+            "unsupported saved beehive occupant"
+        );
+    }
+    Ok(original.clone())
+}
+
 /// Reproduce the lossless saved form for supported non-placeholder entities.
 /// A loot chest must keep its table and seed until Java would unpack the loot.
 fn materialize_saved_block_entity(
@@ -152,6 +235,12 @@ fn materialize_saved_block_entity(
     original: &native_persistence::nbt::Tag,
 ) -> Result<native_persistence::nbt::Tag> {
     use native_persistence::nbt::Tag;
+    if matches!(
+        state.name.as_str(),
+        "minecraft:bee_nest" | "minecraft:beehive"
+    ) {
+        return materialize_saved_beehive(pos, &state, original);
+    }
     if matches!(
         state.name.as_str(),
         "minecraft:suspicious_sand" | "minecraft:suspicious_gravel"
@@ -355,25 +444,6 @@ impl ConvertedBlockEntities {
     ) -> Result<Self> {
         use native_persistence::nbt::{Tag, TagType};
 
-        fn unique_fields(tag: &Tag) -> Result<()> {
-            match tag {
-                Tag::Compound(fields) => {
-                    let mut names = BTreeSet::new();
-                    for (name, value) in fields {
-                        ensure!(names.insert(&name.0), "duplicate saved block entity field");
-                        unique_fields(value)?;
-                    }
-                }
-                Tag::List { values, .. } => {
-                    for value in values {
-                        unique_fields(value)?;
-                    }
-                }
-                _ => {}
-            }
-            Ok(())
-        }
-
         let values = match data {
             SavedBlockEntities::Empty => return Ok(Self::default()),
             SavedBlockEntities::Unavailable => bail!("saved block entities are unavailable"),
@@ -388,7 +458,7 @@ impl ConvertedBlockEntities {
         };
         let mut result = Self::default();
         for mut tag in values {
-            unique_fields(&tag)?;
+            validate_unique_entity_fields(&tag)?;
             let Tag::Compound(fields) = &mut tag else {
                 bail!("invalid saved block entity record")
             };

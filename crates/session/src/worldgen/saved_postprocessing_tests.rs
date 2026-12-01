@@ -176,6 +176,20 @@ fn begin_with_registration(
             BTreeMap::from([("potent_sulfur_state".into(), "dry".into())]),
         ),
         (
+            "minecraft:bee_nest".into(),
+            BTreeMap::from([
+                ("facing".into(), "north".into()),
+                ("honey_level".into(), "0".into()),
+            ]),
+        ),
+        (
+            "minecraft:beehive".into(),
+            BTreeMap::from([
+                ("facing".into(), "north".into()),
+                ("honey_level".into(), "0".into()),
+            ]),
+        ),
+        (
             "minecraft:suspicious_sand".into(),
             BTreeMap::from([("dusted".into(), "0".into())]),
         ),
@@ -4013,6 +4027,153 @@ fn entity_fixture() -> Result<(ChunkArea, BTreeSet<String>)> {
     Ok((area, ids))
 }
 
+fn beehive_entity_fixture() -> Result<(ChunkArea, BTreeSet<String>)> {
+    let (mut area, mut ids) = entity_fixture()?;
+    ids.extend(["minecraft:bee_nest".into(), "minecraft:beehive".into()]);
+    let chunk = Arc::make_mut(area.chunks.get_mut(&area.center).unwrap());
+    let document = Arc::make_mut(&mut chunk.document);
+    let Tag::Compound(fields) = &mut document.value else {
+        unreachable!()
+    };
+    let field = |name: &str| {
+        fields
+            .iter()
+            .position(|(key, _)| key.matches(name))
+            .unwrap()
+    };
+    let sections_index = field("sections");
+    let entities_index = field("block_entities");
+    let Tag::List {
+        values: sections, ..
+    } = &mut fields[sections_index].1
+    else {
+        unreachable!()
+    };
+    let Tag::Compound(section) = &mut sections[0] else {
+        unreachable!()
+    };
+    let Tag::Compound(blocks) = &mut section
+        .iter_mut()
+        .find(|(key, _)| key.matches("block_states"))
+        .unwrap()
+        .1
+    else {
+        unreachable!()
+    };
+    let palette_index = blocks
+        .iter()
+        .position(|(key, _)| key.matches("palette"))
+        .unwrap();
+    let data_index = blocks
+        .iter()
+        .position(|(key, _)| key.matches("data"))
+        .unwrap();
+    blocks[palette_index].1 = Tag::List {
+        element_type: TagType::String,
+        values: [
+            "minecraft:stone",
+            "minecraft:chest",
+            "minecraft:potent_sulfur",
+            "minecraft:bee_nest",
+            "minecraft:beehive",
+        ]
+        .into_iter()
+        .map(|name| Tag::String(name.into()))
+        .collect(),
+    };
+    let mut indices = vec![0; 4096];
+    for i in 0..27 {
+        let x = i % 16;
+        let z = i / 16;
+        indices[(x + z * 16 + 8 * 256) as usize] = match i {
+            0..=3 => 3,
+            4..=5 => 4,
+            24.. => 2,
+            _ => 1,
+        };
+    }
+    blocks[data_index].1 = Tag::LongArray(palette::encode_indices(5, &indices, 4)?.unwrap());
+
+    let occupant = |index: i32| {
+        Tag::Compound(vec![
+            (
+                "entity_data".into(),
+                Tag::Compound(vec![
+                    ("id".into(), Tag::String("minecraft:bee".into())),
+                    ("HasNectar".into(), Tag::Byte((index % 2) as i8)),
+                    ("Health".into(), Tag::Float(7.5 + index as f32)),
+                    ("UUID".into(), Tag::IntArray(vec![index, -1, 4, 99])),
+                    (
+                        "custom".into(),
+                        Tag::Compound(vec![
+                            ("note".into(), Tag::String("kept bee data".into())),
+                            ("value".into(), Tag::Long(-123)),
+                        ]),
+                    ),
+                ]),
+            ),
+            ("ticks_in_hive".into(), Tag::Int(index * 17)),
+            (
+                "min_ticks_in_hive".into(),
+                Tag::Int(if index % 2 == 0 { 600 } else { 2400 }),
+            ),
+        ])
+    };
+    let Tag::List {
+        values: entities, ..
+    } = &mut fields[entities_index].1
+    else {
+        unreachable!()
+    };
+    for i in 0..6 {
+        let pos = [i, 8, 0];
+        let mut tag = if i == 1 {
+            Tag::Compound(vec![
+                ("id".into(), Tag::String("DUMMY".into())),
+                ("x".into(), Tag::Int(pos[0])),
+                ("y".into(), Tag::Int(pos[1])),
+                ("z".into(), Tag::Int(pos[2])),
+            ])
+        } else {
+            let mut tag = super::super::GeneratedBeeNest::empty_block_entity(pos);
+            let Tag::Compound(fields) = &mut tag else {
+                unreachable!()
+            };
+            let count = match i {
+                0 => 0,
+                2 => 2,
+                3 => 1,
+                4 => 4,
+                _ => 3,
+            };
+            if count != 0 {
+                fields
+                    .iter_mut()
+                    .find(|(key, _)| key.matches("bees"))
+                    .unwrap()
+                    .1 = Tag::List {
+                    element_type: TagType::Compound,
+                    values: (0..count).map(occupant).collect(),
+                };
+            }
+            if i == 4 {
+                fields.push(("flower_pos".into(), Tag::IntArray(vec![12, 2, -9])));
+            }
+            tag
+        };
+        let Tag::Compound(fields) = &mut tag else {
+            unreachable!()
+        };
+        fields.push((
+            "keepPacked".into(),
+            Tag::Byte(i8::from(i == 1 || i == 3 || i == 5)),
+        ));
+        entities[i as usize] = tag;
+    }
+    chunk.sections = palette::decode_sections(&document.value)?;
+    Ok((area, ids))
+}
+
 fn brushable_entity_fixture() -> Result<(ChunkArea, BTreeSet<String>)> {
     let (mut area, mut ids) = fixture()?;
     ids.extend([
@@ -4244,6 +4405,173 @@ fn saved_full_postprocessing_restores_supported_block_entities_without_mutating_
         assert!(matches!(tag.get("id"), Some(Tag::String(id))
             if id.matches(if x + z * 16 < 24 { "minecraft:chest" } else { "minecraft:potent_sulfur" })));
     }
+    Ok(())
+}
+
+#[test]
+fn saved_full_beehives_keep_occupants_and_flower_positions() -> Result<()> {
+    let (area, ids) = beehive_entity_fixture()?;
+    let source = area.chunks[&area.center]
+        .document
+        .value
+        .get("block_entities")
+        .unwrap();
+    let Tag::List {
+        values: original, ..
+    } = source
+    else {
+        unreachable!()
+    };
+    let (saved, after) = deferred_entity_output(&area, &ids)?;
+    for output in [entity_output(&area, &ids)?, saved, after] {
+        let Tag::List { values, .. } = output else {
+            unreachable!()
+        };
+        for i in 0..6 {
+            let actual = values
+                .iter()
+                .find(|tag| {
+                    tag.get("x") == Some(&Tag::Int(i))
+                        && tag.get("y") == Some(&Tag::Int(8))
+                        && tag.get("z") == Some(&Tag::Int(0))
+                })
+                .unwrap();
+            let mut expected = if i == 1 {
+                super::super::GeneratedBeeNest::empty_block_entity([i, 8, 0])
+            } else {
+                original[i as usize].clone()
+            };
+            let Tag::Compound(fields) = &mut expected else {
+                unreachable!()
+            };
+            fields.retain(|(name, _)| !name.matches("keepPacked"));
+            fields.push(("keepPacked".into(), Tag::Byte(0)));
+            assert!(
+                crate::inventory::equal_tag(actual, &expected),
+                "beehive {i}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn saved_full_beehives_reject_unreproducible_data_without_mutating_source() -> Result<()> {
+    fn field<'a>(tag: &'a mut Tag, key: &str) -> &'a mut Tag {
+        let Tag::Compound(fields) = tag else {
+            unreachable!()
+        };
+        &mut fields
+            .iter_mut()
+            .find(|(name, _)| name.matches(key))
+            .unwrap()
+            .1
+    }
+    for case in 0..6 {
+        let (mut area, ids) = beehive_entity_fixture()?;
+        let chunk = Arc::make_mut(area.chunks.get_mut(&area.center).unwrap());
+        let document = Arc::make_mut(&mut chunk.document);
+        let Tag::List { values, .. } = field(&mut document.value, "block_entities") else {
+            unreachable!()
+        };
+        match case {
+            0 => {
+                let Tag::Compound(fields) = &mut values[2] else {
+                    unreachable!()
+                };
+                fields.push(("unknown".into(), Tag::Int(1)));
+            }
+            1 => {
+                let Tag::List { values: bees, .. } = field(&mut values[2], "bees") else {
+                    unreachable!()
+                };
+                let data = field(&mut bees[0], "entity_data");
+                *field(data, "id") = Tag::String("minecraft:pig".into());
+            }
+            2 => {
+                let Tag::List { values: bees, .. } = field(&mut values[2], "bees") else {
+                    unreachable!()
+                };
+                let Tag::Compound(fields) = &mut bees[0] else {
+                    unreachable!()
+                };
+                fields.push(("unknown".into(), Tag::Int(1)));
+            }
+            3 => {
+                *field(&mut values[2], "components") =
+                    Tag::Compound(vec![("unsupported".into(), Tag::Int(1))])
+            }
+            4 => *field(&mut values[4], "flower_pos") = Tag::IntArray(vec![1, 2]),
+            5 => {
+                let Tag::List { values: bees, .. } = field(&mut values[2], "bees") else {
+                    unreachable!()
+                };
+                let Tag::Compound(data) = field(&mut bees[0], "entity_data") else {
+                    unreachable!()
+                };
+                data.push(("id".into(), Tag::String("minecraft:bee".into())));
+            }
+            _ => unreachable!(),
+        }
+        let before = native_persistence::nbt::write(&area.chunks[&area.center].document)?;
+        assert!(begin(&area, &ids).is_err(), "case {case}");
+        assert_eq!(
+            native_persistence::nbt::write(&area.chunks[&area.center].document)?,
+            before
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn saved_full_beehives_match_java_deserialization_and_postprocessing() -> Result<()> {
+    let (area, ids) = beehive_entity_fixture()?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("chunk.nbt");
+    std::fs::write(
+        &path,
+        native_persistence::nbt::write(&area.chunks[&area.center].document)?,
+    )?;
+    let java = super::super::postprocessing_world::tests::java_results_with_args(
+        "SavedFullBlockEntityOracle",
+        include_str!("../../tests/java/SavedFullBlockEntityOracle.java"),
+        &[
+            path.to_str().context("invalid NBT path")?,
+            directory.path().to_str().context("invalid output path")?,
+        ],
+    );
+    let (saved, after) = deferred_entity_output(&area, &ids)?;
+    let mut actual = Vec::new();
+    for (label, data) in [
+        ("S", saved),
+        ("T", after),
+        ("O", entity_output(&area, &ids)?),
+    ] {
+        let Tag::List { values, .. } = data else {
+            unreachable!()
+        };
+        let mut line = label.to_owned();
+        for tag in values {
+            let (Some(Tag::Int(x)), Some(Tag::Int(y)), Some(Tag::Int(z))) =
+                (tag.get("x"), tag.get("y"), tag.get("z"))
+            else {
+                unreachable!()
+            };
+            line.push_str(&format!(" {x},{y},{z}"));
+            let expected = native_persistence::nbt::read(&std::fs::read(
+                directory.path().join(format!("{label}-{x}-{y}-{z}.nbt")),
+            )?)?
+            .value;
+            assert!(
+                crate::inventory::equal_tag(&tag, &expected),
+                "different NBT at {x},{y},{z}: {tag:?} vs {expected:?}"
+            );
+        }
+        actual.push(line);
+    }
+    assert_eq!(actual, java);
     Ok(())
 }
 

@@ -151,7 +151,7 @@ pub fn initialized_nonempty_sections(
     Some(statuses)
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct VisibleLightColumn {
     block: VisibleLayers,
     sky: VisibleLayers,
@@ -177,7 +177,7 @@ impl VisibleLightColumn {
 
 /// Immutable engine data captured at one published revision. The caller must
 /// supply complete columns and prevent concurrent publication while capturing.
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct VisibleLightSnapshot {
     has_block: bool,
     has_sky: bool,

@@ -284,6 +284,10 @@ fn converted_history_trace() -> String {
 }
 
 fn converted_ore_trace() -> Vec<String> {
+    converted_ore_trace_with_reconciliation(false)
+}
+
+fn converted_ore_trace_with_reconciliation(reconcile: bool) -> Vec<String> {
     let (terrain, stage, pos) = fixture(true, "none");
     let mut input = terrain
         .captured_postprocessing_feature_input(&stage)
@@ -314,6 +318,47 @@ fn converted_ore_trace() -> Vec<String> {
         .unwrap();
     let placed = region.place(&feature, &mut random, [8, 4, 8]).unwrap();
     region.finish().unwrap();
+    if reconcile {
+        let (next_terrain, mut next_stage) = input
+            .reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)
+            .unwrap();
+        let next_input = next_terrain
+            .captured_postprocessing_feature_input(&next_stage)
+            .unwrap();
+        let combined = next_input
+            .ordered_block_writes(&next_terrain, &next_stage)
+            .unwrap();
+        assert_eq!(combined.len(), 85);
+        assert!(combined.iter().all(|write| matches!(
+            write.kind,
+            crate::worldgen::CapturedGenerationWriteKind::Feature(
+                crate::worldgen::CapturedFeatureWriteKind::DirectSection
+            )
+        )));
+        assert_eq!(
+            next_input
+                .terrain()
+                .worldgen_heightmap(pos, WorldgenHeightmapKind::OceanFloor),
+            input
+                .terrain()
+                .worldgen_heightmap(pos, WorldgenHeightmapKind::OceanFloor)
+        );
+        for write in &combined {
+            let [x, y, z] = write.position;
+            assert_eq!(
+                next_stage.world.block_id(x, y, z),
+                input.terrain().snapshot().block_id(x, y, z)
+            );
+            assert_eq!(
+                terrain.world.block(x, y, z).unwrap().name,
+                "minecraft:stone"
+            );
+            assert_eq!(stage.world.block(x, y, z).unwrap().name, "minecraft:stone");
+        }
+        while !next_stage.poll(pos, 64).unwrap() {}
+        let completed = next_stage.finish().unwrap();
+        assert_eq!(completed.block_changes_for_chunk(pos).unwrap().len(), 85);
+    }
     let ocean_primed = input
         .terrain()
         .worldgen_heightmap(pos, WorldgenHeightmapKind::OceanFloor)
@@ -353,6 +398,198 @@ fn converted_ore_trace() -> Vec<String> {
         ),
         format!("ore_order {order}"),
     ]
+}
+
+fn fixture_state(state: &BlockState) -> Option<(bool, bool)> {
+    match state.name.as_str() {
+        "minecraft:air" => Some((true, false)),
+        "minecraft:stone" | "minecraft:diamond_ore" | "minecraft:ancient_debris" => {
+            Some((false, false))
+        }
+        "minecraft:chest" => Some((false, true)),
+        _ => None,
+    }
+}
+
+#[test]
+fn converted_ore_reconciles_into_resumable_postprocessing() {
+    assert_eq!(
+        converted_ore_trace_with_reconciliation(true),
+        converted_ore_trace()
+    );
+}
+
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3"]
+fn converted_ore_reconciliation_accepts_vanilla_block_registry() -> Result<()> {
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let mut resources = native_resources::packs::ResourceStack::open(&game)?;
+    let registry = resources.vanilla_generated_block_registry()?;
+    let (terrain, stage, pos) = fixture(false, "none");
+    let tags = ore_tags();
+    let motion = height_tags();
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([pos]))?;
+    region.set_section_block(
+        [0, 7, 0],
+        &BlockState {
+            name: "minecraft:diamond_ore".into(),
+            properties: Default::default(),
+        },
+    )?;
+    region.finish()?;
+    let (_, result) = input.reconcile_light_invariant_features(&terrain, &stage, &registry)?;
+    assert_eq!(
+        result.world.block(0, 7, 0).unwrap().name,
+        "minecraft:diamond_ore"
+    );
+    assert_eq!(stage.world.block(0, 7, 0).unwrap().name, "minecraft:stone");
+    Ok(())
+}
+
+#[test]
+fn reconciled_features_preserve_light_and_stale_worldgen_maps_across_resume() -> Result<()> {
+    use native_world::loaded::LIGHT_BYTES;
+    let (mut terrain, mut stage, pos) = fixture(false, "none");
+    let world = Arc::make_mut(&mut terrain.world);
+    let chunk = Arc::make_mut(world.chunks.get_mut(&pos).unwrap());
+    chunk.block_light_correct = true;
+    let section = Arc::make_mut(chunk.sections.get_mut(&0).unwrap());
+    section.block_light = Some(Box::new([0x35; LIGHT_BYTES]));
+    section.sky_light = Some(Box::new([0x92; LIGHT_BYTES]));
+    stage.source = terrain.snapshot();
+    stage.world = terrain.snapshot();
+
+    let tags = ore_tags();
+    let motion = height_tags();
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    input.prime_worldgen_heightmap(pos, WorldgenHeightmapKind::OceanFloor, &motion)?;
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([pos]))?;
+    region.set_section_block(
+        [0, 7, 0],
+        &BlockState {
+            name: "minecraft:diamond_ore".into(),
+            properties: Default::default(),
+        },
+    )?;
+    region.finish()?;
+    assert!(!input.terrain().snapshot().chunks[&pos].block_light_correct);
+    assert!(
+        input.terrain().snapshot().chunks[&pos].sections[&0]
+            .sky_light
+            .is_none()
+    );
+    let (terrain_after, mut stage_after) =
+        input.reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)?;
+    let chunk = &stage_after.world.chunks[&pos];
+    assert!(chunk.block_light_correct);
+    assert_eq!(
+        chunk.sections[&0].block_light.as_deref(),
+        Some(&[0x35; LIGHT_BYTES])
+    );
+    assert_eq!(
+        chunk.sections[&0].sky_light.as_deref(),
+        Some(&[0x92; LIGHT_BYTES])
+    );
+    assert_eq!(stage.world.block(0, 7, 0).unwrap().name, "minecraft:stone");
+
+    let next = terrain_after.captured_postprocessing_feature_input(&stage_after)?;
+    assert_eq!(
+        next.terrain()
+            .worldgen_heightmap(pos, WorldgenHeightmapKind::OceanFloor)
+            .unwrap()[0],
+        8
+    );
+    while !stage_after.poll(pos, 64)? {}
+    let complete = stage_after.finish()?;
+    let resumed = GeneratedPostprocessing::from_completed(&complete, None, None, Arc::new(motion))?;
+    let next = terrain_after.captured_postprocessing_feature_input(&resumed)?;
+    assert_eq!(
+        next.terrain()
+            .worldgen_heightmap(pos, WorldgenHeightmapKind::OceanFloor)
+            .unwrap()[0],
+        8
+    );
+    assert!(matches!(
+        next.ordered_block_writes(&terrain_after, &resumed)?[0].kind,
+        crate::worldgen::CapturedGenerationWriteKind::Feature(
+            crate::worldgen::CapturedFeatureWriteKind::DirectSection
+        )
+    ));
+    Ok(())
+}
+
+#[test]
+fn feature_reconciliation_rejects_stale_or_unsupported_effects_without_mutation() -> Result<()> {
+    let (terrain, stage, pos) = fixture(false, "none");
+    let tags = ore_tags();
+    let motion = height_tags();
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([pos]))?;
+    region.set_section_block(
+        [0, 7, 0],
+        &BlockState {
+            name: "minecraft:diamond_ore".into(),
+            properties: Default::default(),
+        },
+    )?;
+    region.finish()?;
+    let mut stale = stage.clone();
+    assert!(!stale.poll(pos, 1)?);
+    assert!(
+        input
+            .reconcile_light_invariant_features_with(&terrain, &stale, &mut fixture_state)
+            .is_err()
+    );
+    assert_eq!(stage.world.block(0, 7, 0).unwrap().name, "minecraft:stone");
+    assert_eq!(
+        terrain.world.block(0, 7, 0).unwrap().name,
+        "minecraft:stone"
+    );
+
+    let entities = Arc::make_mut(input.terrain.feature_block_entities.as_mut().unwrap());
+    entities.mark_unknown([0, 7, 0]);
+    assert!(
+        input
+            .reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)
+            .is_err()
+    );
+    let mut unsafe_input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region = unsafe_input.decoration_region(&tags, &motion, BTreeSet::from([pos]))?;
+    region.set_section_block(
+        [0, 8, 0],
+        &BlockState {
+            name: "minecraft:stone".into(),
+            properties: Default::default(),
+        },
+    )?;
+    region.finish()?;
+    assert!(
+        unsafe_input
+            .reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)
+            .is_err()
+    );
+    assert_eq!(stage.world.block(0, 8, 0).unwrap().name, "minecraft:air");
+
+    let mut callback_input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region = callback_input.decoration_region(&tags, &motion, BTreeSet::from([pos]))?;
+    assert!(region.set_block(
+        [0, 7, 0],
+        &BlockState {
+            name: "minecraft:ancient_debris".into(),
+            properties: Default::default(),
+        },
+        2
+    )?);
+    region.finish()?;
+    let error = callback_input
+        .reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("callback reconciliation"));
+    Ok(())
 }
 
 fn feature_write_trace() -> Vec<String> {
@@ -1767,11 +2004,14 @@ fn converted_feature_input_shares_unchanged_chunks_and_rejects_stale_sources() -
 #[test]
 #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
 fn converted_feature_input_heightmaps_match_java() {
-    assert_eq!(
-        tests::java_results(
-            "ConvertedFeatureInputOracle",
-            include_str!("../../tests/java/ConvertedFeatureInputOracle.java"),
-        ),
-        feature_heightmap_trace()
+    let java = tests::java_results(
+        "ConvertedFeatureInputOracle",
+        include_str!("../../tests/java/ConvertedFeatureInputOracle.java"),
     );
+    assert_eq!(java, feature_heightmap_trace());
+    let ore = java
+        .into_iter()
+        .filter(|line| line.starts_with("ore ") || line.starts_with("ore_order "))
+        .collect::<Vec<_>>();
+    assert_eq!(ore, converted_ore_trace_with_reconciliation(true));
 }

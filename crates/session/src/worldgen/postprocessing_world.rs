@@ -689,10 +689,13 @@ pub struct GeneratedPostprocessing {
     block_drops: Option<super::postprocessing_drops::GeneratedBlockDrops>,
     edits: Vec<BlockPosition>,
     edit_states: Vec<(BlockStateId, BlockStateId)>,
+    feature_edit_kinds: BTreeMap<usize, super::CapturedFeatureWriteKind>,
     read_chunks: RefCell<BTreeSet<ChunkPos>>,
     light_reads: RefCell<BTreeSet<ChunkPos>>,
     pub(super) light_checks: Vec<BlockPosition>,
     heightmaps: BTreeMap<ChunkPos, native_persistence::heightmap::FullHeightmaps>,
+    worldgen_surface: BTreeMap<ChunkPos, Arc<[i32; 256]>>,
+    worldgen_ocean: BTreeMap<ChunkPos, Arc<[i32; 256]>>,
     heightmap_tags: Option<Arc<native_resources::heightmap_tags::HeightmapTags>>,
     block_entities: BTreeMap<ChunkPos, ConvertedBlockEntities>,
     pub(super) entity_candidates:
@@ -718,8 +721,9 @@ pub struct GeneratedTerrainAppendProof {
 }
 
 /// A detached view of terrain after the captured LevelChunk conversions.
-/// It is an input snapshot only: it does not reconcile feature writes,
-/// lighting, block entities, ticks, spawned entities, or live-world changes.
+/// Only the explicitly supported light-invariant feature effects can be
+/// reconciled into a new postprocessing draft; publishing requires further
+/// validation and all other effects remain unsupported.
 pub struct CapturedPostprocessingFeatureInput {
     terrain: super::CarvedTerrainWorld,
     source: Arc<World>,
@@ -727,6 +731,25 @@ pub struct CapturedPostprocessingFeatureInput {
     converted: BTreeSet<ChunkPos>,
     source_ticks: Arc<super::FeatureTickContext>,
     source_entities: Arc<super::FeatureBlockEntities>,
+    source_terrain: super::CarvedTerrainWorld,
+    source_tasks: BTreeMap<ChunkPos, super::postprocessing::PostprocessingTask>,
+    source_required: BTreeSet<ChunkPos>,
+    source_completed: BTreeSet<ChunkPos>,
+    source_active: Option<ChunkPos>,
+    source_heightmaps: BTreeMap<ChunkPos, native_persistence::heightmap::FullHeightmaps>,
+    source_worldgen_surface: BTreeMap<ChunkPos, Arc<[i32; 256]>>,
+    source_worldgen_ocean: BTreeMap<ChunkPos, Arc<[i32; 256]>>,
+    source_light: Option<VisibleLightSnapshot>,
+    source_light_checkpoint: Option<PostprocessingLightCheckpoint>,
+    source_edits: Vec<BlockPosition>,
+    source_edit_states: Vec<(BlockStateId, BlockStateId)>,
+    source_feature_edit_kinds: BTreeMap<usize, super::CapturedFeatureWriteKind>,
+    source_light_checks: Vec<BlockPosition>,
+    source_entity_candidates: BTreeMap<ChunkPos, Option<Arc<Vec<native_persistence::nbt::Tag>>>>,
+    source_block_entity_edits: BTreeMap<BlockPosition, (BlockState, BlockState)>,
+    source_lava_rules: Option<GeneratedLavaRules>,
+    source_water_conversion: Option<bool>,
+    source_bonus_chest_attempted: bool,
 }
 
 /// The block-writing operation that produced a transition in a captured
@@ -806,6 +829,96 @@ fn validate_block_delta(
         }
     }
     Ok(())
+}
+
+fn same_shared_map<K: Ord, V: ?Sized>(
+    left: &BTreeMap<K, Arc<V>>,
+    right: &BTreeMap<K, Arc<V>>,
+) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|((a_key, a), (b_key, b))| a_key == b_key && Arc::ptr_eq(a, b))
+}
+
+fn same_candidate_records(
+    left: &BTreeMap<ChunkPos, Option<Arc<Vec<native_persistence::nbt::Tag>>>>,
+    right: &BTreeMap<ChunkPos, Option<Arc<Vec<native_persistence::nbt::Tag>>>>,
+) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|((a_pos, a), (b_pos, b))| {
+            a_pos == b_pos
+                && match (a, b) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                }
+        })
+}
+
+fn same_light_checkpoint(
+    left: &Option<PostprocessingLightCheckpoint>,
+    right: &Option<PostprocessingLightCheckpoint>,
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            Arc::ptr_eq(&a.world, &b.world)
+                && a.visible == b.visible
+                && same_shared_map(&a.sky_sources, &b.sky_sources)
+                && a.drained_checks == b.drained_checks
+        }
+        _ => false,
+    }
+}
+
+fn same_feature_source(
+    left: &super::CarvedTerrainWorld,
+    right: &super::CarvedTerrainWorld,
+) -> bool {
+    Arc::ptr_eq(&left.world, &right.world)
+        && left.seed == right.seed
+        && left.min_y == right.min_y
+        && left.height == right.height
+        && left.completed_decoration == right.completed_decoration
+        && left.has_published_light == right.has_published_light
+        && Arc::ptr_eq(
+            &left.converted_feature_chunks,
+            &right.converted_feature_chunks,
+        )
+        && left.feature_write_journal.is_none()
+        && right.feature_write_journal.is_none()
+        && left.feature_tick_context.is_none()
+        && right.feature_tick_context.is_none()
+        && left.feature_block_entities.is_none()
+        && right.feature_block_entities.is_none()
+        && same_shared_map(
+            &left.ore_ocean_floor_heights,
+            &right.ore_ocean_floor_heights,
+        )
+        && same_shared_map(
+            &left.feature_world_surface_heights,
+            &right.feature_world_surface_heights,
+        )
+        && same_shared_map(&left.final_heightmaps, &right.final_heightmaps)
+        && same_shared_map(&left.postprocessing, &right.postprocessing)
+        && same_shared_map(&left.noise_postprocessing, &right.noise_postprocessing)
+        && same_shared_map(&left.surface_postprocessing, &right.surface_postprocessing)
+        && same_shared_map(&left.carver_postprocessing, &right.carver_postprocessing)
+        && same_shared_map(&left.feature_postprocessing, &right.feature_postprocessing)
+        && Arc::ptr_eq(&left.generated_bee_nests, &right.generated_bee_nests)
+        && Arc::ptr_eq(
+            &left.generated_monster_entities,
+            &right.generated_monster_entities,
+        )
+        && same_shared_map(&left.generated_entity_order, &right.generated_entity_order)
+        && same_shared_map(
+            &left.generated_pending_order,
+            &right.generated_pending_order,
+        )
+        && Arc::ptr_eq(&left.generated_entities, &right.generated_entities)
+        && Arc::ptr_eq(&left.generated_poi_changes, &right.generated_poi_changes)
 }
 
 impl CapturedPostprocessingFeatureInput {
@@ -891,6 +1004,302 @@ impl CapturedPostprocessingFeatureInput {
                 })
     }
 
+    /// Reconcile direct section writes in converted chunks when they preserve
+    /// light behavior, occupancy, POIs and non-block sidecars. Chunk block
+    /// updates still require callback reconciliation. Both inputs stay intact.
+    pub fn reconcile_light_invariant_features(
+        &self,
+        terrain: &super::CarvedTerrainWorld,
+        stage: &GeneratedPostprocessing,
+        registry: &native_resources::block_registry::GeneratedBlockRegistry,
+    ) -> Result<(super::CarvedTerrainWorld, GeneratedPostprocessing)> {
+        self.reconcile_light_invariant_features_with(terrain, stage, &mut |state| {
+            if !registry.is_canonical_state(&state.name, &state.properties) {
+                return None;
+            }
+            Some((
+                super::generated_state_is_air(registry, state)?,
+                registry.has_block_entity(&state.name)?,
+            ))
+        })
+    }
+
+    fn reconcile_light_invariant_features_with(
+        &self,
+        terrain: &super::CarvedTerrainWorld,
+        stage: &GeneratedPostprocessing,
+        classify: &mut impl FnMut(&BlockState) -> Option<(bool, bool)>,
+    ) -> Result<(super::CarvedTerrainWorld, GeneratedPostprocessing)> {
+        ensure!(
+            self.has_current_block_snapshot(terrain, stage)
+                && self.has_current_tick_snapshot(stage)
+                && self.has_current_block_entity_snapshot(stage)
+                && same_feature_source(&self.source_terrain, terrain)
+                && self.source_tasks == stage.region.tasks
+                && self.source_required == stage.required
+                && self.source_completed == stage.completed
+                && self.source_active == stage.active
+                && self.source_heightmaps == stage.heightmaps
+                && same_shared_map(&self.source_worldgen_surface, &stage.worldgen_surface)
+                && same_shared_map(&self.source_worldgen_ocean, &stage.worldgen_ocean)
+                && self.source_light == stage.light
+                && same_light_checkpoint(&self.source_light_checkpoint, &stage.light_checkpoint)
+                && self.source_edits == stage.edits
+                && self.source_edit_states == stage.edit_states
+                && self.source_feature_edit_kinds == stage.feature_edit_kinds
+                && self.source_light_checks == stage.light_checks
+                && same_candidate_records(&self.source_entity_candidates, &stage.entity_candidates)
+                && self.source_block_entity_edits == stage.block_entity_edits
+                && self.source_lava_rules == stage.lava_rules
+                && self.source_water_conversion == stage.water_source_conversion
+                && self.source_bonus_chest_attempted == stage.bonus_chest_attempted,
+            "captured feature source is stale"
+        );
+        let candidate = &self.terrain;
+        let source = &self.source_terrain;
+        ensure!(
+            candidate.seed == source.seed
+                && candidate.min_y == source.min_y
+                && candidate.height == source.height
+                && candidate.has_published_light == source.has_published_light
+                && same_shared_map(&candidate.postprocessing, &source.postprocessing)
+                && same_shared_map(
+                    &candidate.noise_postprocessing,
+                    &source.noise_postprocessing
+                )
+                && same_shared_map(
+                    &candidate.surface_postprocessing,
+                    &source.surface_postprocessing
+                )
+                && same_shared_map(
+                    &candidate.carver_postprocessing,
+                    &source.carver_postprocessing
+                )
+                && same_shared_map(
+                    &candidate.feature_postprocessing,
+                    &source.feature_postprocessing
+                )
+                && Arc::ptr_eq(&candidate.generated_bee_nests, &source.generated_bee_nests)
+                && Arc::ptr_eq(
+                    &candidate.generated_monster_entities,
+                    &source.generated_monster_entities
+                )
+                && same_shared_map(
+                    &candidate.generated_entity_order,
+                    &source.generated_entity_order
+                )
+                && same_shared_map(
+                    &candidate.generated_pending_order,
+                    &source.generated_pending_order
+                )
+                && Arc::ptr_eq(&candidate.generated_entities, &source.generated_entities)
+                && Arc::ptr_eq(
+                    &candidate.generated_poi_changes,
+                    &source.generated_poi_changes
+                ),
+            "feature side effects need separate reconciliation"
+        );
+        let before = &self.processed;
+        let after = &candidate.world;
+        ensure!(
+            before.dimension == after.dimension
+                && before.dimension_type == after.dimension_type
+                && before.inline_dimension_type == after.inline_dimension_type
+                && before.biome_zoom_seed() == after.biome_zoom_seed()
+                && before.biome_count() == after.biome_count()
+                && before.missing_chunks == after.missing_chunks
+                && before.saved_block_ticks == after.saved_block_ticks
+                && before.saved_fluid_ticks == after.saved_fluid_ticks
+                && before.saved_block_entities == after.saved_block_entities
+                && before.live_block_entities == after.live_block_entities
+                && Arc::ptr_eq(
+                    &before.block_edits_snapshot(),
+                    &after.block_edits_snapshot()
+                ),
+            "feature world sidecars need separate reconciliation"
+        );
+        let combined = self.ordered_block_writes(terrain, stage)?;
+        let mut feature_writes = Vec::new();
+        for write in combined.into_iter().skip(stage.edits.len()) {
+            ensure!(
+                matches!(write.kind, CapturedGenerationWriteKind::Feature(_)) && write.converted,
+                "feature changed an unconverted chunk"
+            );
+            ensure!(
+                matches!(
+                    write.kind,
+                    CapturedGenerationWriteKind::Feature(
+                        super::CapturedFeatureWriteKind::DirectSection
+                    )
+                ),
+                "feature block updates need callback reconciliation"
+            );
+            let old = after
+                .state(write.before)
+                .context("feature source state is missing")?;
+            let new = after
+                .state(write.after)
+                .context("feature replacement state is missing")?;
+            let (old_air, old_entity) = classify(old).context("unknown feature source state")?;
+            let (new_air, new_entity) =
+                classify(new).context("unknown feature replacement state")?;
+            ensure!(
+                !old_entity
+                    && !new_entity
+                    && old_air == new_air
+                    && native_world::block_light::same_light_behavior(old, new) == Some(true)
+                    && native_world::poi::change(old, new).is_none(),
+                "feature transition needs light, POI or block-entity reconciliation"
+            );
+            feature_writes.push(write);
+        }
+        let entities = candidate
+            .feature_block_entities
+            .as_ref()
+            .context("converted feature block entities are missing")?;
+        ensure!(
+            entities.chunks.keys().eq(self.converted.iter())
+                && entities
+                    .unknown
+                    .values()
+                    .chain(entities.pending_unknown.values())
+                    .all(|bits| bits.iter().all(|word| *word == 0)),
+            "converted feature block-entity effects are incomplete"
+        );
+        let ticks = candidate
+            .feature_tick_context
+            .as_ref()
+            .context("converted feature tick context is missing")?;
+        ensure!(
+            ticks.fast_lava == self.source_ticks.fast_lava,
+            "feature lava rule changed"
+        );
+
+        let mut world = (**after).clone();
+        for (&pos, old_chunk) in &before.chunks {
+            let new_chunk = world.chunks.get(&pos).context("feature chunk is missing")?;
+            ensure!(
+                old_chunk.position == new_chunk.position
+                    && old_chunk.status == new_chunk.status
+                    && old_chunk.sections.keys().eq(new_chunk.sections.keys())
+                    && before.saved_chunk_source(pos) == after.saved_chunk_source(pos)
+                    && before.saved_chunk_activation(pos) == after.saved_chunk_activation(pos),
+                "feature chunk metadata changed"
+            );
+            let mut restore = Vec::new();
+            for (&y, old_section) in &old_chunk.sections {
+                let new_section = &new_chunk.sections[&y];
+                ensure!(
+                    old_section.biomes == new_section.biomes,
+                    "feature biomes changed"
+                );
+                if old_section.block_light != new_section.block_light
+                    || old_section.sky_light != new_section.sky_light
+                {
+                    restore.push(y);
+                }
+            }
+            if old_chunk.block_light_correct != new_chunk.block_light_correct || !restore.is_empty()
+            {
+                let chunk = Arc::make_mut(
+                    world
+                        .chunks
+                        .get_mut(&pos)
+                        .context("feature chunk disappeared")?,
+                );
+                chunk.block_light_correct = old_chunk.block_light_correct;
+                for y in restore {
+                    let section = Arc::make_mut(
+                        chunk
+                            .sections
+                            .get_mut(&y)
+                            .context("feature section disappeared")?,
+                    );
+                    section.block_light = old_chunk.sections[&y].block_light.clone();
+                    section.sky_light = old_chunk.sections[&y].sky_light.clone();
+                }
+            }
+        }
+        let mut result = stage.clone();
+        result.world = Arc::new(world);
+        result.region.ticks = ticks.ticks.clone();
+        result.block_entities = entities
+            .chunks
+            .iter()
+            .map(|(&pos, value)| (pos, (**value).clone()))
+            .collect();
+        for (&pos, maps) in &mut result.heightmaps {
+            let final_maps = candidate
+                .final_heightmaps
+                .get(&pos)
+                .context("converted feature heightmaps are missing")?;
+            ensure!(
+                final_maps.primed == 0b1111,
+                "converted feature heightmaps are incomplete"
+            );
+            maps.replace_first_available(&final_maps.values)?;
+        }
+        result.worldgen_surface = candidate
+            .feature_world_surface_heights
+            .iter()
+            .filter(|(pos, _)| self.converted.contains(pos))
+            .map(|(&pos, maps)| (pos, Arc::clone(maps)))
+            .collect();
+        result.worldgen_ocean = candidate
+            .ore_ocean_floor_heights
+            .iter()
+            .filter(|(pos, _)| self.converted.contains(pos))
+            .map(|(&pos, maps)| (pos, Arc::clone(maps)))
+            .collect();
+        for write in feature_writes {
+            let [x, y, z] = write.position;
+            let CapturedGenerationWriteKind::Feature(kind) = write.kind else {
+                unreachable!("feature transitions were validated above");
+            };
+            result.feature_edit_kinds.insert(result.edits.len(), kind);
+            result.edits.push(BlockPosition { x, y, z });
+            result.edit_states.push((write.before, write.after));
+        }
+        result
+            .read_chunks
+            .borrow_mut()
+            .extend(before.chunks.keys().copied());
+
+        let mut next_terrain = terrain.clone();
+        next_terrain.completed_decoration = candidate.completed_decoration.clone();
+        next_terrain
+            .feature_world_surface_heights
+            .retain(|pos, _| self.converted.contains(pos));
+        next_terrain.feature_world_surface_heights.extend(
+            candidate
+                .feature_world_surface_heights
+                .iter()
+                .filter(|(pos, _)| !self.converted.contains(pos))
+                .map(|(&pos, heights)| (pos, Arc::clone(heights))),
+        );
+        next_terrain
+            .ore_ocean_floor_heights
+            .retain(|pos, _| self.converted.contains(pos));
+        next_terrain.ore_ocean_floor_heights.extend(
+            candidate
+                .ore_ocean_floor_heights
+                .iter()
+                .filter(|(pos, _)| !self.converted.contains(pos))
+                .map(|(&pos, heights)| (pos, Arc::clone(heights))),
+        );
+        next_terrain
+            .final_heightmaps
+            .retain(|pos, _| self.converted.contains(pos));
+        next_terrain.final_heightmaps.extend(
+            candidate
+                .final_heightmaps
+                .iter()
+                .filter(|(pos, _)| !self.converted.contains(pos))
+                .map(|(&pos, heights)| (pos, Arc::clone(heights))),
+        );
+        Ok((next_terrain, result))
+    }
+
     /// Validate block transitions against the captured and resulting worlds,
     /// then return them in execution order. The IDs resolve in `terrain()`.
     /// Ticks, POIs, lighting and block-entity effects are separate inputs.
@@ -958,13 +1367,19 @@ impl CapturedPostprocessingFeatureInput {
             "postprocessing block snapshot is stale"
         );
         ensure!(
-            stage.edits.len() == stage.edit_states.len(),
+            stage.edits.len() == stage.edit_states.len()
+                && stage
+                    .feature_edit_kinds
+                    .keys()
+                    .all(|&index| index < stage.edits.len()),
             "postprocessing block history is incomplete"
         );
         let feature_writes = self.block_writes()?;
         let mut result = Vec::with_capacity(stage.edits.len().saturating_add(feature_writes.len()));
         let mut latest = BTreeMap::<[i32; 3], BlockStateId>::new();
-        for (position, &(before, after)) in stage.edits.iter().zip(&stage.edit_states) {
+        for (index, (position, &(before, after))) in
+            stage.edits.iter().zip(&stage.edit_states).enumerate()
+        {
             let coords = [position.x, position.y, position.z];
             ensure!(
                 self.converted.contains(&position.chunk())
@@ -987,7 +1402,12 @@ impl CapturedPostprocessingFeatureInput {
                 position: coords,
                 before,
                 after,
-                kind: CapturedGenerationWriteKind::Postprocessing,
+                kind: stage
+                    .feature_edit_kinds
+                    .get(&index)
+                    .copied()
+                    .map(CapturedGenerationWriteKind::Feature)
+                    .unwrap_or(CapturedGenerationWriteKind::Postprocessing),
                 converted: true,
             });
         }
@@ -1070,6 +1490,27 @@ impl CapturedPostprocessingFeatureInput {
 }
 
 impl super::CarvedTerrainWorld {
+    /// Run a complete prepared feature schedule on a detached postprocessing
+    /// snapshot and reconcile light-invariant converted-chunk effects.
+    /// The original terrain and pass are unchanged if placement or any
+    /// reconciliation check fails.
+    pub fn execute_postprocessing_features_light_invariant(
+        &self,
+        stage: &GeneratedPostprocessing,
+        prepared: &super::PreparedDecoration<'_, '_>,
+        structures_enabled: bool,
+        registry: &native_resources::block_registry::GeneratedBlockRegistry,
+    ) -> Result<(
+        super::CarvedTerrainWorld,
+        GeneratedPostprocessing,
+        Vec<bool>,
+    )> {
+        let mut input = self.captured_postprocessing_feature_input(stage)?;
+        let placements = input.execute_prepared(prepared, structures_enabled)?;
+        let (terrain, stage) = input.reconcile_light_invariant_features(self, stage, registry)?;
+        Ok((terrain, stage, placements))
+    }
+
     /// Capture the blocks and heightmaps a later feature would observe after
     /// these conversions. Java copies the four FULL maps, including stale
     /// values, but discards the two world-generation maps on conversion.
@@ -1161,6 +1602,16 @@ impl super::CarvedTerrainWorld {
             );
             terrain.feature_world_surface_heights.remove(&pos);
             terrain.ore_ocean_floor_heights.remove(&pos);
+            if let Some(heights) = stage.worldgen_surface.get(&pos) {
+                terrain
+                    .feature_world_surface_heights
+                    .insert(pos, Arc::clone(heights));
+            }
+            if let Some(heights) = stage.worldgen_ocean.get(&pos) {
+                terrain
+                    .ore_ocean_floor_heights
+                    .insert(pos, Arc::clone(heights));
+            }
         }
         Ok(CapturedPostprocessingFeatureInput {
             terrain,
@@ -1169,6 +1620,25 @@ impl super::CarvedTerrainWorld {
             converted: stage.region.tasks.keys().copied().collect(),
             source_ticks,
             source_entities,
+            source_terrain: self.clone(),
+            source_tasks: stage.region.tasks.clone(),
+            source_required: stage.required.clone(),
+            source_completed: stage.completed.clone(),
+            source_active: stage.active,
+            source_heightmaps: stage.heightmaps.clone(),
+            source_worldgen_surface: stage.worldgen_surface.clone(),
+            source_worldgen_ocean: stage.worldgen_ocean.clone(),
+            source_light: stage.light.clone(),
+            source_light_checkpoint: stage.light_checkpoint.clone(),
+            source_edits: stage.edits.clone(),
+            source_edit_states: stage.edit_states.clone(),
+            source_feature_edit_kinds: stage.feature_edit_kinds.clone(),
+            source_light_checks: stage.light_checks.clone(),
+            source_entity_candidates: stage.entity_candidates.clone(),
+            source_block_entity_edits: stage.block_entity_edits.clone(),
+            source_lava_rules: stage.lava_rules,
+            source_water_conversion: stage.water_source_conversion,
+            source_bonus_chest_attempted: stage.bonus_chest_attempted,
         })
     }
 
@@ -1216,6 +1686,8 @@ impl CapturedTerrainAppend<'_> {
                 && !self.stage.region.tasks.contains_key(&position)
                 && self.stage.region.ticks.chunk(position).is_none()
                 && !self.stage.heightmaps.contains_key(&position)
+                && !self.stage.worldgen_surface.contains_key(&position)
+                && !self.stage.worldgen_ocean.contains_key(&position)
                 && !self.stage.block_entities.contains_key(&position)
                 && !self.stage.entity_candidates.contains_key(&position),
             "new terrain chunk was already present or observed"
@@ -1328,7 +1800,7 @@ pub struct PostprocessedGeneratedRegion {
     pub(super) ticks: RegionTicks,
     pub chunks: BTreeSet<ChunkPos>,
     pub(super) deferred_tasks: BTreeMap<ChunkPos, super::postprocessing::PostprocessingTask>,
-    /// Ordered block changes performed during postprocessing.
+    /// Ordered block changes from postprocessing and reconciled features.
     pub edits: Vec<BlockPosition>,
     pub(super) read_chunks: BTreeSet<ChunkPos>,
     pub(super) sealed_read_chunks: BTreeSet<ChunkPos>,
@@ -1338,10 +1810,13 @@ pub struct PostprocessedGeneratedRegion {
     pub light_checks: Vec<BlockPosition>,
     /// Updated FULL maps; other chunk and world validation remains necessary.
     pub(super) heightmaps: BTreeMap<ChunkPos, native_persistence::heightmap::FullHeightmaps>,
+    worldgen_surface: BTreeMap<ChunkPos, Arc<[i32; 256]>>,
+    worldgen_ocean: BTreeMap<ChunkPos, Arc<[i32; 256]>>,
     pub(super) source: Arc<World>,
     pub(super) sealed_world: Arc<World>,
     pub(super) sealed_edits: Vec<BlockPosition>,
     pub(super) edit_states: Vec<(BlockStateId, BlockStateId)>,
+    feature_edit_kinds: BTreeMap<usize, super::CapturedFeatureWriteKind>,
     pub(super) sealed_checks: Vec<BlockPosition>,
     pub(super) sealed_chunks: BTreeSet<ChunkPos>,
     pub(super) batch_revision: Option<u64>,
@@ -1918,10 +2393,13 @@ impl GeneratedPostprocessing {
             block_drops: None,
             edits: Vec::new(),
             edit_states: Vec::new(),
+            feature_edit_kinds: BTreeMap::new(),
             read_chunks: RefCell::new(BTreeSet::new()),
             light_reads: RefCell::new(BTreeSet::new()),
             light_checks: Vec::new(),
             heightmaps,
+            worldgen_surface: BTreeMap::new(),
+            worldgen_ocean: BTreeMap::new(),
             heightmap_tags,
             block_entities,
             entity_candidates,
@@ -2024,6 +2502,8 @@ impl GeneratedPostprocessing {
         stage.completed = completed.chunks.clone();
         stage.required = completed.chunks.clone();
         stage.light_checkpoint = completed.light_checkpoint.clone();
+        stage.worldgen_surface = completed.worldgen_surface.clone();
+        stage.worldgen_ocean = completed.worldgen_ocean.clone();
         stage.leaf_tags = completed.leaf_tags.clone();
         stage.aquatic_tags = completed.aquatic_tags.clone();
         stage.snow_tags = completed.snow_tags.clone();
@@ -2040,6 +2520,7 @@ impl GeneratedPostprocessing {
         stage.block_drops = completed.block_drops.clone();
         stage.edits = completed.edits.clone();
         stage.edit_states = completed.edit_states.clone();
+        stage.feature_edit_kinds = completed.feature_edit_kinds.clone();
         stage.read_chunks = RefCell::new(completed.read_chunks.clone());
         stage.light_reads = RefCell::new(completed.light_reads.clone());
         stage.light_checks = completed.light_checks.clone();
@@ -2058,6 +2539,8 @@ impl GeneratedPostprocessing {
         ensure!(
             !self.region.tasks.contains_key(&pos)
                 && !self.heightmaps.contains_key(&pos)
+                && !self.worldgen_surface.contains_key(&pos)
+                && !self.worldgen_ocean.contains_key(&pos)
                 && !self.block_entities.contains_key(&pos)
                 && self.region.ticks.chunk(pos).is_none(),
             "postprocessing chunk is already registered"
@@ -2586,6 +3069,7 @@ impl GeneratedPostprocessing {
             sealed_edits: self.edits.clone(),
             edits: self.edits,
             edit_states: self.edit_states,
+            feature_edit_kinds: self.feature_edit_kinds,
             sealed_read_chunks: read_chunks.clone(),
             read_chunks,
             sealed_light_reads: light_reads.clone(),
@@ -2593,6 +3077,8 @@ impl GeneratedPostprocessing {
             sealed_checks: self.light_checks.clone(),
             light_checks: self.light_checks,
             heightmaps: self.heightmaps,
+            worldgen_surface: self.worldgen_surface,
+            worldgen_ocean: self.worldgen_ocean,
             source: self.source,
             batch_revision: self.batch_revision,
             min_y: self.min_y,

@@ -630,7 +630,7 @@ pub fn generated_full_heightmaps(bounds: HeightBounds, source: &Tag) -> Result<T
 
 /// The four maps copied into a newly converted LevelChunk. Raw padding bits
 /// are retained, and existing (possibly stale) heights are never re-primed.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FullHeightmaps {
     bounds: HeightBounds,
     values: [Box<[u32; 256]>; 4],
@@ -664,6 +664,24 @@ impl FullHeightmaps {
     pub fn first_available_heights(&self, x: i32, z: i32) -> [i32; 4] {
         let column = (x.rem_euclid(16) + z.rem_euclid(16) * 16) as usize;
         std::array::from_fn(|kind| self.bounds.min_y + self.values[kind][column] as i32)
+    }
+
+    /// Replace the four current maps without changing saved padding bits.
+    /// Invalid heights leave every map unchanged.
+    pub fn replace_first_available(&mut self, heights: &[[i32; 256]; 4]) -> Result<()> {
+        ensure!(
+            heights
+                .iter()
+                .flatten()
+                .all(|value| (self.bounds.min_y..=self.bounds.max_y).contains(value)),
+            "FULL heightmap value is outside its bounds"
+        );
+        for (target, source) in self.values.iter_mut().zip(heights) {
+            for (target, &height) in target.iter_mut().zip(source) {
+                *target = (height - self.bounds.min_y) as u32;
+            }
+        }
+        Ok(())
     }
 
     /// First available Y for the final map used by the initial bonus chest.
@@ -1253,6 +1271,40 @@ mod tests {
             snapshot.highest(SpawnHeightmapKind::WorldSurface, 0, 0),
             Some(-65)
         );
+    }
+
+    #[test]
+    fn replacing_full_heightmaps_preserves_padding_and_rejects_invalid_values_atomically() {
+        let bounds = HeightBounds {
+            min_y: 0,
+            max_y: 16,
+        };
+        let mut raw = encode(&[8; 256], 16, None).unwrap();
+        raw[0] |= i64::MIN;
+        let tag = Tag::Compound(
+            FULL_NAMES
+                .iter()
+                .map(|name| ((*name).into(), Tag::LongArray(raw.clone())))
+                .collect(),
+        );
+        let mut maps = FullHeightmaps::from_converted(bounds, &tag).unwrap();
+        let mut replacements = [[8; 256]; 4];
+        replacements[0][0] = 9;
+        replacements[3][255] = 17;
+        let before = maps.clone();
+        assert!(maps.replace_first_available(&replacements).is_err());
+        assert_eq!(maps, before);
+        replacements[3][255] = 16;
+        maps.replace_first_available(&replacements).unwrap();
+        assert_eq!(maps.first_available_heights(0, 0), [9, 8, 8, 8]);
+        assert_eq!(maps.first_available_heights(15, 15), [8, 8, 8, 16]);
+        let encoded = maps.to_tag().unwrap();
+        for name in FULL_NAMES {
+            let Some(Tag::LongArray(words)) = encoded.get(name) else {
+                panic!("missing map")
+            };
+            assert_ne!(words[0] & i64::MIN, 0);
+        }
     }
 
     #[test]

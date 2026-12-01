@@ -65,7 +65,7 @@ pub trait PostprocessingWorld {
 /// The source list is immutable; the corresponding live section is cleared
 /// through the callback immediately after its entries succeed. This runner
 /// does not complete the remaining Java postprocessing steps.
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct PostprocessingBlocks {
     marks: Arc<PostProcessing>,
     chunk: ChunkPos,
@@ -172,7 +172,7 @@ enum Phase {
 /// Complete the ordered post-generation pass in bounded work units. The
 /// caller must keep the world isolated until completion. Any callback error
 /// poisons this attempt because it may have already changed the world.
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct PostprocessingTask {
     blocks: PostprocessingBlocks,
     phase: Phase,
@@ -183,7 +183,7 @@ pub struct PostprocessingTask {
 }
 
 /// Validated neighbor ticks retained from a captured UpgradeData compound.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct UpgradeTicks {
     pub blocks: Vec<super::chunk_ticks::SavedTick>,
     pub fluids: Vec<super::chunk_ticks::SavedTick>,

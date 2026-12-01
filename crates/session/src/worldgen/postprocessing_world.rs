@@ -41,6 +41,10 @@ mod tall_shape_tests;
 mod torch_shape_tests;
 
 #[cfg(test)]
+#[path = "postprocessing_world_litter_tests.rs"]
+mod litter_shape_tests;
+
+#[cfg(test)]
 #[path = "postprocessing_world_wall_tests.rs"]
 mod wall_shape_tests;
 
@@ -3203,6 +3207,7 @@ enum DryBlock {
     Falling,
     Mushroom,
     Leaves,
+    LeafLitter,
     Snowy,
     WallTorch,
 }
@@ -3478,6 +3483,13 @@ fn leaf_distance(state: &BlockState) -> Result<Option<u8>> {
 }
 
 fn supported_postprocessing_block(state: &BlockState) -> Result<DryBlock> {
+    if state.name == "minecraft:leaf_litter" {
+        ensure!(
+            native_world::collision::valid_leaf_litter(state),
+            "invalid generated leaf litter state"
+        );
+        return Ok(DryBlock::LeafLitter);
+    }
     if matches!(
         state.name.as_str(),
         "minecraft:wall_torch" | "minecraft:soul_wall_torch"
@@ -6158,6 +6170,41 @@ impl GeneratedBlockView<'_> {
             );
             return self.write_postprocessed_state(pos, &old, next);
         }
+        if matches!(supported_postprocessing_block(&old)?, DryBlock::LeafLitter) {
+            ensure!(
+                native_world::block_light::same_light_behavior(&old, next) == Some(true)
+                    && native_world::sky_light::same_sky_behavior(&old, next) == Some(true),
+                "leaf litter removal changes light behavior"
+            );
+            let chunk = ChunkPos {
+                x: pos[0].div_euclid(16),
+                z: pos[2].div_euclid(16),
+            };
+            let section = i8::try_from(pos[1].div_euclid(16))
+                .context("leaf litter section out of range")?;
+            let blocks = self
+                .world
+                .chunks
+                .get(&chunk)
+                .and_then(|chunk| chunk.sections.get(&section))
+                .and_then(|section| section.blocks.as_ref())
+                .context("leaf litter section unavailable")?;
+            let mut nonempty = 0;
+            for id in blocks.iter() {
+                let block = self.world.state(*id).context("leaf litter section state missing")?;
+                if !matches!(
+                    block.name.as_str(),
+                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                ) {
+                    nonempty += 1;
+                    if nonempty == 2 {
+                        break;
+                    }
+                }
+            }
+            ensure!(nonempty >= 2, "leaf litter removal requires light section allocation update");
+            return self.write_postprocessed_state(pos, &old, next);
+        }
         ensure!(
             matches!(supported_postprocessing_block(&old)?, DryBlock::Mushroom),
             "postprocessing source is not a mushroom"
@@ -6898,6 +6945,15 @@ impl ShapeEdgeWorld for GeneratedBlockView<'_> {
                     name: "minecraft:air".into(),
                     properties: Default::default(),
                 });
+            }
+            DryBlock::LeafLitter => {
+                let below = self.read([pos[0], pos[1].wrapping_sub(1), pos[2]])?;
+                if !super::ore::generation_face_sturdy(&below, [0, 1, 0])? {
+                    return Ok(BlockState {
+                        name: "minecraft:air".into(),
+                        properties: Default::default(),
+                    });
+                }
             }
             DryBlock::Leaves => {
                 if state.properties["waterlogged"] == "true" {

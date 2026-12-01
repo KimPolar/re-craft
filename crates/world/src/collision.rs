@@ -1450,7 +1450,7 @@ mod face_tests {
     }
 }
 
-pub(crate) fn valid_leaf_litter(state: &BlockState) -> bool {
+pub fn valid_leaf_litter(state: &BlockState) -> bool {
     state.name == "minecraft:leaf_litter"
         && state.properties.len() == 2
         && matches!(

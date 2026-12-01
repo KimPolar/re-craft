@@ -83,6 +83,7 @@ fn supported_block_states_match_all_java_entity_types() {
         "flowering_azalea_leaves",
         "oak_log",
         "birch_log",
+        "dark_oak_log",
         "brown_mushroom_block",
         "red_mushroom_block",
         "mushroom_stem",

@@ -40,15 +40,7 @@ fn shape(state: &BlockState) -> Result<Shape> {
             Some("true" | "false")
         )
     };
-    let generated_log = matches!(
-        state.name.as_str(),
-        "minecraft:oak_log" | "minecraft:dark_oak_log" | "minecraft:birch_log"
-    ) && state.properties.len() == 1
-        && matches!(
-            state.properties.get("axis").map(String::as_str),
-            Some("x" | "y" | "z")
-        );
-    if mob_spawn_leaf_waterlogged(state).is_some() || generated_log {
+    if mob_spawn_leaf_waterlogged(state).is_some() {
         return Ok(Shape {
             boxes: None,
             large: false,

@@ -134,7 +134,7 @@ pub fn common_mob_spawn_block_facts(state: &BlockState) -> Option<MobSpawnBlockF
         {
             (false, false, true, true, false, true, false)
         }
-        "minecraft:deepslate" | "minecraft:oak_log" | "minecraft:birch_log"
+        "minecraft:deepslate" | "minecraft:oak_log" | "minecraft:birch_log" | "minecraft:dark_oak_log"
             if property("axis", &["x", "y", "z"]) =>
         {
             (false, false, true, true, false, true, false)

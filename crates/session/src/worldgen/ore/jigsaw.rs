@@ -546,6 +546,12 @@ impl JigsawPlacementWorld for JigsawRegion<'_, '_, '_> {
                 }
                 None => super::super::GeneratedMonsterRoomEntity::EmptyChest(chest),
             };
+            let saved = match &entity {
+                super::super::GeneratedMonsterRoomEntity::Chest(chest) => chest.block_entity(),
+                super::super::GeneratedMonsterRoomEntity::EmptyChest(chest) => chest.block_entity(),
+                _ => unreachable!(),
+            };
+            self.region.update_converted_chest(pos, saved)?;
             Arc::make_mut(&mut self.region.monster_entities).insert(pos, Some(entity));
             Arc::make_mut(self.region.entity_order.entry(chunk(pos)).or_default()).insert(pos);
         } else if vault.is_some()
@@ -698,6 +704,21 @@ impl JigsawPlacementWorld for JigsawRegion<'_, '_, '_> {
                 self.region.jigsaw_block_write = false;
                 result?;
                 if let Some(mut entity) = entity {
+                    if state.name == "minecraft:chest"
+                        && self
+                            .region
+                            .target
+                            .converted_feature_chunks
+                            .contains(&chunk(pos))
+                        && self.region.feature_block_entities.is_some()
+                    {
+                        entity = super::super::GeneratedMonsterRoomEntity::EmptyChest(
+                            super::super::GeneratedEmptyChest {
+                                position: pos,
+                                state: wet.clone(),
+                            },
+                        );
+                    }
                     match &mut entity {
                         super::super::GeneratedMonsterRoomEntity::Chest(chest) => {
                             chest.update_state(wet)?
@@ -713,11 +734,8 @@ impl JigsawPlacementWorld for JigsawRegion<'_, '_, '_> {
                     Arc::make_mut(&mut self.region.monster_entities).insert(pos, Some(entity));
                 }
             }
-            SpringWorld::schedule_spring_tick(
-                self.region,
-                pos,
-                &ResourceId::parse("minecraft:water")?,
-            )?;
+            self.region
+                .schedule_shape_fluid_tick(pos, "minecraft:water")?;
         }
         Ok(())
     }
@@ -979,6 +997,107 @@ impl DecorationRegion<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn converted_waterlogged_chest_recreates_live_entity_like_java() -> Result<()> {
+        use crate::worldgen::{
+            GeneratedLootChest,
+            entity_order::LivePositions,
+            postprocessing_world::{ConvertedBlockEntities, tests as post_tests},
+        };
+        use native_persistence::nbt::{Tag, TagType};
+        use native_resources::structure_start::HorizontalDirection;
+
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let mut resources = native_resources::packs::ResourceStack::open(&game)?;
+        let registry = resources.vanilla_generated_block_registry()?;
+        let block_ids = resources.vanilla_block_ids()?;
+        let motion = HeightmapTags::load(&mut resources, &block_ids)?;
+        let (_, tags, _, _) = super::super::tests::fixture();
+        let (mut terrain, mut stage, chunk) = post_tests::captured_append_fixture();
+        let pos = [1, 8, 1];
+        let state = BlockState {
+            name: "minecraft:chest".into(),
+            properties: BTreeMap::from([
+                ("facing".into(), "north".into()),
+                ("type".into(), "single".into()),
+                ("waterlogged".into(), "false".into()),
+            ]),
+        };
+        let world = Arc::make_mut(&mut terrain.world);
+        let id = world.intern_state(state.clone());
+        world.set_block_id(pos[0], pos[1], pos[2], id)?;
+        stage.source = terrain.snapshot();
+        stage.world = terrain.snapshot();
+        let chest = GeneratedLootChest::new(
+            pos,
+            HorizontalDirection::North,
+            "minecraft:chests/simple_dungeon",
+            79,
+        )?;
+        let mut live = LivePositions::default();
+        live.insert(pos);
+        let entities = ConvertedBlockEntities::from_proto(
+            Tag::List {
+                element_type: TagType::Compound,
+                values: vec![chest.block_entity()],
+            },
+            Some(&live),
+            None,
+        )?;
+        stage.set_block_entities(BTreeMap::from([(chunk, entities)]))?;
+        let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+        assert!(input.live_chest(pos)?.unwrap().get("LootTable").is_some());
+        let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+        assert!(region.resolve_pending_chest(pos)?);
+        JigsawRegion {
+            region: &mut region,
+            registry: &registry,
+        }
+        .place_liquid(
+            pos,
+            &state,
+            Some(FluidState {
+                kind: FluidKind::Water,
+                source: true,
+                falling: false,
+                amount: 8,
+            }),
+        )?;
+        region.finish()?;
+        let reset = input.live_chest(pos)?.unwrap().get("LootTable").is_none();
+        assert_eq!(
+            input
+                .terrain()
+                .snapshot()
+                .block(pos[0], pos[1], pos[2])
+                .unwrap()
+                .properties["waterlogged"],
+            "true"
+        );
+        let java = post_tests::java_results(
+            "ConvertedFeatureChestOracle",
+            include_str!("../../../tests/java/ConvertedFeatureChestOracle.java"),
+        );
+        assert_eq!(
+            java.iter()
+                .find(|row| row.starts_with("waterlog_reset "))
+                .unwrap(),
+            &format!("waterlog_reset true {reset}")
+        );
+        let water = input.ticks().chunk(chunk).unwrap().fluids.queued_ticks();
+        assert_eq!(water.len(), 1);
+        assert_eq!(
+            java.iter()
+                .find(|row| row.starts_with("water_tick "))
+                .unwrap(),
+            &format!("water_tick {} {}", water[0].trigger, water[0].sub_tick)
+        );
+        Ok(())
+    }
     use flate2::{Compression, write::GzEncoder};
     use native_persistence::{
         nbt::{self, NamedTag, TagType},

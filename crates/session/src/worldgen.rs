@@ -267,6 +267,8 @@ pub struct CarvedTerrainWorld {
     feature_write_journal: Option<FeatureWriteJournal>,
     // Converted chunks keep their live tick containers during later features.
     feature_tick_context: Option<Arc<FeatureTickContext>>,
+    // Converted block entities are copied on first mutation by a feature.
+    feature_block_entities: Option<Arc<FeatureBlockEntities>>,
     // Direct feature section writes do not update Java's primed heightmap.
     ore_ocean_floor_heights: BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>>,
     feature_world_surface_heights: BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>>,
@@ -330,6 +332,64 @@ struct FeatureWriteJournal {
 struct FeatureTickContext {
     ticks: chunk_ticks::RegionTicks,
     fast_lava: Option<bool>,
+}
+
+#[derive(Clone)]
+struct FeatureBlockEntities {
+    chunks:
+        BTreeMap<native_world::loaded::ChunkPos, Arc<postprocessing_world::ConvertedBlockEntities>>,
+    // Unclassified FULL writes are tracked compactly by chunk section.
+    unknown: BTreeMap<(native_world::loaded::ChunkPos, i32), Arc<[u64; 64]>>,
+    // Other entity lookups can consume pending NBT after an unclassified write.
+    pending_unknown: BTreeMap<(native_world::loaded::ChunkPos, i32), Arc<[u64; 64]>>,
+}
+
+impl FeatureBlockEntities {
+    fn unknown_location(pos: [i32; 3]) -> ((native_world::loaded::ChunkPos, i32), usize, u64) {
+        let chunk = native_world::loaded::ChunkPos {
+            x: pos[0].div_euclid(16),
+            z: pos[2].div_euclid(16),
+        };
+        let index = pos[0].rem_euclid(16) as usize
+            + pos[2].rem_euclid(16) as usize * 16
+            + pos[1].rem_euclid(16) as usize * 256;
+        (
+            (chunk, pos[1].div_euclid(16)),
+            index / 64,
+            1u64 << (index % 64),
+        )
+    }
+
+    fn is_unknown(&self, pos: [i32; 3]) -> bool {
+        let (key, word, bit) = Self::unknown_location(pos);
+        self.unknown
+            .get(&key)
+            .is_some_and(|bits| bits[word] & bit != 0)
+    }
+
+    fn is_pending_unknown(&self, pos: [i32; 3]) -> bool {
+        let (key, word, bit) = Self::unknown_location(pos);
+        self.pending_unknown
+            .get(&key)
+            .is_some_and(|bits| bits[word] & bit != 0)
+    }
+
+    fn mark_unknown(&mut self, pos: [i32; 3]) {
+        let (key, word, bit) = Self::unknown_location(pos);
+        Arc::make_mut(self.unknown.entry(key).or_insert_with(|| Arc::new([0; 64])))[word] |= bit;
+        Arc::make_mut(
+            self.pending_unknown
+                .entry(key)
+                .or_insert_with(|| Arc::new([0; 64])),
+        )[word] |= bit;
+    }
+
+    fn clear_unknown(&mut self, pos: [i32; 3]) {
+        let (key, word, bit) = Self::unknown_location(pos);
+        if let Some(bits) = self.unknown.get_mut(&key) {
+            Arc::make_mut(bits)[word] &= !bit;
+        }
+    }
 }
 
 struct FeatureWriteSegment {
@@ -2758,6 +2818,7 @@ impl CarvedTerrainWorld {
             converted_feature_chunks: Arc::new(BTreeSet::new()),
             feature_write_journal: None,
             feature_tick_context: None,
+            feature_block_entities: None,
             ore_ocean_floor_heights: BTreeMap::new(),
             feature_world_surface_heights: BTreeMap::new(),
             final_heightmaps: BTreeMap::new(),

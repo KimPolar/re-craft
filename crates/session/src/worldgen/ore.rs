@@ -821,6 +821,7 @@ pub struct DecorationRegion<'a> {
     poi_changes: Arc<BTreeMap<ChunkPos, Arc<Vec<native_persistence::poi::PoiBlockChange>>>>,
     feature_writes: Option<Vec<super::CapturedFeatureBlockWrite>>,
     feature_ticks: Option<Arc<super::FeatureTickContext>>,
+    feature_block_entities: Option<Arc<super::FeatureBlockEntities>>,
     worldgen_sub_tick: i64,
     chunk_set_block: bool,
     pending_monster_spawners: usize,
@@ -4216,6 +4217,7 @@ impl CarvedTerrainWorld {
         let poi_changes = self.generated_poi_changes.clone();
         let feature_writes = self.feature_write_journal.as_ref().map(|_| Vec::new());
         let feature_ticks = self.feature_tick_context.clone();
+        let feature_block_entities = self.feature_block_entities.clone();
         Ok(DecorationRegion {
             target: self,
             world,
@@ -4251,6 +4253,7 @@ impl CarvedTerrainWorld {
             poi_changes,
             feature_writes,
             feature_ticks,
+            feature_block_entities,
             worldgen_sub_tick: 0,
             chunk_set_block: false,
             pending_monster_spawners: 0,
@@ -4555,6 +4558,7 @@ impl DecorationRegion<'_> {
         self.target.generated_poi_changes = self.poi_changes;
         self.target.feature_write_journal = feature_write_journal;
         self.target.feature_tick_context = self.feature_ticks;
+        self.target.feature_block_entities = self.feature_block_entities;
         Ok(Arc::clone(&self.target.world))
     }
 
@@ -4789,8 +4793,27 @@ impl DecorationRegion<'_> {
             .world
             .block(p[0], p[1], p[2])
             .context("generation POI source block is missing")?;
+        let same = original == state;
+        let entity_types = if converted && self.feature_block_entities.is_some() {
+            let classify = |block: &BlockState| {
+                if block.name == "minecraft:chest" {
+                    Some(true)
+                } else if is_air(block) {
+                    Some(false)
+                } else {
+                    self.template_registry
+                        .and_then(|registry| registry.has_block_entity(&block.name))
+                }
+            };
+            Some((classify(original), classify(state)))
+        } else {
+            None
+        };
         // LevelChunk returns before touching heightmaps on an identical state.
-        if converted && original == state {
+        if converted && same {
+            if let Some((before, after)) = entity_types {
+                self.track_converted_entity_write(p, state, false, before, after)?;
+            }
             return Ok(());
         }
         let changed_poi = native_world::poi::change(original, state).map(|_| original.clone());
@@ -4810,7 +4833,94 @@ impl DecorationRegion<'_> {
                 replacement: state.clone(),
             });
         }
+        if let Some((before, after)) = entity_types {
+            self.track_converted_entity_write(p, state, true, before, after)?;
+        }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_proto_block_for_test(
+        &mut self,
+        pos: [i32; 3],
+        state: &BlockState,
+    ) -> Result<()> {
+        self.set_proto_block(pos, state)
+    }
+
+    fn track_converted_entity_write(
+        &mut self,
+        pos: [i32; 3],
+        state: &BlockState,
+        changed: bool,
+        before: Option<bool>,
+        after: Option<bool>,
+    ) -> Result<()> {
+        let context = self
+            .feature_block_entities
+            .as_mut()
+            .context("converted block entities missing")?;
+        let context = Arc::make_mut(context);
+        if state.name == "minecraft:chest" {
+            monster_block_flags(state)?;
+            let entities = context
+                .chunks
+                .get_mut(&chunk(pos))
+                .context("converted block entity chunk missing")?;
+            Arc::make_mut(entities).worldgen_set_chest(pos, state.clone());
+            context.clear_unknown(pos);
+            if matches!(
+                self.monster_entities.get(&pos),
+                Some(Some(
+                    super::GeneratedMonsterRoomEntity::Chest(_)
+                    | super::GeneratedMonsterRoomEntity::EmptyChest(_)
+                    | super::GeneratedMonsterRoomEntity::PendingChest { .. }
+                ))
+            ) {
+                Arc::make_mut(&mut self.monster_entities).remove(&pos);
+            }
+        } else if changed && before == Some(true) && after == Some(false) {
+            let entities = context
+                .chunks
+                .get_mut(&chunk(pos))
+                .context("converted block entity chunk missing")?;
+            Arc::make_mut(entities).worldgen_remove_live(pos);
+            context.clear_unknown(pos);
+        } else if after != Some(false) || (changed && before.is_none()) {
+            context.mark_unknown(pos);
+        }
+        Ok(())
+    }
+
+    fn update_converted_chest(
+        &mut self,
+        pos: [i32; 3],
+        tag: native_persistence::nbt::Tag,
+    ) -> Result<()> {
+        if !self.target.converted_feature_chunks.contains(&chunk(pos)) {
+            return Ok(());
+        }
+        let Some(context) = self.feature_block_entities.as_mut() else {
+            return Ok(());
+        };
+        let context = Arc::make_mut(context);
+        ensure!(
+            !context.is_unknown(pos),
+            "converted chest effects are unknown"
+        );
+        let entities = context
+            .chunks
+            .get_mut(&chunk(pos))
+            .context("converted block entity chunk missing")?;
+        Arc::make_mut(entities).worldgen_update_chest(pos, tag)
+    }
+
+    fn mark_converted_entity_unknown(&mut self, pos: [i32; 3]) {
+        if self.target.converted_feature_chunks.contains(&chunk(pos)) {
+            if let Some(context) = self.feature_block_entities.as_mut() {
+                Arc::make_mut(context).mark_unknown(pos);
+            }
+        }
     }
 
     fn world_surface_height(&mut self, x: i32, z: i32) -> Result<i32> {
@@ -6462,6 +6572,58 @@ impl DecorationRegion<'_> {
             return Ok(false);
         }
         monster_block_flags(&state)?;
+        if self.target.converted_feature_chunks.contains(&chunk(pos)) {
+            if let Some(context) = self.feature_block_entities.as_ref() {
+                ensure!(
+                    !context.is_unknown(pos),
+                    "converted chest effects are unknown"
+                );
+                let pending_unknown = context.is_pending_unknown(pos);
+                let entities = context
+                    .chunks
+                    .get(&chunk(pos))
+                    .context("converted block entity chunk missing")?;
+                ensure!(
+                    !pending_unknown || entities.has_live(pos),
+                    "converted pending chest effects are unknown"
+                );
+                let promote = entities.needs_worldgen_promotion(pos);
+                if promote {
+                    let context = Arc::make_mut(
+                        self.feature_block_entities
+                            .as_mut()
+                            .context("converted block entities missing")?,
+                    );
+                    let entities = context
+                        .chunks
+                        .get_mut(&chunk(pos))
+                        .context("converted block entity chunk missing")?;
+                    Arc::make_mut(entities).promote_worldgen_chest(pos, state.clone())?;
+                }
+                let entities = self
+                    .feature_block_entities
+                    .as_ref()
+                    .context("converted block entities missing")?
+                    .chunks
+                    .get(&chunk(pos))
+                    .context("converted block entity chunk missing")?;
+                let entity = entities.worldgen_resolve_chest(pos, state)?;
+                let found = entity.is_some();
+                if let Some(entity) = entity {
+                    Arc::make_mut(&mut self.monster_entities).insert(pos, Some(entity));
+                } else if matches!(
+                    self.monster_entities.get(&pos),
+                    Some(Some(
+                        super::GeneratedMonsterRoomEntity::Chest(_)
+                            | super::GeneratedMonsterRoomEntity::EmptyChest(_)
+                            | super::GeneratedMonsterRoomEntity::PendingChest { .. }
+                    ))
+                ) {
+                    Arc::make_mut(&mut self.monster_entities).remove(&pos);
+                }
+                return Ok(found);
+            }
+        }
         match self.monster_entities.get(&pos).cloned() {
             Some(Some(super::GeneratedMonsterRoomEntity::PendingChest {
                 position,
@@ -6657,6 +6819,7 @@ impl native_resources::monster_room::MonsterRoomWorld for DecorationRegion<'_> {
             }
             _ => bail!("generated chest is unavailable"),
         };
+        self.update_converted_chest(pos, updated.block_entity())?;
         Arc::make_mut(&mut self.monster_entities)
             .insert(pos, Some(super::GeneratedMonsterRoomEntity::Chest(updated)));
         Ok(())
@@ -6665,6 +6828,7 @@ impl native_resources::monster_room::MonsterRoomWorld for DecorationRegion<'_> {
         if OreWorld::block(self, pos)?.name != "minecraft:spawner" {
             return Ok(false);
         }
+        self.mark_converted_entity_unknown(pos);
         match self.monster_entities.get(&pos) {
             Some(None)
             | Some(Some(
@@ -6686,6 +6850,7 @@ impl native_resources::monster_room::MonsterRoomWorld for DecorationRegion<'_> {
         mob: RoomMob,
         _: &mut DecorationRandom,
     ) -> Result<()> {
+        self.mark_converted_entity_unknown(pos);
         ensure!(
             matches!(
                 self.monster_entities.get(&pos),
@@ -10426,6 +10591,7 @@ mod tests {
             converted_feature_chunks: Arc::new(BTreeSet::new()),
             feature_write_journal: None,
             feature_tick_context: None,
+            feature_block_entities: None,
             ore_ocean_floor_heights: BTreeMap::new(),
             feature_world_surface_heights: BTreeMap::new(),
             final_heightmaps: BTreeMap::new(),

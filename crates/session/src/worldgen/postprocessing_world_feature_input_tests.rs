@@ -41,6 +41,7 @@ fn height_tags() -> HeightmapTags {
         "minecraft:ancient_debris",
         "minecraft:diamond_ore",
         "minecraft:diamond_block",
+        "minecraft:chest",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -562,6 +563,273 @@ fn captured_feature_journal_rejects_missing_or_discontinuous_writes() -> Result<
         terrain.snapshot().block(0, 12, 0).unwrap().name,
         "minecraft:air"
     );
+    Ok(())
+}
+
+fn converted_feature_chest_scenario() -> Result<Vec<String>> {
+    use crate::worldgen::GeneratedLootChest;
+    use native_persistence::nbt::Tag;
+    use native_resources::{
+        monster_room::MonsterRoomWorld, structure_piece::TreasureWorld,
+        structure_start::HorizontalDirection,
+    };
+
+    let (mut terrain, mut stage, chunk) = fixture(true, "none");
+    let chest_state = BlockState {
+        name: "minecraft:chest".into(),
+        properties: [
+            ("facing".into(), "north".into()),
+            ("type".into(), "single".into()),
+            ("waterlogged".into(), "false".into()),
+        ]
+        .into(),
+    };
+    let shadow = [1, 8, 1];
+    let pending = [2, 8, 1];
+    let absent = [3, 8, 1];
+    let world = Arc::make_mut(&mut terrain.world);
+    let id = world.intern_state(chest_state.clone());
+    for pos in [shadow, pending, absent] {
+        world.set_block_id(pos[0], pos[1], pos[2], id)?;
+    }
+    stage.source = terrain.snapshot();
+    stage.world = terrain.snapshot();
+    let entities = stage.block_entities.get_mut(&chunk).unwrap();
+    for pos in [shadow, pending] {
+        entities.pending_records.insert(
+            pos,
+            Tag::Compound(vec![
+                ("id".into(), Tag::String("DUMMY".into())),
+                ("x".into(), Tag::Int(pos[0])),
+                ("y".into(), Tag::Int(pos[1])),
+                ("z".into(), Tag::Int(pos[2])),
+            ]),
+        );
+        entities.pending.insert(pos);
+    }
+    let loot = GeneratedLootChest::new(
+        shadow,
+        HorizontalDirection::North,
+        "minecraft:chests/simple_dungeon",
+        37,
+    )?;
+    entities.live_records.insert(shadow, loot.block_entity());
+    entities.live.insert(shadow);
+    let source_entities = stage.block_entities[&chunk].clone();
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let tags = ore_tags();
+    let motion = height_tags();
+    let pending_positions = |input: &super::CapturedPostprocessingFeatureInput| {
+        input
+            .terrain
+            .feature_block_entities
+            .as_ref()
+            .unwrap()
+            .chunks[&chunk]
+            .pending
+            .members()
+            .clone()
+    };
+    let mut rows = Vec::new();
+    rows.push(format!(
+        "initial_loot {}",
+        input
+            .live_chest(shadow)?
+            .unwrap()
+            .get("LootTable")
+            .is_some()
+    ));
+    let initial_entities = Arc::clone(input.terrain.feature_block_entities.as_ref().unwrap());
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    let found_shadow = region.resolve_pending_chest(shadow)?;
+    region.finish()?;
+    assert!(Arc::ptr_eq(
+        &initial_entities,
+        input.terrain.feature_block_entities.as_ref().unwrap()
+    ));
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    let found_pending = region.resolve_pending_chest(pending)?;
+    let found_absent = region.resolve_pending_chest(absent)?;
+    region.finish()?;
+    assert!(!Arc::ptr_eq(
+        &initial_entities,
+        input.terrain.feature_block_entities.as_ref().unwrap()
+    ));
+    rows.push(format!(
+        "lookup {found_shadow} {found_pending} {found_absent}"
+    ));
+    rows.push(format!(
+        "pending_after_lookup {} {}",
+        pending_positions(&input).contains(&shadow),
+        pending_positions(&input).contains(&pending)
+    ));
+    assert!(input.live_chest(pending)?.is_some());
+    assert!(input.live_chest(absent)?.is_none());
+
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    region.set_proto_block_for_test(shadow, &chest_state)?;
+    region.finish()?;
+    rows.push(format!(
+        "rewrite_loot {}",
+        input
+            .live_chest(shadow)?
+            .unwrap()
+            .get("LootTable")
+            .is_some()
+    ));
+    rows.push(format!(
+        "pending_after_rewrite {}",
+        pending_positions(&input).contains(&shadow)
+    ));
+    assert!(input.block_writes()?.is_empty());
+
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    assert!(region.resolve_pending_chest(shadow)?);
+    MonsterRoomWorld::set_chest_loot(&mut region, shadow, 79)?;
+    region.finish()?;
+    let saved = input.live_chest(shadow)?.unwrap();
+    rows.push(format!(
+        "new_loot {} {}",
+        saved.get("LootTable").is_some(),
+        matches!(saved.get("LootTableSeed"), Some(Tag::Long(79)))
+    ));
+
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    assert!(region.resolve_pending_chest(pending)?);
+    TreasureWorld::set_chest_loot(
+        &mut region,
+        pending,
+        "minecraft:chests/buried_treasure",
+        103,
+    )?;
+    region.finish()?;
+    let saved = input.live_chest(pending)?.unwrap();
+    rows.push(format!("treasure_loot {} {}",
+        matches!(saved.get("LootTable"), Some(Tag::String(value)) if value.matches("minecraft:chests/buried_treasure")),
+        matches!(saved.get("LootTableSeed"), Some(Tag::Long(103)))));
+
+    let before = Arc::clone(input.terrain.feature_block_entities.as_ref().unwrap());
+    let mut failed = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    failed.set_proto_block_for_test(shadow, &chest_state)?;
+    assert!(
+        OreWorld::set_block(
+            &mut failed,
+            [0, 12, 0],
+            &BlockState {
+                name: "minecraft:diamond_ore".into(),
+                properties: Default::default(),
+            },
+            2,
+        )
+        .is_err()
+    );
+    assert!(failed.finish().is_err());
+    assert!(Arc::ptr_eq(
+        &before,
+        input.terrain.feature_block_entities.as_ref().unwrap()
+    ));
+    assert_eq!(
+        stage.block_entities[&chunk].live_records,
+        source_entities.live_records
+    );
+    assert_eq!(
+        stage.block_entities[&chunk].pending_records,
+        source_entities.pending_records
+    );
+    Ok(rows)
+}
+
+#[test]
+fn converted_features_resolve_and_replace_chests_without_mutating_source() -> Result<()> {
+    let rows = converted_feature_chest_scenario()?;
+    assert_eq!(
+        rows,
+        [
+            "initial_loot true",
+            "lookup true true false",
+            "pending_after_lookup true false",
+            "rewrite_loot false",
+            "pending_after_rewrite true",
+            "new_loot true true",
+            "treasure_loot true true"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn converted_chest_lookup_rejects_unknown_writes_until_chest_replacement() -> Result<()> {
+    let (terrain, stage, chunk) = fixture(true, "none");
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let tags = ore_tags();
+    let motion = height_tags();
+    let pos = [0, 0, 0];
+    let stone = BlockState {
+        name: "minecraft:stone".into(),
+        properties: Default::default(),
+    };
+    let chest = BlockState {
+        name: "minecraft:chest".into(),
+        properties: [
+            ("facing".into(), "north".into()),
+            ("type".into(), "single".into()),
+            ("waterlogged".into(), "false".into()),
+        ]
+        .into(),
+    };
+    let initial_entities = Arc::clone(input.terrain.feature_block_entities.as_ref().unwrap());
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    region.set_proto_block_for_test(pos, &stone)?;
+    region.finish()?;
+    let after_unclassified = input.terrain.feature_block_entities.as_ref().unwrap();
+    assert!(!Arc::ptr_eq(&initial_entities, after_unclassified));
+    assert!(Arc::ptr_eq(
+        &initial_entities.chunks[&chunk],
+        &after_unclassified.chunks[&chunk]
+    ));
+    assert!(input.live_chest(pos).is_err());
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    region.set_proto_block_for_test(pos, &chest)?;
+    region.finish()?;
+    assert!(!Arc::ptr_eq(
+        &initial_entities.chunks[&chunk],
+        &input
+            .terrain
+            .feature_block_entities
+            .as_ref()
+            .unwrap()
+            .chunks[&chunk]
+    ));
+    assert!(input.live_chest(pos)?.is_some());
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    region.set_proto_block_for_test(
+        pos,
+        &BlockState {
+            name: "minecraft:air".into(),
+            properties: Default::default(),
+        },
+    )?;
+    region.set_section_block(pos, &chest)?;
+    assert!(region.resolve_pending_chest(pos).is_err());
+    assert!(region.finish().is_err());
+    assert!(input.live_chest(pos)?.is_some());
+    assert_eq!(stage.world.block(pos[0], pos[1], pos[2]).unwrap(), &stone);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn converted_feature_chest_operations_match_java() -> Result<()> {
+    let mut actual = super::tests::java_results(
+        "ConvertedFeatureChestOracle",
+        include_str!("../../tests/java/ConvertedFeatureChestOracle.java"),
+    );
+    actual.retain(|row| {
+        !row.starts_with("waterlog_reset ")
+            && !row.starts_with("water_tick ")
+            && !row.starts_with("ruin_loot ")
+    });
+    assert_eq!(converted_feature_chest_scenario()?, actual);
     Ok(())
 }
 

@@ -108,6 +108,7 @@ impl MarkerWorld for ShipwreckRegion<'_, '_, '_> {
             }
             _ => bail!("shipwreck chest entity is unavailable"),
         };
+        region.update_converted_chest(pos, chest.block_entity())?;
         Arc::make_mut(&mut region.monster_entities).insert(
             pos,
             Some(super::super::GeneratedMonsterRoomEntity::Chest(chest)),
@@ -141,11 +142,10 @@ impl ShapeEdgeWorld for ShipwreckRegion<'_, '_, '_> {
                 "invalid shipwreck fence neighbor"
             );
             if waterlogged {
-                SpringWorld::schedule_spring_tick(
-                    self.template.inner.region,
-                    pos,
-                    &ResourceId::parse("minecraft:water")?,
-                )?;
+                self.template
+                    .inner
+                    .region
+                    .schedule_shape_fluid_tick(pos, "minecraft:water")?;
             }
             let side = match direction {
                 [-1, 0, 0] => Some("west"),

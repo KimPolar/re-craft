@@ -138,12 +138,16 @@ impl TreasureWorld for DecorationRegion<'_> {
             table == "minecraft:chests/buried_treasure",
             "unexpected treasure loot table"
         );
-        let Some(Some(super::super::GeneratedMonsterRoomEntity::Chest(chest))) =
-            self.monster_entities.get(&position)
-        else {
-            bail!("generated treasure chest is unavailable")
+        let chest = match self.monster_entities.get(&position) {
+            Some(Some(super::super::GeneratedMonsterRoomEntity::Chest(chest))) => {
+                chest.with_loot_table(table, seed)?
+            }
+            Some(Some(super::super::GeneratedMonsterRoomEntity::EmptyChest(chest))) => {
+                chest.with_loot(table, seed)?
+            }
+            _ => bail!("generated treasure chest is unavailable"),
         };
-        let chest = super::super::GeneratedLootChest::new(position, chest.facing, table, seed)?;
+        self.update_converted_chest(position, chest.block_entity())?;
         Arc::make_mut(&mut self.monster_entities).insert(
             position,
             Some(super::super::GeneratedMonsterRoomEntity::Chest(chest)),

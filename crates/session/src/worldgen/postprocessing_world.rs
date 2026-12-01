@@ -124,6 +124,98 @@ fn materialize_saved_block_entity(
 }
 
 impl ConvertedBlockEntities {
+    pub(super) fn has_live(&self, pos: [i32; 3]) -> bool {
+        self.live_records.contains_key(&pos)
+    }
+
+    pub(super) fn needs_worldgen_promotion(&self, pos: [i32; 3]) -> bool {
+        !self.has_live(pos) && self.pending.members().contains(&pos)
+    }
+
+    pub(super) fn promote_worldgen_chest(
+        &mut self,
+        pos: [i32; 3],
+        state: BlockState,
+    ) -> Result<()> {
+        ensure!(
+            self.needs_worldgen_promotion(pos),
+            "converted pending chest is missing"
+        );
+        self.promote(pos, state)
+    }
+
+    pub(super) fn worldgen_set_chest(&mut self, pos: [i32; 3], state: BlockState) {
+        self.live_records.insert(
+            pos,
+            super::GeneratedEmptyChest {
+                position: pos,
+                state,
+            }
+            .block_entity(),
+        );
+        self.live.insert(pos);
+    }
+
+    pub(super) fn worldgen_remove_live(&mut self, pos: [i32; 3]) {
+        if self.live_records.remove(&pos).is_some() {
+            self.live.remove(pos);
+        }
+    }
+
+    pub(super) fn worldgen_resolve_chest(
+        &self,
+        pos: [i32; 3],
+        state: BlockState,
+    ) -> Result<Option<super::GeneratedMonsterRoomEntity>> {
+        use native_persistence::nbt::Tag;
+
+        let Some(tag) = self.live_records.get(&pos) else {
+            return Ok(None);
+        };
+        if !matches!(tag.get("id"), Some(Tag::String(id)) if id.matches("minecraft:chest")) {
+            bail!("converted chest entity type is unsupported");
+        }
+        let expected = materialize_saved_block_entity(pos, state.clone(), tag)?;
+        ensure!(
+            crate::inventory::equal_tag(tag, &expected),
+            "converted chest contents are unsupported"
+        );
+        let chest = super::GeneratedEmptyChest {
+            position: pos,
+            state,
+        };
+        match tag.get("LootTable") {
+            Some(Tag::String(table)) => {
+                let table = String::from_utf16(&table.0).context("invalid chest loot table")?;
+                let seed = match tag.get("LootTableSeed") {
+                    None => 0,
+                    Some(Tag::Long(seed)) => *seed,
+                    _ => bail!("invalid chest loot seed"),
+                };
+                Ok(Some(super::GeneratedMonsterRoomEntity::Chest(
+                    chest.with_loot(&table, seed)?,
+                )))
+            }
+            None => Ok(Some(super::GeneratedMonsterRoomEntity::EmptyChest(chest))),
+            _ => bail!("invalid chest loot table"),
+        }
+    }
+
+    pub(super) fn worldgen_update_chest(
+        &mut self,
+        pos: [i32; 3],
+        tag: native_persistence::nbt::Tag,
+    ) -> Result<()> {
+        use native_persistence::nbt::Tag;
+        ensure!(
+            matches!(self.live_records.get(&pos).and_then(|value| value.get("id")),
+                Some(Tag::String(id)) if id.matches("minecraft:chest")),
+            "converted live chest is missing"
+        );
+        self.live_records.insert(pos, tag);
+        Ok(())
+    }
+
     fn validate_pending_records(&self) -> Result<()> {
         ensure!(
             self.pending_records
@@ -544,6 +636,44 @@ impl CapturedPostprocessingFeatureInput {
             .ticks
     }
 
+    /// Inspect a live chest without promoting a pending entry.
+    #[cfg(test)]
+    pub(crate) fn live_chest(
+        &self,
+        pos: [i32; 3],
+    ) -> Result<Option<&native_persistence::nbt::Tag>> {
+        use native_persistence::nbt::Tag;
+        let chunk = ChunkPos {
+            x: pos[0].div_euclid(16),
+            z: pos[2].div_euclid(16),
+        };
+        ensure!(
+            self.converted.contains(&chunk),
+            "chest chunk is not converted"
+        );
+        let context = self
+            .terrain
+            .feature_block_entities
+            .as_ref()
+            .context("converted feature block entities missing")?;
+        ensure!(
+            !context.is_unknown(pos),
+            "converted chest effects are unknown"
+        );
+        let entities = context
+            .chunks
+            .get(&chunk)
+            .context("converted block entity chunk missing")?;
+        let Some(tag) = entities.live_records.get(&pos) else {
+            return Ok(None);
+        };
+        ensure!(
+            matches!(tag.get("id"), Some(Tag::String(id)) if id.matches("minecraft:chest")),
+            "converted chest entity type is unsupported"
+        );
+        Ok(Some(tag))
+    }
+
     /// Check the captured tick queues and lava-delay rule independently of
     /// block, light, entity and other postprocessing dependencies.
     pub fn has_current_tick_snapshot(&self, stage: &GeneratedPostprocessing) -> bool {
@@ -760,6 +890,13 @@ impl super::CarvedTerrainWorld {
             "converted chunk heightmap coverage differs"
         );
         ensure!(
+            stage.region.tasks.keys().eq(stage.block_entities.keys()),
+            "converted block entity coverage differs"
+        );
+        for entities in stage.block_entities.values() {
+            entities.validate_pending_records()?;
+        }
+        ensure!(
             stage
                 .region
                 .tasks
@@ -777,6 +914,15 @@ impl super::CarvedTerrainWorld {
             fast_lava: stage.lava_rules.map(|rules| rules.fast_lava),
         });
         terrain.feature_tick_context = Some(Arc::clone(&source_ticks));
+        terrain.feature_block_entities = Some(Arc::new(super::FeatureBlockEntities {
+            chunks: stage
+                .block_entities
+                .iter()
+                .map(|(&pos, entities)| (pos, Arc::new(entities.clone())))
+                .collect(),
+            unknown: BTreeMap::new(),
+            pending_unknown: BTreeMap::new(),
+        }));
         for (&pos, maps) in &stage.heightmaps {
             ensure!(
                 terrain.world.chunks.contains_key(&pos),
@@ -7412,7 +7558,7 @@ pub(crate) mod tests {
         )
     }
 
-    pub(super) fn captured_append_fixture() -> (
+    pub(crate) fn captured_append_fixture() -> (
         super::super::CarvedTerrainWorld,
         GeneratedPostprocessing,
         ChunkPos,
@@ -15146,7 +15292,7 @@ pub(crate) mod tests {
         assert!(stage.finish().is_err());
     }
 
-    pub(super) fn java_results(class_name: &str, java_source: &str) -> Vec<String> {
+    pub(crate) fn java_results(class_name: &str, java_source: &str) -> Vec<String> {
         java_results_with_args(class_name, java_source, &[])
     }
 

@@ -832,6 +832,17 @@ where
         };
         let old = OreWorld::block(self.region, position)?;
         if old.name == "minecraft:chest" {
+            if self
+                .region
+                .target
+                .converted_feature_chunks
+                .contains(&chunk(position))
+                && self.region.feature_block_entities.is_some()
+            {
+                Arc::make_mut(&mut self.region.monster_entities).remove(&position);
+                self.region.set_proto_block(position, &state)?;
+                return Ok(());
+            }
             ensure!(
                 old == state && self.region.monster_entities.contains_key(&position),
                 "unsupported existing chest at ruin marker"
@@ -865,6 +876,8 @@ where
             }
             _ => bail!("ruin chest entity unavailable"),
         };
+        self.region
+            .update_converted_chest(position, chest.block_entity())?;
         Arc::make_mut(&mut self.region.monster_entities).insert(
             position,
             Some(super::super::GeneratedMonsterRoomEntity::Chest(chest)),
@@ -1021,11 +1034,7 @@ impl<F> ShapeEdgeWorld for RuinPieceRegion<'_, '_, '_, F> {
                 "unsupported ruin stair state"
             );
             if state.properties["waterlogged"] == "true" {
-                SpringWorld::schedule_spring_tick(
-                    region,
-                    pos,
-                    &ResourceId::parse("minecraft:water")?,
-                )?;
+                region.schedule_shape_fluid_tick(pos, "minecraft:water")?;
             }
             if direction[1] != 0 {
                 return Ok(state.clone());
@@ -1091,7 +1100,7 @@ impl<F> ShapeEdgeWorld for RuinPieceRegion<'_, '_, '_, F> {
                 (FluidKind::Lava, false) => "minecraft:flowing_lava",
             };
             if fluid.source || other.is_some_and(|value| value.source) {
-                SpringWorld::schedule_spring_tick(region, pos, &ResourceId::parse(id)?)?;
+                region.schedule_shape_fluid_tick(pos, id)?;
             }
             if direction == [0, -1, 0]
                 && fluid.source
@@ -1250,11 +1259,9 @@ where
             {
                 self.marker.region.set_proto_block(position, &wet)?;
             }
-            SpringWorld::schedule_spring_tick(
-                self.marker.region,
-                position,
-                &ResourceId::parse("minecraft:water")?,
-            )?;
+            self.marker
+                .region
+                .schedule_shape_fluid_tick(position, "minecraft:water")?;
         }
         Ok(())
     }
@@ -1278,6 +1285,104 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn converted_ruin_marker_replaces_existing_chest_like_java() -> Result<()> {
+        use crate::worldgen::{
+            GeneratedLootChest,
+            entity_order::LivePositions,
+            postprocessing_world::{ConvertedBlockEntities, tests as post_tests},
+        };
+        use native_persistence::nbt::{Tag, TagType};
+        use native_resources::structure_start::HorizontalDirection;
+
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let mut resources = native_resources::packs::ResourceStack::open(&game)?;
+        let registry = resources.vanilla_generated_block_registry()?;
+        let block_ids = resources.vanilla_block_ids()?;
+        let motion = HeightmapTags::load(&mut resources, &block_ids)?;
+        let (_, tags, _, _) = super::super::tests::fixture();
+        let (mut terrain, mut stage, chunk) = post_tests::captured_append_fixture();
+        let pos = [2, 8, 1];
+        let state = BlockState {
+            name: "minecraft:chest".into(),
+            properties: BTreeMap::from([
+                ("facing".into(), "north".into()),
+                ("type".into(), "single".into()),
+                ("waterlogged".into(), "false".into()),
+            ]),
+        };
+        let world = Arc::make_mut(&mut terrain.world);
+        let id = world.intern_state(state);
+        world.set_block_id(pos[0], pos[1], pos[2], id)?;
+        stage.source = terrain.snapshot();
+        stage.world = terrain.snapshot();
+        let chest = GeneratedLootChest::new(
+            pos,
+            HorizontalDirection::North,
+            "minecraft:chests/buried_treasure",
+            103,
+        )?;
+        let mut live = LivePositions::default();
+        live.insert(pos);
+        let entities = ConvertedBlockEntities::from_proto(
+            Tag::List {
+                element_type: TagType::Compound,
+                values: vec![chest.block_entity()],
+            },
+            Some(&live),
+            None,
+        )?;
+        stage.set_block_entities(BTreeMap::from([(chunk, entities)]))?;
+        let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+        let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+        let marker = super::super::super::ocean_ruin::RuinDataMarker {
+            source_index: 0,
+            position: pos,
+            metadata: "chest".into(),
+        };
+        let water = BTreeSet::from([
+            "minecraft:water".to_owned(),
+            "minecraft:flowing_water".to_owned(),
+        ]);
+        let mut random = DecorationRandom::new(31415);
+        let mut expected = random.clone();
+        let seed = expected.next_long();
+        let mut no_spawn =
+            |_: [i32; 3],
+             _: &World|
+             -> Result<Option<super::super::super::GeneratedEntityRecord>> { Ok(None) };
+        region.handle_ocean_ruin_marker(
+            &marker,
+            true,
+            63,
+            &water,
+            &registry,
+            &mut random,
+            &mut no_spawn,
+        )?;
+        region.finish()?;
+        let data = input
+            .live_chest(pos)?
+            .context("converted ruin chest is missing")?;
+        let table = matches!(data.get("LootTable"), Some(Tag::String(value)) if value.matches("minecraft:chests/underwater_ruin_big"));
+        assert_eq!(data.get("LootTableSeed"), Some(&Tag::Long(seed)));
+        assert_eq!(random.next_long(), expected.next_long());
+        let java = post_tests::java_results(
+            "ConvertedFeatureChestOracle",
+            include_str!("../../../tests/java/ConvertedFeatureChestOracle.java"),
+        );
+        assert_eq!(
+            java.iter()
+                .find(|row| row.starts_with("ruin_loot "))
+                .unwrap(),
+            &format!("ruin_loot {table} {seed}")
+        );
+        Ok(())
+    }
     use native_core::beardifier::BoundingBox;
     use native_persistence::{
         nbt::{NamedTag, Tag},

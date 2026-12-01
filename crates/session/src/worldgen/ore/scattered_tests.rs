@@ -105,6 +105,7 @@ fn terrain(seed: i64) -> CarvedTerrainWorld {
         converted_feature_chunks: Arc::new(BTreeSet::new()),
         feature_write_journal: None,
         feature_tick_context: None,
+        feature_block_entities: None,
         ore_ocean_floor_heights: BTreeMap::new(),
         feature_world_surface_heights: BTreeMap::new(),
         final_heightmaps: BTreeMap::new(),

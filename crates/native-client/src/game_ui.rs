@@ -79,6 +79,7 @@ enum PauseButton {
     Sound,
     SoundSlider(SoundCategory),
     Quit,
+    DiscardUnsaved,
     Video,
     Fov,
     Done,
@@ -243,6 +244,12 @@ pub struct GameUi {
     fov_ui: FovSlider,
     video_dirty: bool,
     video_error: Option<String>,
+    world_save_available: bool,
+    world_save_error: bool,
+    world_save_error_detail: Option<String>,
+    world_save_inventory_open: bool,
+    confirm_discard_world: bool,
+    discard_world_confirmed: bool,
     cursor: (i32, i32),
     cursor_raw: Option<(f64, f64)>,
     size: (u32, u32),
@@ -412,6 +419,12 @@ impl GameUi {
             fov_ui: FovSlider::new(VideoSettings::default().fov),
             video_dirty: false,
             video_error: None,
+            world_save_available: false,
+            world_save_error: false,
+            world_save_error_detail: None,
+            world_save_inventory_open: false,
+            confirm_discard_world: false,
+            discard_world_confirmed: false,
             cursor: (-1, -1),
             cursor_raw: None,
             size: (0, 0),
@@ -1004,6 +1017,63 @@ impl GameUi {
         self.paused || self.death.as_ref().is_some_and(DeathScreen::is_confirming)
     }
 
+    pub(crate) fn set_world_save_available(&mut self, available: bool) {
+        self.world_save_available = available;
+        self.last_draw = None;
+    }
+
+    pub(crate) fn world_save_failed(&mut self, detail: &str, inventory_open: bool) {
+        self.paused = true;
+        self.pause_page = PausePage::Game;
+        self.pause_focus = None;
+        self.world_save_error = true;
+        self.world_save_error_detail = Some(detail.lines().next().unwrap_or_default().to_owned());
+        self.world_save_inventory_open = inventory_open;
+        self.discard_world_confirmed = false;
+        self.confirm_discard_world = false;
+        self.last_draw = None;
+    }
+
+    pub(crate) fn world_save_has_error(&self) -> bool {
+        self.world_save_error
+    }
+
+    pub(crate) fn begin_world_save(&mut self) {
+        self.world_save_error = false;
+        self.world_save_error_detail = None;
+        self.world_save_inventory_open = false;
+        self.confirm_discard_world = false;
+        self.discard_world_confirmed = false;
+        self.last_draw = None;
+    }
+
+    pub(crate) fn take_discard_world_confirmation(&mut self) -> bool {
+        std::mem::take(&mut self.discard_world_confirmed)
+    }
+
+    /// The 26.3 saving screen uses the standard menu background and message.
+    pub(crate) fn draw_world_saving(
+        &mut self,
+        renderer: &mut Renderer,
+        size: (u32, u32),
+    ) -> Result<()> {
+        self.set_size(size);
+        let scale = self.gui_scale();
+        let (width, height) = gui_size(size, scale);
+        let mut canvas = Canvas::new(width, height);
+        canvas.tiled(&self.assets.background);
+        canvas.text_centered(
+            Some(&self.assets),
+            width as i32 / 2,
+            height as i32 / 2 - 4,
+            self.assets.translate("menu.savingLevel", "Saving world"),
+            [255, 255, 255],
+        );
+        renderer.set_gui_scale(scale);
+        renderer.set_screen_blur(0);
+        renderer.update_overlay(&canvas, true)
+    }
+
     pub fn hud_hidden(&self) -> bool {
         self.hud_hidden
     }
@@ -1305,6 +1375,11 @@ impl GameUi {
         self.pause_page = PausePage::Game;
         self.pause_focus = None;
         self.slider_pressed = false;
+        self.world_save_error = false;
+        self.world_save_error_detail = None;
+        self.world_save_inventory_open = false;
+        self.confirm_discard_world = false;
+        self.discard_world_confirmed = false;
         self.last_draw = None;
     }
 
@@ -1401,7 +1476,16 @@ impl GameUi {
         let hit = |rect: Rect| rect.contains(self.cursor.0, self.cursor.1);
         match self.pause_page {
             PausePage::Game => {
-                if hit(Rect {
+                if self.world_save_error
+                    && hit(Rect {
+                        x,
+                        y: y + 128,
+                        w: 200,
+                        h: 20,
+                    })
+                {
+                    Some(PauseButton::DiscardUnsaved)
+                } else if hit(Rect {
                     x,
                     y,
                     w: 200,
@@ -1415,12 +1499,14 @@ impl GameUi {
                     h: 20,
                 }) {
                     Some(PauseButton::Options)
-                } else if hit(Rect {
-                    x,
-                    y: y + 104,
-                    w: 200,
-                    h: 20,
-                }) {
+                } else if (!self.world_save_error || self.world_save_available)
+                    && hit(Rect {
+                        x,
+                        y: y + 104,
+                        w: 200,
+                        h: 20,
+                    })
+                {
                     Some(PauseButton::Quit)
                 } else {
                     None
@@ -1630,6 +1716,15 @@ impl GameUi {
         match button {
             PauseButton::Resume => PauseAction::Resume,
             PauseButton::Quit => PauseAction::QuitToTitle,
+            PauseButton::DiscardUnsaved => {
+                if self.confirm_discard_world {
+                    self.discard_world_confirmed = true;
+                    PauseAction::QuitToTitle
+                } else {
+                    self.confirm_discard_world = true;
+                    PauseAction::None
+                }
+            }
             PauseButton::Options => {
                 self.pause_page = PausePage::Options;
                 self.pause_focus = None;
@@ -2119,6 +2214,10 @@ impl GameUi {
     fn pause_back(&mut self) -> PauseAction {
         self.pause_focus = None;
         self.last_draw = None;
+        if self.confirm_discard_world {
+            self.confirm_discard_world = false;
+            return PauseAction::None;
+        }
         match self.pause_page {
             PausePage::Game => PauseAction::Resume,
             PausePage::Language => {
@@ -2204,7 +2303,14 @@ impl GameUi {
         if key == KeyCode::Tab {
             let buttons: Vec<PauseButton> = match self.pause_page {
                 PausePage::Game => {
-                    vec![PauseButton::Resume, PauseButton::Options, PauseButton::Quit]
+                    let mut buttons = vec![PauseButton::Resume, PauseButton::Options];
+                    if !self.world_save_error || self.world_save_available {
+                        buttons.push(PauseButton::Quit);
+                    }
+                    if self.world_save_error {
+                        buttons.push(PauseButton::DiscardUnsaved);
+                    }
+                    buttons
                 }
                 PausePage::Options => vec![
                     PauseButton::Fov,
@@ -2730,7 +2836,9 @@ impl GameUi {
         self.set_size(size);
         let scale = self.gui_scale();
         renderer.set_gui_scale(scale);
-        if let Some(death) = &mut self.death {
+        if !self.world_save_error
+            && let Some(death) = &mut self.death
+        {
             let logical = gui_size(size, scale);
             if let Some(canvas) = death.draw(logical, self.cursor, &self.assets) {
                 renderer.update_overlay(&canvas, true)?;
@@ -3770,20 +3878,102 @@ impl GameUi {
                         w: 200,
                         h: 20,
                     },
-                    true,
+                    !self.world_save_error || self.world_save_available,
                     hover == Some(PauseButton::Quit) || self.pause_focus == Some(PauseButton::Quit),
-                    assets.translate("gui.toTitle", "Back to Title Screen"),
+                    if self.world_save_error && !self.world_save_available {
+                        assets.translate("minecraft_native.save.unavailable", "Saving Unavailable")
+                    } else if self.world_save_error {
+                        assets.translate("minecraft_native.save.retry", "Retry Save")
+                    } else if self.world_save_available {
+                        assets.translate("menu.returnToMenu", "Save and Quit to Title")
+                    } else {
+                        assets.translate("gui.toTitle", "Back to Title Screen")
+                    },
                 );
-                canvas.text_centered(
-                    Some(assets),
-                    w / 2,
-                    h - 11,
-                    assets.translate(
-                        "minecraft_native.unsaved.pause_warning",
-                        "Changes are not saved",
-                    ),
-                    [255, 220, 140],
-                );
+                if self.world_save_error {
+                    canvas.button(
+                        Some(assets),
+                        Rect {
+                            x,
+                            y: y + 128,
+                            w: 200,
+                            h: 20,
+                        },
+                        true,
+                        hover == Some(PauseButton::DiscardUnsaved)
+                            || self.pause_focus == Some(PauseButton::DiscardUnsaved),
+                        if self.confirm_discard_world {
+                            assets.translate(
+                                "minecraft_native.save.confirm_discard",
+                                "Confirm: Quit Without Saving",
+                            )
+                        } else {
+                            assets.translate("minecraft_native.save.discard", "Quit Without Saving")
+                        },
+                    );
+                    canvas.text_centered(
+                        Some(assets),
+                        w / 2,
+                        h - 11,
+                        if self.confirm_discard_world {
+                            assets.translate(
+                                "minecraft_native.save.discard_warning",
+                                "Unsaved changes will be lost",
+                            )
+                        } else {
+                            assets.translate(
+                                "minecraft_native.save.failed",
+                                "World could not be saved",
+                            )
+                        },
+                        [255, 120, 120],
+                    );
+                    if !self.confirm_discard_world {
+                        let mut detail = if self.world_save_inventory_open {
+                            assets
+                                .translate(
+                                    "minecraft_native.save.close_inventory",
+                                    "Close the inventory before saving",
+                                )
+                                .to_owned()
+                        } else if !self.world_save_available {
+                            assets
+                                .translate(
+                                    "minecraft_native.unsaved.pause_warning",
+                                    "Changes are not saved",
+                                )
+                                .to_owned()
+                        } else {
+                            self.world_save_error_detail.clone().unwrap_or_default()
+                        };
+                        let max_width = (w - 12).max(0);
+                        while !detail.is_empty()
+                            && canvas.text_width(Some(assets), &detail) > max_width
+                        {
+                            detail.pop();
+                        }
+                        if !detail.is_empty() {
+                            canvas.text_centered(
+                                Some(assets),
+                                w / 2,
+                                h - 22,
+                                &detail,
+                                [255, 220, 140],
+                            );
+                        }
+                    }
+                } else if !self.world_save_available {
+                    canvas.text_centered(
+                        Some(assets),
+                        w / 2,
+                        h - 11,
+                        assets.translate(
+                            "minecraft_native.unsaved.pause_warning",
+                            "Changes are not saved",
+                        ),
+                        [255, 220, 140],
+                    );
+                }
             } else if self.pause_page == PausePage::Options {
                 canvas.text_centered(
                     Some(assets),
@@ -5958,6 +6148,40 @@ mod inventory_tests {
             creative.pixels[((top + 4) * creative.width + left + 4) as usize],
             0
         );
+    }
+
+    #[test]
+    #[ignore = "requires the locally installed Minecraft 26.3 assets"]
+    fn save_failure_requires_explicit_discard_confirmation() {
+        let directory = std::env::var_os("MINECRAFT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let assets = Arc::new(MenuAssets::load(&directory, &[]).unwrap());
+        let mut ui = GameUi::new(assets);
+        ui.set_world_save_available(true);
+        ui.world_save_failed("test failure", false);
+        let inventory = PlayerInventory::default();
+        let size = (1280, 720);
+        let scale = f64::from(gui_scale(size.0, size.1));
+        let w = (f64::from(size.0) / scale) as i32;
+        let h = (f64::from(size.1) / scale) as i32;
+        assert!(ui.compose(size, &inventory, 0).is_some());
+        ui.cursor_moved(f64::from(w / 2) * scale, f64::from(h / 4 + 8 + 138) * scale);
+        assert_eq!(ui.click(), PauseAction::None);
+        assert!(!ui.take_discard_world_confirmation());
+        assert!(ui.confirm_discard_world);
+        assert_eq!(ui.pause_key(KeyCode::Escape, false), PauseAction::None);
+        assert!(!ui.confirm_discard_world);
+        assert_eq!(ui.click(), PauseAction::None);
+        assert_eq!(ui.click(), PauseAction::QuitToTitle);
+        assert!(ui.take_discard_world_confirmation());
+        assert!(!ui.take_discard_world_confirmation());
+        ui.set_world_save_available(false);
+        ui.world_save_failed("saving unavailable", false);
+        assert!(ui.compose(size, &inventory, 0).is_some());
+        ui.cursor_moved(f64::from(w / 2) * scale, f64::from(h / 4 + 8 + 114) * scale);
+        assert_eq!(ui.click(), PauseAction::None);
+        assert!(!ui.take_discard_world_confirmation());
     }
 
     #[test]

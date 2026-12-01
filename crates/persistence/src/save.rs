@@ -3503,6 +3503,14 @@ fn player_data_filename(uuid_words: [i32; 4]) -> String {
 #[derive(Debug)]
 pub struct InterruptedWorldSave;
 
+/// Result of resolving a native save record while the world remains locked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorldSaveRecovery {
+    NoPending,
+    RolledBack,
+    Committed,
+}
+
 impl std::fmt::Display for InterruptedWorldSave {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(
@@ -3781,6 +3789,29 @@ impl WorldSessionGuard {
         invalidates_reads: bool,
         expected_epoch: Option<u64>,
     ) -> Result<WorldWriteGuard> {
+        let guard = self.reserve_exclusive(invalidates_reads, expected_epoch)?;
+        crate::save_transaction::ensure_no_pending(&guard.root)?;
+        let level = anvil::read_level(&guard.root)?;
+        ensure!(
+            level.data_version == TARGET_DATA_VERSION,
+            "unsupported world DataVersion {}; expected {TARGET_DATA_VERSION}",
+            level.data_version
+        );
+        Ok(guard)
+    }
+
+    /// Recover a failed transaction without releasing the session lock or
+    /// allowing stale chunk reads to attach to the live session.
+    pub fn recover_interrupted(&self) -> Result<WorldSaveRecovery> {
+        let guard = self.reserve_exclusive(true, None)?;
+        crate::save_transaction::recover_with_status(&guard.root)
+    }
+
+    fn reserve_exclusive(
+        &self,
+        invalidates_reads: bool,
+        expected_epoch: Option<u64>,
+    ) -> Result<WorldWriteGuard> {
         ensure!(
             self.shared
                 .writer_active
@@ -3829,13 +3860,6 @@ impl WorldSessionGuard {
                 }
             });
         }
-        crate::save_transaction::ensure_no_pending(&guard.root)?;
-        let level = anvil::read_level(&guard.root)?;
-        ensure!(
-            level.data_version == TARGET_DATA_VERSION,
-            "unsupported world DataVersion {}; expected {TARGET_DATA_VERSION}",
-            level.data_version
-        );
         Ok(guard)
     }
 }

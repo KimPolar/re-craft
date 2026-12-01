@@ -192,6 +192,11 @@ pub(crate) struct SavedFullStream {
 }
 
 impl SavedFullStream {
+    /// A completed or recovered writer invalidates this reader's old inputs.
+    pub fn is_current(&self) -> bool {
+        self.stamp.is_current()
+    }
+
     /// Open the world on the worker, not on the UI/simulation thread.
     pub fn start(
         world_dir: PathBuf,

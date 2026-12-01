@@ -1101,9 +1101,18 @@ pub(crate) fn commit_with_deletions(
 /// Idempotently restore every original, provided no target was changed by an
 /// outside writer. A partial restore is safe to retry after another interruption.
 pub(crate) fn recover(root: &Path) -> Result<bool> {
+    Ok(recover_with_status(root)? != crate::save::WorldSaveRecovery::NoPending)
+}
+
+/// Recover while retaining whether a save had already committed. A caller
+/// holding a frozen live session must not resume it after a committed write.
+pub(crate) fn recover_with_status(root: &Path) -> Result<crate::save::WorldSaveRecovery> {
+    use crate::save::WorldSaveRecovery;
     let marker = root.join(PENDING);
     match fs::symlink_metadata(&marker) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(WorldSaveRecovery::NoPending);
+        }
         Err(error) => return Err(error.into()),
         Ok(meta) => ensure!(
             meta.is_file() && ordinary(&meta),
@@ -1155,7 +1164,11 @@ pub(crate) fn recover(root: &Path) -> Result<bool> {
                 "invalid completed transaction record"
             );
             fs::remove_file(&marker)?;
-            return Ok(true);
+            return Ok(if content == b"committed\n" {
+                WorldSaveRecovery::Committed
+            } else {
+                WorldSaveRecovery::RolledBack
+            });
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -1316,7 +1329,7 @@ pub(crate) fn recover(root: &Path) -> Result<bool> {
     }
     write_new(&finished, b"rolled_back\n")?;
     fs::remove_file(&marker)?;
-    Ok(true)
+    Ok(WorldSaveRecovery::RolledBack)
 }
 
 #[cfg(all(test, windows))]
@@ -2612,6 +2625,63 @@ mod tests {
                     .file_name()
                     .to_string_lossy()
                     .starts_with(".native-stage-"))
+        );
+    }
+
+    #[test]
+    fn session_recovery_retains_the_lock_and_rejects_outside_changes() {
+        use crate::save::{WorldSaveRecovery, WorldSessionGuard};
+        let dir = fixture();
+        let root = dir.path().canonicalize().unwrap();
+        let session = WorldSessionGuard::acquire(&root).unwrap();
+        let before = session.read_stamp().unwrap();
+        let mut prepared = start(&root);
+        replace_one(&root, &prepared.manifest.files[0], prepared.files.remove(0)).unwrap();
+        drop(prepared);
+        let region = root.join("dimensions/minecraft/overworld/region/r.0.0.mca");
+        let player = root.join("players/data/player.dat");
+        assert!(WorldWriteGuard::recover_interrupted(&root).is_err());
+        fs::write(&player, b"changed elsewhere").unwrap();
+        assert!(session.recover_interrupted().is_err());
+        assert!(!before.is_current());
+        assert_eq!(fs::read(&region).unwrap(), NEW_REGION);
+        assert_eq!(fs::read(&player).unwrap(), b"changed elsewhere");
+        fs::write(&player, OLD_PLAYER).unwrap();
+        assert_eq!(
+            session.recover_interrupted().unwrap(),
+            WorldSaveRecovery::RolledBack
+        );
+        assert_eq!(fs::read(&region).unwrap(), OLD_REGION);
+        assert_eq!(fs::read(&player).unwrap(), OLD_PLAYER);
+        assert_eq!(
+            session.recover_interrupted().unwrap(),
+            WorldSaveRecovery::NoPending
+        );
+        assert!(WorldWriteGuard::recover_interrupted(&root).is_err());
+    }
+
+    #[test]
+    fn session_recovery_reports_a_committed_save_without_rolling_it_back() {
+        use crate::save::{WorldSaveRecovery, WorldSessionGuard};
+        let dir = fixture();
+        let root = dir.path().canonicalize().unwrap();
+        let session = WorldSessionGuard::acquire(&root).unwrap();
+        let prepared = start(&root);
+        for (record, file) in prepared.manifest.files.iter().zip(prepared.files) {
+            replace_one(&root, record, file).unwrap();
+        }
+        write_new(&prepared.backup_dir.join(COMPLETED), b"committed\n").unwrap();
+        assert_eq!(
+            session.recover_interrupted().unwrap(),
+            WorldSaveRecovery::Committed
+        );
+        assert_eq!(
+            fs::read(root.join("dimensions/minecraft/overworld/region/r.0.0.mca")).unwrap(),
+            NEW_REGION
+        );
+        assert_eq!(
+            fs::read(root.join("players/data/player.dat")).unwrap(),
+            NEW_PLAYER
         );
     }
 

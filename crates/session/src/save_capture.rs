@@ -585,6 +585,18 @@ const WRITE_CANCELLED: u8 = 1;
 const WRITE_STARTED: u8 = 2;
 const WRITE_FINISHED: u8 = 3;
 
+/// The worker stopped without reporting whether its transaction committed.
+#[derive(Debug)]
+pub struct SaveWriteWorkerStopped;
+
+impl std::fmt::Display for SaveWriteWorkerStopped {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("save write worker stopped unexpectedly; world may require recovery")
+    }
+}
+
+impl std::error::Error for SaveWriteWorkerStopped {}
+
 /// Writes an already prepared partial plan off the window thread. The caller
 /// must independently prove full gameplay coverage before using it for a real
 /// world. The frozen session cannot tick while the worker is retained. Once a
@@ -709,9 +721,7 @@ impl PartialSaveWriteWorker {
         let result = match self.result.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!(
-                "save write worker stopped unexpectedly; world may require recovery"
-            ))),
+            Err(TryRecvError::Disconnected) => Some(Err(SaveWriteWorkerStopped.into())),
         };
         match result {
             None => PartialSaveWritePoll::Pending(self),

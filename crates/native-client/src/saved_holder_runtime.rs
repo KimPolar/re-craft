@@ -84,6 +84,32 @@ impl SavedHolderRuntime {
         })
     }
 
+    /// Preserve the holder coordinator, but replace disk reads invalidated by
+    /// a failed save. Any background callback is restarted at the same slot.
+    pub fn reopen_after_recovery(&mut self, session: &LoadedSession) -> Result<()> {
+        if self.stream.is_current() {
+            return Ok(());
+        }
+        let stream = SavedFullStream::start(
+            self.request.world_dir.clone(),
+            self.request.dimension.clone(),
+            self.request.world_session.clone(),
+            session,
+            &self.holders,
+        )?;
+        self.stream.return_pending(&mut self.holders)?;
+        self.stream = stream;
+        if let Some(running) = &mut self.running {
+            // Dropping the worker cancels it; a result from the old epoch may
+            // never be attached, even if it completes after recovery.
+            drop(running.worker.take());
+            if let Some(prepared) = running.prepared.take() {
+                crate::generation_staging::discard_async(prepared);
+            }
+        }
+        Ok(())
+    }
+
     fn request_at_current_tick(&self, session: &LoadedSession) -> SavedTickingRequest {
         let mut request = self.request.clone();
         let (water_source_conversion, lava_rules) = session.saved_ticking_rules();

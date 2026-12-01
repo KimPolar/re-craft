@@ -36,6 +36,12 @@ pub(crate) struct WorldSaveContext {
     registry: Arc<GeneratedBlockRegistry>,
 }
 
+/// Real-world writes remain disabled until the complete gameplay effects of a
+/// session can be proven and round-tripped against Java 26.3.
+pub(crate) fn gameplay_save_context() -> std::result::Result<WorldSaveContext, String> {
+    Err("World saving is not available until gameplay changes can be preserved safely".into())
+}
+
 /// A failed start preserves the live session for retry or continued play.
 pub(crate) struct WorldSaveStartError {
     session: Box<LoadedSession>,
@@ -58,6 +64,11 @@ impl std::fmt::Debug for WorldSaveStartError {
 }
 
 impl WorldSaveContext {
+    /// Reuse the same world lock if an interrupted write needs recovery.
+    pub fn recovery_guard(&self) -> WorldSessionGuard {
+        self.guard.clone()
+    }
+
     /// Resolve data-pack-dependent heightmap tags and the verified client
     /// block registry on a loading worker, before freezing the session.
     pub fn prepare(
@@ -307,6 +318,11 @@ mod tests {
         palette,
         world::ChunkPos,
     };
+
+    #[test]
+    fn partial_save_is_not_authorized_for_regular_gameplay() {
+        assert!(gameplay_save_context().is_err());
+    }
 
     #[test]
     fn saved_poi_types_are_checked_before_planning() {

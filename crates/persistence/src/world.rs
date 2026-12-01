@@ -506,6 +506,34 @@ impl WorldDataPackSnapshot {
     pub fn stamp(&self) -> &crate::save::WorldReadStamp {
         &self.stamp
     }
+
+    /// Revalidate the original immutable pack snapshot after a rolled-back
+    /// write. The same world lock, selected packs and source files are required.
+    pub fn revalidate(&self, session: &crate::save::WorldSessionGuard) -> Result<Self> {
+        ensure!(
+            self.stamp.belongs_to_session(session),
+            "data packs belong to another world"
+        );
+        let stamp = session.read_stamp()?;
+        let lease = session.acquire_capture()?;
+        ensure!(
+            lease.data_pack_settings()? == self.selection,
+            "world data pack selection changed"
+        );
+        self.packs.verify()?;
+        lease.verify_data_pack_source(&self.packs)?;
+        ensure!(
+            lease.data_pack_settings()? == self.selection,
+            "world data pack selection changed during validation"
+        );
+        drop(lease);
+        ensure!(stamp.is_current(), "data pack validation became stale");
+        Ok(Self {
+            packs: Arc::clone(&self.packs),
+            selection: self.selection.clone(),
+            stamp,
+        })
+    }
 }
 
 impl GenerationContextSnapshot {
@@ -3317,7 +3345,7 @@ mod tests {
         std::fs::create_dir_all(&parent).unwrap();
         let root = tempfile::Builder::new()
             .prefix("world-packs-")
-            .tempdir_in(parent)
+            .tempdir_in(&parent)
             .unwrap();
         write_gzip(&root.path().join("level.dat"), &level(TARGET_DATA_VERSION));
         let pack = root.path().join("datapacks/example.zip");
@@ -3335,9 +3363,40 @@ mod tests {
                 .belongs_to_session(&reader.session_guard().unwrap())
         );
         assert_eq!(captured.selection(), &reader.data_pack_settings().unwrap());
+        let session = reader.session_guard().unwrap();
+        assert_eq!(
+            session.recover_interrupted().unwrap(),
+            crate::save::WorldSaveRecovery::NoPending
+        );
+        assert!(!captured.stamp().is_current());
+        let refreshed = captured.revalidate(&session).unwrap();
+        assert!(refreshed.stamp().is_current());
+        assert!(Arc::ptr_eq(captured.packs(), refreshed.packs()));
+
+        let other_root = tempfile::Builder::new()
+            .prefix("world-packs-other-")
+            .tempdir_in(&parent)
+            .unwrap();
+        write_gzip(
+            &other_root.path().join("level.dat"),
+            &level(TARGET_DATA_VERSION),
+        );
+        let other = WorldReader::open_for_session(
+            other_root.path(),
+            DimensionId::parse("overworld").unwrap(),
+        )
+        .unwrap();
+        assert!(
+            captured
+                .revalidate(&other.session_guard().unwrap())
+                .is_err()
+        );
+
         std::fs::write(&pack, b"changed").unwrap();
         captured.packs().verify().unwrap();
         assert!(captured.packs().verify_source(root.path()).is_err());
+        assert!(captured.revalidate(&session).is_err());
+        std::fs::write(&pack, b"original").unwrap();
         let mut changed = level(TARGET_DATA_VERSION);
         let Tag::Compound(root_fields) = &mut changed.value else {
             unreachable!()
@@ -3354,6 +3413,7 @@ mod tests {
         ));
         write_gzip(&root.path().join("level.dat"), &changed);
         assert!(reader.capture_world_data_packs().is_err());
+        assert!(captured.revalidate(&session).is_err());
     }
 
     #[test]
@@ -3407,8 +3467,8 @@ mod tests {
     fn weather_saved_data_reads_only_26_3_and_never_changes_the_file() {
         let dir = tempfile::tempdir().unwrap();
         write_gzip(&dir.path().join("level.dat"), &level(TARGET_DATA_VERSION));
-        let reader =
-            WorldReader::open(dir.path(), DimensionId::parse("overworld").unwrap()).unwrap();
+        let reader = WorldReader::open(dir.path(), DimensionId::parse("overworld").unwrap())
+            .unwrap();
         assert_eq!(reader.weather_data().unwrap(), SavedWeather::default());
         let path = dir.path().join("data/minecraft/weather.dat");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3997,8 +4057,8 @@ mod tests {
         };
         write_gzip(&path, &document);
         let before = std::fs::read(&path).unwrap();
-        let reader = WorldReader::open(dir.path(), DimensionId::parse("overworld").unwrap())
-            .unwrap();
+        let reader =
+            WorldReader::open(dir.path(), DimensionId::parse("overworld").unwrap()).unwrap();
         let tickets = reader.chunk_tickets().unwrap();
         assert_eq!(tickets.entries().len(), 1);
         assert_eq!(tickets.entries()[0].position, ChunkPos { x: -3, z: 4 });

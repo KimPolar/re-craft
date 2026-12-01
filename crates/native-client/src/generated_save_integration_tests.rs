@@ -993,26 +993,22 @@ fn save_prepared_private_session(
     context: &crate::world_save::WorldSaveContext,
     session: native_session::loaded::LoadedSession,
 ) -> Result<native_persistence::save::WorldSaveResult> {
-    use native_session::save_flow::{SaveFlowOutcome, SaveFlowPoll};
+    use crate::play_save::{PlaySave, PlaySavePoll};
 
-    let mut flow = context
-        .start(session, 1)
-        .map_err(|error| error.into_parts().1)?;
+    let mut flow = PlaySave::start(context, session, 1).map_err(|error| error.into_parts().1)?;
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut timed_out = false;
     let saved = loop {
         match flow.poll() {
-            SaveFlowPoll::Pending(next) => flow = next,
-            SaveFlowPoll::Ready { frozen, result } => {
-                drop(frozen);
-                break match result? {
-                    SaveFlowOutcome::Saved(saved) => saved,
-                    SaveFlowOutcome::Cancelled => anyhow::bail!("save was cancelled"),
-                    SaveFlowOutcome::UnsettledLighting { .. } => {
-                        anyhow::bail!("save lighting did not settle")
-                    }
-                };
+            PlaySavePoll::Pending(next) => {
+                if let Some(error) = next.recovery_error() {
+                    anyhow::bail!("save recovery was blocked: {error}");
+                }
+                flow = next;
             }
+            PlaySavePoll::Saved(Some(saved)) => break saved,
+            PlaySavePoll::Saved(None) => anyhow::bail!("save committed during recovery"),
+            PlaySavePoll::Failed { error, .. } => anyhow::bail!("save failed: {error}"),
         }
         if !timed_out && Instant::now() >= deadline {
             timed_out = true;
@@ -1878,6 +1874,155 @@ fn private_world_files(
 
 #[test]
 #[ignore = "requires a private generated 26.3 world"]
+fn interrupted_save_keeps_session_until_packs_can_be_revalidated() -> Result<()> {
+    use crate::play_save::{PlaySave, PlaySavePoll};
+
+    let fixture = private_play_save_world()?;
+    let original_fixture = private_world_files(&fixture)?;
+    let (_copy, path) = private_play_save_copy()?;
+    let pack = path.join("datapacks/disabled-test.txt");
+    std::fs::create_dir_all(pack.parent().unwrap())?;
+    std::fs::write(&pack, b"original disabled pack")?;
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let dimension = DimensionId::parse("overworld")?;
+    let reader = WorldReader::open_for_session(&path, dimension.clone())?;
+    let lock = reader
+        .session_guard()
+        .context("test world lock is missing")?;
+    drop(reader);
+    let options = crate::ViewOptions {
+        dimension: None,
+        chunk: None,
+        radius: 1,
+        smoke_test: false,
+        block_report: None,
+        play: true,
+        video: crate::menu_settings::VideoSettings::default(),
+    };
+    let crate::PreparedWorld::Play(prepared) =
+        crate::prepare_world_with_session(&path, &game, &[], options, None, Some(lock.clone()))?
+    else {
+        anyhow::bail!("test world did not open for play");
+    };
+    let crate::PreparedPlayWorld {
+        session,
+        mut resources,
+        mut streamer,
+        holder_runtime,
+        ..
+    } = *prepared;
+    let mut runtime = holder_runtime.context("saved holder runtime is missing")?;
+    let context = crate::world_save::WorldSaveContext::prepare(
+        path.clone(),
+        dimension,
+        lock,
+        &session,
+        &mut resources,
+    )?;
+    let snapshot = session.snapshot();
+    let frozen = session
+        .freeze_partial_save()
+        .map_err(|error| error.into_parts().1)?;
+    std::fs::write(&pack, b"changed disabled pack")?;
+    let mut flow = PlaySave::recover_for_test(context.recovery_guard(), frozen, false);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match flow.poll() {
+            PlaySavePoll::Pending(next) => {
+                let blocked = next.recovery_error().is_some();
+                flow = next;
+                if blocked {
+                    break;
+                }
+            }
+            _ => anyhow::bail!("changed packs did not block recovery"),
+        }
+        ensure!(Instant::now() < deadline, "recovery timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::write(&pack, b"original disabled pack")?;
+    flow = flow.retry_recovery();
+    let mut session = loop {
+        match flow.poll() {
+            PlaySavePoll::Pending(next) => {
+                ensure!(next.recovery_error().is_none(), "recovery remained blocked");
+                flow = next;
+            }
+            PlaySavePoll::Failed { session, error } => {
+                ensure!(error == "test write failure", "unexpected error: {error}");
+                break session;
+            }
+            PlaySavePoll::Saved(_) => anyhow::bail!("failed write was reported as saved"),
+        }
+        ensure!(Instant::now() < deadline, "recovery retry timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(Arc::ptr_eq(&session.snapshot(), &snapshot));
+    runtime.reopen_after_recovery(&session)?;
+    while !runtime.service_with_limit(&mut session, &mut streamer, 64)? {
+        ensure!(
+            Instant::now() < deadline,
+            "reopened holder runtime timed out"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+    assert!(session.snapshot().tick > snapshot.tick);
+    let snapshot = session.snapshot();
+    let mut flow = PlaySave::start(&context, session, 1).map_err(|error| error.into_parts().1)?;
+    assert!(flow.cancel());
+    let session = loop {
+        match flow.poll() {
+            PlaySavePoll::Pending(next) => flow = next,
+            PlaySavePoll::Failed { session, .. } => {
+                assert!(Arc::ptr_eq(&session.snapshot(), &snapshot));
+                break session;
+            }
+            PlaySavePoll::Saved(_) => anyhow::bail!("cancelled save unexpectedly committed"),
+        }
+        ensure!(Instant::now() < deadline, "cancelled save timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let frozen = session
+        .freeze_partial_save()
+        .map_err(|error| error.into_parts().1)?;
+    let mut flow = PlaySave::recover_for_test(context.recovery_guard(), frozen, true);
+    for attempt in 0..2 {
+        loop {
+            match flow.poll() {
+                PlaySavePoll::Pending(next) => {
+                    let blocked = next.recovery_error().is_some();
+                    flow = next;
+                    if blocked {
+                        break;
+                    }
+                }
+                _ => anyhow::bail!("an unknown write outcome resumed or exited the session"),
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "indeterminate recovery timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ensure!(
+            flow.recovery_error()
+                .is_some_and(|error| error.contains("did not report")),
+            "unexpected indeterminate recovery result"
+        );
+        if attempt == 0 {
+            flow = flow.retry_recovery();
+        }
+    }
+    assert!(flow.discard_blocked_recovery().is_ok());
+    assert_eq!(private_world_files(&fixture)?, original_fixture);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a private generated 26.3 world"]
 fn shared_world_save_context_preserves_played_changes() -> Result<()> {
     let fixture = private_play_save_world()?;
     let original_fixture = private_world_files(&fixture)?;
@@ -2019,7 +2164,7 @@ fn shared_world_save_context_preserves_played_changes() -> Result<()> {
     drop(other_runtime);
     drop(other_streamer);
     let other_snapshot = other_session.snapshot();
-    let (returned, error) = match context.start(other_session, 1) {
+    let (returned, error) = match crate::play_save::PlaySave::start(&context, other_session, 1) {
         Ok(_) => anyhow::bail!("save context accepted a different session snapshot"),
         Err(error) => error.into_parts(),
     };

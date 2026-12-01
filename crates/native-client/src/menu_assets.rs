@@ -1064,6 +1064,13 @@ fn native_translation(locale: &str, key: &str) -> Option<&'static str> {
         "minecraft_native.recovery.backup" => Some("원본 백업은 보존됩니다."),
         "minecraft_native.recovery.working" => Some("월드 복구 중..."),
         "minecraft_native.unsaved.pause_warning" => Some("변경 사항은 저장되지 않습니다"),
+        "minecraft_native.save.retry" => Some("저장 다시 시도"),
+        "minecraft_native.save.unavailable" => Some("저장 기능을 사용할 수 없습니다"),
+        "minecraft_native.save.discard" => Some("저장하지 않고 나가기"),
+        "minecraft_native.save.confirm_discard" => Some("저장하지 않고 나가기 확인"),
+        "minecraft_native.save.discard_warning" => Some("저장하지 않은 변경 사항이 사라집니다"),
+        "minecraft_native.save.failed" => Some("월드를 저장하지 못했습니다"),
+        "minecraft_native.save.close_inventory" => Some("저장하려면 인벤토리를 닫으세요"),
         "minecraft_native.unsaved.world_warning" => {
             Some("실험적 기능: 변경 사항은 저장되지 않습니다")
         }
@@ -1685,6 +1692,13 @@ mod tests {
             "minecraft_native.recovery.working",
             "minecraft_native.unsaved.pause_warning",
             "minecraft_native.unsaved.world_warning",
+            "minecraft_native.save.retry",
+            "minecraft_native.save.unavailable",
+            "minecraft_native.save.discard",
+            "minecraft_native.save.confirm_discard",
+            "minecraft_native.save.discard_warning",
+            "minecraft_native.save.failed",
+            "minecraft_native.save.close_inventory",
         ] {
             assets.language.remove(key);
             let text = assets.translate(key, "fallback");

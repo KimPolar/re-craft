@@ -64,6 +64,7 @@ mod mouse_ui;
 mod orb_render;
 mod pack_icon;
 mod particle_sprites;
+mod play_save;
 mod player_inventory;
 mod player_preview;
 mod player_skin;
@@ -602,6 +603,7 @@ struct ViewOptions<'a> {
 struct PreparedPlayWorld {
     scene: preview::PreviewScene,
     session: LoadedSession,
+    save_context: std::result::Result<world_save::WorldSaveContext, String>,
     resources: ResourceStack,
     streamer: chunk_stream::ChunkStreamer,
     holder_runtime: Option<saved_holder_runtime::SavedHolderRuntime>,
@@ -654,6 +656,7 @@ fn run_prepared_world(
             let PreparedPlayWorld {
                 scene,
                 session,
+                save_context,
                 resources,
                 streamer,
                 holder_runtime,
@@ -673,6 +676,7 @@ fn run_prepared_world(
                 event_loop,
                 scene,
                 session,
+                save_context,
                 resources,
                 streamer,
                 holder_runtime,
@@ -2075,6 +2079,13 @@ fn prepare_world_with_session(
         for warning in scene.warnings.iter().take(20) {
             eprintln!("preview issue: {warning}");
         }
+        // The coordinator below is exercised on private world copies. A
+        // partial-save draft does not yet prove all gameplay effects, so it
+        // must not authorize writes to a player's world.
+        let save_context = world_save::gameplay_save_context();
+        if let Err(error) = &save_context {
+            eprintln!("World saving is unavailable: {error}");
+        }
         println!(
             "Experimental unsaved world play: {} loaded chunks, {} missing; changes are discarded on exit",
             area.chunks.len(),
@@ -2087,7 +2098,7 @@ fn prepare_world_with_session(
                 saved_ticking_worker::SavedTickingRequest {
                     minecraft_dir: minecraft_dir.to_path_buf(),
                     world_dir: world_dir.to_path_buf(),
-                    world_session: world_guard,
+                    world_session: world_guard.clone(),
                     dimension: reader.dimension().clone(),
                     bounds: BuildBounds { min_y, max_y },
                     packs: resources
@@ -2130,6 +2141,7 @@ fn prepare_world_with_session(
         return Ok(PreparedWorld::Play(Box::new(PreparedPlayWorld {
             scene,
             session,
+            save_context,
             resources,
             streamer,
             holder_runtime,

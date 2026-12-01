@@ -1194,6 +1194,38 @@ impl FrozenPartialSave {
         &self.session
     }
 
+    /// Share the original immutable pack capture for background validation.
+    pub fn world_data_packs(&self) -> Option<native_persistence::world::WorldDataPackSnapshot> {
+        self.session.world_data_packs.clone()
+    }
+
+    /// Install only a revalidated capture of the same packs and world lock.
+    pub fn rebind_world_data_packs(
+        &mut self,
+        packs: native_persistence::world::WorldDataPackSnapshot,
+    ) -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        let original = self
+            .session
+            .world_data_packs
+            .as_ref()
+            .context("session has no captured world data packs")?;
+        let session = self
+            .session
+            .saved_world_session
+            .as_ref()
+            .context("session has no world lock")?;
+        ensure!(
+            Arc::ptr_eq(original.packs(), packs.packs())
+                && original.selection() == packs.selection()
+                && packs.stamp().belongs_to_session(session),
+            "revalidated data packs differ from the original session"
+        );
+        let _lease = packs.stamp().lock_current()?;
+        self.session.world_data_packs = Some(packs.clone());
+        Ok(())
+    }
+
     pub fn source_positions(&self) -> &BTreeSet<native_persistence::world::ChunkPos> {
         &self.positions
     }
@@ -40332,7 +40364,7 @@ pub(crate) mod tests {
 
     #[test]
     fn background_save_write_reports_worker_panic_and_returns_session() {
-        use crate::save_capture::PartialSaveWriteWorker;
+        use crate::save_capture::{PartialSaveWriteWorker, SaveWriteWorkerStopped};
 
         let (_directory, mut reader, mut session) = locked_session_for_save();
         session.submit_command(PlayerCommand::StopUse);
@@ -40347,13 +40379,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         let (frozen, result) = wait_save_write(worker);
-        assert!(
-            result
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("may require recovery")
-        );
+        let error = result.err().unwrap();
+        assert!(error.is::<SaveWriteWorkerStopped>());
+        assert!(error.to_string().contains("may require recovery"));
         let session = frozen.resume();
         assert!(Arc::ptr_eq(&before, &session.snapshot()));
         assert!(matches!(

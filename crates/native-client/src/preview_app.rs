@@ -1,4 +1,4 @@
-//! Viewer and experimental unsaved play for a bounded area of an existing world.
+//! Viewer and play for a bounded area of an existing world.
 
 use std::{
     sync::Arc,
@@ -289,6 +289,7 @@ pub fn run_play(
     event_loop: &mut EventLoop<()>,
     scene: PreviewScene,
     session: LoadedSession,
+    save_context: std::result::Result<crate::world_save::WorldSaveContext, String>,
     mut resources: ResourceStack,
     streamer: ChunkStreamer,
     holder_runtime: Option<crate::saved_holder_runtime::SavedHolderRuntime>,
@@ -354,7 +355,8 @@ pub fn run_play(
         assets,
         skin,
         Some(PlayState {
-            session,
+            session: SessionSlot(Some(session)),
+            save_context,
             streamer,
             holder_runtime,
             mesher,
@@ -434,6 +436,7 @@ fn run_inner(
         ui.set_hud_hidden(hud_hidden);
     }
     if let (Some(ui), Some(play)) = (&mut ui, &play) {
+        ui.set_world_save_available(play.save_context.is_ok());
         ui.set_crafting_recipes(play.session.crafting_recipes());
         ui.set_trim_registry(Arc::clone(&play.trims));
         ui.set_enchantments(Arc::clone(&play.enchantments));
@@ -446,6 +449,7 @@ fn run_inner(
         camera,
         visual_look: crate::visual_look::VisualLook::default(),
         play,
+        pending_save: None,
         ui,
         menu_screenshots,
         audio,
@@ -498,8 +502,27 @@ fn run_inner(
     })
 }
 
+/// The slot is empty only while the whole play state is held by the save
+/// coordinator and cannot be reached by the ordinary frame/update path.
+struct SessionSlot(Option<LoadedSession>);
+
+impl std::ops::Deref for SessionSlot {
+    type Target = LoadedSession;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("active play session is available")
+    }
+}
+
+impl std::ops::DerefMut for SessionSlot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("active play session is available")
+    }
+}
+
 struct PlayState {
-    session: LoadedSession,
+    session: SessionSlot,
+    save_context: std::result::Result<crate::world_save::WorldSaveContext, String>,
     streamer: ChunkStreamer,
     holder_runtime: Option<crate::saved_holder_runtime::SavedHolderRuntime>,
     mesher: MeshWorker,
@@ -549,11 +572,22 @@ struct PlayState {
     scene_blend: u8,
 }
 
+struct PendingSave {
+    play: PlayState,
+    flow: crate::play_save::PlaySave,
+    snapshot: Arc<native_session::WorldSnapshot>,
+    partial_tick: f32,
+    quit_application: bool,
+    blocked: bool,
+    overlay_size: Option<(u32, u32)>,
+}
+
 struct Viewer {
     scene: PreviewScene,
     camera: Camera,
     visual_look: crate::visual_look::VisualLook,
     play: Option<PlayState>,
+    pending_save: Option<PendingSave>,
     ui: Option<GameUi>,
     menu_screenshots: Option<std::rc::Rc<crate::screenshot::MenuScreenshots>>,
     audio: Option<crate::audio::UiAudio>,
@@ -664,6 +698,173 @@ impl Viewer {
         }
     }
 
+    fn show_world_save_failure(&mut self, play: PlayState, error: &str, inventory_open: bool) {
+        eprintln!("Could not save world: {error}");
+        self.play = Some(play);
+        self.inventory_wait = None;
+        self.capture(false);
+        if let Some(ui) = &mut self.ui {
+            ui.world_save_failed(error, inventory_open);
+        } else if let Some(window) = &self.window {
+            window.set_title("Could not save world");
+        }
+        self.last_update = Instant::now();
+    }
+
+    fn inventory_input_open(&self) -> bool {
+        !self.ui.as_ref().is_some_and(GameUi::world_save_has_error)
+            && self
+                .play
+                .as_ref()
+                .is_some_and(|play| play.session.snapshot().inventory.is_open())
+    }
+
+    /// Keep the session and its lock until the save has completed or the user
+    /// explicitly confirms discarding an unsaved session after an error.
+    fn request_world_exit(&mut self, quit_application: bool, event_loop: &ActiveEventLoop) {
+        self.quit_application |= quit_application;
+        let discard = self
+            .ui
+            .as_mut()
+            .is_some_and(GameUi::take_discard_world_confirmation);
+        if let Some(mut pending) = self.pending_save.take() {
+            if pending.blocked {
+                if discard {
+                    match pending.flow.discard_blocked_recovery() {
+                        Ok(()) => {
+                            crate::finish_game_video(self.ui.as_mut());
+                            self.quit_application = quit_application || pending.quit_application;
+                            event_loop.exit();
+                        }
+                        Err(flow) => {
+                            pending.flow = flow;
+                            self.pending_save = Some(pending);
+                        }
+                    }
+                } else {
+                    pending.flow = pending.flow.retry_recovery();
+                    pending.blocked = false;
+                    pending.overlay_size = None;
+                    pending.quit_application |= quit_application;
+                    if let Some(ui) = &mut self.ui {
+                        ui.begin_world_save();
+                    }
+                    self.pending_save = Some(pending);
+                }
+            } else {
+                pending.quit_application |= quit_application;
+                self.pending_save = Some(pending);
+            }
+            return;
+        }
+        if discard {
+            crate::finish_game_video(self.ui.as_mut());
+            event_loop.exit();
+            return;
+        }
+        if self.ui.is_none()
+            && self
+                .play
+                .as_ref()
+                .is_some_and(|play| play.save_context.is_err())
+        {
+            let choice = rfd::MessageDialog::new()
+                .set_title("Minecraft")
+                .set_description("This world cannot be saved yet. Exit and discard changes?")
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if choice == rfd::MessageDialogResult::Yes {
+                event_loop.exit();
+            }
+            return;
+        }
+        self.capture(false);
+        let Some(mut play) = self.play.take() else {
+            crate::finish_game_video(self.ui.as_mut());
+            event_loop.exit();
+            return;
+        };
+        let snapshot = play.session.snapshot();
+        if play.save_context.is_ok()
+            && (snapshot.inventory.is_open() || snapshot.inventory.cursor().is_some())
+        {
+            self.show_world_save_failure(play, "close the inventory before saving", true);
+            return;
+        }
+        let partial_tick = play.session.partial_tick();
+        let context = match &play.save_context {
+            Ok(context) => context,
+            Err(error) => {
+                let error = error.clone();
+                self.show_world_save_failure(play, &error, false);
+                return;
+            }
+        };
+        let session = play
+            .session
+            .0
+            .take()
+            .expect("active play session is available");
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs() as u32);
+        match crate::play_save::PlaySave::start(context, session, timestamp) {
+            Ok(flow) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.begin_world_save();
+                }
+                self.pending_save = Some(PendingSave {
+                    play,
+                    flow,
+                    snapshot,
+                    partial_tick,
+                    quit_application: self.quit_application,
+                    blocked: false,
+                    overlay_size: None,
+                });
+            }
+            Err(error) => {
+                let (session, error) = error.into_parts();
+                play.session.0 = Some(session);
+                self.show_world_save_failure(play, &format!("{error:#}"), false);
+            }
+        }
+    }
+
+    fn poll_world_save(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let Some(mut pending) = self.pending_save.take() else {
+            return false;
+        };
+        match pending.flow.poll() {
+            crate::play_save::PlaySavePoll::Pending(flow) => {
+                if let Some(error) = flow.recovery_error() {
+                    if !pending.blocked {
+                        eprintln!("World save recovery is blocked: {error}");
+                        if let Some(ui) = &mut self.ui {
+                            ui.world_save_failed(error, false);
+                        }
+                        pending.blocked = true;
+                    }
+                }
+                pending.flow = flow;
+                self.pending_save = Some(pending);
+                false
+            }
+            crate::play_save::PlaySavePoll::Saved(_) => {
+                crate::finish_game_video(self.ui.as_mut());
+                self.quit_application = pending.quit_application;
+                event_loop.exit();
+                true
+            }
+            crate::play_save::PlaySavePoll::Failed { session, error } => {
+                self.quit_application |= pending.quit_application;
+                pending.play.session.0 = Some(session);
+                self.show_world_save_failure(pending.play, &error, false);
+                false
+            }
+        }
+    }
+
     fn pause_action(&mut self, action: PauseAction, event_loop: &ActiveEventLoop) {
         self.apply_video();
         match action {
@@ -674,19 +875,43 @@ impl Viewer {
                 crate::save_game_sound(self.ui.as_mut());
             }
             PauseAction::Resume => {
+                if self
+                    .pending_save
+                    .as_ref()
+                    .is_some_and(|pending| pending.blocked)
+                {
+                    return;
+                }
+                if let Some(play) = &mut self.play
+                    && let Some(runtime) = &mut play.holder_runtime
+                    && let Err(error) = runtime.reopen_after_recovery(&play.session)
+                {
+                    let error = format!("Cannot reopen world loading after save: {error:#}");
+                    eprintln!("{error}");
+                    if let Some(ui) = &mut self.ui {
+                        ui.world_save_failed(&error, false);
+                    }
+                    return;
+                }
+                self.quit_application = false;
                 crate::save_game_video(self.ui.as_mut());
                 crate::save_game_sound(self.ui.as_mut());
                 if let Some(ui) = &mut self.ui {
                     ui.resume();
                 }
-                self.input.restore_after_screen(self.video);
-                self.submit_movement();
+                let another_screen = self.play.as_ref().is_some_and(|play| {
+                    let snapshot = play.session.snapshot();
+                    snapshot.inventory.is_open() || snapshot.death.is_some()
+                });
+                if !another_screen {
+                    self.input.restore_after_screen(self.video);
+                    self.submit_movement();
+                }
                 self.last_update = Instant::now();
-                self.capture(true);
+                self.capture(!another_screen);
             }
             PauseAction::QuitToTitle => {
-                crate::finish_game_video(self.ui.as_mut());
-                event_loop.exit();
+                self.request_world_exit(false, event_loop);
             }
             PauseAction::None => {}
         }
@@ -709,7 +934,12 @@ impl Viewer {
 
     fn fail(&mut self, event_loop: &ActiveEventLoop, error: anyhow::Error) {
         self.error = Some(error);
-        event_loop.exit();
+        if self.pending_save.is_some() {
+            // Never drop an in-flight save because the renderer failed.
+            self.renderer = None;
+        } else {
+            event_loop.exit();
+        }
     }
 
     fn capture(&mut self, enabled: bool) {
@@ -1540,7 +1770,46 @@ impl Viewer {
                 return;
             }
         }
-        let render_snapshot = self.play.as_ref().map(|play| play.session.snapshot());
+        if let (Some(ui), Some(renderer), Some(window), Some(pending)) = (
+            &mut self.ui,
+            &mut self.renderer,
+            &self.window,
+            &mut self.pending_save,
+        ) {
+            let size = window.inner_size();
+            let size = (size.width, size.height);
+            let result = if pending.blocked {
+                ui.draw(
+                    renderer,
+                    size,
+                    &pending.snapshot,
+                    self.scene.origin,
+                    pending.partial_tick,
+                    Some(&self.scene.biome_colors),
+                )
+            } else if pending.overlay_size != Some(size) {
+                let result = ui.draw_world_saving(renderer, size);
+                if result.is_ok() {
+                    pending.overlay_size = Some(size);
+                }
+                result
+            } else {
+                Ok(())
+            };
+            if let Err(error) = result {
+                self.fail(event_loop, error);
+                return;
+            }
+        }
+        let render_snapshot = self
+            .play
+            .as_ref()
+            .map(|play| play.session.snapshot())
+            .or_else(|| {
+                self.pending_save
+                    .as_ref()
+                    .map(|pending| Arc::clone(&pending.snapshot))
+            });
         if let Some(renderer) = &mut self.renderer {
             renderer.set_view_yaw(self.camera.yaw);
         }
@@ -1792,6 +2061,24 @@ impl ApplicationHandler for Viewer {
         {
             return;
         }
+        if let Some(pending) = &mut self.pending_save {
+            if matches!(event, WindowEvent::CloseRequested) {
+                pending.quit_application = true;
+                return;
+            }
+            if !pending.blocked
+                && matches!(
+                    event,
+                    WindowEvent::KeyboardInput { .. }
+                        | WindowEvent::MouseInput { .. }
+                        | WindowEvent::MouseWheel { .. }
+                        | WindowEvent::CursorMoved { .. }
+                        | WindowEvent::Ime(_)
+                )
+            {
+                return;
+            }
+        }
         if matches!(
             event,
             WindowEvent::KeyboardInput { .. }
@@ -1806,9 +2093,7 @@ impl ApplicationHandler for Viewer {
         }
         match event {
             WindowEvent::CloseRequested => {
-                crate::finish_game_video(self.ui.as_mut());
-                self.quit_application = true;
-                event_loop.exit();
+                self.request_world_exit(true, event_loop);
             }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = &mut self.renderer {
@@ -2052,6 +2337,7 @@ impl ApplicationHandler for Viewer {
                 }
                 if let Some(snapshot) = self.play.as_ref().map(|play| play.session.snapshot())
                     && snapshot.death.is_some()
+                    && !self.ui.as_ref().is_some_and(GameUi::world_save_has_error)
                 {
                     if let Some(ui) = &mut self.ui {
                         ui.sync_death(&snapshot);
@@ -2065,10 +2351,7 @@ impl ApplicationHandler for Viewer {
                     }
                     return;
                 }
-                let inventory_open = self
-                    .play
-                    .as_ref()
-                    .is_some_and(|play| play.session.snapshot().inventory.is_open());
+                let inventory_open = self.inventory_input_open();
                 if inventory_open
                     && event.state == ElementState::Pressed
                     && let PhysicalKey::Code(code) = event.physical_key
@@ -2102,10 +2385,7 @@ impl ApplicationHandler for Viewer {
                 }
                 if let PhysicalKey::Code(code) = event.physical_key {
                     let pressed = event.state == ElementState::Pressed;
-                    let inventory_open = self
-                        .play
-                        .as_ref()
-                        .is_some_and(|play| play.session.snapshot().inventory.is_open());
+                    let inventory_open = self.inventory_input_open();
                     if pressed
                         && !event.repeat
                         && self.ui.is_some()
@@ -2255,13 +2535,11 @@ impl ApplicationHandler for Viewer {
                     .play
                     .as_ref()
                     .is_some_and(|play| play.session.snapshot().death.is_some())
+                    && !self.ui.as_ref().is_some_and(GameUi::world_save_has_error)
                 {
                     return;
                 }
-                let inventory_open = self
-                    .play
-                    .as_ref()
-                    .is_some_and(|play| play.session.snapshot().inventory.is_open());
+                let inventory_open = self.inventory_input_open();
                 if button == MouseButton::Left && self.ui.as_ref().is_some_and(GameUi::paused) {
                     if let Some(ui) = &mut self.ui {
                         ui.pause_release();
@@ -2291,12 +2569,12 @@ impl ApplicationHandler for Viewer {
                 {
                     match button {
                         MouseButton::Left => self.mouse_bindings.attack(
-                            &mut play.session,
+                            &mut *play.session,
                             false,
                             self.video.toggle_attack,
                         ),
                         MouseButton::Right => self.mouse_bindings.use_item(
-                            &mut play.session,
+                            &mut *play.session,
                             false,
                             self.video.toggle_use,
                         ),
@@ -2320,6 +2598,7 @@ impl ApplicationHandler for Viewer {
                 }
                 if let Some(snapshot) = self.play.as_ref().map(|play| play.session.snapshot())
                     && snapshot.death.is_some()
+                    && !self.ui.as_ref().is_some_and(GameUi::world_save_has_error)
                 {
                     if button == MouseButton::Left
                         && let Some(ui) = &mut self.ui
@@ -2333,10 +2612,7 @@ impl ApplicationHandler for Viewer {
                 if self.inventory_wait.is_some() {
                     return;
                 }
-                let inventory_open = self
-                    .play
-                    .as_ref()
-                    .is_some_and(|play| play.session.snapshot().inventory.is_open());
+                let inventory_open = self.inventory_input_open();
                 if inventory_open {
                     if self
                         .ui
@@ -2427,7 +2703,7 @@ impl ApplicationHandler for Viewer {
                 } else if let Some(play) = &mut self.play {
                     match button {
                         MouseButton::Left => self.mouse_bindings.attack(
-                            &mut play.session,
+                            &mut *play.session,
                             true,
                             self.video.toggle_attack,
                         ),
@@ -2436,7 +2712,7 @@ impl ApplicationHandler for Viewer {
                         }
                         MouseButton::Right => {
                             self.mouse_bindings.use_item(
-                                &mut play.session,
+                                &mut *play.session,
                                 true,
                                 self.video.toggle_use,
                             );
@@ -2480,6 +2756,9 @@ impl ApplicationHandler for Viewer {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.poll_world_save(event_loop) {
+            return;
+        }
         if let Some(ui) = &mut self.ui {
             ui.poll_language_load();
         }
@@ -2507,7 +2786,8 @@ impl ApplicationHandler for Viewer {
                 self.capture(false);
             }
         }
-        if !self.ui.as_ref().is_some_and(GameUi::paused)
+        if self.pending_save.is_none()
+            && !self.ui.as_ref().is_some_and(GameUi::paused)
             && let Err(error) = self.update(now.saturating_duration_since(self.last_update))
         {
             self.fail(event_loop, error);

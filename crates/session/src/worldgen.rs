@@ -1236,14 +1236,14 @@ impl QueuedGenerationLightEngine {
         &self.sky_sources
     }
 
-    /// Check that feature work uses the same auxiliary saved-light inputs.
+    /// Check the sorted, unique auxiliary saved-light inputs without allocating.
     pub fn has_feature_light_context(
         &self,
-        auxiliary: &BTreeSet<native_world::loaded::ChunkPos>,
+        auxiliary: impl IntoIterator<Item = native_world::loaded::ChunkPos>,
     ) -> bool {
         self.feature_context
             .as_ref()
-            .is_some_and(|context| &context.auxiliary == auxiliary)
+            .is_some_and(|context| context.auxiliary.iter().copied().eq(auxiliary))
     }
 
     /// Auxiliary chunks came from the observed saved world and are not

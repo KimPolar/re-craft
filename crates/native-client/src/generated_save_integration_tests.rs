@@ -3930,11 +3930,12 @@ fn verify_live_missing_terrain(
 ) -> Result<()> {
     use crate::chunk_stream::{
         MissingGenerationBiomeWorker, MissingGenerationObservedDraftWorker,
-        MissingGenerationObservedSpawnWorker, MissingGenerationPrepareWorker,
-        MissingGenerationSpawnInputs, MissingGenerationStagedAssemblyWorker,
-        MissingGenerationStagedFeatureWorker, MissingGenerationStagedLightWorker,
-        MissingGenerationTerrainWorker, StagedLightOperation, StagedMissingFeatureResult,
-        StagedMissingLightResult, StagedMissingObservedDraftResult,
+        MissingGenerationObservedSpawnWorker, MissingGenerationPostprocessingInputs,
+        MissingGenerationPostprocessingResult, MissingGenerationPostprocessingWorker,
+        MissingGenerationPrepareWorker, MissingGenerationSaveWorker, MissingGenerationSpawnInputs,
+        MissingGenerationStagedAssemblyWorker, MissingGenerationStagedFeatureWorker,
+        MissingGenerationStagedLightWorker, MissingGenerationTerrainWorker, StagedLightOperation,
+        StagedMissingFeatureResult, StagedMissingLightResult, StagedMissingObservedDraftResult,
     };
     use native_session::ticking_preparation::FullFutureResult;
 
@@ -4402,12 +4403,157 @@ fn verify_live_missing_terrain(
         !spawned.is_current(streamer, session, &changed_inputs),
         "changed spawn rules retained an observed result"
     );
-    session.end_terrain_observation(&observation)?;
+    let (spawned, error) = match spawned.into_postprocessing(streamer, session, &changed_inputs) {
+        Ok(_) => anyhow::bail!("stale observed spawn was accepted for postprocessing"),
+        Err(failure) => failure,
+    };
     ensure!(
-        spawned.is_current(streamer, session, &inputs) != bound,
-        "ended observation invalidated the wrong terrain revision"
+        error.to_string().contains("stale"),
+        "unexpected transition error"
     );
-    crate::generation_staging::discard_async(spawned);
+    let spawned = spawned
+        .into_postprocessing(streamer, session, &inputs)
+        .map_err(|(_, error)| error)?;
+    let spawned = spawned.verify_observed_fresh_workers_rejected(streamer, session, target)?;
+    let post_inputs = MissingGenerationPostprocessingInputs::capture(session)?;
+    ensure!(post_inputs.spawn == inputs, "postprocessing inputs differ");
+    let failure = match MissingGenerationPostprocessingWorker::start(
+        spawned,
+        streamer,
+        session,
+        vec![target, target],
+        post_inputs.clone(),
+    ) {
+        Ok(_) => anyhow::bail!("duplicate postprocessing target was accepted"),
+        Err(failure) => failure,
+    };
+    ensure!(
+        failure.error.to_string().contains("distinct"),
+        "unexpected postprocessing error"
+    );
+    let mut worker = MissingGenerationPostprocessingWorker::start(
+        failure.spawned,
+        streamer,
+        session,
+        vec![target],
+        post_inputs.clone(),
+    )
+    .map_err(|failure| failure.error)?;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let result = loop {
+        runtime.update(session, streamer, Duration::ZERO)?;
+        check(runtime, streamer, session)?;
+        if let Some(result) = worker.try_result(streamer, session, &post_inputs)? {
+            break result;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "observed postprocessing timed out"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    match result {
+        MissingGenerationPostprocessingResult::Completed(completed) => {
+            ensure!(
+                completed.is_current(streamer, session, &post_inputs),
+                "postprocessing was stale"
+            );
+            ensure!(
+                completed.targets() == [target],
+                "postprocessing target differs"
+            );
+            let failure = match MissingGenerationSaveWorker::start(
+                completed,
+                streamer,
+                session,
+                post_inputs.clone(),
+                0,
+                |_| Ok(()),
+            ) {
+                Ok(_) => anyhow::bail!("unreconciled observed generation was accepted for saving"),
+                Err(failure) => failure,
+            };
+            ensure!(
+                failure.error.to_string().contains("reconciliation"),
+                "unexpected save error"
+            );
+            session.end_terrain_observation(&observation)?;
+            ensure!(
+                failure
+                    .postprocessed
+                    .is_current(streamer, session, &post_inputs)
+                    != bound,
+                "ended observation invalidated the wrong postprocessed terrain"
+            );
+            crate::generation_staging::discard_async(failure.postprocessed);
+            eprintln!("completed observed postprocessing for {target:?}");
+        }
+        MissingGenerationPostprocessingResult::NeedsChunk { paused, position } => {
+            ensure!(
+                paused.waiting_neighbor() == Some(position),
+                "waiting neighbor differs"
+            );
+            ensure!(
+                paused.is_current(streamer, session, &post_inputs),
+                "paused postprocessing was stale"
+            );
+            eprintln!(
+                "waiting neighbor generation stages: {:?}",
+                paused.waiting_neighbor_progress()
+            );
+            let mut stale_inputs = post_inputs.clone();
+            stale_inputs.next_sub_tick += 1;
+            let stale = match MissingGenerationPostprocessingWorker::resume(
+                paused,
+                streamer,
+                session,
+                stale_inputs,
+            ) {
+                Ok(_) => anyhow::bail!("stale paused postprocessing was resumed"),
+                Err(failure) => failure,
+            };
+            ensure!(
+                stale.error.to_string().contains("stale"),
+                "unexpected stale retry error"
+            );
+            let incomplete = match MissingGenerationPostprocessingWorker::resume(
+                stale.paused,
+                streamer,
+                session,
+                post_inputs.clone(),
+            ) {
+                Ok(_) => anyhow::bail!("unprepared neighbor was accepted"),
+                Err(failure) => failure,
+            };
+            ensure!(
+                incomplete
+                    .error
+                    .to_string()
+                    .contains("dependencies are incomplete"),
+                "unexpected neighbor retry error"
+            );
+            let paused = incomplete.paused;
+            ensure!(
+                paused.waiting_neighbor() == Some(position)
+                    && paused.is_current(streamer, session, &post_inputs),
+                "failed retry changed the paused pass"
+            );
+            session.end_terrain_observation(&observation)?;
+            ensure!(
+                paused.is_current(streamer, session, &post_inputs) != bound,
+                "ended observation invalidated the wrong paused terrain"
+            );
+            crate::generation_staging::discard_async(paused);
+            eprintln!("observed postprocessing for {target:?} waits for {position:?}");
+        }
+        MissingGenerationPostprocessingResult::Failed { error, .. } => return Err(error),
+        _ => anyhow::bail!("unexpected observed postprocessing result"),
+    }
+    check(runtime, streamer, session)?;
+    ensure!(
+        !session.has_resident_or_parked_chunk(target),
+        "private postprocessing entered the session"
+    );
     Ok(())
 }
 

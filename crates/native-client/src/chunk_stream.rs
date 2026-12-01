@@ -1972,25 +1972,50 @@ impl Drop for MissingGenerationObservedDraftWorker {
     }
 }
 
-/// Intermediate data guarded against the captured live terrain, POI and
-/// supported entities. Other live state, disk inputs and later stages still
-/// require validation before attaching or writing anything.
+/// Private generation data. Saved-source captures also guard POI and supported
+/// entities; observed captures retain their terrain and light observations.
+/// Later stages still need independent checks before attaching or writing.
 pub(crate) struct AssembledMissingGeneration {
     batch: crate::fresh_generation::existing::CapturedTerrainBatch,
     generator: crate::fresh_generation::existing::PreparedExistingGenerator,
     restored: crate::fresh_generation::existing::RestoredSavedTerrain,
     evaluator: native_resources::density::DensityEvaluator,
     observed: MissingGenerationTargets,
-    live: crate::fresh_generation::existing::LiveGenerationInputs,
+    live: AssembledGenerationLive,
+}
+
+enum AssembledGenerationLive {
+    Saved(crate::fresh_generation::existing::LiveGenerationInputs),
+    Observed {
+        terrain: crate::fresh_generation::existing::LiveGenerationTerrainStage,
+        light_stamp: native_session::observed_terrain::SessionLightReplayStamp,
+        features: crate::fresh_generation::existing::CapturedObservedFeatureProvenance,
+    },
 }
 
 impl AssembledMissingGeneration {
+    fn is_observed(&self) -> bool {
+        matches!(&self.live, AssembledGenerationLive::Observed { .. })
+    }
+
     pub fn is_current(&self, streamer: &ChunkStreamer, session: &LoadedSession) -> bool {
         self.observed.is_current(streamer, session)
-            && self
-                .generator
-                .verify_live_inputs(session, &self.live)
-                .is_ok()
+            && match &self.live {
+                AssembledGenerationLive::Saved(live) => {
+                    self.generator.verify_live_inputs(session, live).is_ok()
+                }
+                AssembledGenerationLive::Observed {
+                    terrain,
+                    light_stamp,
+                    features,
+                } => {
+                    self.generator
+                        .verify_live_terrain_stage(session, terrain)
+                        .is_ok()
+                        && session.verify_terrain_light_stamp(light_stamp).is_ok()
+                        && features.matches_batch(&self.batch)
+                }
+            }
     }
 
     pub fn batch(&self) -> &crate::fresh_generation::existing::CapturedTerrainBatch {
@@ -2013,13 +2038,20 @@ impl AssembledMissingGeneration {
             crate::generation_staging::discard_async(self);
             anyhow::bail!("terrain assembly is stale");
         }
+        if self.is_observed() {
+            crate::generation_staging::discard_async(self);
+            anyhow::bail!("observed generation context must be retained");
+        }
+        let AssembledGenerationLive::Saved(live) = self.live else {
+            unreachable!("observed generation was rejected")
+        };
         Ok((
             self.batch,
             self.generator,
             self.restored,
             self.evaluator,
             self.observed,
-            self.live,
+            live,
         ))
     }
 }
@@ -2103,7 +2135,7 @@ impl MissingGenerationAssemblyWorker {
                         restored,
                         evaluator,
                         observed,
-                        live,
+                        live: AssembledGenerationLive::Saved(live),
                     })
                 })();
                 let _ = sender.send(result);
@@ -2238,6 +2270,8 @@ impl MissingGenerationFeatureWorker {
         use native_session::worldgen::schedule::GenerationStage;
         let error = if !assembled.is_current(streamer, session) {
             Some("terrain assembly is stale")
+        } else if assembled.is_observed() {
+            Some("observed feature generation is already sealed")
         } else if assembled
             .batch
             .saved_stage(position)
@@ -2397,6 +2431,12 @@ pub(crate) struct InitializedMissingGenerationLight {
 impl InitializedMissingGenerationLight {
     pub fn is_current(&self, streamer: &ChunkStreamer, session: &LoadedSession) -> bool {
         self.state.is_current(streamer, session)
+            && match &self.state.live {
+                AssembledGenerationLive::Saved(_) => true,
+                AssembledGenerationLive::Observed { features, .. } => {
+                    features.matches_light(&self.state.batch, &self.light)
+                }
+            }
     }
 
     pub fn into_checked_parts(
@@ -2410,6 +2450,10 @@ impl InitializedMissingGenerationLight {
         if !self.is_current(streamer, session) {
             crate::generation_staging::discard_async(self);
             anyhow::bail!("initialized generation light is stale");
+        }
+        if self.state.is_observed() {
+            crate::generation_staging::discard_async(self);
+            anyhow::bail!("observed light context must be retained");
         }
         Ok((self.state, self.light))
     }
@@ -2442,6 +2486,8 @@ impl MissingGenerationLightWorker {
         let unique: BTreeSet<_> = positions.iter().copied().collect();
         let error = if !assembled.is_current(streamer, session) {
             Some("terrain assembly is stale")
+        } else if assembled.is_observed() {
+            Some("observed light initialization is already sealed")
         } else if positions.is_empty() || unique.len() != positions.len() {
             Some("light initialization requires distinct chunk positions")
         } else if positions.iter().any(|&pos| {
@@ -2822,6 +2868,66 @@ impl ObservedSpawnedMissingGeneration {
         &self.spawns
     }
 
+    /// Transfer the same terrain, observed light and feature provenance to
+    /// the common private postprocessing path without copying their contents.
+    pub fn into_postprocessing(
+        self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationSpawnInputs,
+    ) -> std::result::Result<SpawnedMissingGeneration, (Self, anyhow::Error)> {
+        let error = if !self.is_current(streamer, session, inputs) {
+            Some("observed spawn generation is stale")
+        } else if self.terrain.light_stamp.is_none()
+            || self.terrain.queued_light.is_some()
+            || self.terrain.sealed_light.is_none()
+        {
+            Some("observed light context is incomplete")
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            return Err((self, anyhow::anyhow!(error)));
+        }
+        let Self {
+            terrain,
+            inputs,
+            spawns,
+            used_uuids,
+        } = self;
+        let StagedMissingTerrain {
+            batch,
+            queued_light: _,
+            sealed_light,
+            light_stamp,
+            generator,
+            restored,
+            evaluator,
+            live,
+            observed,
+        } = terrain;
+        let light = sealed_light.expect("observed light was checked");
+        let (batch, features) = batch.into_observed_parts();
+        let state = AssembledMissingGeneration {
+            batch,
+            generator,
+            restored,
+            evaluator,
+            observed,
+            live: AssembledGenerationLive::Observed {
+                terrain: live,
+                light_stamp: light_stamp.expect("observed light stamp was checked"),
+                features,
+            },
+        };
+        Ok(SpawnedMissingGeneration {
+            initialized: InitializedMissingGenerationLight { state, light },
+            inputs,
+            spawns,
+            used_uuids,
+        })
+    }
+
     /// Preserve the precise spawn proofs when only unrelated timing changes.
     pub fn rebase_inputs(
         &mut self,
@@ -3033,6 +3139,52 @@ pub(crate) struct SpawnedMissingGeneration {
 }
 
 impl SpawnedMissingGeneration {
+    #[cfg(test)]
+    pub(crate) fn verify_observed_fresh_workers_rejected(
+        self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        position: ChunkPos,
+    ) -> Result<Self> {
+        let Self {
+            initialized: InitializedMissingGenerationLight { state, light },
+            inputs,
+            spawns,
+            used_uuids,
+        } = self;
+        let feature =
+            match MissingGenerationFeatureWorker::start(state, streamer, session, position, None) {
+                Ok(_) => anyhow::bail!("observed features were accepted for regeneration"),
+                Err(failure) => failure,
+            };
+        anyhow::ensure!(
+            feature.error.to_string().contains("observed"),
+            "unexpected observed feature error"
+        );
+        let initial = match MissingGenerationLightWorker::start(
+            feature.assembled,
+            streamer,
+            session,
+            vec![position],
+        ) {
+            Ok(_) => anyhow::bail!("observed light was accepted for reinitialization"),
+            Err(failure) => failure,
+        };
+        anyhow::ensure!(
+            initial.error.to_string().contains("observed"),
+            "unexpected observed light error"
+        );
+        Ok(Self {
+            initialized: InitializedMissingGenerationLight {
+                state: initial.assembled,
+                light,
+            },
+            inputs,
+            spawns,
+            used_uuids,
+        })
+    }
+
     fn dependencies_match(&self, inputs: &MissingGenerationSpawnInputs) -> bool {
         !self.spawns.is_empty()
             && self.inputs.spawn_mobs == inputs.spawn_mobs
@@ -3114,6 +3266,10 @@ impl SpawnedMissingGeneration {
         if !self.is_current(streamer, session, inputs) {
             crate::generation_staging::discard_async(self);
             anyhow::bail!("captured spawn generation is stale");
+        }
+        if self.initialized.state.is_observed() {
+            crate::generation_staging::discard_async(self);
+            anyhow::bail!("observed spawn context must be retained");
         }
         Ok((self.initialized, self.spawns))
     }
@@ -3456,6 +3612,23 @@ pub(crate) struct PausedMissingPostprocessing {
 impl PausedMissingPostprocessing {
     pub fn waiting_neighbor(&self) -> Option<ChunkPos> {
         self.stage.waiting_neighbor()
+    }
+
+    /// Return requested, completed and saved stages for the waiting neighbor.
+    pub fn waiting_neighbor_progress(
+        &self,
+    ) -> Option<(
+        Option<native_session::worldgen::schedule::GenerationStage>,
+        Option<native_session::worldgen::schedule::GenerationStage>,
+        Option<native_session::worldgen::schedule::GenerationStage>,
+    )> {
+        let position = self.waiting_neighbor()?;
+        let batch = &self.spawned.initialized.state.batch;
+        Some((
+            batch.schedule().required(position),
+            batch.schedule().completed(position),
+            batch.saved_stage(position),
+        ))
     }
 
     pub fn is_current(
@@ -4874,6 +5047,14 @@ impl MissingGenerationSaveWorker {
                 error: anyhow::anyhow!("postprocessed generation is stale"),
             });
         }
+        if postprocessed.spawned.initialized.state.is_observed() {
+            return Err(MissingGenerationSaveStartError {
+                postprocessed,
+                error: anyhow::anyhow!(
+                    "observed structure, entity and live-light changes need save reconciliation"
+                ),
+            });
+        }
         let observed = postprocessed.spawned.initialized.state.observed.clone();
         let worker_inputs = inputs.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -5542,7 +5723,7 @@ pub(crate) fn light_worker_test_fixture(
         restored,
         evaluator: native_resources::density::DensityEvaluator::default(),
         observed,
-        live,
+        live: AssembledGenerationLive::Saved(live),
     };
     Ok((streamer, InitializedMissingGenerationLight { state, light }))
 }
@@ -8567,7 +8748,7 @@ mod tests {
             restored,
             evaluator,
             observed,
-            live,
+            live: AssembledGenerationLive::Saved(live),
         };
         let failure = match MissingGenerationFeatureWorker::start(
             assembled, &streamer, &session, saved_pos, None,

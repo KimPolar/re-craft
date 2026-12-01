@@ -1820,6 +1820,9 @@ fn saved_light_context_keeps_new_unlit_arrivals_and_rejects_unsafe_history() {
     assert!(combined.world.chunks.contains_key(&east));
     assert!(rebound.is_feature_light_auxiliary(center));
     assert!(!rebound.is_feature_light_auxiliary(east));
+    assert!(rebound.has_feature_light_context(context.iter().copied()));
+    assert!(!rebound.has_feature_light_context([east]));
+    assert!(!rebound.has_feature_light_context([center, center]));
     rebound.verify_terrain(&combined).unwrap();
     assert_same_light_engine(&engine, &rebound, -1..=1, -1..=1, -1..=5);
     assert!(

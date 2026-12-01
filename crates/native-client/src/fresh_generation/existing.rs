@@ -3031,9 +3031,63 @@ pub(crate) struct StagedLiveTerrainBatch {
     observed_light_context: Option<ObservedSavedLightContext>,
 }
 
+/// Keep feature ordering and mutable structure starts with an observed batch
+/// while later private generation stages operate on its captured terrain.
+pub(crate) struct CapturedObservedFeatureProvenance {
+    feature_order: Vec<native_world::loaded::ChunkPos>,
+    mineshaft_starts: BTreeMap<SavedStructureKey, ResumedMineshaftStart>,
+    ocean_starts: BTreeMap<SavedStructureKey, ResumedOceanStart>,
+    observed_light_context: Option<ObservedSavedLightContext>,
+}
+
+impl CapturedObservedFeatureProvenance {
+    pub fn matches_batch(&self, batch: &CapturedTerrainBatch) -> bool {
+        observed_saved_light_context_matches(self.observed_light_context.as_ref(), batch)
+    }
+
+    pub fn matches_light(&self, batch: &CapturedTerrainBatch, light: &CapturedStagedLight) -> bool {
+        if !light.matches_batch(batch) {
+            return false;
+        }
+        let CapturedGenerationLightEngine::Observed(engine) = &light.engine else {
+            return false;
+        };
+        self.observed_light_context
+            .as_ref()
+            .is_none_or(|context| engine.has_feature_light_context(context.chunks.keys().copied()))
+    }
+}
+
+fn observed_saved_light_context_matches(
+    context: Option<&ObservedSavedLightContext>,
+    batch: &CapturedTerrainBatch,
+) -> bool {
+    let Some(context) = context else { return true };
+    let world = batch.terrain.snapshot();
+    Arc::ptr_eq(&world, &context.world)
+        || context.chunks.iter().all(|(pos, chunk)| {
+            world
+                .chunks
+                .get(pos)
+                .is_some_and(|current| Arc::ptr_eq(chunk, current))
+        })
+}
+
 impl StagedLiveTerrainBatch {
     pub fn snapshot(&self) -> Arc<native_world::loaded::World> {
         self.batch.terrain.snapshot()
+    }
+
+    pub fn into_observed_parts(self) -> (CapturedTerrainBatch, CapturedObservedFeatureProvenance) {
+        (
+            self.batch,
+            CapturedObservedFeatureProvenance {
+                feature_order: self.feature_order,
+                mineshaft_starts: self.mineshaft_starts,
+                ocean_starts: self.ocean_starts,
+                observed_light_context: self.observed_light_context,
+            },
+        )
     }
 
     /// Seal the exact observed engine after validating the auxiliary saved
@@ -3058,9 +3112,8 @@ impl StagedLiveTerrainBatch {
             bail!("observed light engine is required")
         };
         if let Some(context) = &self.observed_light_context {
-            let positions = context.chunks.keys().copied().collect();
             ensure!(
-                engine.has_feature_light_context(&positions),
+                engine.has_feature_light_context(context.chunks.keys().copied()),
                 "light has different saved context"
             );
         }
@@ -3082,18 +3135,8 @@ impl StagedLiveTerrainBatch {
 
     /// Auxiliary saved chunks are immutable inputs to lighting only.
     pub fn verify_observed_light_context(&self) -> Result<()> {
-        let Some(context) = &self.observed_light_context else {
-            return Ok(());
-        };
-        let world = self.batch.terrain.snapshot();
-        if Arc::ptr_eq(&world, &context.world) {
-            return Ok(());
-        }
         ensure!(
-            context.chunks.iter().all(|(pos, chunk)| world
-                .chunks
-                .get(pos)
-                .is_some_and(|current| Arc::ptr_eq(chunk, current))),
+            observed_saved_light_context_matches(self.observed_light_context.as_ref(), &self.batch),
             "saved light context changed"
         );
         Ok(())
@@ -3112,10 +3155,11 @@ impl StagedLiveTerrainBatch {
         self.verify_observed_light_context()?;
         if let Some(context) = &self.observed_light_context {
             let light = light.context("auxiliary saved light requires the observed engine")?;
-            let positions = context.chunks.keys().copied().collect();
             ensure!(
                 light.matches_batch(&self.batch)
-                    && light.engine.has_feature_light_context(&positions),
+                    && light
+                        .engine
+                        .has_feature_light_context(context.chunks.keys().copied()),
                 "feature light has different saved context"
             );
         }
@@ -14286,6 +14330,11 @@ mod tests {
         assert!(staged.matches_sealed_observed_light(&light));
         assert!(Arc::ptr_eq(&before, &staged.snapshot()));
         assert!(staged.feature_order().is_empty());
+        let (mut batch, provenance) = staged.into_observed_parts();
+        assert!(provenance.matches_batch(&batch));
+        assert!(provenance.matches_light(&batch, &light));
+        batch.revision = Arc::new(());
+        assert!(!provenance.matches_light(&batch, &light));
         Ok(())
     }
 

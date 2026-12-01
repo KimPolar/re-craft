@@ -842,6 +842,46 @@ impl GeneratedHeightmapRevision {
                 _ => false,
             }
     }
+
+    /// Retain this chunk's map identity across a proven append-only terrain
+    /// expansion. Spawn inputs and observed light require separate checks.
+    pub fn rebase_after_append(
+        &self,
+        proof: &super::GeneratedTerrainAppendProof,
+        before: &super::CarvedTerrainWorld,
+        after: &super::CarvedTerrainWorld,
+    ) -> Result<Self> {
+        ensure!(
+            Arc::ptr_eq(&proof.before, &before.world)
+                && Arc::ptr_eq(&proof.after, &after.world)
+                && self.is_current(before),
+            "heightmap append proof is stale"
+        );
+        ensure!(
+            before
+                .world
+                .chunks
+                .get(&self.position)
+                .is_some_and(|chunk| {
+                    after
+                        .world
+                        .chunks
+                        .get(&self.position)
+                        .is_some_and(|next| Arc::ptr_eq(chunk, next))
+                })
+                && match (&self.maps, after.final_heightmaps.get(&self.position)) {
+                    (None, None) => true,
+                    (Some(before), Some(after)) => Arc::ptr_eq(before, after),
+                    _ => false,
+                },
+            "heightmap or chunk changed during terrain expansion"
+        );
+        Ok(Self {
+            source: Arc::clone(&after.world),
+            position: self.position,
+            maps: self.maps.clone(),
+        })
+    }
 }
 
 /// Unpublished lazy heightmap priming tied to a single terrain snapshot.

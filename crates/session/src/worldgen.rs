@@ -138,9 +138,9 @@ pub use ore::{
     ScheduledDecorationFeature,
 };
 pub use postprocessing_world::{
-    GeneratedLavaRules, GeneratedPostprocessing, InitialBonusChestAttempt,
-    PostprocessedGeneratedRegion, PostprocessedTickRebase, PostprocessingAttempt,
-    PreparedPostprocessedTickRebase,
+    CapturedTerrainAppend, GeneratedLavaRules, GeneratedPostprocessing,
+    GeneratedTerrainAppendProof, InitialBonusChestAttempt, PostprocessedGeneratedRegion,
+    PostprocessedTickRebase, PostprocessingAttempt, PreparedPostprocessedTickRebase,
 };
 pub use terrain_batch::{
     FreshBatchLight, FreshTerrainBatch, PostprocessedChunkComponents, PostprocessedChunkDraft,

@@ -392,6 +392,133 @@ pub struct GeneratedPostprocessing {
     bonus_chest_attempted: bool,
 }
 
+/// A private append-only terrain expansion for a paused captured pass.
+/// Neither the original terrain nor the pass changes while it is prepared.
+pub struct CapturedTerrainAppend<'a> {
+    before: &'a super::CarvedTerrainWorld,
+    stage: &'a GeneratedPostprocessing,
+    terrain: super::CarvedTerrainWorld,
+    added: BTreeSet<ChunkPos>,
+}
+
+/// Evidence that an expansion preserved the original terrain chunks. This
+/// does not prove light, feature ordering, live state, or save safety.
+pub struct GeneratedTerrainAppendProof {
+    pub(super) before: Arc<World>,
+    pub(super) after: Arc<World>,
+}
+
+impl super::CarvedTerrainWorld {
+    /// Start an isolated expansion using the paused pass's registry order.
+    /// The caller must separately validate generation inputs and lighting.
+    pub fn begin_captured_postprocessing_append<'a>(
+        &'a self,
+        stage: &'a GeneratedPostprocessing,
+    ) -> Result<CapturedTerrainAppend<'a>> {
+        ensure!(!stage.failed, "postprocessing attempt failed");
+        ensure!(
+            stage.batch_revision.is_none(),
+            "postprocessing belongs to a fresh batch"
+        );
+        ensure!(
+            Arc::ptr_eq(&self.world, &stage.source),
+            "postprocessing terrain revision differs"
+        );
+        ensure!(
+            stage.min_y == self.min_y && self.min_y.checked_add(self.height) == Some(stage.max_y),
+            "postprocessing terrain bounds differ"
+        );
+        let mut terrain = self.clone();
+        ensure!(
+            Arc::make_mut(&mut terrain.world)
+                .adopt_registries_snapshot(&stage.world.registries_snapshot()),
+            "postprocessing registry does not extend the terrain"
+        );
+        Ok(CapturedTerrainAppend {
+            before: self,
+            stage,
+            terrain,
+            added: BTreeSet::new(),
+        })
+    }
+}
+
+impl CapturedTerrainAppend<'_> {
+    fn check_new_chunk(&self, position: ChunkPos) -> Result<()> {
+        ensure!(
+            !self.terrain.world.chunks.contains_key(&position)
+                && !self.stage.world.chunks.contains_key(&position)
+                && !self.stage.read_chunks.borrow().contains(&position)
+                && !self.stage.light_reads.borrow().contains(&position)
+                && !self.stage.region.tasks.contains_key(&position)
+                && self.stage.region.ticks.chunk(position).is_none()
+                && !self.stage.heightmaps.contains_key(&position)
+                && !self.stage.block_entities.contains_key(&position)
+                && !self.stage.entity_candidates.contains_key(&position),
+            "new terrain chunk was already present or observed"
+        );
+        Ok(())
+    }
+
+    /// Import one generated or resumed protochunk, retaining its ordered marks.
+    pub fn insert(&mut self, terrain: &super::MaterializedTerrain) -> Result<()> {
+        let position = terrain.position;
+        self.check_new_chunk(position)?;
+        self.terrain.insert(terrain)?;
+        self.added.insert(position);
+        Ok(())
+    }
+
+    /// Import captured saved terrain. The caller supplies its verified live
+    /// overlay and saved generation maps rather than inferring them here.
+    pub fn insert_saved_chunk(
+        &mut self,
+        source: &World,
+        position: ChunkPos,
+        heightmaps: &native_persistence::heightmap::SavedGenerationHeightmaps,
+        marks: Option<&native_core::postprocessing::PostProcessing>,
+    ) -> Result<()> {
+        self.check_new_chunk(position)?;
+        self.terrain
+            .insert_saved_chunk(source, position, heightmaps, marks)?;
+        self.added.insert(position);
+        Ok(())
+    }
+
+    /// Finish into detached snapshots. Existing tick queues, edits, and
+    /// historical light and destruction snapshots remain unchanged.
+    pub fn finish(
+        self,
+    ) -> Result<(
+        super::CarvedTerrainWorld,
+        GeneratedPostprocessing,
+        GeneratedTerrainAppendProof,
+    )> {
+        ensure!(!self.added.is_empty(), "no terrain chunks were added");
+        let mut stage = self.stage.clone();
+        if Arc::ptr_eq(&stage.world, &self.before.world) {
+            stage.world = Arc::clone(&self.terrain.world);
+        } else {
+            let world = Arc::make_mut(&mut stage.world);
+            ensure!(
+                world.adopt_registries_snapshot(&self.terrain.world.registries_snapshot()),
+                "expanded terrain registry differs from postprocessing"
+            );
+            for &position in &self.added {
+                world
+                    .restore_chunk_view_from(&self.terrain.world, position)
+                    .context("cannot restore added chunk in postprocessing")?;
+            }
+        }
+        stage.source = Arc::clone(&self.terrain.world);
+        let proof = GeneratedTerrainAppendProof {
+            before: Arc::clone(&self.before.world),
+            after: Arc::clone(&self.terrain.world),
+        };
+        Ok((self.terrain, stage, proof))
+    }
+}
+
 /// A bonus attempt either completed or needs another converted chunk. A
 /// missing chunk leaves both the postprocessing stage and RNG untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6670,6 +6797,266 @@ pub(crate) mod tests {
             world,
             pos,
         )
+    }
+
+    fn captured_append_fixture() -> (
+        super::super::CarvedTerrainWorld,
+        GeneratedPostprocessing,
+        ChunkPos,
+    ) {
+        let (mut stage, source, pos) = fixture(false);
+        let terrain = super::super::CarvedTerrainWorld::new(super::super::MaterializedTerrain {
+            world: (*source).clone(),
+            position: pos,
+            seed: 42,
+            min_y: 0,
+            height: 16,
+            postprocessing: vec![false; BLOCK_COUNT].into(),
+            noise_postprocessing: None,
+            surface_postprocessing: None,
+            carver_postprocessing: None,
+        });
+        stage.source = terrain.snapshot();
+        stage.world = terrain.snapshot();
+        (terrain, stage, pos)
+    }
+
+    fn append_chunk(position: ChunkPos, seed: i64) -> super::super::MaterializedTerrain {
+        let mut world = World::new("minecraft:overworld");
+        let id = world.intern_state(BlockState {
+            name: "minecraft:diamond_block".into(),
+            properties: BTreeMap::new(),
+        });
+        world.chunks.insert(
+            position,
+            Arc::new(Chunk {
+                position,
+                status: Some("minecraft:carvers".into()),
+                block_light_correct: false,
+                sections: BTreeMap::from([(
+                    0,
+                    Arc::new(Section {
+                        blocks: Some(Box::new([id; BLOCK_COUNT])),
+                        biomes: None,
+                        block_light: None,
+                        sky_light: None,
+                    }),
+                )]),
+            }),
+        );
+        super::super::MaterializedTerrain {
+            world,
+            position,
+            seed,
+            min_y: 0,
+            height: 16,
+            postprocessing: vec![false; BLOCK_COUNT].into(),
+            noise_postprocessing: None,
+            surface_postprocessing: None,
+            carver_postprocessing: None,
+        }
+    }
+
+    #[test]
+    fn captured_terrain_append_preserves_postprocessing_edits_and_heightmaps() -> Result<()> {
+        let (terrain, mut stage, original) = captured_append_fixture();
+        while !stage.poll(original, 10)? {}
+        let position = BlockPosition { x: 1, y: 8, z: 1 };
+        let world = Arc::make_mut(&mut stage.world);
+        let before = world.block_id(position.x, position.y, position.z).unwrap();
+        let barrel = world.intern_state(BlockState {
+            name: "minecraft:barrel".into(),
+            properties: BTreeMap::new(),
+        });
+        world
+            .set_block_id(position.x, position.y, position.z, barrel)
+            .unwrap();
+        stage.edits.push(position);
+        stage.edit_states.push((before, barrel));
+        let ticks = stage.ticks().activated_snapshot();
+        let previous_world = stage.world.clone();
+        let revision = terrain.mob_heightmap_revision(original)?;
+        let neighbor = ChunkPos { x: 1, z: 0 };
+        let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+        assert!(append.insert(&append_chunk(neighbor, 43)).is_err());
+        append.insert(&append_chunk(neighbor, 42))?;
+        assert!(append.insert(&append_chunk(neighbor, 42)).is_err());
+        let (expanded, rebased, proof) = append.finish()?;
+
+        assert!(Arc::ptr_eq(&stage.world, &previous_world));
+        assert!(!terrain.snapshot().chunks.contains_key(&neighbor));
+        assert!(Arc::ptr_eq(
+            &terrain.snapshot().chunks[&original],
+            &expanded.snapshot().chunks[&original]
+        ));
+        assert_eq!(rebased.ticks().activated_snapshot(), ticks);
+        assert_eq!(
+            rebased.world.state(barrel).unwrap().name,
+            "minecraft:barrel"
+        );
+        assert_eq!(
+            rebased.world.block(1, 8, 1).unwrap().name,
+            "minecraft:barrel"
+        );
+        assert_eq!(
+            rebased.world.block(16, 0, 0).unwrap().name,
+            "minecraft:diamond_block"
+        );
+        assert_eq!(
+            expanded.snapshot().block(1, 8, 1).unwrap().name,
+            "minecraft:stone"
+        );
+        let completed = rebased.finish()?;
+        let changes = completed.block_changes_for_chunk(original)?;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].expected.name, "minecraft:stone");
+        assert_eq!(changes[0].replacement.name, "minecraft:barrel");
+
+        assert!(revision.is_current(&terrain));
+        assert!(!revision.is_current(&expanded));
+        let rebound = revision.rebase_after_append(&proof, &terrain, &expanded)?;
+        assert!(rebound.is_current(&expanded));
+        let mut stale = expanded.clone();
+        stale.final_heightmaps.insert(
+            original,
+            Arc::new(super::super::ore::FinalHeightmaps {
+                values: Box::new([[0; 256]; 4]),
+                primed: 1,
+            }),
+        );
+        assert!(
+            revision
+                .rebase_after_append(&proof, &terrain, &stale)
+                .is_err()
+        );
+        assert!(
+            revision
+                .rebase_after_append(&proof, &expanded, &terrain)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn captured_terrain_append_resumes_an_active_callback_without_replaying_ticks() -> Result<()> {
+        let (terrain, mut paused, original) = captured_append_fixture();
+        assert_eq!(
+            paused.try_poll(original, 1)?,
+            PostprocessingAttempt::Progress { complete: false }
+        );
+        assert_eq!(paused.active, Some(original));
+        let mut direct = paused.clone();
+        let mut append = terrain.begin_captured_postprocessing_append(&paused)?;
+        append.insert(&append_chunk(ChunkPos { x: 1, z: 0 }, 42))?;
+        let (_, mut resumed, _) = append.finish()?;
+        assert_eq!(resumed.active, Some(original));
+        while !direct.poll(original, 1)? {}
+        while !resumed.poll(original, 1)? {}
+        let direct = direct.finish()?;
+        let resumed = resumed.finish()?;
+        assert_eq!(
+            direct.ticks().activated_snapshot(),
+            resumed.ticks().activated_snapshot()
+        );
+        assert_eq!(
+            direct.ticks().registration_order(),
+            resumed.ticks().registration_order()
+        );
+        assert_eq!(direct.edits, resumed.edits);
+        assert_eq!(direct.light_checks, resumed.light_checks);
+        assert_eq!(direct.chunks, resumed.chunks);
+        Ok(())
+    }
+
+    #[test]
+    fn captured_terrain_append_rejects_observed_or_incompatible_sources() -> Result<()> {
+        let (terrain, mut stage, _) = captured_append_fixture();
+        let neighbor = ChunkPos { x: 1, z: 0 };
+        let source = terrain.snapshot();
+        stage.read_chunks.borrow_mut().insert(neighbor);
+        let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+        assert!(append.insert(&append_chunk(neighbor, 42)).is_err());
+        assert!(append.finish().is_err());
+        assert!(Arc::ptr_eq(&source, &terrain.snapshot()));
+        assert!(Arc::ptr_eq(&source, &stage.world));
+        stage.read_chunks.borrow_mut().clear();
+        stage.world = Arc::new(World::new("minecraft:overworld"));
+        assert!(
+            terrain
+                .begin_captured_postprocessing_append(&stage)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn captured_terrain_append_restores_saved_heightmaps_and_marks() -> Result<()> {
+        use native_persistence::{
+            heightmap::{
+                GeneratedHeightmaps, HeightBounds, SavedGenerationHeightmaps,
+                encode_generated_heightmaps,
+            },
+            nbt::{NamedTag, Tag},
+        };
+        use native_resources::mob_spawn_placement::MobSpawnHeightmap;
+
+        let (terrain, stage, original) = captured_append_fixture();
+        let neighbor = ChunkPos { x: 2, z: 0 };
+        let saved = append_chunk(neighbor, 42);
+        let bounds = HeightBounds {
+            min_y: 0,
+            max_y: 16,
+        };
+        let surface = [9; 256];
+        let encoded = encode_generated_heightmaps(
+            bounds,
+            &GeneratedHeightmaps {
+                world_surface: Some(&surface),
+                ..Default::default()
+            },
+        )?;
+        let document = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![("Heightmaps".into(), encoded)]),
+        };
+        let maps = SavedGenerationHeightmaps::read(&document, bounds)?;
+        let wrong = SavedGenerationHeightmaps::read(
+            &document,
+            HeightBounds {
+                min_y: -16,
+                max_y: 16,
+            },
+        )?;
+        let mut marks = PostProcessing::new(0, 16).unwrap();
+        marks.mark(32, 8, 1);
+        let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+        assert!(
+            append
+                .insert_saved_chunk(&saved.world, neighbor, &wrong, Some(&marks))
+                .is_err()
+        );
+        append.insert_saved_chunk(&saved.world, neighbor, &maps, Some(&marks))?;
+        let (expanded, rebased, _) = append.finish()?;
+
+        assert_eq!(
+            expanded.primed_mob_spawn_height(32, 1, MobSpawnHeightmap::WorldSurface)?,
+            Some(9)
+        );
+        assert_eq!(
+            expanded.carver_postprocessing(neighbor).unwrap().sections(),
+            marks.sections()
+        );
+        assert_eq!(
+            rebased.world.block(32, 0, 0).unwrap().name,
+            "minecraft:diamond_block"
+        );
+        assert!(Arc::ptr_eq(&expanded.world, &rebased.world));
+        assert!(Arc::ptr_eq(
+            &terrain.world.chunks[&original],
+            &expanded.world.chunks[&original]
+        ));
+        assert!(!terrain.world.chunks.contains_key(&neighbor));
+        Ok(())
     }
 
     #[test]

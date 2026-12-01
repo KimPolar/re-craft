@@ -45,6 +45,10 @@ mod torch_shape_tests;
 mod litter_shape_tests;
 
 #[cfg(test)]
+#[path = "postprocessing_world_grass_tests.rs"]
+mod grass_water_tests;
+
+#[cfg(test)]
 #[path = "postprocessing_world_wall_tests.rs"]
 mod wall_shape_tests;
 
@@ -4106,6 +4110,21 @@ impl GeneratedBlockView<'_> {
         use native_world::{fluid::FluidKind, fluid_sim::Cell};
         let cell = self.fluid_cell(pos);
         match cell {
+            Cell::Unknown => {
+                let Ok(state) = self.read(pos.to_array()) else {
+                    return Cell::Unknown;
+                };
+                if state.name == "minecraft:short_grass"
+                    && state.properties.is_empty()
+                    && self
+                        .washed_blocks
+                        .is_some_and(|tags| tags.contains(&state.name))
+                {
+                    Cell::Air
+                } else {
+                    Cell::Unknown
+                }
+            }
             Cell::Fluid(fluid) if fluid.kind == FluidKind::Lava => {
                 if self.lava_rules.is_some()
                     && self.water_fluids.is_some_and(|tags| {
@@ -4212,6 +4231,16 @@ impl GeneratedBlockView<'_> {
                     &|p| match self.fluid_cell(p) {
                         Cell::Unknown if fluid.kind == FluidKind::Lava => {
                             self.lava_cell_for_spread(p)
+                        }
+                        Cell::Unknown if fluid.kind == FluidKind::Water => {
+                            let Ok(state) = self.read(p.to_array()) else {
+                                return Cell::Unknown;
+                            };
+                            if state.name == "minecraft:short_grass" && state.properties.is_empty() {
+                                self.fluid_cell_for_spread(p)
+                            } else {
+                                Cell::Unknown
+                            }
                         }
                         cell => cell,
                     },
@@ -5156,10 +5185,9 @@ impl GeneratedBlockView<'_> {
             self.schedule_contained_water(target.to_array())?;
             return Ok(());
         }
-        ensure!(
-            matches!(self.fluid_cell(target), Cell::Air),
-            "water target is not air"
-        );
+        let short_grass = old.name == "minecraft:short_grass" && old.properties.is_empty();
+        ensure!(matches!(self.fluid_cell(target), Cell::Air) || short_grass,
+            "water target is not replaceable air or short grass");
         ensure!(
             self.washed_blocks
                 .context("fluid replacement tags unavailable")?
@@ -5173,6 +5201,12 @@ impl GeneratedBlockView<'_> {
                 (8 - fluid.amount + if fluid.falling { 8 } else { 0 }).to_string(),
             )]),
         };
+        if short_grass {
+            self.block_drops
+                .as_mut()
+                .context("short grass destruction requires block drops")?
+                .drop_block(target, &old)?;
+        }
         self.apply_water_change(target, &old, &next)
     }
 
@@ -5239,6 +5273,9 @@ impl GeneratedBlockView<'_> {
         );
         ensure!(
             old_air
+                || (old.name == "minecraft:short_grass"
+                    && old.properties.is_empty()
+                    && next_fluid.is_some_and(|fluid| fluid.kind == native_world::fluid::FluidKind::Water))
                 || liquid_state(old)?
                     .is_some_and(|fluid| fluid.kind == native_world::fluid::FluidKind::Water)
                 || (self.slab(old).is_some_and(|(_, wet)| !wet)

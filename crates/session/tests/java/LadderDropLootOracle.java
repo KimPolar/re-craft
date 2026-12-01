@@ -35,15 +35,16 @@ public class LadderDropLootOracle {
         boolean lichen=args.length>2 && args[2].equals("glow_lichen");
         boolean seagrass=args.length>2 && args[2].equals("seagrass");
         boolean tall=args.length>2 && args[2].equals("tall_seagrass");
+        boolean grass=args.length>2 && args[2].equals("short_grass");
         if(lichen && Items.GLOW_LICHEN.getDefaultMaxStackSize()!=64)throw new AssertionError("lichen stack limit differs");
-        var sequence=Identifier.parse(tall?"minecraft:blocks/tall_seagrass":seagrass?"minecraft:blocks/seagrass":lichen?"minecraft:blocks/glow_lichen":"minecraft:blocks/ladder");
+        var sequence=Identifier.parse(grass?"minecraft:blocks/short_grass":tall?"minecraft:blocks/tall_seagrass":seagrass?"minecraft:blocks/seagrass":lichen?"minecraft:blocks/glow_lichen":"minecraft:blocks/ladder");
         for(long seed:new long[]{0,1,42,-17,123456789}) for(int step=0;step<8;step++) {
             var random=new RandomSequence(seed,sequence).random();
             var world=(World)unsafe.allocateInstance(World.class);
             world.seeded=new net.minecraft.world.level.levelgen.LegacyRandomSource(9182);
             List<ItemStack> items=List.of();
             for(int n=0;n<=step;n++) {
-                var block=tall ? Blocks.TALL_SEAGRASS.defaultBlockState() : seagrass ? Blocks.SEAGRASS.defaultBlockState() : lichen
+                var block=grass ? Blocks.SHORT_GRASS.defaultBlockState() : tall ? Blocks.TALL_SEAGRASS.defaultBlockState() : seagrass ? Blocks.SEAGRASS.defaultBlockState() : lichen
                     ? Blocks.GLOW_LICHEN.defaultBlockState().setValue(BlockStateProperties.WATERLOGGED,n%2==0).setValue(MultifaceBlock.getFaceProperty(Direction.EAST),true)
                     : Blocks.LADDER.defaultBlockState().setValue(BlockStateProperties.WATERLOGGED,n%2==0);
                 var params=new LootParams(null,ContextMap.builder().set(LootContextParams.TOOL,ItemStack.EMPTY).set(LootContextParams.BLOCK_STATE,block).build(),Map.of(),0.0f);

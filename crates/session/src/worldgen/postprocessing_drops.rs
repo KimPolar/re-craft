@@ -1242,6 +1242,13 @@ mod tests {
     }
 
     #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
+    fn generated_short_grass_loot_and_random_streams_match_java() {
+        generated_block_loot_and_random_streams_match_java("short_grass");
+    }
+
+    #[cfg(target_os = "windows")]
     fn generated_block_loot_and_random_streams_match_java(block_name: &str) {
         use native_resources::packs::ResourceStack;
         use std::{path::PathBuf, process::Command};
@@ -1339,6 +1346,11 @@ mod tests {
                             name: "minecraft:tall_seagrass".into(),
                             properties: BTreeMap::from([("half".into(), "lower".into())]),
                         }
+                    } else if block_name == "short_grass" {
+                        BlockState {
+                            name: "minecraft:short_grass".into(),
+                            properties: BTreeMap::new(),
+                        }
                     } else {
                         BlockState {
                             name: "minecraft:glow_lichen".into(),
@@ -1348,7 +1360,7 @@ mod tests {
                                 .collect(),
                         }
                     };
-                    if block_name != "seagrass" && block_name != "tall_seagrass" {
+                    if block_name != "seagrass" && block_name != "tall_seagrass" && block_name != "short_grass" {
                         block
                             .properties
                             .insert("waterlogged".into(), (step % 2 == 0).to_string());

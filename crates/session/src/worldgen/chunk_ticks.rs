@@ -257,19 +257,27 @@ pub enum ScheduleOutcome {
     MissingChunk,
 }
 
-/// One ordered schedule request in a fork of the live level queues. Even
-/// rejected requests consume the shared level sub-tick counter.
+/// A world-generation region has its own counter; only level callbacks consume
+/// the server's shared counter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TickScheduleCounter {
+    Level,
+    Worldgen,
+}
+
+/// One ordered schedule request in a fork of the live level queues.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CapturedTickAttempt {
     pub registry: TickRegistry,
     pub tick: ScheduledTick,
     pub outcome: ScheduleOutcome,
+    pub counter: TickScheduleCounter,
 }
 
-/// Tick access for an isolated converted region. All block and fluid
-/// callbacks share the level's sub-tick counter, including schedules rejected
-/// as duplicates or sent to a chunk without a registered tick container.
-#[derive(Clone)]
+/// Tick access for an isolated converted region. Level callbacks share the
+/// server counter; world-generation requests retain their own region counter.
+/// Duplicate and missing-container attempts remain in the recorded history.
+#[derive(Clone, Eq, PartialEq)]
 pub struct RegionTicks {
     chunks: BTreeMap<ChunkPos, ConvertedChunkTicks>,
     game_time: i64,
@@ -290,7 +298,7 @@ const GENERATED_JOURNAL_PAGE: usize = 64;
 
 /// A persistent, paged history keeps transactional postprocessing clones
 /// bounded: a successful poll copies at most one short tail of operations.
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 struct GeneratedTickJournal {
     initial: Arc<BTreeMap<ChunkPos, ConvertedChunkTicks>>,
     registration: Arc<[ChunkPos]>,
@@ -300,7 +308,7 @@ struct GeneratedTickJournal {
     tail: Vec<GeneratedTickOperation>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 enum GeneratedTickOperation {
     Register(ChunkPos, Arc<ConvertedChunkTicks>),
     Schedule {
@@ -309,6 +317,7 @@ enum GeneratedTickOperation {
         position: [i32; 3],
         delay: i32,
         priority: i32,
+        worldgen_sub_tick: Option<i64>,
         outcome: ScheduleOutcome,
     },
     Unpack {
@@ -837,11 +846,19 @@ impl RegionTicks {
                     position,
                     delay,
                     priority,
+                    worldgen_sub_tick,
                     outcome,
                 } => {
                     let attempt = target.live_attempts.as_ref().map(|attempts| attempts.len());
+                    let actual = if let Some(sub_tick) = worldgen_sub_tick {
+                        target.schedule_worldgen(
+                            *registry, kind, *position, *delay, *priority, *sub_tick,
+                        )?
+                    } else {
+                        target.schedule(*registry, kind, *position, *delay, *priority)?
+                    };
                     ensure!(
-                        target.schedule(*registry, kind, *position, *delay, *priority)? == *outcome,
+                        actual == *outcome,
                         "generated tick schedule outcome changed"
                     );
                     if let Some(steps) = &mut steps {
@@ -1269,10 +1286,42 @@ impl RegionTicks {
         delay: i32,
         priority: i32,
     ) -> Result<ScheduleOutcome> {
+        self.schedule_inner(registry, kind, position, delay, priority, None)
+    }
+
+    /// WorldGenRegion.createTick uses its own counter, even when the target
+    /// is a converted LevelChunk. The caller supplies the region's sub-tick;
+    /// scheduling must not advance the server-level counter.
+    pub(crate) fn schedule_worldgen(
+        &mut self,
+        registry: TickRegistry,
+        kind: &str,
+        position: [i32; 3],
+        delay: i32,
+        priority: i32,
+        sub_tick: i64,
+    ) -> Result<ScheduleOutcome> {
+        self.schedule_inner(registry, kind, position, delay, priority, Some(sub_tick))
+    }
+
+    fn schedule_inner(
+        &mut self,
+        registry: TickRegistry,
+        kind: &str,
+        position: [i32; 3],
+        delay: i32,
+        priority: i32,
+        worldgen_sub_tick: Option<i64>,
+    ) -> Result<ScheduleOutcome> {
         let kind = canonical(kind)?;
         ensure!((-3..=3).contains(&priority), "invalid tick priority");
-        let sub_tick = self.next_sub_tick;
-        self.next_sub_tick = self.next_sub_tick.wrapping_add(1);
+        let sub_tick = if let Some(sub_tick) = worldgen_sub_tick {
+            sub_tick
+        } else {
+            let sub_tick = self.next_sub_tick;
+            self.next_sub_tick = self.next_sub_tick.wrapping_add(1);
+            sub_tick
+        };
         let tick = ScheduledTick {
             kind,
             position,
@@ -1317,6 +1366,11 @@ impl RegionTicks {
                 registry,
                 tick,
                 outcome,
+                counter: if worldgen_sub_tick.is_some() {
+                    TickScheduleCounter::Worldgen
+                } else {
+                    TickScheduleCounter::Level
+                },
             });
         }
         if let (Some(journal), Some(kind)) = (&mut self.generated_replay, generated_kind) {
@@ -1326,6 +1380,7 @@ impl RegionTicks {
                 position,
                 delay,
                 priority,
+                worldgen_sub_tick,
                 outcome,
             });
         }
@@ -1412,6 +1467,60 @@ mod live_capture_tests {
         changed.chunk_mut(ChunkPos { x: 0, z: 0 }).unwrap();
         assert!(changed.rebase_generated(220, 700).is_err());
         assert_eq!(original.activated_snapshot(), snapshot);
+        Ok(())
+    }
+
+    #[test]
+    fn generated_replay_preserves_worldgen_and_level_tick_counters() -> Result<()> {
+        let pos = ChunkPos { x: 0, z: 0 };
+        let ticks = ConvertedChunkTicks {
+            blocks: ChunkTicks::from_saved(pos, vec![])?,
+            fluids: ChunkTicks::from_saved(pos, vec![])?,
+        };
+        let mut original = RegionTicks::new(BTreeMap::from([(pos, ticks)]), 100, 700)?;
+        original.begin_generated_replay()?;
+        assert_eq!(
+            original.schedule_worldgen(TickRegistry::Block, "sand", [1, 3, 1], 2, 0, 1)?,
+            ScheduleOutcome::Added
+        );
+        assert_eq!(
+            original.schedule_worldgen(TickRegistry::Block, "sand", [1, 3, 1], 9, 0, 2)?,
+            ScheduleOutcome::Duplicate
+        );
+        assert_eq!(original.next_sub_tick(), 700);
+        original.schedule(TickRegistry::Fluid, "water", [2, 3, 1], 5, 0)?;
+        original.schedule_worldgen(TickRegistry::Block, "stone", [3, 3, 1], 1, 0, 3)?;
+        assert_eq!(original.next_sub_tick(), 701);
+
+        let rebased = original.rebase_generated(200, 900)?;
+        assert_eq!(rebased.next_sub_tick(), 901);
+        let blocks = &rebased.activated_snapshot().chunks[&pos].blocks;
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|tick| (tick.trigger, tick.sub_tick))
+                .collect::<Vec<_>>(),
+            [(201, 3), (202, 1)]
+        );
+        let blocks = IndexedRegionQueue::default();
+        let fluids = IndexedRegionQueue::default();
+        let live = RegionTicks::from_indexed_queues(&blocks, &fluids, 500, 300)?;
+        let (replayed, history) = original.replay_generated_on(live)?;
+        assert_eq!(replayed.next_sub_tick(), 301);
+        assert_eq!(
+            history
+                .attempts
+                .iter()
+                .map(|entry| (entry.counter, entry.tick.sub_tick))
+                .collect::<Vec<_>>(),
+            [
+                (TickScheduleCounter::Worldgen, 1),
+                (TickScheduleCounter::Worldgen, 2),
+                (TickScheduleCounter::Level, 300),
+                (TickScheduleCounter::Worldgen, 3),
+            ]
+        );
+        assert_eq!(history.attempts[1].outcome, ScheduleOutcome::Duplicate);
         Ok(())
     }
 

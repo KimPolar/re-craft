@@ -18,7 +18,7 @@ use super::{
 use crate::worldgen::chunk_ticks::{
     CapturedTickAttempt, ChunkTicks, ConvertedChunkTicks, IndexedRegionQueue, RegionTicks,
     ReplayedGeneratedTickHistory, ReplayedGeneratedTickStep, SavedTick, ScheduleOutcome,
-    ScheduledTick, TickRegistry,
+    ScheduledTick, TickRegistry, TickScheduleCounter,
 };
 use native_world::loaded::{BlockState, ChunkPos, SavedBlockTick, SavedFluidTick};
 
@@ -381,10 +381,13 @@ impl ReplayedGeneratedTicks {
                         .attempts
                         .get(*attempt)
                         .context("generated replay schedule missing")?;
-                    ensure!(
-                        entry.tick.sub_tick == next_sub_tick,
-                        "generated replay sub-tick order changed"
-                    );
+                    if entry.counter == TickScheduleCounter::Level {
+                        ensure!(
+                            entry.tick.sub_tick == next_sub_tick,
+                            "generated replay sub-tick order changed"
+                        );
+                        next_sub_tick = next_sub_tick.wrapping_add(1);
+                    }
                     let position = ChunkPos {
                         x: entry.tick.position[0].div_euclid(16),
                         z: entry.tick.position[2].div_euclid(16),
@@ -395,7 +398,6 @@ impl ReplayedGeneratedTicks {
                         "generated replay schedule registration changed"
                     );
                     next_attempt += 1;
-                    next_sub_tick = next_sub_tick.wrapping_add(1);
                     None
                 }
                 ReplayedGeneratedTickStep::Unpack { position, pending } => {
@@ -595,7 +597,8 @@ impl SavedTickQueueCapture {
         let mut expected_sub_tick = self.next_sub_tick;
         for attempt in attempts {
             ensure!(
-                attempt.tick.sub_tick == expected_sub_tick,
+                attempt.counter == TickScheduleCounter::Level
+                    && attempt.tick.sub_tick == expected_sub_tick,
                 "postprocessing schedule order differs from its captured level"
             );
             expected_sub_tick = expected_sub_tick.wrapping_add(1);
@@ -637,7 +640,7 @@ impl SavedTickQueueCapture {
         let mut rebased = Vec::with_capacity(attempts.len());
         for attempt in attempts {
             ensure!(
-                attempt.tick.sub_tick == old_next,
+                attempt.counter == TickScheduleCounter::Level && attempt.tick.sub_tick == old_next,
                 "captured schedule order changed"
             );
             old_next = old_next.wrapping_add(1);
@@ -1759,6 +1762,45 @@ mod tests {
         );
         session.update(crate::TICK);
         assert!(!transfer.is_current(&replayed, &session));
+        Ok(())
+    }
+
+    #[test]
+    fn generated_transfer_keeps_worldgen_and_level_subticks_independent() -> Result<()> {
+        let (mut session, home, capture) = session_with_captured_ticks()?;
+        let at = |x| [home.x * 16 + x, 4, home.z * 16 + 1];
+        let mut generated = RegionTicks::new(
+            BTreeMap::from([(home, converted_ticks(home, vec![], vec![])?)]),
+            100,
+            0,
+        )?;
+        generated.begin_generated_replay()?;
+        assert_eq!(
+            generated.schedule_worldgen(TickRegistry::Block, "sand", at(1), 2, 0, 4)?,
+            ScheduleOutcome::Added
+        );
+        assert_eq!(
+            generated.schedule_worldgen(TickRegistry::Block, "sand", at(1), 7, 0, 5)?,
+            ScheduleOutcome::Duplicate
+        );
+        generated.schedule(TickRegistry::Fluid, "water", at(2), 5, 0)?;
+        generated.unpack_for_transfer_test(home)?;
+        let replayed = capture.replay_generated_ticks(&generated)?;
+        let transfer = replayed.prepare_transfer()?;
+        assert_eq!(transfer.next_sub_tick(), 1);
+        let change = transfer
+            .changes()
+            .iter()
+            .find(|change| change.position() == home)
+            .unwrap();
+        assert!(change.after().blocks.queued_ticks().iter().any(|tick| {
+            tick.kind == "minecraft:sand" && tick.trigger == 102 && tick.sub_tick == 4
+        }));
+        assert!(change.after().fluids.queued_ticks().iter().any(|tick| {
+            tick.kind == "minecraft:water" && tick.trigger == 105 && tick.sub_tick == 0
+        }));
+        session.apply_generated_tick_transfer(&replayed, &transfer)?;
+        assert_eq!(session.next_sub_tick, 1);
         Ok(())
     }
 

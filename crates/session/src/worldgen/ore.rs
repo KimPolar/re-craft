@@ -7401,6 +7401,7 @@ impl native_resources::tree_leaf_update::ShapeEdgeWorld for DecorationRegion<'_>
                                 | "minecraft:stone"
                                 | "minecraft:dirt"
                                 | "minecraft:rooted_dirt"
+                                | "minecraft:clay"
                         )),
                 "unsupported tree edge shape update for {}",
                 state.name
@@ -26180,8 +26181,46 @@ mod tests {
     }
 
     #[test]
+    fn tree_edge_clay_is_inert_and_rejects_invalid_state() {
+        use native_resources::tree_leaf_update::ShapeEdgeWorld;
+        let (mut terrain, tags, motion, _) = fixture();
+        let center = ChunkPos { x: 0, z: 0 };
+        let mut region = terrain
+            .decoration_region(&tags, &motion, BTreeSet::from([center]))
+            .unwrap();
+        let pos = [8, 8, 8];
+        let mut clay = state("clay");
+        assert_eq!(
+            ShapeEdgeWorld::update_shape(
+                &mut region,
+                pos,
+                &clay,
+                [1, 0, 0],
+                [9, 8, 8],
+                &state("stone"),
+            )
+            .unwrap(),
+            clay
+        );
+        assert!(region.world.saved_block_ticks.is_empty());
+        assert!(region.world.saved_fluid_ticks.is_empty());
+        clay.properties.insert("unexpected".into(), "true".into());
+        assert!(
+            ShapeEdgeWorld::update_shape(
+                &mut region,
+                pos,
+                &clay,
+                [1, 0, 0],
+                [9, 8, 8],
+                &state("stone"),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
-    fn tree_edge_falling_updates_match_java() {
+    fn tree_edge_falling_and_clay_updates_match_java() {
         use native_resources::tree_leaf_update::ShapeEdgeWorld;
         use std::{path::PathBuf, process::Command};
         let game = std::env::var_os("MINECRAFT_DIR")
@@ -26236,7 +26275,7 @@ mod tests {
         let mut region = terrain
             .decoration_region(&tags, &motion, BTreeSet::from([center]))
             .unwrap();
-        let names = ["sand", "red_sand", "gravel"];
+        let names = ["sand", "red_sand", "gravel", "clay"];
         let neighbors = ["air", "stone", "oak_log"];
         let mut count = 0;
         for line in output.lines().filter_map(|line| line.strip_prefix("F ")) {
@@ -26272,16 +26311,22 @@ mod tests {
                 parts[3].parse::<bool>().unwrap(),
                 "{line}"
             );
-            let ticks = region.world.saved_block_ticks.get(&center).unwrap();
-            assert_eq!(ticks.len(), 1, "{line}");
-            assert_eq!(parts[4], format!("B:minecraft:{}:2", names[kind]), "{line}");
-            assert_eq!(ticks[0].block, block.name, "{line}");
-            assert_eq!(ticks[0].position, pos, "{line}");
-            // ProtoChunkTicks stores zero rather than the requested delay.
-            assert_eq!(ticks[0].delay, 0, "{line}");
+            if names[kind] == "clay" {
+                assert_eq!(parts[4], "-", "{line}");
+                assert!(region.world.saved_block_ticks.is_empty(), "{line}");
+                assert!(region.world.saved_fluid_ticks.is_empty(), "{line}");
+            } else {
+                let ticks = region.world.saved_block_ticks.get(&center).unwrap();
+                assert_eq!(ticks.len(), 1, "{line}");
+                assert_eq!(parts[4], format!("B:minecraft:{}:2", names[kind]), "{line}");
+                assert_eq!(ticks[0].block, block.name, "{line}");
+                assert_eq!(ticks[0].position, pos, "{line}");
+                // ProtoChunkTicks stores zero rather than the requested delay.
+                assert_eq!(ticks[0].delay, 0, "{line}");
+            }
             count += 1;
         }
-        assert_eq!(count, 3 * 6 * 3);
+        assert_eq!(count, 4 * 6 * 3);
     }
 
     #[test]

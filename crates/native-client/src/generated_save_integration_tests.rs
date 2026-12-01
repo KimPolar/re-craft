@@ -4227,11 +4227,23 @@ fn verify_expanded_neighbor_terrain(
     use crate::chunk_stream::{
         MissingGenerationPausedTickReplayResult, MissingGenerationPausedTickReplayWorker,
         MissingGenerationPostprocessingInputs, MissingNeighborStartPreparationResult,
+        MissingNeighborTerrainJoinResult, MissingNeighborTerrainJoinWorker,
         MissingNeighborTerrainWorker,
     };
+    use native_persistence::heightmap::SavedGenerationHeightmapKind as SavedMap;
+    use native_resources::mob_spawn_placement::MobSpawnHeightmap as MobMap;
     let before_terrain = prepared.terrain_snapshot();
-    let failure = match MissingNeighborTerrainWorker::start(
+    let failure = match MissingNeighborTerrainJoinWorker::start(
         prepared,
+        streamer,
+        session,
+        post_inputs.clone(),
+    ) {
+        Ok(_) => anyhow::bail!("unprepared neighbor terrain was joined"),
+        Err(failure) => failure,
+    };
+    let failure = match MissingNeighborTerrainWorker::start(
+        failure.prepared,
         streamer,
         session,
         post_inputs.clone(),
@@ -4371,6 +4383,60 @@ fn verify_expanded_neighbor_terrain(
         .new_terrain(unstructured)
         .context("new neighbor terrain missing")?;
     compare_private_generated_terrain_with_java(game, unstructured, generated)?;
+    let expected_world = generated.world().clone();
+    let expected_flags = generated.fluid_postprocessing().to_vec();
+    let expected_marks = generated.carver_postprocessing().cloned();
+    let expected_generated = terrain.generated().to_vec();
+    let expected_resumed = terrain.resumed().to_vec();
+    let expected_saved = terrain.saved().to_vec();
+    let before_ticks = prepared.postprocessing_ticks();
+    let restored = prepared.restored_terrain();
+    let mut expected_saved_world = restored.world().clone();
+    let mut saved_checks = Vec::new();
+    for &(position, status) in &expected_saved {
+        ensure!(
+            !session.has_resident_or_parked_chunk(position),
+            "saved terrain comparison requires an unedited source"
+        );
+        let chunk = Arc::make_mut(
+            expected_saved_world
+                .chunks
+                .get_mut(&position)
+                .context("saved terrain source is missing")?,
+        );
+        chunk.block_light_correct = false;
+        for section in chunk.sections.values_mut() {
+            let section = Arc::make_mut(section);
+            section.block_light = None;
+            section.sky_light = None;
+        }
+        let maps = restored
+            .heightmaps()
+            .get(&position)
+            .context("saved maps missing")?;
+        let mut heights = Vec::new();
+        for (saved_kind, mob_kind) in [
+            (SavedMap::WorldSurface, MobMap::WorldSurface),
+            (SavedMap::OceanFloor, MobMap::OceanFloor),
+            (SavedMap::MotionBlocking, MobMap::MotionBlocking),
+            (
+                SavedMap::MotionBlockingNoLeaves,
+                MobMap::MotionBlockingNoLeaves,
+            ),
+        ] {
+            for z in 0..16 {
+                for x in 0..16 {
+                    heights.push((mob_kind, x, z, maps.first_available(saved_kind, x, z)));
+                }
+            }
+        }
+        let marks = restored
+            .postprocessing()
+            .get(&position)
+            .context("saved marks missing")?
+            .clone();
+        saved_checks.push((position, status, heights, marks));
+    }
     eprintln!(
         "prepared {} new, {} resumed and {} saved neighbor terrain chunks in {batches} batches; unstructured {unstructured:?}",
         terrain.generated().len(),
@@ -4388,7 +4454,188 @@ fn verify_expanded_neighbor_terrain(
         Ok(_) => anyhow::bail!("completed neighbor terrain was prepared twice"),
         Err(failure) => failure,
     };
-    let prepared = failure.prepared;
+    let mut prepared = failure.prepared;
+    if expected_saved.is_empty() {
+        prepared.reject_neighbor_join_after_preparation()?;
+        ensure!(
+            !prepared.terrain_joined()
+                && prepared.expanded_live_guard_count() == 0
+                && prepared.prepared_terrain().is_some()
+                && Arc::ptr_eq(&before_terrain, &prepared.terrain_snapshot())
+                && prepared.postprocessing_ticks() == before_ticks
+                && prepared.is_current(streamer, session, &post_inputs),
+            "cancelled neighbor join changed the paused generation"
+        );
+    }
+    let mut join =
+        MissingNeighborTerrainJoinWorker::start(prepared, streamer, session, post_inputs.clone())
+            .map_err(|failure| failure.error)?;
+    if advanced_tick {
+        advance_saved_play_tick(runtime, session, streamer)?;
+        post_inputs = MissingGenerationPostprocessingInputs::capture(session)?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let (joined, needs_replay) = loop {
+        runtime.update(session, streamer, Duration::ZERO)?;
+        check(runtime, streamer, session)?;
+        if let Some(result) = join.try_result(streamer, session, &post_inputs)? {
+            match result {
+                MissingNeighborTerrainJoinResult::Completed(joined) => break (joined, false),
+                MissingNeighborTerrainJoinResult::NeedsTickReplay(joined) => break (joined, true),
+                MissingNeighborTerrainJoinResult::Failed {
+                    error, prepared, ..
+                } => {
+                    ensure!(
+                        Arc::ptr_eq(&before_terrain, &prepared.terrain_snapshot()),
+                        "failed join replaced the original terrain"
+                    );
+                    return Err(error.context("neighbor terrain join failed"));
+                }
+            }
+        }
+        ensure!(Instant::now() < deadline, "neighbor terrain join timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    ensure!(
+        needs_replay == advanced_tick,
+        "wrong neighbor join timing result"
+    );
+    let prepared = if needs_replay {
+        let (paused, live) = joined.into_replay_parts(streamer, session, &post_inputs)?;
+        let mut replay = MissingGenerationPausedTickReplayWorker::start(
+            paused,
+            streamer,
+            session,
+            post_inputs.clone(),
+        )
+        .map_err(|failure| failure.error)?;
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let replayed = loop {
+            runtime.update(session, streamer, Duration::ZERO)?;
+            check(runtime, streamer, session)?;
+            if let Some(result) = replay.try_result(streamer, session, &post_inputs)? {
+                match result {
+                    MissingGenerationPausedTickReplayResult::Completed(replayed) => break replayed,
+                    MissingGenerationPausedTickReplayResult::Failed { error, .. } => {
+                        return Err(error);
+                    }
+                    _ => anyhow::bail!("neighbor join tick replay returned another result"),
+                }
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "neighbor join tick replay timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let (paused, replayed_ticks) = replayed
+            .into_checked_parts(streamer, session, &post_inputs)
+            .map_err(|failure| failure.error)?;
+        crate::generation_staging::discard_async(replayed_ticks);
+        live.bind_replayed(paused, streamer, session, post_inputs.clone())?
+    } else {
+        joined
+    };
+    ensure!(prepared.terrain_joined(), "neighbor terrain was not joined");
+    ensure!(
+        prepared.expanded_live_guard_count() == 1,
+        "joined terrain lost its expanded live guards"
+    );
+    ensure!(
+        prepared.is_current(streamer, session, &post_inputs),
+        "joined terrain lost its live or spawn proofs"
+    );
+    if !advanced_tick {
+        ensure!(
+            prepared.postprocessing_ticks() == before_ticks,
+            "join changed prior ticks"
+        );
+    }
+    let expanded = prepared.terrain_snapshot();
+    ensure!(
+        before_terrain.chunks.iter().all(|(position, old)| {
+            expanded
+                .chunks
+                .get(position)
+                .is_some_and(|new| Arc::ptr_eq(old, new))
+        }),
+        "join replaced a previously captured chunk"
+    );
+    ensure!(
+        expected_generated
+            .iter()
+            .chain(&expected_resumed)
+            .chain(expected_saved.iter().map(|(position, _)| position))
+            .all(|position| expanded.chunks.contains_key(position)),
+        "joined terrain is missing a prepared chunk"
+    );
+    for (position, status, heights, marks) in saved_checks {
+        let expected = expanded
+            .chunk_fingerprint(&expected_saved_world, position)
+            .context("saved terrain registry is missing")?;
+        let actual = expanded
+            .chunk_fingerprint(&expanded, position)
+            .context("joined saved terrain is missing")?;
+        ensure!(expected == actual, "joined saved terrain changed");
+        ensure!(
+            prepared.saved_stage(position) == Some(status),
+            "saved stage changed"
+        );
+        for (kind, x, z, expected) in heights {
+            let actual = prepared.terrain().primed_mob_spawn_height(
+                position.x * 16 + x,
+                position.z * 16 + z,
+                kind,
+            )?;
+            ensure!(
+                actual == expected,
+                "saved heightmap changed at {position:?} {x},{z}"
+            );
+        }
+        ensure!(
+            match (
+                marks.as_ref(),
+                prepared.terrain().carver_postprocessing(position)
+            ) {
+                (Some(expected), Some(actual)) => expected.sections() == actual.sections(),
+                (None, None) => true,
+                _ => false,
+            },
+            "joined saved postprocessing marks changed"
+        );
+    }
+    let expected_fingerprint = expanded
+        .chunk_fingerprint(&expected_world, unstructured)
+        .context("Java-checked terrain registry is missing")?;
+    let joined_fingerprint = expanded
+        .chunk_fingerprint(&expanded, unstructured)
+        .context("joined terrain fingerprint is missing")?;
+    ensure!(
+        expected_fingerprint == joined_fingerprint,
+        "joined chunk differs from the Java-checked terrain"
+    );
+    ensure!(
+        prepared.terrain().fluid_postprocessing(unstructured) == Some(expected_flags.as_slice())
+            && match (
+                expected_marks.as_ref(),
+                prepared.terrain().carver_postprocessing(unstructured)
+            ) {
+                (Some(expected), Some(actual)) => expected.sections() == actual.sections(),
+                (None, None) => true,
+                _ => false,
+            },
+        "joined terrain changed fluid postprocessing"
+    );
+    let duplicate = match MissingNeighborTerrainJoinWorker::start(
+        prepared,
+        streamer,
+        session,
+        post_inputs.clone(),
+    ) {
+        Ok(_) => anyhow::bail!("neighbor terrain was joined twice"),
+        Err(failure) => failure,
+    };
+    let prepared = duplicate.prepared;
     Ok((prepared, post_inputs))
 }
 
@@ -5448,7 +5695,20 @@ fn verify_live_missing_terrain(
                 expected_saved_source,
                 game,
             )?;
+            let guard_probe = prepared
+                .added_positions()
+                .iter()
+                .find(|pos| {
+                    (i64::from(pos.x) - i64::from(target.x)).abs() > 3
+                        || (i64::from(pos.z) - i64::from(target.z)).abs() > 3
+                })
+                .map(|pos| ChunkPos { x: pos.x, z: pos.z })
+                .context("no added source outside the original biome radius")?;
             let (paused, live) = prepared.into_checked_parts(streamer, session, &post_inputs)?;
+            ensure!(
+                paused.expanded_live_guard_count() == 1,
+                "paused generation lost its expanded live guards"
+            );
             ensure!(
                 paused.waiting_neighbor() == Some(position),
                 "preparation changed the paused callback"
@@ -5466,12 +5726,24 @@ fn verify_live_missing_terrain(
             );
             let prepared = live.bind_replayed(paused, streamer, session, post_inputs.clone())?;
             eprintln!("prepared {start_count} additional structure starts for {position:?}");
+            let (mut paused, live) =
+                prepared.into_checked_parts(streamer, session, &post_inputs)?;
+            crate::generation_staging::discard_async(live);
+            session.queue_poi_chunk(guard_probe, native_session::loaded::SavedPoiData::Missing);
+            ensure!(
+                paused.original_inputs_current_without_expansion(streamer, session, &post_inputs),
+                "guard test unexpectedly invalidated the original capture"
+            );
+            ensure!(
+                !paused.is_current(streamer, session, &post_inputs),
+                "joined generation ignored changed expanded inputs"
+            );
             session.end_terrain_observation(&observation)?;
             ensure!(
-                prepared.is_current(streamer, session, &post_inputs) != bound,
-                "ended observation invalidated the wrong prepared terrain"
+                !paused.original_inputs_current_without_expansion(streamer, session, &post_inputs),
+                "ended observation did not invalidate the original capture"
             );
-            crate::generation_staging::discard_async(prepared);
+            crate::generation_staging::discard_async(paused);
             eprintln!("observed postprocessing for {target:?} waits for {position:?}");
         }
         MissingGenerationPostprocessingResult::Failed { error, .. } => return Err(error),

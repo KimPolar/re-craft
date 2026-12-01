@@ -1288,6 +1288,30 @@ enum CapturedLitChunkDraft {
 }
 
 impl CapturedLitChunkDraft {
+    fn heightmap_revision(&self) -> &native_session::worldgen::GeneratedHeightmapRevision {
+        match self {
+            Self::New(draft) => &draft.heightmap_revision,
+            Self::Saved(draft) => &draft.heightmap_revision,
+        }
+    }
+
+    fn bind_expanded_terrain(
+        &mut self,
+        revision: &Arc<()>,
+        heightmaps: native_session::worldgen::GeneratedHeightmapRevision,
+    ) {
+        match self {
+            Self::New(draft) => {
+                draft.revision = Arc::clone(revision);
+                draft.heightmap_revision = heightmaps;
+            }
+            Self::Saved(draft) => {
+                draft.revision = Arc::clone(revision);
+                draft.heightmap_revision = heightmaps;
+            }
+        }
+    }
+
     fn matches_terrain_revision(
         &self,
         batch: &CapturedTerrainBatch,
@@ -1667,6 +1691,20 @@ pub(crate) enum CapturedCompletedSpawn {
 }
 
 impl CapturedCompletedSpawn {
+    fn lit(&self) -> &CapturedLitChunkDraft {
+        match self {
+            Self::Empty(spawn) => &spawn.lit,
+            Self::Planned(spawn) => &spawn.lit,
+        }
+    }
+
+    fn lit_mut(&mut self) -> &mut CapturedLitChunkDraft {
+        match self {
+            Self::Empty(spawn) => &mut spawn.lit,
+            Self::Planned(spawn) => &mut spawn.lit,
+        }
+    }
+
     pub fn position(&self) -> native_world::loaded::ChunkPos {
         match self {
             Self::Empty(spawn) => spawn.position,
@@ -1829,6 +1867,24 @@ enum CapturedPostprocessingProof {
 }
 
 impl CapturedPostprocessingProof {
+    fn rebase_after_terrain_append(
+        &mut self,
+        proof: &native_session::worldgen::GeneratedTerrainAppendProof,
+        before: &native_session::worldgen::CarvedTerrainWorld,
+        after: &native_session::worldgen::CarvedTerrainWorld,
+        revision: &Arc<()>,
+    ) -> Result<()> {
+        let converted = match self {
+            Self::Empty(converted) => converted,
+            Self::Planned(converted) => &mut converted.proof,
+        };
+        converted.heightmap_revision = converted
+            .heightmap_revision
+            .rebase_after_append(proof, before, after)?;
+        converted.revision = Arc::clone(revision);
+        Ok(())
+    }
+
     fn heightmaps(&self) -> &native_persistence::heightmap::FullHeightmaps {
         match self {
             Self::Empty(proof) => proof.heightmaps(),
@@ -9079,6 +9135,201 @@ impl PreparedExistingGenerator {
         Ok(draft)
     }
 
+    /// Attach a complete neighbor terrain draft to a paused private pass.
+    /// Live terrain, entity and POI guards must be rechecked by the caller.
+    /// All fallible checks finish before any existing state is replaced.
+    #[allow(clippy::too_many_arguments)]
+    pub fn join_captured_neighbor_terrain(
+        &mut self,
+        batch: &mut CapturedTerrainBatch,
+        light: &mut CapturedStagedLight,
+        stage: &mut CapturedMixedPostprocessingStage,
+        spawns: &mut [CapturedCompletedSpawn],
+        draft: &CapturedNeighborTerrain,
+        restored: &RestoredSavedTerrain,
+        live: &native_session::loaded::GenerationTerrainStage,
+        spawn_inputs: CapturedCreatureSpawnInputs<'_>,
+        post_inputs: CapturedPostprocessingInputs<'_>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        use native_session::worldgen::schedule::GenerationStage;
+
+        check()?;
+        self.validate_restored_capture(restored)?;
+        ensure!(
+            Arc::ptr_eq(&self.identity, &batch.identity)
+                && draft.matches_batch(batch)
+                && draft.remaining == 0
+                && light.matches_batch(batch)
+                && stage.waiting_neighbor.is_some()
+                && stage.retry_target.is_some()
+                && stage.matches_state(batch, light, post_inputs)
+                && spawn_inputs.spawn_mobs == post_inputs.spawn_mobs
+                && spawn_inputs.clocks == post_inputs.clocks
+                && post_inputs
+                    .border
+                    .is_none_or(|border| border == spawn_inputs.border)
+                && !spawns.is_empty()
+                && spawns
+                    .iter()
+                    .all(|spawn| spawn.matches_state(batch, light, spawn_inputs)),
+            "neighbor terrain inputs are stale or incomplete"
+        );
+        self.context.packs().verify()?;
+        let saved_positions: Vec<_> = draft.saved.iter().map(|(position, _)| *position).collect();
+        let saved_overlay = if saved_positions.is_empty() {
+            None
+        } else {
+            Some(self.prepare_saved_live_terrain_overlay(live, &saved_positions, &mut check)?)
+        };
+        self.ensure_terrain_assets()?;
+
+        let captured = self.context.inputs().sources().chunks();
+        let mut sources = batch.sources.clone();
+        let mut saved_stages = batch.saved_stages.clone();
+        let mut schedule = draft.work.schedule.clone();
+        let mut append = batch
+            .terrain
+            .begin_captured_postprocessing_append(&stage.stage)?;
+        let mut resumed = BTreeSet::new();
+        for (key, chunk) in &draft.work.terrain {
+            check()?;
+            let position = native_world::loaded::ChunkPos { x: key.x, z: key.z };
+            let saved = captured
+                .get(key)
+                .and_then(|source| source.terrain.as_ref())
+                .context("resumed terrain source is missing")?;
+            ensure!(
+                Arc::ptr_eq(&self.identity, &chunk.identity)
+                    && chunk.position == *key
+                    && chunk.terrain.world().chunks.len() == 1
+                    && chunk.terrain.world().chunks.contains_key(&position)
+                    && Arc::ptr_eq(&saved.document, &chunk.source)
+                    && schedule.completed(position) == Some(GenerationStage::Terrain)
+                    && sources
+                        .insert(*key, Some(Arc::clone(&chunk.source)))
+                        .is_none()
+                    && resumed.insert(position),
+                "resumed neighbor terrain source differs"
+            );
+            append.insert(&chunk.terrain)?;
+        }
+        ensure!(
+            resumed.len() == draft.resumed.len()
+                && draft.resumed.iter().copied().collect::<BTreeSet<_>>() == resumed,
+            "resumed neighbor terrain set differs"
+        );
+        let mut generated = BTreeSet::new();
+        for (key, chunk) in &draft.work.new_terrain {
+            check()?;
+            let position = native_world::loaded::ChunkPos { x: key.x, z: key.z };
+            ensure!(
+                captured
+                    .get(key)
+                    .is_some_and(|source| source.terrain.is_none())
+                    && chunk.world().chunks.len() == 1
+                    && chunk.world().chunks.contains_key(&position)
+                    && schedule.completed(position) == Some(GenerationStage::Terrain)
+                    && sources.insert(*key, None).is_none()
+                    && generated.insert(position),
+                "new neighbor terrain source differs"
+            );
+            append.insert(chunk)?;
+        }
+        ensure!(
+            generated.len() == draft.generated.len()
+                && draft.generated.iter().copied().collect::<BTreeSet<_>>() == generated,
+            "new neighbor terrain set differs"
+        );
+
+        let mut imported = Vec::new();
+        if let Some((overlay, heightmaps)) = &saved_overlay {
+            for &(position, recorded_stage) in &draft.saved {
+                check()?;
+                let key = native_persistence::world::ChunkPos {
+                    x: position.x,
+                    z: position.z,
+                };
+                let saved = captured
+                    .get(&key)
+                    .and_then(|source| source.terrain.as_ref())
+                    .context("saved neighbor terrain source is missing")?;
+                let status = saved.status.as_ref().context("saved status is missing")?;
+                let status = String::from_utf16(&status.0).context("invalid saved status")?;
+                ensure!(
+                    GenerationStage::from_id(&status) == Some(recorded_stage)
+                        && recorded_stage >= GenerationStage::Terrain
+                        && schedule.completed(position) == Some(GenerationStage::Biomes)
+                        && restored
+                            .sources
+                            .get(&key)
+                            .is_some_and(|source| Arc::ptr_eq(source, &saved.document))
+                        && sources
+                            .insert(key, Some(Arc::clone(&saved.document)))
+                            .is_none()
+                        && saved_stages.insert(position, recorded_stage).is_none(),
+                    "saved neighbor terrain source differs"
+                );
+                let maps = heightmaps
+                    .get(&position)
+                    .context("saved heightmaps are missing")?;
+                let marks = restored
+                    .postprocessing
+                    .get(&position)
+                    .context("saved postprocessing is missing")?;
+                append.insert_saved_chunk(overlay.world(), position, maps, marks.as_ref())?;
+                imported.push((position, GenerationStage::Terrain));
+            }
+        }
+        schedule.restore_imported(imported)?;
+        check()?;
+        let (terrain, resumed_stage, proof) = append.finish()?;
+        let registry = &self
+            .terrain_assets
+            .as_ref()
+            .context("terrain registry is missing")?
+            .blocks;
+        light
+            .engine
+            .snapshot(&terrain, std::iter::empty(), registry)
+            .context("expanded terrain changed the captured light inputs")?;
+
+        let revision = Arc::new(());
+        let spawn_heightmaps = spawns
+            .iter()
+            .map(|spawn| {
+                spawn.lit().heightmap_revision().rebase_after_append(
+                    &proof,
+                    &batch.terrain,
+                    &terrain,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut proofs = stage.proofs.clone();
+        for proof_entry in proofs.values_mut() {
+            proof_entry.rebase_after_terrain_append(&proof, &batch.terrain, &terrain, &revision)?;
+        }
+        check()?;
+        self.context.packs().verify()?;
+        check()?;
+
+        batch.schedule = schedule;
+        batch.biomes = draft.work.biomes.clone();
+        batch.terrain = terrain;
+        batch.sources = sources;
+        batch.saved_stages = saved_stages;
+        batch.generated_references = draft.work.generated_references.clone();
+        batch.generated_starts = draft.work.generated_starts.clone();
+        batch.revision = Arc::clone(&revision);
+        light.revision = Arc::clone(&revision);
+        stage.proofs = proofs;
+        stage.stage = resumed_stage;
+        for (spawn, heightmaps) in spawns.iter_mut().zip(spawn_heightmaps) {
+            spawn.lit_mut().bind_expanded_terrain(&revision, heightmaps);
+        }
+        Ok(())
+    }
+
     /// Build a source-bound partial structure draft. No status, terrain,
     /// block entities, live changes or disk contents are updated here.
     pub fn draft_resumed_structure_starts(
@@ -12266,8 +12517,6 @@ impl PreparedExistingGenerator {
         positions: impl IntoIterator<Item = native_world::loaded::ChunkPos>,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<StagedLiveTerrainBatch> {
-        use native_persistence::heightmap::BlockHeightFlags;
-
         check()?;
         self.validate_restored_capture(restored)?;
         ensure!(
@@ -12275,9 +12524,42 @@ impl PreparedExistingGenerator {
             "live terrain belongs to another generation capture"
         );
         let positions: Vec<_> = positions.into_iter().collect();
-        let overlay = live
-            .terrain
-            .overlay_saved_world(positions.iter().copied(), &mut check)?;
+        let (overlay, heightmaps) =
+            self.prepare_saved_live_terrain_overlay(&live.terrain, &positions, &mut check)?;
+        let batch = self.assemble_captured_terrain_with_sources_checked(
+            work,
+            restored,
+            positions,
+            overlay.world(),
+            &heightmaps,
+            &mut check,
+        )?;
+        Ok(StagedLiveTerrainBatch {
+            batch,
+            feature_order: Vec::new(),
+            mineshaft_starts: BTreeMap::new(),
+            ocean_starts: BTreeMap::new(),
+            observed_light_context: None,
+        })
+    }
+
+    /// Build saved terrain and heightmaps from the same captured live edits.
+    /// The caller must validate the stage against the current session.
+    fn prepare_saved_live_terrain_overlay(
+        &mut self,
+        live: &native_session::loaded::GenerationTerrainStage,
+        positions: &[native_world::loaded::ChunkPos],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<(
+        native_session::loaded::GenerationTerrainOverlay,
+        BTreeMap<
+            native_world::loaded::ChunkPos,
+            native_persistence::heightmap::SavedGenerationHeightmaps,
+        >,
+    )> {
+        use native_persistence::heightmap::BlockHeightFlags;
+
+        let overlay = live.overlay_saved_world(positions.iter().copied(), &mut *check)?;
         self.ensure_terrain_assets()?;
         if self.heightmap_tags.is_none() {
             let blocks = self.resources.vanilla_block_ids()?;
@@ -12297,7 +12579,7 @@ impl PreparedExistingGenerator {
             .context("heightmap tags are missing")?;
         let defaults = registry.default_states();
         let mut heightmaps = BTreeMap::new();
-        for &position in &positions {
+        for &position in positions {
             check()?;
             let source = self
                 .context
@@ -12310,64 +12592,48 @@ impl PreparedExistingGenerator {
                 })
                 .and_then(|chunk| chunk.terrain.as_ref())
                 .context("saved terrain source is missing")?;
-            let maps = live
-                .terrain
-                .saved_heightmaps_after_edits(position, source, |state| {
-                    check()?;
-                    let name = String::from_utf16(&state.name.0)
-                        .context("block state name is not valid UTF-16")?;
-                    let mut properties = defaults
-                        .get(&name)
-                        .cloned()
-                        .context("block state defaults are unavailable")?;
-                    let mut seen = BTreeSet::new();
-                    for (key, value) in &state.properties {
-                        let key = String::from_utf16(&key.0)
-                            .context("block property name is not valid UTF-16")?;
-                        let value = String::from_utf16(&value.0)
-                            .context("block property value is not valid UTF-16")?;
-                        ensure!(seen.insert(key.clone()), "duplicate block property");
-                        properties.insert(key, value);
-                    }
-                    ensure!(
-                        registry.is_canonical_state(&name, &properties),
-                        "unsupported heightmap block state: {name}"
-                    );
-                    let block = BlockState { name, properties };
-                    let motion = tags.for_block(&block.name)?;
-                    Ok(BlockHeightFlags {
-                        is_air: matches!(
-                            block.name.as_str(),
-                            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                        ),
-                        blocks_motion: motion.blocks_motion,
-                        blocks_motion_no_leaves: motion.blocks_motion_no_leaves,
-                        has_fluid: FluidState::from_block(&block)
-                            .map_err(anyhow::Error::msg)?
-                            .is_some(),
-                    })
-                })?;
+            let maps = live.saved_heightmaps_after_edits(position, source, |state| {
+                check()?;
+                let name = String::from_utf16(&state.name.0)
+                    .context("block state name is not valid UTF-16")?;
+                let mut properties = defaults
+                    .get(&name)
+                    .cloned()
+                    .context("block state defaults are unavailable")?;
+                let mut seen = BTreeSet::new();
+                for (key, value) in &state.properties {
+                    let key = String::from_utf16(&key.0)
+                        .context("block property name is not valid UTF-16")?;
+                    let value = String::from_utf16(&value.0)
+                        .context("block property value is not valid UTF-16")?;
+                    ensure!(seen.insert(key.clone()), "duplicate block property");
+                    properties.insert(key, value);
+                }
+                ensure!(
+                    registry.is_canonical_state(&name, &properties),
+                    "unsupported heightmap block state: {name}"
+                );
+                let block = BlockState { name, properties };
+                let motion = tags.for_block(&block.name)?;
+                Ok(BlockHeightFlags {
+                    is_air: matches!(
+                        block.name.as_str(),
+                        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                    ),
+                    blocks_motion: motion.blocks_motion,
+                    blocks_motion_no_leaves: motion.blocks_motion_no_leaves,
+                    has_fluid: FluidState::from_block(&block)
+                        .map_err(anyhow::Error::msg)?
+                        .is_some(),
+                })
+            })?;
             ensure!(
                 heightmaps.insert(position, maps).is_none(),
                 "duplicate saved terrain chunk"
             );
         }
         check()?;
-        let batch = self.assemble_captured_terrain_with_sources_checked(
-            work,
-            restored,
-            positions,
-            overlay.world(),
-            &heightmaps,
-            &mut check,
-        )?;
-        Ok(StagedLiveTerrainBatch {
-            batch,
-            feature_order: Vec::new(),
-            mineshaft_starts: BTreeMap::new(),
-            ocean_starts: BTreeMap::new(),
-            observed_light_context: None,
-        })
+        Ok((overlay, heightmaps))
     }
 
     /// Restore the effective reference sets from one captured saved chunk.

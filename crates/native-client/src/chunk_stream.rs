@@ -1982,6 +1982,31 @@ pub(crate) struct AssembledMissingGeneration {
     evaluator: native_resources::density::DensityEvaluator,
     observed: MissingGenerationTargets,
     live: AssembledGenerationLive,
+    expanded_live: Vec<Arc<ExpandedGenerationLiveGuards>>,
+}
+
+/// Live dependencies introduced after the original generation capture.
+/// Every later owner of the batch must retain and recheck these guards.
+struct ExpandedGenerationLiveGuards {
+    terrain: native_session::loaded::GenerationTerrainStage,
+    entities: Option<native_session::loaded::GenerationEntityGuard>,
+    poi: Option<native_session::loaded::GenerationPoiGuard>,
+}
+
+impl ExpandedGenerationLiveGuards {
+    fn is_current(&self, session: &LoadedSession) -> bool {
+        session
+            .verify_generation_terrain_stage(&self.terrain)
+            .is_ok()
+            && self
+                .entities
+                .as_ref()
+                .is_none_or(|guard| session.verify_generation_entities(guard).is_ok())
+            && self
+                .poi
+                .as_ref()
+                .is_none_or(|guard| session.verify_generation_poi(guard).is_ok())
+    }
 }
 
 enum AssembledGenerationLive {
@@ -2000,6 +2025,10 @@ impl AssembledMissingGeneration {
 
     pub fn is_current(&self, streamer: &ChunkStreamer, session: &LoadedSession) -> bool {
         self.observed.is_current(streamer, session)
+            && self
+                .expanded_live
+                .iter()
+                .all(|guard| guard.is_current(session))
             && match &self.live {
                 AssembledGenerationLive::Saved(live) => {
                     self.generator.verify_live_inputs(session, live).is_ok()
@@ -2041,6 +2070,10 @@ impl AssembledMissingGeneration {
         if self.is_observed() {
             crate::generation_staging::discard_async(self);
             anyhow::bail!("observed generation context must be retained");
+        }
+        if !self.expanded_live.is_empty() {
+            crate::generation_staging::discard_async(self);
+            anyhow::bail!("expanded generation guards must be retained");
         }
         let AssembledGenerationLive::Saved(live) = self.live else {
             unreachable!("observed generation was rejected")
@@ -2136,6 +2169,7 @@ impl MissingGenerationAssemblyWorker {
                         evaluator,
                         observed,
                         live: AssembledGenerationLive::Saved(live),
+                        expanded_live: Vec::new(),
                     })
                 })();
                 let _ = sender.send(result);
@@ -2919,6 +2953,7 @@ impl ObservedSpawnedMissingGeneration {
                 light_stamp: light_stamp.expect("observed light stamp was checked"),
                 features,
             },
+            expanded_live: Vec::new(),
         };
         Ok(SpawnedMissingGeneration {
             initialized: InitializedMissingGenerationLight { state, light },
@@ -3611,6 +3646,24 @@ pub(crate) struct PausedMissingPostprocessing {
 }
 
 impl PausedMissingPostprocessing {
+    #[cfg(test)]
+    pub(crate) fn expanded_live_guard_count(&self) -> usize {
+        self.spawned.initialized.state.expanded_live.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn original_inputs_current_without_expansion(
+        &mut self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> bool {
+        let guards = std::mem::take(&mut self.spawned.initialized.state.expanded_live);
+        let current = self.is_current(streamer, session, inputs);
+        self.spawned.initialized.state.expanded_live = guards;
+        current
+    }
+
     pub fn waiting_neighbor(&self) -> Option<ChunkPos> {
         self.stage.waiting_neighbor()
     }
@@ -4067,9 +4120,7 @@ impl Drop for MissingGenerationNeighborCaptureWorker {
 /// Live evidence for the expanded source neighborhood. This is retained
 /// separately from the paused callback and never authorizes publication.
 pub(crate) struct PreparedNeighborLiveInputs {
-    terrain: native_session::loaded::GenerationTerrainStage,
-    entities: Option<native_session::loaded::GenerationEntityGuard>,
-    poi: Option<native_session::loaded::GenerationPoiGuard>,
+    guards: Arc<ExpandedGenerationLiveGuards>,
     paused_identity: Arc<()>,
     source_count: usize,
     covered: Vec<ChunkPos>,
@@ -4079,21 +4130,12 @@ pub(crate) struct PreparedNeighborLiveInputs {
     starts: Vec<ChunkPos>,
     biomes: Option<crate::fresh_generation::existing::CapturedNeighborBiomes>,
     terrain_draft: Option<Box<crate::fresh_generation::existing::CapturedNeighborTerrain>>,
+    terrain_joined: bool,
 }
 
 impl PreparedNeighborLiveInputs {
     fn is_current(&self, session: &LoadedSession) -> bool {
-        session
-            .verify_generation_terrain_stage(&self.terrain)
-            .is_ok()
-            && self
-                .entities
-                .as_ref()
-                .is_none_or(|guard| session.verify_generation_entities(guard).is_ok())
-            && self
-                .poi
-                .as_ref()
-                .is_none_or(|guard| session.verify_generation_poi(guard).is_ok())
+        self.guards.is_current(session)
     }
 
     /// Reattach the same live evidence after the paused pass's tick replay.
@@ -4127,6 +4169,74 @@ pub(crate) struct PreparedMissingNeighborStarts {
 }
 
 impl PreparedMissingNeighborStarts {
+    fn join_terrain_checked(&mut self, check: impl FnMut() -> Result<()>) -> Result<()> {
+        let PausedMissingPostprocessing { spawned, stage, .. } = self.paused.as_mut();
+        let SpawnedMissingGeneration {
+            initialized,
+            spawns,
+            ..
+        } = spawned;
+        let InitializedMissingGenerationLight { state, light } = initialized;
+        anyhow::ensure!(
+            !state
+                .expanded_live
+                .iter()
+                .any(|guard| Arc::ptr_eq(guard, &self.live.guards)),
+            "neighbor live guards were already attached"
+        );
+        state.expanded_live.reserve(1);
+        let draft = self
+            .live
+            .terrain_draft
+            .as_deref()
+            .context("neighbor terrain draft is missing")?;
+        state.generator.join_captured_neighbor_terrain(
+            &mut state.batch,
+            light,
+            stage,
+            spawns,
+            draft,
+            &state.restored,
+            &self.live.guards.terrain,
+            self.inputs.spawn.captured(),
+            self.inputs.captured(),
+            check,
+        )?;
+        state.expanded_live.push(Arc::clone(&self.live.guards));
+        let draft = self.live.terrain_draft.take();
+        self.live.terrain_joined = true;
+        crate::generation_staging::discard_async(draft);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reject_neighbor_join_after_preparation(&mut self) -> Result<()> {
+        let draft = self
+            .live
+            .terrain_draft
+            .as_deref()
+            .context("neighbor terrain draft is missing")?;
+        anyhow::ensure!(
+            draft.saved().is_empty(),
+            "test requires generated terrain only"
+        );
+        let failure_at = 3 + draft.generated().len() + draft.resumed().len();
+        let mut checks = 0;
+        let result = self.join_terrain_checked(|| {
+            checks += 1;
+            anyhow::ensure!(checks < failure_at, "injected neighbor join cancellation");
+            Ok(())
+        });
+        anyhow::ensure!(
+            checks == failure_at
+                && result.is_err_and(|error| error
+                    .to_string()
+                    .contains("injected neighbor join cancellation")),
+            "join did not reach the injected cancellation point"
+        );
+        Ok(())
+    }
+
     fn matches_schedule(&self) -> bool {
         use native_session::worldgen::schedule::GenerationStage;
         let state = &self.paused.spawned.initialized.state;
@@ -4172,6 +4282,21 @@ impl PreparedMissingNeighborStarts {
                 .terrain_draft
                 .as_ref()
                 .is_none_or(|draft| draft.matches_batch(batch))
+            && (!self.live.terrain_joined || self.live.terrain_draft.is_none())
+    }
+
+    fn live_is_current(&self, session: &LoadedSession) -> bool {
+        if self.live.terrain_joined {
+            self.paused
+                .spawned
+                .initialized
+                .state
+                .expanded_live
+                .iter()
+                .any(|guard| Arc::ptr_eq(guard, &self.live.guards))
+        } else {
+            self.live.is_current(session)
+        }
     }
 
     pub fn is_current(
@@ -4183,7 +4308,7 @@ impl PreparedMissingNeighborStarts {
         self.inputs == *inputs
             && self.paused.is_current(streamer, session, inputs)
             && self.matches_schedule()
-            && self.live.is_current(session)
+            && self.live_is_current(session)
     }
 
     fn can_replay_ticks(
@@ -4195,11 +4320,16 @@ impl PreparedMissingNeighborStarts {
         self.inputs == self.paused.inputs
             && self.paused.can_replay_ticks(streamer, session, inputs)
             && self.matches_schedule()
-            && self.live.is_current(session)
+            && self.live_is_current(session)
     }
 
     pub fn neighbor(&self) -> ChunkPos {
         self.live.neighbor
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terrain_joined(&self) -> bool {
+        self.live.terrain_joined
     }
 
     pub fn added_positions(&self) -> &[SavedChunkPos] {
@@ -4252,6 +4382,43 @@ impl PreparedMissingNeighborStarts {
             .batch
             .terrain()
             .snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terrain(&self) -> &native_session::worldgen::CarvedTerrainWorld {
+        self.paused.spawned.initialized.state.batch.terrain()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restored_terrain(
+        &self,
+    ) -> &crate::fresh_generation::existing::RestoredSavedTerrain {
+        &self.paused.spawned.initialized.state.restored
+    }
+
+    #[cfg(test)]
+    pub(crate) fn saved_stage(
+        &self,
+        position: ChunkPos,
+    ) -> Option<native_session::worldgen::schedule::GenerationStage> {
+        self.paused
+            .spawned
+            .initialized
+            .state
+            .batch
+            .saved_stage(position)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn postprocessing_ticks(
+        &self,
+    ) -> native_session::worldgen::chunk_ticks::ActivatedRegionTicks {
+        self.paused.stage.ticks().activated_snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expanded_live_guard_count(&self) -> usize {
+        self.paused.expanded_live_guard_count()
     }
 
     pub fn into_checked_parts(
@@ -4424,9 +4591,11 @@ impl MissingNeighborStartPreparationWorker {
                     check()?;
                     Ok(PreparedMissingNeighborStarts {
                         live: PreparedNeighborLiveInputs {
-                            terrain,
-                            entities,
-                            poi,
+                            guards: Arc::new(ExpandedGenerationLiveGuards {
+                                terrain,
+                                entities,
+                                poi,
+                            }),
                             paused_identity: Arc::clone(&paused.identity),
                             source_count,
                             covered,
@@ -4436,6 +4605,7 @@ impl MissingNeighborStartPreparationWorker {
                             starts,
                             biomes: None,
                             terrain_draft: None,
+                            terrain_joined: false,
                         },
                         paused: Box::new(paused),
                         inputs: worker_inputs,
@@ -4673,6 +4843,7 @@ impl MissingNeighborTerrainWorker {
     ) -> std::result::Result<Self, MissingNeighborTerrainStartError> {
         if !prepared.is_current(streamer, session, &inputs)
             || prepared.live.biomes.is_none()
+            || prepared.live.terrain_joined
             || prepared
                 .live
                 .terrain_draft
@@ -4786,6 +4957,153 @@ impl MissingNeighborTerrainWorker {
 }
 
 impl Drop for MissingNeighborTerrainWorker {
+    fn drop(&mut self) {
+        self.cancel();
+        crate::generation_staging::discard_receiver(&mut self.result);
+    }
+}
+
+pub(crate) struct MissingNeighborTerrainJoinStartError {
+    pub prepared: PreparedMissingNeighborStarts,
+    pub error: anyhow::Error,
+}
+
+pub(crate) enum MissingNeighborTerrainJoinResult {
+    Completed(PreparedMissingNeighborStarts),
+    NeedsTickReplay(PreparedMissingNeighborStarts),
+    Failed {
+        prepared: PreparedMissingNeighborStarts,
+        error: anyhow::Error,
+        needs_tick_replay: bool,
+    },
+}
+
+/// Attach prepared terrain off the event loop while retaining the interrupted
+/// callbacks and all live guards. A failed join returns the original draft.
+pub(crate) struct MissingNeighborTerrainJoinWorker {
+    observed: MissingGenerationTargets,
+    inputs: MissingGenerationPostprocessingInputs,
+    cancelled: Arc<AtomicBool>,
+    result: Receiver<(PreparedMissingNeighborStarts, Result<()>)>,
+    finished: bool,
+}
+
+impl MissingNeighborTerrainJoinWorker {
+    pub fn start(
+        prepared: PreparedMissingNeighborStarts,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: MissingGenerationPostprocessingInputs,
+    ) -> std::result::Result<Self, MissingNeighborTerrainJoinStartError> {
+        if !prepared.is_current(streamer, session, &inputs)
+            || prepared.live.terrain_joined
+            || prepared
+                .live
+                .terrain_draft
+                .as_ref()
+                .is_none_or(|draft| draft.remaining() != 0)
+        {
+            return Err(MissingNeighborTerrainJoinStartError {
+                prepared,
+                error: anyhow::anyhow!("neighbor terrain is stale, incomplete or already joined"),
+            });
+        }
+        let observed = prepared.paused.spawned.initialized.state.observed.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let (sender, result) = mpsc::channel();
+        crate::generation_staging::spawn_with_payload(
+            prepared,
+            move |mut prepared| {
+                let stamp = prepared
+                    .paused
+                    .spawned
+                    .initialized
+                    .state
+                    .observed
+                    .stamp
+                    .clone();
+                let work = prepared.join_terrain_checked(|| {
+                    anyhow::ensure!(
+                        !worker_cancelled.load(Ordering::Acquire) && stamp.is_current(),
+                        "neighbor terrain join was cancelled or became stale"
+                    );
+                    Ok(())
+                });
+                let _ = sender.send((prepared, work));
+            },
+            |task| {
+                thread::Builder::new()
+                    .name("missing-neighbor-terrain-join".into())
+                    .spawn(task)
+                    .map(|_| ())
+            },
+        )
+        .map_err(|(prepared, error)| MissingNeighborTerrainJoinStartError {
+            prepared,
+            error: anyhow::Error::new(error).context("cannot start neighbor terrain join"),
+        })?;
+        Ok(Self {
+            observed,
+            inputs,
+            cancelled,
+            result,
+            finished: false,
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn try_result(
+        &mut self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> Result<Option<MissingNeighborTerrainJoinResult>> {
+        if self.finished {
+            return Ok(None);
+        }
+        let (prepared, result) = match self.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                self.finished = true;
+                anyhow::bail!("neighbor terrain join stopped unexpectedly");
+            }
+        };
+        self.finished = true;
+        if self.cancelled.load(Ordering::Acquire)
+            || !self.observed.is_current(streamer, session)
+            || prepared.inputs != self.inputs
+        {
+            crate::generation_staging::discard_async(prepared);
+            anyhow::bail!("neighbor terrain join was cancelled or became stale");
+        }
+        let needs_tick_replay = if prepared.is_current(streamer, session, inputs) {
+            false
+        } else if prepared.can_replay_ticks(streamer, session, inputs) {
+            true
+        } else {
+            crate::generation_staging::discard_async(prepared);
+            anyhow::bail!("live inputs changed during neighbor terrain join");
+        };
+        match result {
+            Ok(()) if needs_tick_replay => Ok(Some(
+                MissingNeighborTerrainJoinResult::NeedsTickReplay(prepared),
+            )),
+            Ok(()) => Ok(Some(MissingNeighborTerrainJoinResult::Completed(prepared))),
+            Err(error) => Ok(Some(MissingNeighborTerrainJoinResult::Failed {
+                prepared,
+                error,
+                needs_tick_replay,
+            })),
+        }
+    }
+}
+
+impl Drop for MissingNeighborTerrainJoinWorker {
     fn drop(&mut self) {
         self.cancel();
         crate::generation_staging::discard_receiver(&mut self.result);
@@ -6831,6 +7149,7 @@ pub(crate) fn light_worker_test_fixture(
         evaluator: native_resources::density::DensityEvaluator::default(),
         observed,
         live: AssembledGenerationLive::Saved(live),
+        expanded_live: Vec::new(),
     };
     Ok((streamer, InitializedMissingGenerationLight { state, light }))
 }
@@ -9856,6 +10175,7 @@ mod tests {
             evaluator,
             observed,
             live: AssembledGenerationLive::Saved(live),
+            expanded_live: Vec::new(),
         };
         let failure = match MissingGenerationFeatureWorker::start(
             assembled, &streamer, &session, saved_pos, None,

@@ -7683,6 +7683,12 @@ pub(crate) fn directional_multiface_support(
     if let Ok(supported) = multiface_support(state) {
         return Ok(supported);
     }
+    if matches!(
+        state.name.as_str(),
+        "minecraft:azalea" | "minecraft:flowering_azalea"
+    ) {
+        return generation_face_sturdy(state, [-direction[0], -direction[1], -direction[2]]);
+    }
     let wet_flag = matches!(
         state.properties.get("waterlogged").map(String::as_str),
         Some("true" | "false")
@@ -19891,6 +19897,28 @@ mod tests {
         slab.name = "minecraft:unknown_slab".into();
         slab.properties.insert("waterlogged".into(), "false".into());
         assert!(directional_multiface_support(&slab, [0, 1, 0]).is_err());
+    }
+
+    #[test]
+    fn azalea_supports_multiface_growth_only_on_top() {
+        for name in ["azalea", "flowering_azalea"] {
+            let mut plant = state(name);
+            for direction in [
+                [0, -1, 0],
+                [0, 1, 0],
+                [-1, 0, 0],
+                [1, 0, 0],
+                [0, 0, -1],
+                [0, 0, 1],
+            ] {
+                assert_eq!(
+                    directional_multiface_support(&plant, direction).unwrap(),
+                    direction == [0, -1, 0]
+                );
+            }
+            plant.properties.insert("unexpected".into(), "true".into());
+            assert!(directional_multiface_support(&plant, [0, -1, 0]).is_err());
+        }
     }
 
     #[test]

@@ -857,6 +857,105 @@ pub struct QueuedGenerationLightEngine {
     feature_context: Option<QueuedFeatureLightContext>,
 }
 
+/// Read a detached generation-light revision without inventing missing columns.
+/// A view does not prove the live event order or authorize publication.
+pub trait CapturedGenerationLightView {
+    fn visible_snapshot(
+        &self,
+        terrain: &CarvedTerrainWorld,
+        covered: impl IntoIterator<Item = native_world::loaded::ChunkPos>,
+        registry: &native_resources::block_registry::GeneratedBlockRegistry,
+    ) -> Result<native_world::generation_light::VisibleLightSnapshot>;
+
+    fn active_chunks(&self) -> &BTreeSet<native_world::loaded::ChunkPos>;
+
+    fn sky_source_columns(&self) -> &BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>>;
+}
+
+/// Keep either fresh generation light or an observed engine, including its
+/// queued and retained saved data, through later detached generation stages.
+pub enum CapturedGenerationLightEngine {
+    Fresh(StagedGenerationLightEngine),
+    Observed(QueuedGenerationLightEngine),
+}
+
+impl CapturedGenerationLightEngine {
+    pub fn snapshot(
+        &self,
+        terrain: &CarvedTerrainWorld,
+        covered: impl IntoIterator<Item = native_world::loaded::ChunkPos>,
+        registry: &native_resources::block_registry::GeneratedBlockRegistry,
+    ) -> Result<native_world::generation_light::VisibleLightSnapshot> {
+        self.visible_snapshot(terrain, covered, registry)
+    }
+}
+
+impl CapturedGenerationLightView for StagedGenerationLightEngine {
+    fn visible_snapshot(
+        &self,
+        terrain: &CarvedTerrainWorld,
+        covered: impl IntoIterator<Item = native_world::loaded::ChunkPos>,
+        registry: &native_resources::block_registry::GeneratedBlockRegistry,
+    ) -> Result<native_world::generation_light::VisibleLightSnapshot> {
+        self.snapshot(terrain, covered, registry)
+    }
+
+    fn active_chunks(&self) -> &BTreeSet<native_world::loaded::ChunkPos> {
+        &self.active
+    }
+
+    fn sky_source_columns(&self) -> &BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>> {
+        &self.fresh.sky_sources
+    }
+}
+
+impl CapturedGenerationLightView for QueuedGenerationLightEngine {
+    fn visible_snapshot(
+        &self,
+        terrain: &CarvedTerrainWorld,
+        covered: impl IntoIterator<Item = native_world::loaded::ChunkPos>,
+        _registry: &native_resources::block_registry::GeneratedBlockRegistry,
+    ) -> Result<native_world::generation_light::VisibleLightSnapshot> {
+        self.snapshot(terrain, covered)
+    }
+
+    fn active_chunks(&self) -> &BTreeSet<native_world::loaded::ChunkPos> {
+        self.tracker.active_chunks()
+    }
+
+    fn sky_source_columns(&self) -> &BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>> {
+        &self.sky_sources
+    }
+}
+
+impl CapturedGenerationLightView for CapturedGenerationLightEngine {
+    fn visible_snapshot(
+        &self,
+        terrain: &CarvedTerrainWorld,
+        covered: impl IntoIterator<Item = native_world::loaded::ChunkPos>,
+        registry: &native_resources::block_registry::GeneratedBlockRegistry,
+    ) -> Result<native_world::generation_light::VisibleLightSnapshot> {
+        match self {
+            Self::Fresh(engine) => engine.visible_snapshot(terrain, covered, registry),
+            Self::Observed(engine) => engine.visible_snapshot(terrain, covered, registry),
+        }
+    }
+
+    fn active_chunks(&self) -> &BTreeSet<native_world::loaded::ChunkPos> {
+        match self {
+            Self::Fresh(engine) => engine.active_chunks(),
+            Self::Observed(engine) => engine.active_chunks(),
+        }
+    }
+
+    fn sky_source_columns(&self) -> &BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>> {
+        match self {
+            Self::Fresh(engine) => engine.sky_source_columns(),
+            Self::Observed(engine) => engine.sky_source_columns(),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct QueuedFeatureLightContext {
     generation_world: Arc<native_world::loaded::World>,
@@ -873,6 +972,28 @@ pub enum SavedLightLoadOrder {
 }
 
 impl QueuedGenerationLightEngine {
+    /// Copy only requested visible columns from the same observed terrain.
+    /// Queued layers and retained data remain in this engine for later work.
+    pub fn snapshot(
+        &self,
+        terrain: &CarvedTerrainWorld,
+        covered: impl IntoIterator<Item = native_world::loaded::ChunkPos>,
+    ) -> Result<native_world::generation_light::VisibleLightSnapshot> {
+        self.verify_terrain(terrain)?;
+        let source = self.tracker.snapshot();
+        let mut result = native_world::generation_light::VisibleLightSnapshot::new(
+            source.has_block_channel(),
+            source.has_sky_channel(),
+        );
+        for position in covered {
+            let column = source
+                .complete_column(position)
+                .context("observed light column is unavailable")?;
+            result.insert_complete_column(position, column);
+        }
+        Ok(result)
+    }
+
     /// Bind a fully observed revision using the active generated block registry.
     pub fn new_with_registry(
         terrain: &CarvedTerrainWorld,
@@ -1123,6 +1244,14 @@ impl QueuedGenerationLightEngine {
         self.feature_context
             .as_ref()
             .is_some_and(|context| &context.auxiliary == auxiliary)
+    }
+
+    /// Auxiliary chunks came from the observed saved world and are not
+    /// generation results, even when the schedule also mentions their position.
+    pub fn is_feature_light_auxiliary(&self, position: native_world::loaded::ChunkPos) -> bool {
+        self.feature_context
+            .as_ref()
+            .is_some_and(|context| context.auxiliary.contains(&position))
     }
 
     /// Check that the terrain still matches every registered light input.

@@ -1296,6 +1296,51 @@ fn mutate_live(
 }
 
 #[test]
+fn observed_snapshot_preserves_saved_history_and_rejects_stale_terrain() {
+    for has_sky in [false, true] {
+        let (terrain, engine) = live_edit_fixture(has_sky);
+        let center = ChunkPos { x: 0, z: 0 };
+        let west = ChunkPos { x: -1, z: 0 };
+        let before = engine.tracker().snapshot().clone();
+        let history: BTreeSet<_> = engine.tracker().saved_history_chunks().collect();
+        assert!(engine.tracker().has_pending_saved_data(center));
+        let view = engine.snapshot(&terrain, [center, west]).unwrap();
+        assert_eq!(view.same_complete_column(&before, center), Some(true));
+        assert_eq!(view.same_complete_column(&before, west), Some(true));
+        assert!(
+            engine
+                .snapshot(&terrain, [ChunkPos { x: 8, z: 8 }])
+                .is_err()
+        );
+
+        let mut changed = terrain.clone();
+        mutate_live(
+            &mut changed,
+            [8, 20, 8],
+            BlockState {
+                name: "minecraft:glass".into(),
+                properties: BTreeMap::new(),
+            },
+        );
+        assert!(engine.snapshot(&changed, [center]).is_err());
+        assert_eq!(
+            engine
+                .tracker()
+                .saved_history_chunks()
+                .collect::<BTreeSet<_>>(),
+            history
+        );
+        assert_eq!(
+            engine
+                .tracker()
+                .snapshot()
+                .same_complete_column(&before, center),
+            Some(true)
+        );
+    }
+}
+
+#[test]
 fn observed_light_edits_reject_missing_history_without_mutating_engine() {
     let (original, mut engine) = live_edit_fixture(true);
     let mut changed = original.clone();
@@ -1773,6 +1818,8 @@ fn saved_light_context_keeps_new_unlit_arrivals_and_rejects_unsafe_history() {
     assert!(!terrain.world.chunks.contains_key(&center));
     assert!(combined.world.chunks.contains_key(&center));
     assert!(combined.world.chunks.contains_key(&east));
+    assert!(rebound.is_feature_light_auxiliary(center));
+    assert!(!rebound.is_feature_light_auxiliary(east));
     rebound.verify_terrain(&combined).unwrap();
     assert_same_light_engine(&engine, &rebound, -1..=1, -1..=1, -1..=5);
     assert!(

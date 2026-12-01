@@ -3919,10 +3919,11 @@ fn verify_live_missing_terrain(
     through_features: bool,
 ) -> Result<()> {
     use crate::chunk_stream::{
-        MissingGenerationBiomeWorker, MissingGenerationPrepareWorker,
-        MissingGenerationStagedAssemblyWorker, MissingGenerationStagedFeatureWorker,
-        MissingGenerationStagedLightWorker, MissingGenerationTerrainWorker, StagedLightOperation,
-        StagedMissingFeatureResult, StagedMissingLightResult,
+        MissingGenerationBiomeWorker, MissingGenerationObservedDraftWorker,
+        MissingGenerationPrepareWorker, MissingGenerationStagedAssemblyWorker,
+        MissingGenerationStagedFeatureWorker, MissingGenerationStagedLightWorker,
+        MissingGenerationTerrainWorker, StagedLightOperation, StagedMissingFeatureResult,
+        StagedMissingLightResult, StagedMissingObservedDraftResult,
     };
     use native_session::ticking_preparation::FullFutureResult;
 
@@ -4193,7 +4194,7 @@ fn verify_live_missing_terrain(
     )
     .map_err(|failure| failure.error)?;
     let deadline = Instant::now() + Duration::from_secs(180);
-    let staged = loop {
+    let (staged, propagated) = loop {
         runtime.update(session, streamer, Duration::ZERO)?;
         check(runtime, streamer, session)?;
         if let Some(result) = worker.try_result(streamer, session)? {
@@ -4205,13 +4206,15 @@ fn verify_live_missing_terrain(
                     visible,
                 } => {
                     ensure!(
-                        position == target
-                            && operation == StagedLightOperation::Propagate
-                            && visible
-                                .is_some_and(|snapshot| snapshot.complete_column(target).is_some()),
+                        position == target && operation == StagedLightOperation::Propagate,
                         "unexpected live light propagation result"
                     );
-                    break terrain;
+                    let visible = visible.context("propagated light is missing")?;
+                    ensure!(
+                        visible.complete_column(target).is_some(),
+                        "light column is missing"
+                    );
+                    break (terrain, visible);
                 }
                 StagedMissingLightResult::Failed { error, .. } => {
                     return Err(error.context("live light propagation failed"));
@@ -4225,6 +4228,57 @@ fn verify_live_missing_terrain(
         std::thread::sleep(Duration::from_millis(5));
     };
     eprintln!("propagated private live light for {target:?}");
+    let mut worker =
+        MissingGenerationObservedDraftWorker::start(staged, streamer, session, target, 0)
+            .map_err(|failure| failure.error)?;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let (staged, draft) = loop {
+        runtime.update(session, streamer, Duration::ZERO)?;
+        check(runtime, streamer, session)?;
+        if let Some(result) = worker.try_result(streamer, session)? {
+            match result {
+                StagedMissingObservedDraftResult::Completed {
+                    terrain,
+                    position,
+                    draft,
+                } => {
+                    ensure!(position == target, "draft worker returned another chunk");
+                    break (terrain, draft);
+                }
+                StagedMissingObservedDraftResult::Failed { error, .. } => return Err(error),
+            }
+        }
+        ensure!(Instant::now() < deadline, "observed light draft timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let document = draft.document();
+    ensure!(
+        matches!(document.value.get("Status"), Some(native_persistence::nbt::Tag::String(value)) if value.matches("minecraft:light")),
+        "draft has wrong status"
+    );
+    let Some(native_persistence::nbt::Tag::List { values, .. }) = document.value.get("sections")
+    else {
+        anyhow::bail!("draft sections are missing")
+    };
+    let column = propagated
+        .complete_column(target)
+        .context("propagated column is missing")?;
+    for (name, layers) in [
+        ("BlockLight", column.block_layers()),
+        ("SkyLight", column.sky_layers()),
+    ] {
+        for (&y, layer) in layers {
+            let section = values
+                .iter()
+                .find(|value| value.get("Y") == Some(&native_persistence::nbt::Tag::Byte(y as i8)))
+                .context("draft light section missing")?;
+            ensure!(
+                matches!(section.get(name), Some(native_persistence::nbt::Tag::ByteArray(bytes)) if bytes.as_slice() == layer.as_ref().as_slice()),
+                "draft light differs from propagated engine"
+            );
+        }
+    }
+    eprintln!("drafted observed light for {target:?}");
     check(runtime, streamer, session)?;
     ensure!(
         !session.has_resident_or_parked_chunk(target),

@@ -1036,6 +1036,7 @@ impl Drop for MissingGenerationTerrainWorker {
 pub(crate) struct StagedMissingTerrain {
     batch: crate::fresh_generation::existing::StagedLiveTerrainBatch,
     queued_light: Option<crate::fresh_generation::existing::CapturedQueuedLight>,
+    sealed_light: Option<crate::fresh_generation::existing::CapturedStagedLight>,
     light_stamp: Option<native_session::observed_terrain::SessionLightReplayStamp>,
     generator: crate::fresh_generation::existing::PreparedExistingGenerator,
     restored: crate::fresh_generation::existing::RestoredSavedTerrain,
@@ -1048,6 +1049,11 @@ impl StagedMissingTerrain {
     pub fn is_current(&self, streamer: &ChunkStreamer, session: &LoadedSession) -> bool {
         self.observed.is_current(streamer, session)
             && self.batch.verify_observed_light_context().is_ok()
+            && !(self.queued_light.is_some() && self.sealed_light.is_some())
+            && self
+                .sealed_light
+                .as_ref()
+                .is_none_or(|light| self.batch.matches_sealed_observed_light(light))
             && self
                 .light_stamp
                 .as_ref()
@@ -1101,7 +1107,29 @@ impl StagedMissingTerrain {
     }
 
     pub fn ready_queued_light(&self, position: ChunkPos, operation: StagedLightOperation) -> bool {
-        self.queued_light.is_some() && self.batch.ready_queued_light(position, operation.stage())
+        let available = self.queued_light.is_some()
+            || (self.sealed_light.is_some() && operation == StagedLightOperation::Propagate);
+        available && self.batch.ready_queued_light(position, operation.stage())
+    }
+
+    fn seal_observed_light(&mut self) -> Result<()> {
+        if let Some(light) = &self.sealed_light {
+            return self.batch.verify_sealed_observed_light(light);
+        }
+        let light = self
+            .queued_light
+            .take()
+            .context("observed light is not bound")?;
+        match self.batch.try_seal_observed_light(light) {
+            Ok(sealed) => {
+                self.sealed_light = Some(sealed);
+                Ok(())
+            }
+            Err((light, error)) => {
+                self.queued_light = Some(light);
+                Err(error)
+            }
+        }
     }
 
     /// Bind a previously verified revision. The caller must revalidate its
@@ -1114,7 +1142,7 @@ impl StagedMissingTerrain {
         check: impl FnMut() -> Result<()>,
     ) -> Result<()> {
         anyhow::ensure!(
-            self.queued_light.is_none(),
+            self.queued_light.is_none() && self.sealed_light.is_none(),
             "observed light is already bound"
         );
         engine.verify_complete_saved_world(world)?;
@@ -1346,6 +1374,7 @@ impl MissingGenerationStagedAssemblyWorker {
                     Ok(StagedMissingTerrain {
                         batch,
                         queued_light: None,
+                        sealed_light: None,
                         light_stamp: None,
                         generator,
                         restored,
@@ -1458,6 +1487,8 @@ impl MissingGenerationStagedFeatureWorker {
     ) -> std::result::Result<Self, StagedMissingFeatureStartError> {
         let error = if !terrain.is_current(streamer, session) {
             Some(anyhow::anyhow!("staged terrain is stale"))
+        } else if terrain.sealed_light.is_some() {
+            Some(anyhow::anyhow!("feature generation is already sealed"))
         } else {
             terrain.batch.require_ready_features(position).err()
         };
@@ -1621,8 +1652,10 @@ impl MissingGenerationStagedLightWorker {
     ) -> std::result::Result<Self, MissingGenerationStagedLightStartError> {
         let error = if !terrain.is_current(streamer, session) {
             Some("staged terrain is stale")
-        } else if terrain.queued_light.is_none() {
+        } else if terrain.queued_light.is_none() && terrain.sealed_light.is_none() {
             Some("observed light is not bound")
+        } else if operation == StagedLightOperation::Initialize && terrain.queued_light.is_none() {
+            Some("observed light initialization is already sealed")
         } else if !terrain.ready_queued_light(position, operation) {
             Some("queued light dependencies are incomplete")
         } else {
@@ -1651,12 +1684,12 @@ impl MissingGenerationStagedLightWorker {
                             terrain.observed.stamp.is_current(),
                             "staged terrain is stale"
                         );
-                        let light = terrain
-                            .queued_light
-                            .as_mut()
-                            .context("observed light is not bound")?;
                         let visible = match operation {
                             StagedLightOperation::Initialize => {
+                                let light = terrain
+                                    .queued_light
+                                    .as_mut()
+                                    .context("observed light is not bound")?;
                                 terrain.generator.initialize_staged_live_queued_light(
                                     &mut terrain.batch,
                                     light,
@@ -1665,11 +1698,23 @@ impl MissingGenerationStagedLightWorker {
                                 None
                             }
                             StagedLightOperation::Propagate => {
-                                Some(terrain.generator.propagate_staged_live_queued_light(
-                                    &mut terrain.batch,
-                                    light,
-                                    position,
-                                )?)
+                                if let Some(light) = &mut terrain.queued_light {
+                                    Some(terrain.generator.propagate_staged_live_queued_light(
+                                        &mut terrain.batch,
+                                        light,
+                                        position,
+                                    )?)
+                                } else {
+                                    let light = terrain
+                                        .sealed_light
+                                        .as_mut()
+                                        .context("observed light is not bound")?;
+                                    Some(terrain.generator.propagate_staged_live_light(
+                                        &mut terrain.batch,
+                                        light,
+                                        position,
+                                    )?)
+                                }
                             }
                         };
                         anyhow::ensure!(
@@ -1747,6 +1792,180 @@ impl MissingGenerationStagedLightWorker {
 }
 
 impl Drop for MissingGenerationStagedLightWorker {
+    fn drop(&mut self) {
+        self.cancel();
+        crate::generation_staging::discard_receiver(&mut self.result);
+    }
+}
+
+pub(crate) struct MissingGenerationObservedDraftStartError {
+    pub terrain: StagedMissingTerrain,
+    pub error: anyhow::Error,
+}
+
+/// A LIGHT-stage document remains tied to the detached terrain and observed
+/// engine. It does not authorize a live-world update or a disk write.
+pub(crate) enum StagedMissingObservedDraftResult {
+    Completed {
+        terrain: StagedMissingTerrain,
+        position: ChunkPos,
+        draft: crate::fresh_generation::existing::CapturedNewLitDraft,
+    },
+    Failed {
+        terrain: StagedMissingTerrain,
+        error: anyhow::Error,
+    },
+}
+
+pub(crate) struct MissingGenerationObservedDraftWorker {
+    observed: MissingGenerationTargets,
+    cancelled: Arc<AtomicBool>,
+    result: Receiver<StagedMissingObservedDraftResult>,
+    finished: bool,
+}
+
+impl MissingGenerationObservedDraftWorker {
+    /// Seal observed light and prepare one private chunk document off-thread.
+    /// Failed work retains its engine and terrain for a possible retry.
+    pub fn start(
+        terrain: StagedMissingTerrain,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        position: ChunkPos,
+        last_update: i64,
+    ) -> std::result::Result<Self, MissingGenerationObservedDraftStartError> {
+        use native_session::worldgen::schedule::GenerationStage;
+        let error = if !terrain.is_current(streamer, session) {
+            Some("staged terrain is stale")
+        } else if terrain.queued_light.is_none() && terrain.sealed_light.is_none() {
+            Some("observed light is not bound")
+        } else if terrain
+            .completed_stage(position)
+            .is_none_or(|stage| stage < GenerationStage::Light)
+        {
+            Some("light generation is incomplete")
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            return Err(MissingGenerationObservedDraftStartError {
+                terrain,
+                error: anyhow::anyhow!(error),
+            });
+        }
+        let observed = terrain.observed.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let (sender, result) = mpsc::channel();
+        crate::generation_staging::spawn_with_payload(
+            terrain,
+            move |mut terrain| {
+                let work = (|| -> Result<_> {
+                    let observed = terrain.observed.clone();
+                    let check = || -> Result<()> {
+                        anyhow::ensure!(
+                            !worker_cancelled.load(Ordering::Acquire),
+                            "observed light draft cancelled"
+                        );
+                        anyhow::ensure!(observed.stamp.is_current(), "staged terrain is stale");
+                        Ok(())
+                    };
+                    check()?;
+                    terrain.seal_observed_light()?;
+                    check()?;
+                    let light = terrain
+                        .sealed_light
+                        .as_ref()
+                        .context("observed light is not sealed")?;
+                    let draft = terrain.generator.draft_staged_live_new_lit_chunk(
+                        &terrain.batch,
+                        light,
+                        native_persistence::world::ChunkPos {
+                            x: position.x,
+                            z: position.z,
+                        },
+                        last_update,
+                    )?;
+                    check()?;
+                    Ok(draft)
+                })();
+                let outcome = match work {
+                    Ok(draft) => StagedMissingObservedDraftResult::Completed {
+                        terrain,
+                        position,
+                        draft,
+                    },
+                    Err(error) => StagedMissingObservedDraftResult::Failed { terrain, error },
+                };
+                let _ = sender.send(outcome);
+            },
+            |task| {
+                thread::Builder::new()
+                    .name("missing-generation-observed-draft".into())
+                    .spawn(task)
+                    .map(|_| ())
+            },
+        )
+        .map_err(
+            |(terrain, error)| MissingGenerationObservedDraftStartError {
+                terrain,
+                error: anyhow::Error::new(error).context("cannot start observed light draft"),
+            },
+        )?;
+        Ok(Self {
+            observed,
+            cancelled,
+            result,
+            finished: false,
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn try_result(
+        &mut self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+    ) -> Result<Option<StagedMissingObservedDraftResult>> {
+        if self.finished {
+            return Ok(None);
+        }
+        let result = match self.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                self.finished = true;
+                anyhow::bail!("observed light draft stopped unexpectedly");
+            }
+        };
+        self.finished = true;
+        if self.cancelled.load(Ordering::Acquire) || !self.observed.is_current(streamer, session) {
+            crate::generation_staging::discard_async(result);
+            anyhow::bail!("observed light draft was cancelled or became stale");
+        }
+        let current = match &result {
+            StagedMissingObservedDraftResult::Completed { terrain, draft, .. } => {
+                terrain.is_current(streamer, session)
+                    && terrain
+                        .sealed_light
+                        .as_ref()
+                        .is_some_and(|light| terrain.batch.matches_observed_lit_draft(light, draft))
+            }
+            StagedMissingObservedDraftResult::Failed { terrain, .. } => {
+                terrain.is_current(streamer, session)
+            }
+        };
+        if !current {
+            crate::generation_staging::discard_async(result);
+            anyhow::bail!("live inputs changed during observed light drafting");
+        }
+        Ok(Some(result))
+    }
+}
+
+impl Drop for MissingGenerationObservedDraftWorker {
     fn drop(&mut self) {
         self.cancel();
         crate::generation_staging::discard_receiver(&mut self.result);

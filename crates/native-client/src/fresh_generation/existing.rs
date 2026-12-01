@@ -5,7 +5,9 @@ use native_persistence::{
     nbt::{NamedTag, Tag},
     world::{DimensionId, GenerationContextSnapshot, GenerationInputSnapshot, WorldReader},
 };
-use native_session::worldgen::schedule::GenerationSchedule;
+use native_session::worldgen::{
+    CapturedGenerationLightEngine, CapturedGenerationLightView, schedule::GenerationSchedule,
+};
 
 /// A generator bound to the exact captured inputs from which it was prepared.
 /// Bind the captured inputs with `add_save_dependencies` when saving.
@@ -967,6 +969,77 @@ impl CapturedQueuedLight {
         );
         Ok(self.engine.tracker().snapshot())
     }
+
+    /// Transfer the observed engine into later generation stages only after
+    /// every required feature and light registration is accounted for. On
+    /// failure the caller gets the unchanged engine back for further work.
+    pub fn try_into_staged(
+        self,
+        batch: &CapturedTerrainBatch,
+    ) -> std::result::Result<CapturedStagedLight, (Self, anyhow::Error)> {
+        use native_session::worldgen::schedule::GenerationStage;
+
+        let checked = (|| -> Result<_> {
+            ensure!(
+                self.matches_batch(batch),
+                "light belongs to another terrain revision"
+            );
+            self.engine.verify_terrain(&batch.terrain)?;
+            let initialized: BTreeSet<_> = self.engine.registered_positions().collect();
+            let activated = self.engine.tracker().active_chunks().clone();
+            ensure!(
+                activated.is_subset(&initialized),
+                "active light chunk is not registered"
+            );
+            for (position, required) in batch.schedule.requirements() {
+                let completed = batch
+                    .schedule
+                    .completed(position)
+                    .context("generation stage is missing")?;
+                let saved_full = batch.saved_stage(position) == Some(GenerationStage::Full);
+                if required >= GenerationStage::Features && !saved_full {
+                    ensure!(
+                        completed >= GenerationStage::Features
+                            && batch.feature_entity_sources.completed.contains(&position),
+                        "feature generation is incomplete"
+                    );
+                }
+                if required >= GenerationStage::InitializeLight {
+                    ensure!(
+                        completed >= GenerationStage::InitializeLight
+                            && initialized.contains(&position),
+                        "light initialization is incomplete"
+                    );
+                }
+                if completed >= GenerationStage::Light {
+                    ensure!(
+                        activated.contains(&position),
+                        "completed light is not active"
+                    );
+                } else if activated.contains(&position)
+                    && !saved_full
+                    && !self.engine.is_feature_light_auxiliary(position)
+                {
+                    bail!("active generated light is not recorded in the schedule at {position:?}");
+                }
+            }
+            Ok((initialized, activated))
+        })();
+        let (initialized, activated) = match checked {
+            Ok(value) => value,
+            Err(error) => return Err((self, error)),
+        };
+        Ok(CapturedStagedLight {
+            identity: self.identity,
+            revision: self.revision,
+            engine: CapturedGenerationLightEngine::Observed(self.engine),
+            initialized,
+            activated,
+            light_revision: Arc::new(()),
+            completed_empty_spawns: BTreeMap::new(),
+            completed_creature_spawns: BTreeMap::new(),
+        })
+    }
 }
 
 /// Fresh section registrations bound to a single mixed terrain revision.
@@ -981,12 +1054,18 @@ pub(crate) struct CapturedInitialLight {
 pub(crate) struct CapturedStagedLight {
     identity: Arc<()>,
     revision: Arc<()>,
-    engine: native_session::worldgen::StagedGenerationLightEngine,
+    engine: CapturedGenerationLightEngine,
     initialized: BTreeSet<native_world::loaded::ChunkPos>,
     activated: BTreeSet<native_world::loaded::ChunkPos>,
     light_revision: Arc<()>,
     completed_empty_spawns: BTreeMap<native_world::loaded::ChunkPos, bool>,
     completed_creature_spawns: BTreeMap<native_world::loaded::ChunkPos, Arc<()>>,
+}
+
+impl CapturedStagedLight {
+    pub fn matches_batch(&self, batch: &CapturedTerrainBatch) -> bool {
+        Arc::ptr_eq(&self.identity, &batch.identity) && Arc::ptr_eq(&self.revision, &batch.revision)
+    }
 }
 
 /// An in-memory LIGHT-stage draft for a previously absent terrain chunk.
@@ -2957,6 +3036,50 @@ impl StagedLiveTerrainBatch {
         self.batch.terrain.snapshot()
     }
 
+    /// Seal the exact observed engine after validating the auxiliary saved
+    /// chunks. The returned stage remains private until live state is checked.
+    pub fn try_seal_observed_light(
+        &self,
+        light: CapturedQueuedLight,
+    ) -> std::result::Result<CapturedStagedLight, (CapturedQueuedLight, anyhow::Error)> {
+        if let Err(error) = self.verify_feature_light(Some(&light)) {
+            return Err((light, error));
+        }
+        light.try_into_staged(&self.batch)
+    }
+
+    pub fn verify_sealed_observed_light(&self, light: &CapturedStagedLight) -> Result<()> {
+        self.verify_observed_light_context()?;
+        ensure!(
+            light.matches_batch(&self.batch),
+            "light belongs to another terrain revision"
+        );
+        let CapturedGenerationLightEngine::Observed(engine) = &light.engine else {
+            bail!("observed light engine is required")
+        };
+        if let Some(context) = &self.observed_light_context {
+            let positions = context.chunks.keys().copied().collect();
+            ensure!(
+                engine.has_feature_light_context(&positions),
+                "light has different saved context"
+            );
+        }
+        engine.verify_terrain(&self.batch.terrain)
+    }
+
+    pub fn matches_sealed_observed_light(&self, light: &CapturedStagedLight) -> bool {
+        light.matches_batch(&self.batch)
+            && matches!(&light.engine, CapturedGenerationLightEngine::Observed(_))
+    }
+
+    pub fn matches_observed_lit_draft(
+        &self,
+        light: &CapturedStagedLight,
+        draft: &CapturedNewLitDraft,
+    ) -> bool {
+        self.matches_sealed_observed_light(light) && draft.matches_state(&self.batch, light)
+    }
+
     /// Auxiliary saved chunks are immutable inputs to lighting only.
     pub fn verify_observed_light_context(&self) -> Result<()> {
         let Some(context) = &self.observed_light_context else {
@@ -3948,7 +4071,9 @@ impl PreparedExistingGenerator {
         Ok(CapturedStagedLight {
             identity: light.identity,
             revision: light.revision,
-            engine: native_session::worldgen::StagedGenerationLightEngine::new(light.tracker),
+            engine: CapturedGenerationLightEngine::Fresh(
+                native_session::worldgen::StagedGenerationLightEngine::new(light.tracker),
+            ),
             initialized: light.initialized,
             activated: BTreeSet::new(),
             light_revision: Arc::new(()),
@@ -3986,12 +4111,42 @@ impl PreparedExistingGenerator {
             .context("terrain registry is missing")?
             .blocks;
         let visible =
-            batch
-                .schedule
-                .run_light(&batch.terrain, position, &mut light.engine, registry)?;
+            match &mut light.engine {
+                CapturedGenerationLightEngine::Fresh(engine) => {
+                    batch
+                        .schedule
+                        .run_light(&batch.terrain, position, engine, registry)?
+                }
+                CapturedGenerationLightEngine::Observed(engine) => batch
+                    .schedule
+                    .run_queued_light(&batch.terrain, position, engine)?,
+            };
         light.activated.insert(position);
         light.light_revision = Arc::new(());
         Ok(visible)
+    }
+
+    /// Continue propagation on the same observed engine after sealing it.
+    pub fn propagate_staged_live_light(
+        &self,
+        batch: &mut StagedLiveTerrainBatch,
+        light: &mut CapturedStagedLight,
+        position: native_world::loaded::ChunkPos,
+    ) -> Result<native_world::generation_light::VisibleLightSnapshot> {
+        batch.verify_sealed_observed_light(light)?;
+        self.propagate_captured_light(&mut batch.batch, light, position)
+    }
+
+    /// Draft an absent chunk from the observed engine without publishing it.
+    pub fn draft_staged_live_new_lit_chunk(
+        &mut self,
+        batch: &StagedLiveTerrainBatch,
+        light: &CapturedStagedLight,
+        position: native_persistence::world::ChunkPos,
+        last_update: i64,
+    ) -> Result<CapturedNewLitDraft> {
+        batch.verify_sealed_observed_light(light)?;
+        self.draft_captured_new_lit_chunk(&batch.batch, light, position, last_update)
     }
 
     /// Build a non-writable LIGHT-stage draft for a captured absent chunk.
@@ -4303,6 +4458,18 @@ impl PreparedExistingGenerator {
         Ok(())
     }
 
+    /// Preserve the observed light while completing a disabled-mob spawn pass.
+    pub fn complete_staged_live_spawn_without_mobs(
+        &self,
+        batch: &mut StagedLiveTerrainBatch,
+        light: &mut CapturedStagedLight,
+        position: native_world::loaded::ChunkPos,
+        spawn_mobs: bool,
+    ) -> Result<()> {
+        batch.verify_sealed_observed_light(light)?;
+        self.complete_captured_spawn_without_mobs(&mut batch.batch, light, position, spawn_mobs)
+    }
+
     fn validate_captured_spawn(
         &self,
         batch: &CapturedTerrainBatch,
@@ -4412,6 +4579,19 @@ impl PreparedExistingGenerator {
             position: key,
             spawn_mobs,
         })
+    }
+
+    /// Draft the observed chunk after its disabled-mob spawn pass.
+    pub fn draft_staged_live_empty_spawn(
+        &mut self,
+        batch: &StagedLiveTerrainBatch,
+        light: &CapturedStagedLight,
+        position: native_persistence::world::ChunkPos,
+        spawn_mobs: bool,
+        last_update: i64,
+    ) -> Result<CapturedEmptySpawnDraft> {
+        batch.verify_sealed_observed_light(light)?;
+        self.draft_captured_empty_spawn(&batch.batch, light, position, spawn_mobs, last_update)
     }
 
     /// Convert a spawn-complete chunk's existing heightmaps as the Java
@@ -7170,7 +7350,7 @@ impl PreparedExistingGenerator {
     fn check_creature_candidate(
         &mut self,
         terrain: &native_session::worldgen::CarvedTerrainWorld,
-        engine: &native_session::worldgen::StagedGenerationLightEngine,
+        engine: &impl CapturedGenerationLightView,
         plan: &mut ResumedCreaturePlan,
         border: native_session::respawn::RespawnBorder,
         budget: usize,
@@ -7233,7 +7413,7 @@ impl PreparedExistingGenerator {
             .context("terrain registry is missing")?
             .blocks;
         if plan.rule_light.is_none() {
-            plan.rule_light = Some(engine.snapshot(terrain, [plan.position], registry)?);
+            plan.rule_light = Some(engine.visible_snapshot(terrain, [plan.position], registry)?);
         }
         let visible = plan
             .rule_light
@@ -13706,7 +13886,7 @@ mod tests {
         let light = CapturedStagedLight {
             identity: Arc::clone(&identity),
             revision: Arc::clone(&revision),
-            engine: StagedGenerationLightEngine::new(tracker),
+            engine: CapturedGenerationLightEngine::Fresh(StagedGenerationLightEngine::new(tracker)),
             initialized: BTreeSet::new(),
             activated: BTreeSet::from([position]),
             light_revision: Arc::clone(&light_revision),
@@ -13995,6 +14175,12 @@ mod tests {
                 .is_err()
         );
         staged.batch.feature_entity_sources.complete(center, false);
+        let (returned, error) = match full.try_into_staged(&staged.batch) {
+            Ok(_) => bail!("incomplete light registrations were accepted"),
+            Err(failure) => failure,
+        };
+        assert!(format!("{error:#}").contains("incomplete"));
+        full = returned;
         assert_eq!(staged.observed_light_candidates(all.iter().copied())?, all);
         staged.restore_observed_queued_light_stages(&full, all.iter().copied())?;
         assert!(
@@ -14003,6 +14189,26 @@ mod tests {
                 .all(|&pos| staged.completed_stage(pos) == Some(GenerationStage::InitializeLight))
         );
         assert!(staged.ready_queued_light(center, GenerationStage::Light));
+        let mut unrecorded = CapturedQueuedLight {
+            identity: Arc::clone(&staged.batch.identity),
+            revision: Arc::clone(&staged.batch.revision),
+            engine: full.engine.clone(),
+        };
+        unrecorded
+            .engine
+            .activate_chunk(&staged.batch.terrain, center)?;
+        let (unrecorded, error) = match unrecorded.try_into_staged(&staged.batch) {
+            Ok(_) => bail!("unrecorded generated light was accepted"),
+            Err(failure) => failure,
+        };
+        assert!(format!("{error:#}").contains("active generated light is not recorded"));
+        assert!(
+            unrecorded
+                .engine
+                .tracker()
+                .active_chunks()
+                .contains(&center)
+        );
         let visible = staged.batch.schedule.run_queued_light(
             &staged.batch.terrain,
             center,
@@ -14010,6 +14216,21 @@ mod tests {
         )?;
         assert!(visible.complete_column(center).is_some());
         assert_eq!(staged.completed_stage(center), Some(GenerationStage::Light));
+        let observed = full.snapshot(&staged.batch)?.clone();
+        let light = staged
+            .try_seal_observed_light(full)
+            .map_err(|(_, error)| error)?;
+        let CapturedGenerationLightEngine::Observed(engine) = &light.engine else {
+            bail!("observed engine was replaced")
+        };
+        assert_eq!(
+            engine
+                .tracker()
+                .snapshot()
+                .same_complete_column(&observed, center),
+            Some(true)
+        );
+        assert!(staged.matches_sealed_observed_light(&light));
         assert!(Arc::ptr_eq(&before, &staged.snapshot()));
         assert!(staged.feature_order().is_empty());
         Ok(())
@@ -15316,7 +15537,7 @@ mod tests {
         std::fs::write(root.join("level.dat"), gzip.finish()?)?;
 
         let mut schedule = GenerationSchedule::new();
-        schedule.request(target, GenerationStage::Light)?;
+        schedule.request(target, GenerationStage::Spawn)?;
         let mut reader = WorldReader::open_for_session(root, DimensionId::parse("overworld")?)?;
         let mut actual = prepare_existing_generator_for_schedule(&mut reader, &schedule, &game)?;
         assert!(actual.generate_structures);
@@ -15529,6 +15750,12 @@ mod tests {
         );
         assert!(light.matches_batch(&batch));
         let chest_bounds = after.bounds;
+        let (returned_light, error) = match light.try_into_staged(&batch) {
+            Ok(_) => bail!("incomplete features allowed light sealing"),
+            Err(failure) => failure,
+        };
+        assert!(format!("{error:#}").contains("incomplete"));
+        let mut light = returned_light;
         let remaining_features: Vec<_> = batch
             .schedule
             .requirements()
@@ -15548,7 +15775,6 @@ mod tests {
             )?;
             actual.run_captured_features_with_queued_light(&mut batch, &context, &mut light)?;
         }
-        let mut initial = actual.begin_captured_initial_light(&batch)?;
         let initial_positions: Vec<_> = batch
             .schedule
             .requirements()
@@ -15559,10 +15785,19 @@ mod tests {
             })
             .collect();
         for position in initial_positions {
-            actual.initialize_captured_light(&mut batch, &mut initial, position)?;
+            actual.initialize_captured_queued_light(&mut batch, &mut light, position)?;
         }
-        let mut staged_light = actual.seal_captured_light(&batch, initial)?;
-        actual.propagate_captured_light(&mut batch, &mut staged_light, target)?;
+        let mut staged_light = light.try_into_staged(&batch).map_err(|(_, error)| error)?;
+        let observed = actual.propagate_captured_light(&mut batch, &mut staged_light, target)?;
+        let registry = &actual
+            .terrain_assets
+            .as_ref()
+            .context("registry missing")?
+            .blocks;
+        let carried = staged_light
+            .engine
+            .snapshot(&batch.terrain, [target], registry)?;
+        assert_eq!(observed.same_complete_column(&carried, target), Some(true));
         let saved_pos = native_persistence::world::ChunkPos {
             x: target.x,
             z: target.z,
@@ -15601,6 +15836,27 @@ mod tests {
             structures.get("References"),
             Some(&batch.generated_references[&target].references.to_tag())
         );
+        assert!(
+            actual
+                .complete_captured_spawn_without_mobs(&mut batch, &mut staged_light, target, true)
+                .is_err()
+        );
+        assert_eq!(
+            batch.schedule.completed(target),
+            Some(GenerationStage::Light)
+        );
+        actual.complete_captured_spawn_without_mobs(
+            &mut batch,
+            &mut staged_light,
+            target,
+            false,
+        )?;
+        let spawn =
+            actual.draft_captured_empty_spawn(&batch, &staged_light, saved_pos, false, 42)?;
+        assert!(
+            matches!(spawn.document().value.get("Status"), Some(Tag::String(status)) if status.matches("minecraft:spawn"))
+        );
+        assert_eq!(spawn.document().value.get("structures"), Some(structures));
 
         let starts = batch
             .generated_starts

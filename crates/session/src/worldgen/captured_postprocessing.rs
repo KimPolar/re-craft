@@ -13,13 +13,16 @@ use native_resources::{
 use native_world::{generation_light::VisibleLightSnapshot, loaded::ChunkPos};
 
 use super::{
-    CarvedTerrainWorld, GeneratedPostprocessing, StagedGenerationLightEngine,
+    CapturedGenerationLightView, CarvedTerrainWorld, GeneratedPostprocessing,
     chunk_ticks::{ConvertedChunkTicks, SavedTick},
     postprocessing::{
         ConvertedChunkPostprocessing, ConvertedPostprocessingRegion, PostprocessingTask,
     },
     postprocessing_world::{ConvertedBlockEntities, PostprocessingLightCheckpoint},
 };
+
+#[cfg(test)]
+use super::StagedGenerationLightEngine;
 
 /// Non-writable components of a captured postprocessing result. Sections,
 /// entity sidecars, source metadata and live state require separate validation.
@@ -247,7 +250,7 @@ impl CarvedTerrainWorld {
     pub fn resume_captured_postprocessing(
         &self,
         registry: &GeneratedBlockRegistry,
-        engine: &StagedGenerationLightEngine,
+        engine: &impl CapturedGenerationLightView,
         completed: &super::PostprocessedGeneratedRegion,
     ) -> Result<GeneratedPostprocessing> {
         self.validate_captured_postprocessing(completed)?;
@@ -312,7 +315,7 @@ impl CarvedTerrainWorld {
     pub fn captured_converted_chunk_preview(
         &self,
         completed: &super::PostprocessedGeneratedRegion,
-        engine: &StagedGenerationLightEngine,
+        engine: &impl CapturedGenerationLightView,
         registry: &GeneratedBlockRegistry,
         block_ids: &BTreeSet<String>,
         positions: impl IntoIterator<Item = ChunkPos>,
@@ -703,7 +706,7 @@ impl CarvedTerrainWorld {
     pub fn captured_postprocessed_light_snapshot(
         &self,
         completed: &super::PostprocessedGeneratedRegion,
-        engine: &StagedGenerationLightEngine,
+        engine: &impl CapturedGenerationLightView,
         registry: &GeneratedBlockRegistry,
         positions: impl IntoIterator<Item = ChunkPos>,
     ) -> Result<VisibleLightSnapshot> {
@@ -717,7 +720,7 @@ impl CarvedTerrainWorld {
         &self,
         completed: &super::PostprocessedGeneratedRegion,
         preview: &CapturedConvertedChunkPreview,
-        engine: &StagedGenerationLightEngine,
+        engine: &impl CapturedGenerationLightView,
         registry: &GeneratedBlockRegistry,
         positions: impl IntoIterator<Item = ChunkPos>,
     ) -> Result<VisibleLightSnapshot> {
@@ -734,7 +737,7 @@ impl CarvedTerrainWorld {
     fn captured_converted_light_snapshot_inner(
         &self,
         completed: &super::PostprocessedGeneratedRegion,
-        engine: &StagedGenerationLightEngine,
+        engine: &impl CapturedGenerationLightView,
         registry: &GeneratedBlockRegistry,
         positions: impl IntoIterator<Item = ChunkPos>,
         include_deferred: bool,
@@ -764,7 +767,7 @@ impl CarvedTerrainWorld {
         let previous_world =
             checkpoint.map_or(completed.source.as_ref(), |saved| saved.world.as_ref());
         let previous_sources =
-            checkpoint.map_or(&engine.fresh.sky_sources, |saved| &saved.sky_sources);
+            checkpoint.map_or(engine.sky_source_columns(), |saved| &saved.sky_sources);
         let updated_sources = if before.has_sky_channel() {
             super::terrain_batch::updated_postprocessing_sky_sources(
                 previous_world,
@@ -781,7 +784,7 @@ impl CarvedTerrainWorld {
             &completed.world,
             bounds,
             &before,
-            &engine.active,
+            engine.active_chunks(),
             updated_sources.as_ref().unwrap_or(previous_sources),
             &checks,
         )
@@ -793,7 +796,7 @@ impl CarvedTerrainWorld {
     pub fn register_captured_postprocessing_neighbor(
         &self,
         stage: &mut GeneratedPostprocessing,
-        engine: &StagedGenerationLightEngine,
+        engine: &impl CapturedGenerationLightView,
         registry: &GeneratedBlockRegistry,
         position: ChunkPos,
         converted: ConvertedChunkPostprocessing,
@@ -848,7 +851,7 @@ impl CarvedTerrainWorld {
     pub fn register_captured_postprocessing_neighbor_with_entities(
         &self,
         stage: &mut GeneratedPostprocessing,
-        engine: &StagedGenerationLightEngine,
+        engine: &impl CapturedGenerationLightView,
         registry: &GeneratedBlockRegistry,
         position: ChunkPos,
         converted: ConvertedChunkPostprocessing,
@@ -869,7 +872,7 @@ impl CarvedTerrainWorld {
     pub fn drain_captured_postprocessing_light(
         &self,
         stage: &mut GeneratedPostprocessing,
-        engine: &StagedGenerationLightEngine,
+        engine: &impl CapturedGenerationLightView,
         registry: &GeneratedBlockRegistry,
     ) -> Result<bool> {
         ensure!(!stage.failed, "generated postprocessing attempt failed");
@@ -890,29 +893,29 @@ impl CarvedTerrainWorld {
         super::terrain_batch::extend_postprocessing_light_coverage(&mut covered, pending)?;
         let before =
             self.captured_postprocessing_light_input(engine, registry, checkpoint, covered)?;
-        stage.drain_recorded_light(before, &engine.active, &engine.fresh.sky_sources)
+        stage.drain_recorded_light(before, engine.active_chunks(), engine.sky_source_columns())
     }
 
     fn captured_postprocessing_light_input(
         &self,
-        engine: &StagedGenerationLightEngine,
+        engine: &impl CapturedGenerationLightView,
         registry: &GeneratedBlockRegistry,
         checkpoint: Option<&PostprocessingLightCheckpoint>,
         covered: BTreeSet<ChunkPos>,
     ) -> Result<VisibleLightSnapshot> {
         let Some(checkpoint) = checkpoint else {
-            return engine.snapshot(self, covered, registry);
+            return engine.visible_snapshot(self, covered, registry);
         };
         // Validate the engine against this terrain even when every requested
         // column is already present in the checkpoint.
-        engine.snapshot(self, std::iter::empty(), registry)?;
+        engine.visible_snapshot(self, std::iter::empty(), registry)?;
         let mut before = checkpoint.visible.clone();
         let missing: BTreeSet<_> = covered
             .into_iter()
             .filter(|pos| before.complete_column(*pos).is_none())
             .collect();
         if !missing.is_empty() {
-            let fresh = engine.snapshot(self, missing.iter().copied(), registry)?;
+            let fresh = engine.visible_snapshot(self, missing.iter().copied(), registry)?;
             for pos in missing {
                 let column = fresh
                     .complete_column(pos)

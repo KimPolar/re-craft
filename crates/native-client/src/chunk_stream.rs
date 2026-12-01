@@ -2778,6 +2778,249 @@ impl MissingGenerationSpawnInputs {
     }
 }
 
+/// An observed-light spawn pass and all of its staged structure context.
+/// This remains private until later generation and live-world checks finish.
+pub(crate) struct ObservedSpawnedMissingGeneration {
+    terrain: StagedMissingTerrain,
+    inputs: MissingGenerationSpawnInputs,
+    spawns: Vec<crate::fresh_generation::existing::CapturedCompletedSpawn>,
+    used_uuids: BTreeSet<[i32; 4]>,
+}
+
+impl ObservedSpawnedMissingGeneration {
+    fn dependencies_match(&self, inputs: &MissingGenerationSpawnInputs) -> bool {
+        let Some(light) = &self.terrain.sealed_light else {
+            return false;
+        };
+        !self.spawns.is_empty()
+            && self.inputs.spawn_mobs == inputs.spawn_mobs
+            && self.spawns.iter().all(|spawn| {
+                self.terrain
+                    .batch
+                    .matches_observed_spawn(light, spawn, self.inputs.captured())
+                    && self
+                        .terrain
+                        .batch
+                        .matches_observed_spawn(light, spawn, inputs.captured())
+            })
+    }
+
+    pub fn is_current(
+        &self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationSpawnInputs,
+    ) -> bool {
+        self.inputs == *inputs
+            && MissingGenerationSpawnInputs::capture(session)
+                .is_ok_and(|current| current == *inputs)
+            && self.terrain.is_current(streamer, session)
+            && self.dependencies_match(inputs)
+    }
+
+    pub fn spawns(&self) -> &[crate::fresh_generation::existing::CapturedCompletedSpawn] {
+        &self.spawns
+    }
+
+    /// Preserve the precise spawn proofs when only unrelated timing changes.
+    pub fn rebase_inputs(
+        &mut self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationSpawnInputs,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            MissingGenerationSpawnInputs::capture(session)? == *inputs
+                && self.terrain.is_current(streamer, session),
+            "live spawn inputs are stale"
+        );
+        anyhow::ensure!(
+            self.dependencies_match(inputs),
+            "spawn dependencies changed"
+        );
+        crate::fresh_generation::existing::CapturedCompletedSpawn::rebase_new_chunk_times(
+            &mut self.spawns,
+            self.inputs.last_update,
+            inputs.last_update,
+        )?;
+        self.inputs = inputs.clone();
+        Ok(())
+    }
+}
+
+pub(crate) struct MissingGenerationObservedSpawnStartError {
+    pub terrain: StagedMissingTerrain,
+    pub error: anyhow::Error,
+}
+
+pub(crate) struct MissingGenerationObservedSpawnWorker {
+    observed: MissingGenerationTargets,
+    inputs: MissingGenerationSpawnInputs,
+    cancelled: Arc<AtomicBool>,
+    result: Receiver<Result<ObservedSpawnedMissingGeneration>>,
+    finished: bool,
+}
+
+impl MissingGenerationObservedSpawnWorker {
+    /// Run ordered creature generation against the retained observed light.
+    /// A running failure discards the partial batch instead of publishing it.
+    pub fn start(
+        terrain: StagedMissingTerrain,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        positions: Vec<ChunkPos>,
+        inputs: MissingGenerationSpawnInputs,
+    ) -> std::result::Result<Self, MissingGenerationObservedSpawnStartError> {
+        let current = match MissingGenerationSpawnInputs::capture(session) {
+            Ok(current) => current,
+            Err(error) => {
+                return Err(MissingGenerationObservedSpawnStartError {
+                    terrain,
+                    error: error.context("cannot sample live spawn inputs"),
+                });
+            }
+        };
+        let unique: BTreeSet<_> = positions.iter().copied().collect();
+        let error = if !terrain.is_current(streamer, session) || current != inputs {
+            Some("observed generation inputs are stale")
+        } else if terrain.queued_light.is_none() && terrain.sealed_light.is_none() {
+            Some("observed light is not bound")
+        } else if !inputs.border.is_valid() {
+            Some("invalid mob spawn border")
+        } else if positions.is_empty() || unique.len() != positions.len() {
+            Some("spawn generation requires distinct chunk positions")
+        } else if positions.iter().any(|&pos| !terrain.batch.ready_spawn(pos)) {
+            Some("spawn generation dependencies are incomplete")
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            return Err(MissingGenerationObservedSpawnStartError {
+                terrain,
+                error: anyhow::anyhow!(error),
+            });
+        }
+
+        let observed = terrain.observed.clone();
+        let worker_inputs = inputs.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let (sender, result) = mpsc::channel();
+        crate::generation_staging::spawn_with_payload(
+            terrain,
+            move |mut terrain| {
+                let work = (|| -> Result<ObservedSpawnedMissingGeneration> {
+                    let stamp = terrain.observed.stamp.clone();
+                    let mut check = || -> Result<()> {
+                        anyhow::ensure!(
+                            !worker_cancelled.load(Ordering::Acquire),
+                            "observed spawn generation cancelled"
+                        );
+                        anyhow::ensure!(stamp.is_current(), "staged terrain is stale");
+                        Ok(())
+                    };
+                    check()?;
+                    terrain.seal_observed_light()?;
+                    let mut construct = |id: &native_resources::packs::ResourceId| {
+                        Ok(
+                            native_session::worldgen::FreshCreatureRandom::from_entropy(id)?
+                                .construction,
+                        )
+                    };
+                    let mut used_uuids = BTreeSet::new();
+                    let light = terrain
+                        .sealed_light
+                        .as_mut()
+                        .context("observed light is not sealed")?;
+                    let spawns = terrain.generator.complete_staged_live_spawns(
+                        &mut terrain.batch,
+                        light,
+                        positions,
+                        worker_inputs.captured(),
+                        &mut used_uuids,
+                        &mut construct,
+                        &mut check,
+                    )?;
+                    check()?;
+                    Ok(ObservedSpawnedMissingGeneration {
+                        terrain,
+                        inputs: worker_inputs,
+                        spawns,
+                        used_uuids,
+                    })
+                })();
+                let _ = sender.send(work);
+            },
+            |task| {
+                thread::Builder::new()
+                    .name("missing-generation-observed-spawn".into())
+                    .spawn(task)
+                    .map(|_| ())
+            },
+        )
+        .map_err(
+            |(terrain, error)| MissingGenerationObservedSpawnStartError {
+                terrain,
+                error: anyhow::Error::new(error).context("cannot start observed spawn generation"),
+            },
+        )?;
+        Ok(Self {
+            observed,
+            inputs,
+            cancelled,
+            result,
+            finished: false,
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn try_result(
+        &mut self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationSpawnInputs,
+    ) -> Result<Option<ObservedSpawnedMissingGeneration>> {
+        if self.finished {
+            return Ok(None);
+        }
+        let result = match self.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                self.finished = true;
+                anyhow::bail!("observed spawn generation stopped unexpectedly");
+            }
+        };
+        self.finished = true;
+        if self.cancelled.load(Ordering::Acquire) || !self.observed.is_current(streamer, session) {
+            if let Ok(spawned) = result {
+                crate::generation_staging::discard_async(spawned);
+            }
+            anyhow::bail!("observed spawn generation was cancelled or became stale");
+        }
+        let mut spawned = result?;
+        if spawned.inputs != self.inputs {
+            crate::generation_staging::discard_async(spawned);
+            anyhow::bail!("observed spawn worker returned mismatched inputs");
+        }
+        if let Err(error) = spawned.rebase_inputs(streamer, session, inputs) {
+            crate::generation_staging::discard_async(spawned);
+            return Err(error.context("live inputs changed during observed creature spawning"));
+        }
+        Ok(Some(spawned))
+    }
+}
+
+impl Drop for MissingGenerationObservedSpawnWorker {
+    fn drop(&mut self) {
+        self.cancel();
+        crate::generation_staging::discard_receiver(&mut self.result);
+    }
+}
+
 /// Spawn-complete drafts remain isolated until all later generation stages,
 /// entity identities, live state and save dependencies have been validated.
 pub(crate) struct SpawnedMissingGeneration {

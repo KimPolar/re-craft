@@ -3268,19 +3268,25 @@ fn saved_holder_stream_waits_for_an_actual_outside_chunk() -> Result<()> {
 #[test]
 #[ignore = "requires the generated seed -1 portal fixture with FULL ticking neighbors"]
 fn live_saved_holder_runtime_processes_real_ticking_callbacks() -> Result<()> {
-    verify_live_saved_holder_runtime(false, None)
+    verify_live_saved_holder_runtime(false, None, None)
 }
 
 #[test]
 #[ignore = "requires the generated seed -1 portal fixture, Minecraft 26.3 and Java 25"]
 fn live_saved_holder_runtime_prepares_missing_terrain_after_play() -> Result<()> {
-    verify_live_saved_holder_runtime(true, None)
+    verify_live_saved_holder_runtime(true, None, None)
 }
 
 #[test]
 #[ignore = "requires the generated seed -1 portal fixture, Minecraft 26.3 and Java 25"]
 fn live_saved_holder_runtime_prepares_ocean_neighbor_after_play() -> Result<()> {
-    verify_live_saved_holder_runtime(true, Some(ChunkPos { x: 22, z: 20 }))
+    verify_live_saved_holder_runtime(true, Some(ChunkPos { x: 22, z: 20 }), None)
+}
+
+#[test]
+#[ignore = "requires the generated seed -1 portal fixture, Minecraft 26.3 and Java 25"]
+fn live_saved_holder_runtime_spawns_without_mobs_with_observed_light() -> Result<()> {
+    verify_live_saved_holder_runtime(true, Some(ChunkPos { x: 22, z: 20 }), Some(false))
 }
 
 #[test]
@@ -3392,6 +3398,7 @@ fn saved_world_initial_light_reconstructs_the_chosen_load_sequence() -> Result<(
 fn verify_live_saved_holder_runtime(
     generate_after_ticks: bool,
     required_target: Option<ChunkPos>,
+    spawn_mobs_override: Option<bool>,
 ) -> Result<()> {
     use native_persistence::nbt::{self, NamedTag, Tag, TagType};
     use native_session::ticking_preparation::TickingFutureState;
@@ -3694,6 +3701,9 @@ fn verify_live_saved_holder_runtime(
     assert_eq!(captured.targets(), &[generated_position]);
     let assignment = capture.into_generation();
     if generate_after_ticks {
+        if let Some(spawn_mobs) = spawn_mobs_override {
+            session.set_generation_spawn_mobs(spawn_mobs)?;
+        }
         verify_live_missing_terrain(
             &mut runtime,
             &mut streamer,
@@ -3920,7 +3930,8 @@ fn verify_live_missing_terrain(
 ) -> Result<()> {
     use crate::chunk_stream::{
         MissingGenerationBiomeWorker, MissingGenerationObservedDraftWorker,
-        MissingGenerationPrepareWorker, MissingGenerationStagedAssemblyWorker,
+        MissingGenerationObservedSpawnWorker, MissingGenerationPrepareWorker,
+        MissingGenerationSpawnInputs, MissingGenerationStagedAssemblyWorker,
         MissingGenerationStagedFeatureWorker, MissingGenerationStagedLightWorker,
         MissingGenerationTerrainWorker, StagedLightOperation, StagedMissingFeatureResult,
         StagedMissingLightResult, StagedMissingObservedDraftResult,
@@ -4288,12 +4299,115 @@ fn verify_live_missing_terrain(
         staged.is_current(streamer, session),
         "bound light was stale"
     );
+    let inputs = MissingGenerationSpawnInputs::capture(session)?;
+    let duplicate = match MissingGenerationObservedSpawnWorker::start(
+        staged,
+        streamer,
+        session,
+        vec![target, target],
+        inputs.clone(),
+    ) {
+        Ok(_) => anyhow::bail!("duplicate observed spawn positions were accepted"),
+        Err(failure) => failure,
+    };
+    ensure!(
+        duplicate.error.to_string().contains("distinct"),
+        "unexpected duplicate spawn error"
+    );
+    let mut changed_inputs = inputs.clone();
+    changed_inputs.spawn_mobs = !changed_inputs.spawn_mobs;
+    let stale = match MissingGenerationObservedSpawnWorker::start(
+        duplicate.terrain,
+        streamer,
+        session,
+        vec![target],
+        changed_inputs,
+    ) {
+        Ok(_) => anyhow::bail!("stale observed spawn inputs were accepted"),
+        Err(failure) => failure,
+    };
+    ensure!(
+        stale.error.to_string().contains("stale"),
+        "unexpected stale error"
+    );
+    let mut worker = MissingGenerationObservedSpawnWorker::start(
+        stale.terrain,
+        streamer,
+        session,
+        vec![target],
+        inputs.clone(),
+    )
+    .map_err(|failure| failure.error)?;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let spawned = loop {
+        runtime.update(session, streamer, Duration::ZERO)?;
+        check(runtime, streamer, session)?;
+        if let Some(spawned) = worker.try_result(streamer, session, &inputs)? {
+            break spawned;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "observed spawn generation timed out"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    ensure!(
+        spawned.is_current(streamer, session, &inputs),
+        "observed spawn was stale"
+    );
+    let [spawn] = spawned.spawns() else {
+        anyhow::bail!("observed spawn worker returned the wrong number of chunks")
+    };
+    ensure!(
+        spawn.position() == target,
+        "observed spawn returned another chunk"
+    );
+    if inputs.spawn_mobs {
+        ensure!(
+            matches!(
+                spawn,
+                crate::fresh_generation::existing::CapturedCompletedSpawn::Planned(_)
+            ),
+            "enabled world generation skipped creature planning"
+        );
+    } else {
+        ensure!(
+            matches!(
+                spawn,
+                crate::fresh_generation::existing::CapturedCompletedSpawn::Empty(_)
+            ),
+            "disabled world generation produced a creature plan"
+        );
+    }
+    ensure!(
+        matches!(spawn.document().value.get("Status"), Some(native_persistence::nbt::Tag::String(value)) if value.matches("minecraft:spawn")),
+        "spawn draft has wrong status"
+    );
+    ensure!(
+        spawn.document().value.get("structures") == document.value.get("structures"),
+        "spawn draft lost structure data"
+    );
+    eprintln!(
+        "completed observed spawn for {target:?}, mobs enabled: {}",
+        inputs.spawn_mobs
+    );
+    check(runtime, streamer, session)?;
+    ensure!(
+        !session.has_resident_or_parked_chunk(target),
+        "private spawn entered the session"
+    );
+    let mut changed_inputs = inputs.clone();
+    changed_inputs.spawn_mobs = !changed_inputs.spawn_mobs;
+    ensure!(
+        !spawned.is_current(streamer, session, &changed_inputs),
+        "changed spawn rules retained an observed result"
+    );
     session.end_terrain_observation(&observation)?;
     ensure!(
-        staged.is_current(streamer, session) != bound,
+        spawned.is_current(streamer, session, &inputs) != bound,
         "ended observation invalidated the wrong terrain revision"
     );
-    crate::generation_staging::discard_async(staged);
+    crate::generation_staging::discard_async(spawned);
     Ok(())
 }
 

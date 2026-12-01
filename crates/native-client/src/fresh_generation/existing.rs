@@ -3148,6 +3148,22 @@ impl StagedLiveTerrainBatch {
         self.batch.schedule.completed(pos)
     }
 
+    pub fn ready_spawn(&self, pos: native_world::loaded::ChunkPos) -> bool {
+        self.batch.schedule.ready(
+            pos,
+            native_session::worldgen::schedule::GenerationStage::Spawn,
+        )
+    }
+
+    pub fn matches_observed_spawn(
+        &self,
+        light: &CapturedStagedLight,
+        spawn: &CapturedCompletedSpawn,
+        inputs: CapturedCreatureSpawnInputs<'_>,
+    ) -> bool {
+        self.matches_sealed_observed_light(light) && spawn.matches_state(&self.batch, light, inputs)
+    }
+
     /// Record INITIALIZE_LIGHT only for saved FULL chunks or completed feature
     /// passes whose sections are registered in the same observed engine. This
     /// does not prove ticking readiness, entity completeness, or safe saving.
@@ -7050,6 +7066,43 @@ impl PreparedExistingGenerator {
         )?;
         check()?;
         Ok(CapturedCompletedSpawn::Planned(spawn))
+    }
+
+    /// Complete an ordered batch using the same observed engine and terrain.
+    /// A failure can leave partial spawn state; the caller must discard it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_staged_live_spawns(
+        &mut self,
+        batch: &mut StagedLiveTerrainBatch,
+        light: &mut CapturedStagedLight,
+        positions: impl IntoIterator<Item = native_world::loaded::ChunkPos>,
+        inputs: CapturedCreatureSpawnInputs<'_>,
+        used_uuids: &mut BTreeSet<[i32; 4]>,
+        construct: &mut impl FnMut(
+            &ResourceId,
+        )
+            -> Result<native_session::worldgen::FreshCreatureConstruction>,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Vec<CapturedCompletedSpawn>> {
+        batch.verify_sealed_observed_light(light)?;
+        let mut spawns = Vec::new();
+        for position in positions {
+            spawns.push(self.complete_captured_spawn(
+                &mut batch.batch,
+                light,
+                position,
+                inputs,
+                used_uuids,
+                construct,
+                check,
+            )?);
+        }
+        for spawn in &mut spawns {
+            check()?;
+            spawn.refresh_heightmaps(&batch.batch, light, inputs)?;
+        }
+        check()?;
+        Ok(spawns)
     }
 
     fn build_creature_plan(

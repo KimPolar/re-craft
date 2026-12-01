@@ -960,6 +960,14 @@ pub(crate) struct CapturedTerrainBatch {
     revision: Arc<()>,
 }
 
+/// Only the newly completed inputs in an expanded private schedule. Existing
+/// biome volumes remain shared with all previously completed work.
+pub(crate) struct CapturedNeighborBiomes {
+    pub references: Vec<native_world::loaded::ChunkPos>,
+    pub generated: Vec<native_world::loaded::ChunkPos>,
+    pub restored: Vec<native_world::loaded::ChunkPos>,
+}
+
 /// Caller-verified initial visible light for one frozen mixed terrain revision.
 pub(crate) struct CapturedFeatureLight {
     identity: Arc<()>,
@@ -8601,6 +8609,190 @@ impl PreparedExistingGenerator {
         batch.generated_starts.extend(generated);
         batch.schedule = expanded;
         Ok(positions)
+    }
+
+    /// Complete the reference and biome inputs newly required by an expanded
+    /// private batch. Saved biomes are restored, never regenerated. Previously
+    /// completed biome volumes and terrain revisions are left intact. On an
+    /// error or cancellation the caller must discard the private batch and
+    /// generator, because their intermediate stages may have advanced.
+    pub fn prepare_captured_neighbor_biomes(
+        &mut self,
+        batch: &mut CapturedTerrainBatch,
+        restored: &RestoredSavedTerrain,
+        evaluator: &mut native_resources::density::DensityEvaluator,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<CapturedNeighborBiomes> {
+        use native_session::worldgen::schedule::GenerationStage;
+
+        check()?;
+        ensure!(
+            Arc::ptr_eq(&self.identity, &batch.identity),
+            "neighbor biomes belong to another generation capture"
+        );
+        self.validate_restored_capture(restored)?;
+        self.context.packs().verify()?;
+        let requirements: Vec<_> = batch.schedule.requirements().collect();
+        let mut stages = BTreeMap::new();
+        for &(position, required) in &requirements {
+            check()?;
+            let completed = batch
+                .schedule
+                .completed(position)
+                .context("missing schedule entry")?;
+            if completed >= GenerationStage::Biomes {
+                ensure!(
+                    batch.biomes.chunk([position.x, position.z]).is_some(),
+                    "completed biome volume is missing"
+                );
+            }
+            if required < GenerationStage::StructureReferences
+                || completed >= GenerationStage::Biomes
+            {
+                continue;
+            }
+            ensure!(
+                completed >= GenerationStage::StructureStarts,
+                "neighbor structure starts are incomplete"
+            );
+            let key = native_persistence::world::ChunkPos {
+                x: position.x,
+                z: position.z,
+            };
+            let source = self
+                .context
+                .inputs()
+                .sources()
+                .chunks()
+                .get(&key)
+                .context("neighbor biome source was not captured")?;
+            let saved_stage = source
+                .terrain
+                .as_ref()
+                .map(|saved| -> Result<_> {
+                    ensure!(
+                        saved.data_version == native_persistence::world::TARGET_DATA_VERSION,
+                        "unsupported saved generation data version"
+                    );
+                    reject_saved_blending(&saved.document)?;
+                    let status = saved
+                        .status
+                        .as_ref()
+                        .context("saved chunk status is missing")?;
+                    let status =
+                        String::from_utf16(&status.0).context("invalid saved chunk status")?;
+                    GenerationStage::from_id(&status).context("unknown saved chunk status")
+                })
+                .transpose()?;
+            stages.insert(position, saved_stage);
+        }
+
+        let mut references = Vec::new();
+        for &(position, required) in &requirements {
+            check()?;
+            if required < GenerationStage::StructureReferences
+                || batch.schedule.completed(position) != Some(GenerationStage::StructureStarts)
+            {
+                continue;
+            }
+            ensure!(
+                batch
+                    .schedule
+                    .ready(position, GenerationStage::StructureReferences),
+                "neighbor structure reference dependencies are incomplete"
+            );
+            ensure!(
+                !batch.generated_references.contains_key(&position),
+                "neighbor structure references already exist"
+            );
+            let key = native_persistence::world::ChunkPos {
+                x: position.x,
+                z: position.z,
+            };
+            if stages
+                .get(&position)
+                .copied()
+                .flatten()
+                .is_some_and(|stage| stage >= GenerationStage::StructureReferences)
+            {
+                let saved = self.restore_saved_structure_references(key)?;
+                validate_saved_decoration_references(&saved)?;
+                batch
+                    .schedule
+                    .restore_imported([(position, GenerationStage::StructureReferences)])?;
+            } else {
+                let generated = self.collect_captured_references(
+                    &batch.schedule,
+                    position,
+                    &batch.generated_starts,
+                )?;
+                if let Some(saved) = self.context.inputs().sources().chunks()[&key]
+                    .terrain
+                    .as_ref()
+                {
+                    let mut source = (*saved.document).clone();
+                    merge_generated_structure_references(&mut source, &generated)?;
+                }
+                batch
+                    .schedule
+                    .complete(position, GenerationStage::StructureReferences)?;
+                batch.generated_references.insert(position, generated);
+            }
+            references.push(position);
+        }
+
+        let mut generated = Vec::new();
+        let mut restored_positions = Vec::new();
+        for &(position, required) in &requirements {
+            check()?;
+            if required < GenerationStage::Biomes
+                || batch
+                    .schedule
+                    .completed(position)
+                    .is_some_and(|stage| stage >= GenerationStage::Biomes)
+            {
+                continue;
+            }
+            ensure!(
+                batch.schedule.ready(position, GenerationStage::Biomes),
+                "neighbor biome dependencies are incomplete"
+            );
+            ensure!(
+                batch.biomes.chunk([position.x, position.z]).is_none(),
+                "neighbor biome volume already exists"
+            );
+            if stages
+                .get(&position)
+                .copied()
+                .flatten()
+                .is_some_and(|stage| stage >= GenerationStage::Biomes)
+            {
+                let biome = restored
+                    .biomes
+                    .get(&position)
+                    .context("saved neighbor biome is missing")?;
+                batch.biomes.insert(Arc::clone(biome))?;
+                batch
+                    .schedule
+                    .restore_imported([(position, GenerationStage::Biomes)])?;
+                restored_positions.push(position);
+            } else {
+                batch.schedule.run_biomes(
+                    &mut self.generator,
+                    evaluator,
+                    &mut batch.biomes,
+                    position,
+                )?;
+                generated.push(position);
+            }
+        }
+        check()?;
+        self.context.packs().verify()?;
+        Ok(CapturedNeighborBiomes {
+            references,
+            generated,
+            restored: restored_positions,
+        })
     }
 
     /// Build a source-bound partial structure draft. No status, terrain,

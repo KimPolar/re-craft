@@ -2,6 +2,7 @@
 use std::{
     collections::BTreeSet,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -2280,10 +2281,7 @@ fn write_private_protochunk(world: &std::path::Path, position: ChunkPos) -> Resu
 
 /// Add an early saved chunk to a copied fixture without replacing its region.
 fn append_private_structure_start(world: &std::path::Path, position: ChunkPos) -> Result<()> {
-    use std::io::{Read, Seek, SeekFrom, Write};
-
-    use flate2::{Compression, write::ZlibEncoder};
-    use native_persistence::nbt::{self, NamedTag, Tag};
+    use native_persistence::nbt::{NamedTag, Tag};
 
     let document = NamedTag {
         name: "".into(),
@@ -2302,8 +2300,84 @@ fn append_private_structure_start(world: &std::path::Path, position: ChunkPos) -
             ("example:retain".into(), Tag::String("unchanged".into())),
         ]),
     };
+    append_private_chunk(world, position, &document)
+}
+
+fn append_private_biome_stage(
+    world: &std::path::Path,
+    position: ChunkPos,
+    include_biomes: bool,
+) -> Result<()> {
+    use native_persistence::nbt::{NamedTag, Tag, TagType};
+
+    let mut fields = vec![
+        ("DataVersion".into(), Tag::Int(5023)),
+        ("xPos".into(), Tag::Int(position.x)),
+        ("zPos".into(), Tag::Int(position.z)),
+        (
+            "Status".into(),
+            Tag::String(if include_biomes {
+                "minecraft:biomes".into()
+            } else {
+                "minecraft:structure_references".into()
+            }),
+        ),
+        (
+            "structures".into(),
+            Tag::Compound(vec![
+                ("starts".into(), Tag::Compound(vec![])),
+                ("References".into(), Tag::Compound(vec![])),
+            ]),
+        ),
+        ("example:retain".into(), Tag::String("unchanged".into())),
+    ];
+    if include_biomes {
+        fields.push((
+            "sections".into(),
+            Tag::List {
+                element_type: TagType::Compound,
+                values: (-4..20)
+                    .map(|y| {
+                        Tag::Compound(vec![
+                            ("Y".into(), Tag::Byte(y)),
+                            (
+                                "biomes".into(),
+                                Tag::Compound(vec![(
+                                    "palette".into(),
+                                    Tag::List {
+                                        element_type: TagType::String,
+                                        values: vec![Tag::String("minecraft:plains".into())],
+                                    },
+                                )]),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            },
+        ));
+    }
+    append_private_chunk(
+        world,
+        position,
+        &NamedTag {
+            name: "".into(),
+            value: Tag::Compound(fields),
+        },
+    )
+}
+
+fn append_private_chunk(
+    world: &std::path::Path,
+    position: ChunkPos,
+    document: &native_persistence::nbt::NamedTag,
+) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    use flate2::{Compression, write::ZlibEncoder};
+    use native_persistence::nbt;
+
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&nbt::write(&document)?)?;
+    encoder.write_all(&nbt::write(document)?)?;
     let compressed = encoder.finish()?;
     let length = compressed.len() + 1;
     let sectors = (length + 4).div_ceil(4096);
@@ -3527,8 +3601,12 @@ fn verify_live_saved_holder_runtime(
         omit_private_test_terrain_chunk(&path, target)?;
     }
     let added_source = ChunkPos { x: 34, z: 20 };
+    let saved_biome_source = ChunkPos { x: 26, z: 20 };
+    let saved_reference_source = ChunkPos { x: 26, z: 21 };
     if extra_saved_source {
         append_private_structure_start(&path, added_source)?;
+        append_private_biome_stage(&path, saved_biome_source, true)?;
+        append_private_biome_stage(&path, saved_reference_source, false)?;
     }
     let center = ChunkPos { x: 20, z: 20 };
     let absent = ChunkPos {
@@ -3592,6 +3670,24 @@ fn verify_live_saved_holder_runtime(
         )?)
     } else {
         None
+    };
+    let neighbor_sources_before = if extra_saved_source {
+        [saved_biome_source, saved_reference_source]
+            .into_iter()
+            .map(|position| {
+                Ok((
+                    position,
+                    nbt::fingerprint(
+                        &reader
+                            .read_chunk(position.x, position.z)?
+                            .context("saved biome-stage source missing")?
+                            .document,
+                    )?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
     };
     let saved_proto = reader
         .read_chunk(proto.x, proto.z)?
@@ -3869,6 +3965,12 @@ fn verify_live_saved_holder_runtime(
             .context("saved structure source disappeared")?;
         assert_eq!(nbt::fingerprint(&after.document)?, before);
     }
+    for (position, before) in neighbor_sources_before {
+        let after = reader
+            .read_chunk(position.x, position.z)?
+            .context("saved biome-stage source disappeared")?;
+        assert_eq!(nbt::fingerprint(&after.document)?, before);
+    }
     Ok(())
 }
 
@@ -4069,9 +4171,9 @@ fn verify_live_missing_terrain(
         MissingGenerationSaveWorker, MissingGenerationSpawnInputs,
         MissingGenerationStagedAssemblyWorker, MissingGenerationStagedFeatureWorker,
         MissingGenerationStagedLightWorker, MissingGenerationTerrainWorker,
-        MissingNeighborStartPreparationResult, MissingNeighborStartPreparationWorker,
-        StagedLightOperation, StagedMissingFeatureResult, StagedMissingLightResult,
-        StagedMissingObservedDraftResult,
+        MissingNeighborBiomeWorker, MissingNeighborStartPreparationResult,
+        MissingNeighborStartPreparationWorker, StagedLightOperation, StagedMissingFeatureResult,
+        StagedMissingLightResult, StagedMissingObservedDraftResult,
     };
     use native_session::ticking_preparation::FullFutureResult;
 
@@ -4938,6 +5040,158 @@ fn verify_live_missing_terrain(
                 prepared.is_current(streamer, session, &post_inputs),
                 "prepared starts are stale"
             );
+            let previous_biome = prepared
+                .biome_chunk(target)
+                .context("completed target biome missing")?;
+            let mut stale_inputs = post_inputs.clone();
+            stale_inputs.next_sub_tick += 1;
+            let failure = match MissingNeighborBiomeWorker::start(
+                prepared,
+                streamer,
+                session,
+                stale_inputs,
+            ) {
+                Ok(_) => anyhow::bail!("stale neighbor biome inputs were accepted"),
+                Err(failure) => failure,
+            };
+            ensure!(
+                failure.error.to_string().contains("stale"),
+                "unexpected biome error"
+            );
+            let mut biome_worker = MissingNeighborBiomeWorker::start(
+                failure.prepared,
+                streamer,
+                session,
+                post_inputs.clone(),
+            )
+            .map_err(|failure| failure.error)?;
+            let post_inputs = if advanced_tick {
+                advance_saved_play_tick(runtime, session, streamer)?;
+                MissingGenerationPostprocessingInputs::capture(session)?
+            } else {
+                post_inputs
+            };
+            let deadline = Instant::now() + Duration::from_secs(180);
+            let (prepared, needs_replay) = loop {
+                runtime.update(session, streamer, Duration::ZERO)?;
+                check(runtime, streamer, session)?;
+                if let Some(result) = biome_worker.try_result(streamer, session, &post_inputs)? {
+                    match result {
+                        MissingNeighborStartPreparationResult::Completed(prepared) => {
+                            break (prepared, false);
+                        }
+                        MissingNeighborStartPreparationResult::NeedsTickReplay(prepared) => {
+                            break (prepared, true);
+                        }
+                    }
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "neighbor biome preparation timed out"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            ensure!(
+                needs_replay == advanced_tick,
+                "wrong neighbor biome timing result"
+            );
+            let prepared = if needs_replay {
+                let (paused, live) = prepared.into_replay_parts(streamer, session, &post_inputs)?;
+                let mut replay = MissingGenerationPausedTickReplayWorker::start(
+                    paused,
+                    streamer,
+                    session,
+                    post_inputs.clone(),
+                )
+                .map_err(|failure| failure.error)?;
+                let deadline = Instant::now() + Duration::from_secs(180);
+                let replayed = loop {
+                    runtime.update(session, streamer, Duration::ZERO)?;
+                    check(runtime, streamer, session)?;
+                    if let Some(result) = replay.try_result(streamer, session, &post_inputs)? {
+                        match result {
+                            MissingGenerationPausedTickReplayResult::Completed(replayed) => {
+                                break replayed;
+                            }
+                            MissingGenerationPausedTickReplayResult::Failed { error, .. } => {
+                                return Err(error);
+                            }
+                            _ => {
+                                anyhow::bail!("neighbor biome tick replay returned another result")
+                            }
+                        }
+                    }
+                    ensure!(
+                        Instant::now() < deadline,
+                        "neighbor biome tick replay timed out"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                let (paused, replayed_ticks) = replayed
+                    .into_checked_parts(streamer, session, &post_inputs)
+                    .map_err(|failure| failure.error)?;
+                crate::generation_staging::discard_async(replayed_ticks);
+                live.bind_replayed(paused, streamer, session, post_inputs.clone())?
+            } else {
+                prepared
+            };
+            ensure!(
+                Arc::ptr_eq(
+                    &previous_biome,
+                    &prepared
+                        .biome_chunk(target)
+                        .context("completed target biome disappeared")?
+                ),
+                "completed target biome was replaced"
+            );
+            let work = prepared
+                .prepared_biomes()
+                .context("neighbor biomes missing")?;
+            ensure!(
+                !work.references.is_empty() && !work.generated.is_empty(),
+                "neighbor references or generated biomes missing"
+            );
+            let generated_position = if expected_saved_source.is_some() {
+                let restored = ChunkPos { x: 26, z: 20 };
+                let generated = ChunkPos { x: 26, z: 21 };
+                ensure!(
+                    work.restored.contains(&restored) && work.generated.contains(&generated),
+                    "saved biome and reference stages were not resumed correctly"
+                );
+                let biome = prepared
+                    .biome_chunk(restored)
+                    .context("saved biome missing")?;
+                ensure!(
+                    biome
+                        .values()
+                        .iter()
+                        .all(|id| id.namespace == "minecraft" && id.path == "plains"),
+                    "saved biome palette changed"
+                );
+                generated
+            } else {
+                work.generated[0]
+            };
+            let generated_biome = prepared
+                .biome_chunk(generated_position)
+                .context("generated neighbor biome missing")?;
+            compare_private_generated_biomes_with_java(game, generated_position, &generated_biome)?;
+            eprintln!(
+                "prepared {} neighbor references, {} generated and {} restored biomes",
+                work.references.len(),
+                work.generated.len(),
+                work.restored.len()
+            );
+            let failure = match MissingNeighborBiomeWorker::start(
+                prepared,
+                streamer,
+                session,
+                post_inputs.clone(),
+            ) {
+                Ok(_) => anyhow::bail!("completed neighbor biomes were prepared twice"),
+                Err(failure) => failure,
+            };
+            let prepared = failure.prepared;
             let (paused, live) = prepared.into_checked_parts(streamer, session, &post_inputs)?;
             ensure!(
                 paused.waiting_neighbor() == Some(position),

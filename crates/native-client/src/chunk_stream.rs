@@ -4077,6 +4077,7 @@ pub(crate) struct PreparedNeighborLiveInputs {
     added: Vec<SavedChunkPos>,
     saved: Vec<SavedChunkPos>,
     starts: Vec<ChunkPos>,
+    biomes: Option<crate::fresh_generation::existing::CapturedNeighborBiomes>,
 }
 
 impl PreparedNeighborLiveInputs {
@@ -4116,7 +4117,8 @@ impl PreparedNeighborLiveInputs {
 }
 
 /// An expanded private schedule with its newly required structure starts.
-/// Missing biomes, terrain, light and spawn stages have not yet been run.
+/// Later worker stages may also add references and biome volumes; terrain,
+/// light and spawn still need to be completed independently.
 pub(crate) struct PreparedMissingNeighborStarts {
     paused: PausedMissingPostprocessing,
     inputs: MissingGenerationPostprocessingInputs,
@@ -4145,6 +4147,24 @@ impl PreparedMissingNeighborStarts {
                     .schedule()
                     .completed(position)
                     .is_some_and(|stage| stage >= GenerationStage::StructureStarts)
+            })
+            && self.live.biomes.as_ref().is_none_or(|prepared| {
+                prepared.references.iter().all(|&position| {
+                    batch
+                        .schedule()
+                        .completed(position)
+                        .is_some_and(|stage| stage >= GenerationStage::StructureReferences)
+                }) && prepared
+                    .generated
+                    .iter()
+                    .chain(&prepared.restored)
+                    .all(|&position| {
+                        batch
+                            .schedule()
+                            .completed(position)
+                            .is_some_and(|stage| stage >= GenerationStage::Biomes)
+                            && batch.biomes().chunk([position.x, position.z]).is_some()
+                    })
             })
     }
 
@@ -4186,6 +4206,28 @@ impl PreparedMissingNeighborStarts {
 
     pub fn prepared_starts(&self) -> &[ChunkPos] {
         &self.live.starts
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepared_biomes(
+        &self,
+    ) -> Option<&crate::fresh_generation::existing::CapturedNeighborBiomes> {
+        self.live.biomes.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn biome_chunk(
+        &self,
+        position: ChunkPos,
+    ) -> Option<Arc<native_session::worldgen::QuartBiomeChunk>> {
+        self.paused
+            .spawned
+            .initialized
+            .state
+            .batch
+            .biomes()
+            .chunk([position.x, position.z])
+            .cloned()
     }
 
     pub fn into_checked_parts(
@@ -4368,6 +4410,7 @@ impl MissingNeighborStartPreparationWorker {
                             added,
                             saved,
                             starts,
+                            biomes: None,
                         },
                         paused,
                         inputs: worker_inputs,
@@ -4444,6 +4487,135 @@ impl MissingNeighborStartPreparationWorker {
 }
 
 impl Drop for MissingNeighborStartPreparationWorker {
+    fn drop(&mut self) {
+        self.cancel();
+        crate::generation_staging::discard_receiver(&mut self.result);
+    }
+}
+
+pub(crate) struct MissingNeighborBiomeStartError {
+    pub prepared: PreparedMissingNeighborStarts,
+    pub error: anyhow::Error,
+}
+
+/// Runs only the newly required reference and biome stages. The paused pass
+/// and its live guards remain attached, including across a later tick replay.
+pub(crate) struct MissingNeighborBiomeWorker {
+    observed: MissingGenerationTargets,
+    inputs: MissingGenerationPostprocessingInputs,
+    cancelled: Arc<AtomicBool>,
+    result: Receiver<Result<PreparedMissingNeighborStarts>>,
+    finished: bool,
+}
+
+impl MissingNeighborBiomeWorker {
+    pub fn start(
+        prepared: PreparedMissingNeighborStarts,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: MissingGenerationPostprocessingInputs,
+    ) -> std::result::Result<Self, MissingNeighborBiomeStartError> {
+        if !prepared.is_current(streamer, session, &inputs) || prepared.live.biomes.is_some() {
+            return Err(MissingNeighborBiomeStartError {
+                prepared,
+                error: anyhow::anyhow!("neighbor inputs are stale or biomes already prepared"),
+            });
+        }
+        let observed = prepared.paused.spawned.initialized.state.observed.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let (sender, result) = mpsc::channel();
+        crate::generation_staging::spawn_with_payload(
+            prepared,
+            move |mut prepared| {
+                let work = (|| -> Result<_> {
+                    let state = &mut prepared.paused.spawned.initialized.state;
+                    let stamp = state.observed.stamp.clone();
+                    let check = || -> Result<()> {
+                        anyhow::ensure!(
+                            !worker_cancelled.load(Ordering::Acquire) && stamp.is_current(),
+                            "neighbor biome preparation was cancelled or became stale"
+                        );
+                        Ok(())
+                    };
+                    let biomes = state.generator.prepare_captured_neighbor_biomes(
+                        &mut state.batch,
+                        &state.restored,
+                        &mut state.evaluator,
+                        &check,
+                    )?;
+                    check()?;
+                    prepared.live.biomes = Some(biomes);
+                    Ok(prepared)
+                })();
+                let _ = sender.send(work);
+            },
+            |task| {
+                thread::Builder::new()
+                    .name("missing-neighbor-biomes".into())
+                    .spawn(task)
+                    .map(|_| ())
+            },
+        )
+        .map_err(|(prepared, error)| MissingNeighborBiomeStartError {
+            prepared,
+            error: anyhow::Error::new(error).context("cannot start neighbor biome preparation"),
+        })?;
+        Ok(Self {
+            observed,
+            inputs,
+            cancelled,
+            result,
+            finished: false,
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn try_result(
+        &mut self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> Result<Option<MissingNeighborStartPreparationResult>> {
+        if self.finished {
+            return Ok(None);
+        }
+        let result = match self.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                self.finished = true;
+                anyhow::bail!("neighbor biome preparation stopped unexpectedly");
+            }
+        };
+        self.finished = true;
+        let prepared = result?;
+        if self.cancelled.load(Ordering::Acquire)
+            || !self.observed.is_current(streamer, session)
+            || prepared.inputs != self.inputs
+        {
+            crate::generation_staging::discard_async(prepared);
+            anyhow::bail!("neighbor biome preparation was cancelled or became stale");
+        }
+        if prepared.is_current(streamer, session, inputs) {
+            Ok(Some(MissingNeighborStartPreparationResult::Completed(
+                prepared,
+            )))
+        } else if prepared.can_replay_ticks(streamer, session, inputs) {
+            Ok(Some(
+                MissingNeighborStartPreparationResult::NeedsTickReplay(prepared),
+            ))
+        } else {
+            crate::generation_staging::discard_async(prepared);
+            anyhow::bail!("live inputs changed during neighbor biome preparation");
+        }
+    }
+}
+
+impl Drop for MissingNeighborBiomeWorker {
     fn drop(&mut self) {
         self.cancel();
         crate::generation_staging::discard_receiver(&mut self.result);

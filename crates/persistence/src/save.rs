@@ -3550,6 +3550,12 @@ impl GenerationSettingsSnapshot {
     pub fn seed(&self) -> i64 {
         self.seed
     }
+
+    pub(crate) fn matches_capture(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.session.shared, &other.session.shared)
+            && self.seed == other.seed
+            && self.raw == other.raw
+    }
 }
 
 /// Identity of the world state used for one asynchronous read request.
@@ -3585,6 +3591,11 @@ impl WorldReadStamp {
     /// Check identity, not merely an epoch that another world may also have.
     pub fn belongs_to_session(&self, session: &WorldSessionGuard) -> bool {
         Arc::ptr_eq(&self.session.shared, &session.shared)
+    }
+
+    /// Compare both the locked world session and its observed write epoch.
+    pub fn same_revision(&self, other: &Self) -> bool {
+        self.epoch == other.epoch && Arc::ptr_eq(&self.session.shared, &other.session.shared)
     }
 
     pub fn is_current(&self) -> bool {
@@ -3843,6 +3854,12 @@ pub(crate) struct WorldCaptureGuard {
 impl WorldCaptureGuard {
     pub(crate) fn session(&self) -> WorldSessionGuard {
         self._guard.session.clone()
+    }
+
+    pub(crate) fn read_stamp(&self) -> WorldReadStamp {
+        let session = self.session();
+        let epoch = session.shared.write_epoch.load(Ordering::Acquire);
+        WorldReadStamp { session, epoch }
     }
 
     pub(crate) fn generation_settings(&self) -> Result<GenerationSettingsSnapshot> {
@@ -12815,6 +12832,375 @@ mod tests {
                 .is_some()
         );
         assert!(session.acquire_write().is_ok());
+    }
+
+    fn generation_extension_fixture() -> (tempfile::TempDir, PathBuf, Vec<u8>) {
+        let world = test_world();
+        let (region_path, mut region, _) = fixture(world.path());
+        let mut original = chunk(0, "original");
+        let Tag::Compound(fields) = &mut original.value else {
+            unreachable!()
+        };
+        fields.push((
+            "unknown_nan".into(),
+            Tag::Float(f32::from_bits(0x7fc0_1234)),
+        ));
+        store_record(&mut region, 0, 2, &original, 1);
+        fs::write(&region_path, &region).unwrap();
+        let settings_dir = world.path().join("data/minecraft");
+        fs::create_dir_all(&settings_dir).unwrap();
+        let settings = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![
+                ("DataVersion".into(), Tag::Int(TARGET_DATA_VERSION)),
+                (
+                    "data".into(),
+                    Tag::Compound(vec![("seed".into(), Tag::Long(42))]),
+                ),
+            ]),
+        };
+        fs::write(
+            settings_dir.join("world_gen_settings.dat"),
+            nbt::write(&settings).unwrap(),
+        )
+        .unwrap();
+        let pack = world.path().join("datapacks/test.zip");
+        fs::create_dir_all(pack.parent().unwrap()).unwrap();
+        fs::write(pack, b"original pack").unwrap();
+        for (name, document) in [
+            ("entities", entity_chunk(0, vec![])),
+            ("poi", poi_document()),
+        ] {
+            let dir = world
+                .path()
+                .join("dimensions/minecraft/overworld")
+                .join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let mut sidecar = vec![0u8; 3 * SECTOR_SIZE as usize];
+            store_record(&mut sidecar, 0, 2, &document, 1);
+            fs::write(dir.join("r.0.0.mca"), sidecar).unwrap();
+        }
+        (world, region_path, region)
+    }
+
+    #[test]
+    fn generation_context_extension_retains_original_inputs_and_rejects_stale_results() -> Result<()>
+    {
+        use crate::world::WorldReader;
+        let (world, _, _) = generation_extension_fixture();
+        let mut reader =
+            WorldReader::open_for_session(world.path(), DimensionId::parse("overworld")?)?;
+        let session = reader.session_guard().context("session missing")?;
+        let stamp = session.read_stamp()?;
+        let original = ChunkPos { x: 0, z: 0 };
+        let absent = ChunkPos { x: 3, z: 0 };
+        let first = ChunkPos { x: 1, z: 0 };
+        let second = ChunkPos { x: 4, z: 0 };
+        let external = ChunkPos { x: 2, z: 0 };
+        let mut context = reader.capture_generation_context([original, absent])?;
+        assert!(context.stamp().same_revision(&stamp));
+        let original_document = Arc::clone(
+            &context.inputs().sources().chunks()[&original]
+                .terrain
+                .as_ref()
+                .context("original terrain missing")?
+                .document,
+        );
+        let packs = Arc::clone(context.packs());
+        let extension = reader.capture_generation_context_extension_checked(
+            &context,
+            &stamp,
+            [first, second],
+            || Ok(()),
+        )?;
+        assert_eq!(
+            extension.additions().keys().copied().collect::<Vec<_>>(),
+            vec![first, second]
+        );
+        assert!(extension.additions()[&first].terrain.is_some());
+        assert!(extension.additions()[&second].terrain.is_none());
+        assert_eq!(context.inputs().sources().chunks().len(), 2);
+
+        let pending = reader.capture_generation_context_extension_checked(
+            &context,
+            &stamp,
+            [external],
+            || Ok(()),
+        )?;
+        let noop = reader.capture_generation_context_extension_checked(
+            &context,
+            &stamp,
+            [original],
+            || Ok(()),
+        )?;
+        assert!(noop.attach(&mut context)?.is_empty());
+        assert!(pending.is_current_for(&context));
+        let mut other = reader.capture_generation_context([original])?;
+        let wrong = reader.capture_generation_context_extension_checked(
+            &context,
+            &stamp,
+            [second],
+            || Ok(()),
+        )?;
+        assert!(wrong.attach(&mut other).is_err());
+        assert_eq!(other.inputs().sources().chunks().len(), 1);
+
+        assert_eq!(extension.attach(&mut context)?, vec![first, second]);
+        assert!(!pending.is_current_for(&context));
+        assert!(pending.attach(&mut context).is_err());
+        assert_eq!(context.inputs().sources().chunks().len(), 4);
+        assert!(Arc::ptr_eq(&packs, context.packs()));
+        assert!(Arc::ptr_eq(
+            &original_document,
+            &context.inputs().sources().chunks()[&original]
+                .terrain
+                .as_ref()
+                .unwrap()
+                .document,
+        ));
+        let external_capture = reader.capture_generation_context_extension_checked(
+            &context,
+            &stamp,
+            [external],
+            || Ok(()),
+        )?;
+        assert_eq!(external_capture.attach(&mut context)?, vec![external]);
+        let mut plan = WorldSavePlan::new();
+        plan.add_generation_context(&context)?;
+        assert_eq!(plan.generation_dependencies.len(), 15);
+
+        let pending = reader.capture_generation_context_extension_checked(
+            &context,
+            &stamp,
+            [ChunkPos { x: 5, z: 0 }],
+            || Ok(()),
+        )?;
+        drop(session.acquire_write()?);
+        assert!(!pending.is_current_for(&context));
+        assert!(pending.attach(&mut context).is_err());
+        assert_eq!(context.inputs().sources().chunks().len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn generation_context_extension_is_atomic_when_inputs_change_or_cancel() -> Result<()> {
+        use crate::world::WorldReader;
+        for change in [
+            "terrain",
+            "entities",
+            "poi",
+            "settings",
+            "pack",
+            "selection",
+            "epoch",
+            "cancel",
+            "duplicate",
+        ] {
+            let (world, region_path, mut region) = generation_extension_fixture();
+            let mut reader =
+                WorldReader::open_for_session(world.path(), DimensionId::parse("overworld")?)?;
+            let session = reader.session_guard().context("session missing")?;
+            let stamp = session.read_stamp()?;
+            let original = ChunkPos { x: 0, z: 0 };
+            let absent = ChunkPos { x: 3, z: 0 };
+            let context = reader.capture_generation_context([original, absent])?;
+            let old_document = Arc::clone(
+                &context.inputs().sources().chunks()[&original]
+                    .terrain
+                    .as_ref()
+                    .unwrap()
+                    .document,
+            );
+            match change {
+                "terrain" => {
+                    store_record(&mut region, 0, 2, &chunk(0, "changed"), 2);
+                    fs::write(&region_path, &region)?;
+                }
+                "entities" | "poi" => {
+                    let mut document = if change == "entities" {
+                        entity_chunk(0, vec![])
+                    } else {
+                        poi_document()
+                    };
+                    let Tag::Compound(fields) = &mut document.value else {
+                        unreachable!()
+                    };
+                    fields.push(("extension_changed".into(), Tag::Int(1)));
+                    let mut sidecar = vec![0u8; 3 * SECTOR_SIZE as usize];
+                    store_record(&mut sidecar, 0, 2, &document, 2);
+                    fs::write(
+                        world
+                            .path()
+                            .join("dimensions/minecraft/overworld")
+                            .join(change)
+                            .join("r.0.0.mca"),
+                        sidecar,
+                    )?;
+                }
+                "settings" => {
+                    let settings = NamedTag {
+                        name: "".into(),
+                        value: Tag::Compound(vec![
+                            ("DataVersion".into(), Tag::Int(TARGET_DATA_VERSION)),
+                            (
+                                "data".into(),
+                                Tag::Compound(vec![("seed".into(), Tag::Long(43))]),
+                            ),
+                        ]),
+                    };
+                    fs::write(
+                        world.path().join("data/minecraft/world_gen_settings.dat"),
+                        nbt::write(&settings)?,
+                    )?;
+                }
+                "pack" => fs::write(world.path().join("datapacks/test.zip"), b"changed pack")?,
+                "selection" => {
+                    let (_, mut level) = crate::anvil::read_level_document(world.path())?;
+                    let Tag::Compound(root) = &mut level.value else {
+                        unreachable!()
+                    };
+                    let Tag::Compound(data) = &mut root
+                        .iter_mut()
+                        .find(|(key, _)| key.matches("Data"))
+                        .unwrap()
+                        .1
+                    else {
+                        unreachable!()
+                    };
+                    data.push((
+                        "enabled_features".into(),
+                        Tag::List {
+                            element_type: TagType::String,
+                            values: vec![
+                                Tag::String("minecraft:vanilla".into()),
+                                Tag::String("minecraft:trade_rebalance".into()),
+                            ],
+                        },
+                    ));
+                    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+                    gzip.write_all(&nbt::write(&level)?)?;
+                    fs::write(world.path().join("level.dat"), gzip.finish()?)?;
+                }
+                "epoch" => drop(session.acquire_write()?),
+                "cancel" | "duplicate" => {}
+                _ => unreachable!(),
+            }
+            let positions = if change == "duplicate" {
+                vec![ChunkPos { x: 4, z: 0 }, ChunkPos { x: 4, z: 0 }]
+            } else {
+                vec![ChunkPos { x: 1, z: 0 }, ChunkPos { x: 4, z: 0 }]
+            };
+            let mut checks = 0;
+            let result = reader.capture_generation_context_extension_checked(
+                &context,
+                &stamp,
+                positions,
+                || {
+                    checks += 1;
+                    ensure!(change != "cancel" || checks < 5, "cancelled by test");
+                    Ok(())
+                },
+            );
+            let error = match result {
+                Ok(_) => anyhow::bail!("{change} was accepted"),
+                Err(error) => format!("{error:#}"),
+            };
+            let expected = match change {
+                "terrain" => "terrain source changed",
+                "entities" => "entities source changed",
+                "poi" => "POI source changed",
+                "settings" => "settings changed",
+                "pack" => "source data packs changed",
+                "selection" => "selection changed",
+                "epoch" => "stale",
+                "cancel" => "cancelled by test",
+                "duplicate" => "duplicate",
+                _ => unreachable!(),
+            };
+            assert!(error.contains(expected), "{change}: {error}");
+            assert_eq!(context.inputs().sources().chunks().len(), 2, "{change}");
+            assert!(
+                Arc::ptr_eq(
+                    &old_document,
+                    &context.inputs().sources().chunks()[&original]
+                        .terrain
+                        .as_ref()
+                        .unwrap()
+                        .document
+                ),
+                "{change}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generation_context_extension_checks_world_dimension_and_capture_lease() -> Result<()> {
+        use crate::world::WorldReader;
+        let (world, _, _) = generation_extension_fixture();
+        let (other_world, _, _) = generation_extension_fixture();
+        let dimension = DimensionId::parse("overworld")?;
+        let mut reader = WorldReader::open_for_session(world.path(), dimension.clone())?;
+        let mut other = WorldReader::open_for_session(other_world.path(), dimension)?;
+        let session = reader.session_guard().context("session missing")?;
+        let stamp = session.read_stamp()?;
+        let position = ChunkPos { x: 0, z: 0 };
+        let context = reader.capture_generation_context([position])?;
+        let other_stamp = other
+            .session_guard()
+            .context("other session missing")?
+            .read_stamp()?;
+        assert!(
+            other
+                .capture_generation_context_extension_checked(&context, &stamp, [position], || Ok(
+                    ()
+                ))
+                .is_err()
+        );
+        assert!(
+            reader
+                .capture_generation_context_extension_checked(
+                    &context,
+                    &other_stamp,
+                    [position],
+                    || Ok(())
+                )
+                .is_err()
+        );
+        let mut nether = WorldReader::open_with_session(
+            world.path(),
+            DimensionId::parse("the_nether")?,
+            session.clone(),
+        )?;
+        assert!(
+            nether
+                .capture_generation_context_extension_checked(&context, &stamp, [position], || Ok(
+                    ()
+                ))
+                .is_err()
+        );
+        let mut checked_lease = false;
+        let mut checks = 0;
+        let extension = reader.capture_generation_context_extension_checked(
+            &context,
+            &stamp,
+            [ChunkPos { x: 1, z: 0 }],
+            || {
+                checks += 1;
+                if checks == 3 {
+                    ensure!(
+                        session.acquire_write().is_err(),
+                        "writer entered during capture"
+                    );
+                    checked_lease = true;
+                }
+                Ok(())
+            },
+        )?;
+        assert!(checked_lease, "capture did not exclude the writer");
+        assert!(extension.is_current_for(&context));
+        assert_eq!(context.inputs().sources().chunks().len(), 1);
+        Ok(())
     }
 
     #[test]

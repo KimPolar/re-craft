@@ -3711,6 +3711,8 @@ fn verify_live_saved_holder_runtime(
             &assignment,
             captured,
             &game,
+            &path,
+            reader.session_guard().context("test world lock missing")?,
             required_target.is_some(),
         )?;
     } else {
@@ -3926,11 +3928,15 @@ fn verify_live_missing_terrain(
     assignment: &crate::saved_full_stream::MissingHolderGeneration,
     captured: crate::chunk_stream::CapturedMissingGeneration,
     game: &std::path::Path,
+    world_dir: &std::path::Path,
+    world_guard: native_persistence::save::WorldSessionGuard,
     through_features: bool,
 ) -> Result<()> {
     use crate::chunk_stream::{
-        MissingGenerationBiomeWorker, MissingGenerationObservedDraftWorker,
-        MissingGenerationObservedSpawnWorker, MissingGenerationPostprocessingInputs,
+        MissingGenerationBiomeWorker, MissingGenerationNeighborCaptureResult,
+        MissingGenerationNeighborCaptureWorker, MissingGenerationObservedDraftWorker,
+        MissingGenerationObservedSpawnWorker, MissingGenerationPausedTickReplayResult,
+        MissingGenerationPausedTickReplayWorker, MissingGenerationPostprocessingInputs,
         MissingGenerationPostprocessingResult, MissingGenerationPostprocessingWorker,
         MissingGenerationPrepareWorker, MissingGenerationSaveWorker, MissingGenerationSpawnInputs,
         MissingGenerationStagedAssemblyWorker, MissingGenerationStagedFeatureWorker,
@@ -4538,6 +4544,159 @@ fn verify_live_missing_terrain(
                     && paused.is_current(streamer, session, &post_inputs),
                 "failed retry changed the paused pass"
             );
+            let wrong_dimension = match MissingGenerationNeighborCaptureWorker::start_opening(
+                paused,
+                streamer,
+                session,
+                post_inputs.clone(),
+                world_dir.to_path_buf(),
+                DimensionId::parse("the_nether")?,
+                world_guard.clone(),
+            ) {
+                Ok(_) => anyhow::bail!("neighbor capture accepted another dimension"),
+                Err(failure) => failure,
+            };
+            ensure!(
+                wrong_dimension.error.to_string().contains("dimension"),
+                "unexpected dimension error"
+            );
+            let mut cancelled = MissingGenerationNeighborCaptureWorker::start_opening(
+                wrong_dimension.paused,
+                streamer,
+                session,
+                post_inputs.clone(),
+                world_dir.to_path_buf(),
+                DimensionId::parse("overworld")?,
+                world_guard.clone(),
+            )
+            .map_err(|failure| failure.error)?;
+            cancelled.cancel();
+            let deadline = Instant::now() + Duration::from_secs(180);
+            let paused = loop {
+                runtime.update(session, streamer, Duration::ZERO)?;
+                check(runtime, streamer, session)?;
+                if let Some(result) = cancelled.try_result(streamer, session, &post_inputs)? {
+                    match result {
+                        MissingGenerationNeighborCaptureResult::Cancelled { paused } => {
+                            break paused;
+                        }
+                        _ => anyhow::bail!("cancelled neighbor capture returned another result"),
+                    }
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "neighbor capture cancellation timed out"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            ensure!(
+                paused.is_current(streamer, session, &post_inputs),
+                "cancelled capture lost the paused pass"
+            );
+            let mut capture = MissingGenerationNeighborCaptureWorker::start_opening(
+                paused,
+                streamer,
+                session,
+                post_inputs.clone(),
+                world_dir.to_path_buf(),
+                DimensionId::parse("overworld")?,
+                world_guard,
+            )
+            .map_err(|failure| failure.error)?;
+            // With mob spawning disabled, the completed empty spawn has no
+            // clock-dependent plan. Advance the live session while the disk
+            // capture runs and retain its result across a tick replay.
+            let advanced_tick = !post_inputs.spawn.spawn_mobs;
+            let post_inputs = if advanced_tick {
+                advance_saved_play_tick(runtime, session, streamer)?;
+                MissingGenerationPostprocessingInputs::capture(session)?
+            } else {
+                post_inputs
+            };
+            let deadline = Instant::now() + Duration::from_secs(180);
+            let (captured, needs_replay) = loop {
+                runtime.update(session, streamer, Duration::ZERO)?;
+                check(runtime, streamer, session)?;
+                if let Some(result) = capture.try_result(streamer, session, &post_inputs)? {
+                    match result {
+                        MissingGenerationNeighborCaptureResult::Completed(captured) => {
+                            break (captured, false);
+                        }
+                        MissingGenerationNeighborCaptureResult::NeedsTickReplay(captured) => {
+                            break (captured, true);
+                        }
+                        MissingGenerationNeighborCaptureResult::Failed { error, .. } => {
+                            return Err(error);
+                        }
+                        _ => anyhow::bail!("neighbor capture returned another result"),
+                    }
+                }
+                ensure!(Instant::now() < deadline, "neighbor capture timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            ensure!(
+                needs_replay == advanced_tick,
+                "wrong neighbor capture timing result"
+            );
+            ensure!(captured.neighbor() == position, "captured another neighbor");
+            let added = captured.added_positions().count();
+            ensure!(added > 0, "expanded neighbor sources were not captured");
+            let (paused, schedule, extension) = if needs_replay {
+                let (paused, schedule, extension) =
+                    captured.into_replay_parts(streamer, session, &post_inputs)?;
+                let mut replay = MissingGenerationPausedTickReplayWorker::start(
+                    paused,
+                    streamer,
+                    session,
+                    post_inputs.clone(),
+                )
+                .map_err(|failure| failure.error)?;
+                let deadline = Instant::now() + Duration::from_secs(180);
+                let replayed = loop {
+                    runtime.update(session, streamer, Duration::ZERO)?;
+                    check(runtime, streamer, session)?;
+                    if let Some(result) = replay.try_result(streamer, session, &post_inputs)? {
+                        match result {
+                            MissingGenerationPausedTickReplayResult::Completed(replayed) => {
+                                break replayed;
+                            }
+                            MissingGenerationPausedTickReplayResult::Failed { error, .. } => {
+                                return Err(error);
+                            }
+                            _ => anyhow::bail!("paused tick replay returned another result"),
+                        }
+                    }
+                    ensure!(Instant::now() < deadline, "paused tick replay timed out");
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                let (paused, replayed_ticks) = replayed
+                    .into_checked_parts(streamer, session, &post_inputs)
+                    .map_err(|failure| failure.error)?;
+                crate::generation_staging::discard_async(replayed_ticks);
+                eprintln!("retained {added} neighbor dependencies through live tick replay");
+                (paused, schedule, extension)
+            } else {
+                ensure!(
+                    captured.is_current(streamer, session, &post_inputs),
+                    "neighbor capture was stale"
+                );
+                captured.into_checked_parts(streamer, session, &post_inputs)?
+            };
+            ensure!(
+                schedule.required(position)
+                    == Some(native_session::worldgen::schedule::GenerationStage::Spawn),
+                "neighbor spawn stage was not requested"
+            );
+            ensure!(
+                extension.additions().len() == added,
+                "neighbor capture coverage changed"
+            );
+            ensure!(
+                paused.waiting_neighbor() == Some(position),
+                "capture changed the paused callback"
+            );
+            crate::generation_staging::discard_async((schedule, extension));
+            eprintln!("captured {added} additional dependencies for {position:?}");
             session.end_terrain_observation(&observation)?;
             ensure!(
                 paused.is_current(streamer, session, &post_inputs) != bound,

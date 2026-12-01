@@ -8369,6 +8369,33 @@ impl PreparedExistingGenerator {
         self.context.inputs()
     }
 
+    /// Capture only newly required sources while checking every original
+    /// input against the same world and data-pack revision.
+    pub fn capture_schedule_extension(
+        &self,
+        reader: &mut WorldReader,
+        stamp: &native_persistence::save::WorldReadStamp,
+        schedule: &GenerationSchedule,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<native_persistence::world::GenerationContextExtension> {
+        let captured = self.context.inputs().sources().chunks();
+        let missing = schedule.requirements().filter_map(|(position, _)| {
+            let position = native_persistence::world::ChunkPos {
+                x: position.x,
+                z: position.z,
+            };
+            (!captured.contains_key(&position)).then_some(position)
+        });
+        reader.capture_generation_context_extension_checked(&self.context, stamp, missing, check)
+    }
+
+    pub fn matches_context_extension(
+        &self,
+        extension: &native_persistence::world::GenerationContextExtension,
+    ) -> bool {
+        extension.is_current_for(&self.context)
+    }
+
     /// Build a source-bound partial structure draft. No status, terrain,
     /// block entities, live changes or disk contents are updated here.
     pub fn draft_resumed_structure_starts(

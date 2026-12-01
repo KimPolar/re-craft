@@ -471,6 +471,18 @@ pub struct GenerationContextSnapshot {
     inputs: GenerationInputSnapshot,
     packs: Arc<native_resources::datapack_snapshot::DataPackSnapshot>,
     selection: DataPackSettings,
+    stamp: crate::save::WorldReadStamp,
+    identity: Arc<()>,
+    revision: Arc<()>,
+}
+
+/// Extra disk inputs validated against one unchanged generation capture.
+/// Unsaved simulation changes and generation order still need their own proof.
+pub struct GenerationContextExtension {
+    identity: Arc<()>,
+    revision: Arc<()>,
+    stamp: crate::save::WorldReadStamp,
+    additions: BTreeMap<ChunkPos, GenerationChunkSource>,
 }
 
 /// Selected data packs captured together from one locked world. Later writes
@@ -507,6 +519,61 @@ impl GenerationContextSnapshot {
 
     pub fn selection(&self) -> &DataPackSettings {
         &self.selection
+    }
+
+    pub fn stamp(&self) -> &crate::save::WorldReadStamp {
+        &self.stamp
+    }
+}
+
+impl GenerationContextExtension {
+    pub fn additions(&self) -> &BTreeMap<ChunkPos, GenerationChunkSource> {
+        &self.additions
+    }
+
+    pub fn is_current_for(&self, context: &GenerationContextSnapshot) -> bool {
+        Arc::ptr_eq(&self.identity, &context.identity)
+            && Arc::ptr_eq(&self.revision, &context.revision)
+            && self.stamp.same_revision(&context.stamp)
+            && self.stamp.is_current()
+    }
+
+    /// Attach the additional sources atomically while holding the read gate.
+    /// Disk, live-session and generation dependencies must still be checked
+    /// again before any generated data is published or saved.
+    pub fn attach(self, context: &mut GenerationContextSnapshot) -> Result<Vec<ChunkPos>> {
+        let _lease = self.stamp.lock_current()?;
+        ensure!(
+            self.is_current_for(context),
+            "generation context extension is stale"
+        );
+        ensure!(
+            self.additions.keys().all(|position| !context
+                .inputs
+                .sources
+                .chunks
+                .contains_key(position)),
+            "generation context extension overlaps existing sources"
+        );
+        let positions = self.additions.keys().copied().collect();
+        if self.additions.is_empty() {
+            return Ok(positions);
+        }
+        context.inputs.sources.chunks.extend(self.additions);
+        context.revision = Arc::new(());
+        Ok(positions)
+    }
+}
+
+fn same_captured_document(
+    left: Option<&Arc<NamedTag>>,
+    right: Option<&Arc<NamedTag>>,
+) -> Result<bool> {
+    match (left, right) {
+        (None, None) => Ok(true),
+        (Some(left), Some(right)) if Arc::ptr_eq(left, right) => Ok(true),
+        (Some(left), Some(right)) => Ok(nbt::write(left)? == nbt::write(right)?),
+        _ => Ok(false),
     }
 }
 
@@ -1560,6 +1627,123 @@ impl WorldReader {
             inputs,
             packs,
             selection,
+            stamp: lease.read_stamp(),
+            identity: Arc::new(()),
+            revision: Arc::new(()),
+        })
+    }
+
+    /// Capture additional generation sources without changing the original
+    /// context. Existing terrain, entity and POI entries are reread and must
+    /// still match. A caller can validate live state and attach the result
+    /// later; cancellation or any mismatch leaves the context untouched.
+    pub fn capture_generation_context_extension_checked(
+        &mut self,
+        context: &GenerationContextSnapshot,
+        expected: &crate::save::WorldReadStamp,
+        positions: impl IntoIterator<Item = ChunkPos>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<GenerationContextExtension> {
+        check()?;
+        let session = self
+            .session_guard
+            .clone()
+            .context("generation extension requires a locked world session")?;
+        ensure!(
+            expected.belongs_to_session(&session)
+                && expected.belongs_to_session(&context.inputs.sources.session)
+                && expected.same_revision(&context.stamp)
+                && expected.is_current(),
+            "generation context belongs to another session or is stale"
+        );
+        ensure!(
+            self.dimension == context.inputs.sources.dimension,
+            "generation context belongs to another dimension"
+        );
+        let mut requested = BTreeSet::new();
+        for position in positions {
+            ensure!(
+                requested.insert(position),
+                "duplicate generation extension chunk"
+            );
+        }
+        let mut all: BTreeSet<_> = context.inputs.sources.chunks.keys().copied().collect();
+        all.extend(requested);
+        let lease = session.acquire_capture()?;
+        ensure!(
+            expected.same_revision(&lease.read_stamp()) && expected.is_current(),
+            "generation context became stale"
+        );
+        check()?;
+        context.packs.verify()?;
+        lease.verify_data_pack_source(&context.packs)?;
+        ensure!(
+            lease.data_pack_settings()? == context.selection,
+            "generation data pack selection changed"
+        );
+        ensure!(
+            context
+                .inputs
+                .settings
+                .matches_capture(&lease.generation_settings()?),
+            "generation settings changed"
+        );
+        let mut captured = self.capture_generation_sources_in_checked(&lease, all, &mut check)?;
+        for (&position, previous) in &context.inputs.sources.chunks {
+            check()?;
+            let current = captured
+                .chunks
+                .get(&position)
+                .context("existing generation source was not recaptured")?;
+            for (kind, before, after) in [
+                (
+                    "terrain",
+                    previous.terrain.as_ref().map(|value| &value.document),
+                    current.terrain.as_ref().map(|value| &value.document),
+                ),
+                (
+                    "entities",
+                    previous.entities.as_ref().map(|value| &value.document),
+                    current.entities.as_ref().map(|value| &value.document),
+                ),
+                (
+                    "POI",
+                    previous.poi.as_ref().map(|value| &value.document),
+                    current.poi.as_ref().map(|value| &value.document),
+                ),
+            ] {
+                ensure!(
+                    same_captured_document(before, after)?,
+                    "generation {kind} source changed at {}, {}",
+                    position.x,
+                    position.z
+                );
+            }
+        }
+        check()?;
+        context.packs.verify()?;
+        lease.verify_data_pack_source(&context.packs)?;
+        ensure!(
+            lease.data_pack_settings()? == context.selection,
+            "generation data pack selection changed"
+        );
+        ensure!(
+            context
+                .inputs
+                .settings
+                .matches_capture(&lease.generation_settings()?),
+            "generation settings changed"
+        );
+        ensure!(expected.is_current(), "generation context became stale");
+        check()?;
+        for position in context.inputs.sources.chunks.keys() {
+            captured.chunks.remove(position);
+        }
+        Ok(GenerationContextExtension {
+            identity: Arc::clone(&context.identity),
+            revision: Arc::clone(&context.revision),
+            stamp: expected.clone(),
+            additions: captured.chunks,
         })
     }
 
@@ -1608,6 +1792,15 @@ impl WorldReader {
         lease: &crate::save::WorldCaptureGuard,
         positions: impl IntoIterator<Item = ChunkPos>,
     ) -> Result<GenerationSourceSnapshot> {
+        self.capture_generation_sources_in_checked(lease, positions, || Ok(()))
+    }
+
+    fn capture_generation_sources_in_checked(
+        &mut self,
+        lease: &crate::save::WorldCaptureGuard,
+        positions: impl IntoIterator<Item = ChunkPos>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<GenerationSourceSnapshot> {
         let session = lease.session();
         ensure!(
             session.matches_root(&self.root),
@@ -1619,6 +1812,7 @@ impl WorldReader {
         let poi_dir = self.dimension.poi_region_dir(&self.root);
         let mut chunks = BTreeMap::new();
         for position in positions {
+            check()?;
             ensure!(
                 !chunks.contains_key(&position),
                 "duplicate generation source chunk"
@@ -1645,6 +1839,7 @@ impl WorldReader {
                 },
             );
         }
+        check()?;
         ensure!(!chunks.is_empty(), "no generation source chunks");
         Ok(GenerationSourceSnapshot {
             session,

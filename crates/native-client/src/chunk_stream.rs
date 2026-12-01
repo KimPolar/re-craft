@@ -3688,6 +3688,351 @@ impl PausedMissingPostprocessing {
     }
 }
 
+/// Additional disk sources for the exact neighbor requested by a paused
+/// callback. The paused pass and its original capture are not modified.
+pub(crate) struct CapturedMissingNeighborDependencies {
+    paused: PausedMissingPostprocessing,
+    inputs: MissingGenerationPostprocessingInputs,
+    neighbor: ChunkPos,
+    schedule: native_session::worldgen::schedule::GenerationSchedule,
+    extension: native_persistence::world::GenerationContextExtension,
+}
+
+impl CapturedMissingNeighborDependencies {
+    fn matches_capture(&self) -> bool {
+        self.paused.waiting_neighbor() == Some(self.neighbor)
+            && self.schedule.required(self.neighbor).is_some_and(|stage| {
+                stage >= native_session::worldgen::schedule::GenerationStage::Spawn
+            })
+            && self
+                .paused
+                .spawned
+                .initialized
+                .state
+                .generator
+                .matches_context_extension(&self.extension)
+    }
+
+    pub fn is_current(
+        &self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> bool {
+        self.inputs == *inputs
+            && self.paused.is_current(streamer, session, inputs)
+            && self.matches_capture()
+    }
+
+    fn can_replay_ticks(
+        &self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> bool {
+        self.inputs == self.paused.inputs
+            && self.paused.can_replay_ticks(streamer, session, inputs)
+            && self.matches_capture()
+    }
+
+    pub fn neighbor(&self) -> ChunkPos {
+        self.neighbor
+    }
+
+    pub fn added_positions(&self) -> impl Iterator<Item = SavedChunkPos> + '_ {
+        self.extension.additions().keys().copied()
+    }
+
+    pub fn into_checked_parts(
+        self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> Result<(
+        PausedMissingPostprocessing,
+        native_session::worldgen::schedule::GenerationSchedule,
+        native_persistence::world::GenerationContextExtension,
+    )> {
+        if !self.is_current(streamer, session, inputs) {
+            crate::generation_staging::discard_async(self);
+            anyhow::bail!("neighbor capture is stale");
+        }
+        Ok((self.paused, self.schedule, self.extension))
+    }
+
+    /// Keep the captured extension while replaying a compatible tick change.
+    pub fn into_replay_parts(
+        self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> Result<(
+        PausedMissingPostprocessing,
+        native_session::worldgen::schedule::GenerationSchedule,
+        native_persistence::world::GenerationContextExtension,
+    )> {
+        if !self.can_replay_ticks(streamer, session, inputs) {
+            crate::generation_staging::discard_async(self);
+            anyhow::bail!("neighbor capture cannot be replayed against current ticks");
+        }
+        Ok((self.paused, self.schedule, self.extension))
+    }
+
+    /// Discard the separate capture without changing the paused callback.
+    pub fn into_paused(self) -> PausedMissingPostprocessing {
+        let Self {
+            paused,
+            schedule,
+            extension,
+            ..
+        } = self;
+        crate::generation_staging::discard_async((schedule, extension));
+        paused
+    }
+}
+
+pub(crate) struct MissingGenerationNeighborCaptureStartError {
+    pub paused: PausedMissingPostprocessing,
+    pub error: anyhow::Error,
+}
+
+pub(crate) enum MissingGenerationNeighborCaptureResult {
+    Completed(CapturedMissingNeighborDependencies),
+    NeedsTickReplay(CapturedMissingNeighborDependencies),
+    Cancelled {
+        paused: PausedMissingPostprocessing,
+    },
+    NeedsPausedTickReplay {
+        paused: PausedMissingPostprocessing,
+        error: Option<anyhow::Error>,
+    },
+    Failed {
+        paused: PausedMissingPostprocessing,
+        error: anyhow::Error,
+    },
+}
+
+pub(crate) struct MissingGenerationNeighborCaptureWorker {
+    observed: MissingGenerationTargets,
+    inputs: MissingGenerationPostprocessingInputs,
+    cancelled: Arc<AtomicBool>,
+    result: Receiver<MissingGenerationNeighborCaptureResult>,
+    finished: bool,
+}
+
+impl MissingGenerationNeighborCaptureWorker {
+    /// Open and capture the expanded source neighborhood off the event loop.
+    /// A failed or cancelled capture returns the original paused pass.
+    pub fn start_opening(
+        paused: PausedMissingPostprocessing,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: MissingGenerationPostprocessingInputs,
+        world_dir: std::path::PathBuf,
+        dimension: native_persistence::world::DimensionId,
+        guard: native_persistence::save::WorldSessionGuard,
+    ) -> std::result::Result<Self, MissingGenerationNeighborCaptureStartError> {
+        let state = &paused.spawned.initialized.state;
+        let error = if !paused.is_current(streamer, session, &inputs) {
+            Some("paused postprocessing is stale")
+        } else if !state.observed.stamp.belongs_to_session(&guard) {
+            Some("neighbor capture belongs to another world")
+        } else if &dimension != state.generator.inputs().sources().dimension() {
+            Some("neighbor capture belongs to another dimension")
+        } else if paused.waiting_neighbor().is_none() {
+            Some("postprocessing is not waiting for a neighbor")
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            return Err(MissingGenerationNeighborCaptureStartError {
+                paused,
+                error: anyhow::anyhow!(error),
+            });
+        }
+        let observed = state.observed.clone();
+        let worker_inputs = inputs.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let (sender, result) = mpsc::channel();
+        crate::generation_staging::spawn_with_payload(
+            paused,
+            move |paused| {
+                let work = (|| -> Result<_> {
+                    let state = &paused.spawned.initialized.state;
+                    let check = || -> Result<()> {
+                        anyhow::ensure!(
+                            !worker_cancelled.load(Ordering::Acquire),
+                            "neighbor capture cancelled"
+                        );
+                        anyhow::ensure!(
+                            state.observed.stamp.is_current(),
+                            "generation capture is stale"
+                        );
+                        Ok(())
+                    };
+                    check()?;
+                    let neighbor = paused
+                        .waiting_neighbor()
+                        .context("waiting neighbor is missing")?;
+                    let mut schedule = state.batch.schedule().clone();
+                    schedule.request(
+                        neighbor,
+                        native_session::worldgen::schedule::GenerationStage::Spawn,
+                    )?;
+                    check()?;
+                    let mut reader = WorldReader::open_with_session(&world_dir, dimension, guard)?;
+                    let extension = state.generator.capture_schedule_extension(
+                        &mut reader,
+                        &state.observed.stamp,
+                        &schedule,
+                        &check,
+                    )?;
+                    check()?;
+                    Ok((neighbor, schedule, extension))
+                })();
+                let outcome = match work {
+                    Ok((neighbor, schedule, extension)) => {
+                        MissingGenerationNeighborCaptureResult::Completed(
+                            CapturedMissingNeighborDependencies {
+                                paused,
+                                inputs: worker_inputs,
+                                neighbor,
+                                schedule,
+                                extension,
+                            },
+                        )
+                    }
+                    Err(_) if worker_cancelled.load(Ordering::Acquire) => {
+                        MissingGenerationNeighborCaptureResult::Cancelled { paused }
+                    }
+                    Err(error) => MissingGenerationNeighborCaptureResult::Failed { paused, error },
+                };
+                let _ = sender.send(outcome);
+            },
+            |task| {
+                thread::Builder::new()
+                    .name("missing-generation-neighbor-capture".into())
+                    .spawn(task)
+                    .map(|_| ())
+            },
+        )
+        .map_err(
+            |(paused, error)| MissingGenerationNeighborCaptureStartError {
+                paused,
+                error: anyhow::Error::new(error).context("cannot start neighbor capture"),
+            },
+        )?;
+        Ok(Self {
+            observed,
+            inputs,
+            cancelled,
+            result,
+            finished: false,
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn try_result(
+        &mut self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> Result<Option<MissingGenerationNeighborCaptureResult>> {
+        if self.finished {
+            return Ok(None);
+        }
+        let result = match self.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                self.finished = true;
+                anyhow::bail!("neighbor capture stopped unexpectedly");
+            }
+        };
+        self.finished = true;
+        if !self.observed.is_current(streamer, session) {
+            crate::generation_staging::discard_async(result);
+            anyhow::bail!("live inputs changed during neighbor capture");
+        }
+        let cancelled = self.cancelled.load(Ordering::Acquire);
+        let result = match result {
+            MissingGenerationNeighborCaptureResult::Completed(captured)
+                if captured.inputs == self.inputs
+                    && captured.is_current(streamer, session, inputs) =>
+            {
+                if cancelled {
+                    MissingGenerationNeighborCaptureResult::Cancelled {
+                        paused: captured.into_paused(),
+                    }
+                } else {
+                    MissingGenerationNeighborCaptureResult::Completed(captured)
+                }
+            }
+            MissingGenerationNeighborCaptureResult::Completed(captured)
+                if captured.inputs == self.inputs
+                    && captured.can_replay_ticks(streamer, session, inputs) =>
+            {
+                if cancelled {
+                    MissingGenerationNeighborCaptureResult::NeedsPausedTickReplay {
+                        paused: captured.into_paused(),
+                        error: None,
+                    }
+                } else {
+                    MissingGenerationNeighborCaptureResult::NeedsTickReplay(captured)
+                }
+            }
+            MissingGenerationNeighborCaptureResult::Cancelled { paused }
+                if paused.inputs == self.inputs && paused.is_current(streamer, session, inputs) =>
+            {
+                MissingGenerationNeighborCaptureResult::Cancelled { paused }
+            }
+            MissingGenerationNeighborCaptureResult::Failed { paused, error }
+                if paused.inputs == self.inputs && paused.is_current(streamer, session, inputs) =>
+            {
+                if cancelled {
+                    MissingGenerationNeighborCaptureResult::Cancelled { paused }
+                } else {
+                    MissingGenerationNeighborCaptureResult::Failed { paused, error }
+                }
+            }
+            MissingGenerationNeighborCaptureResult::Cancelled { paused }
+                if paused.inputs == self.inputs
+                    && paused.can_replay_ticks(streamer, session, inputs) =>
+            {
+                MissingGenerationNeighborCaptureResult::NeedsPausedTickReplay {
+                    paused,
+                    error: None,
+                }
+            }
+            MissingGenerationNeighborCaptureResult::Failed { paused, error }
+                if paused.inputs == self.inputs
+                    && paused.can_replay_ticks(streamer, session, inputs) =>
+            {
+                MissingGenerationNeighborCaptureResult::NeedsPausedTickReplay {
+                    paused,
+                    error: (!cancelled).then_some(error),
+                }
+            }
+            stale => {
+                crate::generation_staging::discard_async(stale);
+                anyhow::bail!("paused postprocessing became stale during neighbor capture");
+            }
+        };
+        Ok(Some(result))
+    }
+}
+
+impl Drop for MissingGenerationNeighborCaptureWorker {
+    fn drop(&mut self) {
+        self.cancel();
+        crate::generation_staging::discard_receiver(&mut self.result);
+    }
+}
+
 pub(crate) struct MissingGenerationPostprocessingResumeError {
     pub paused: PausedMissingPostprocessing,
     pub error: anyhow::Error,

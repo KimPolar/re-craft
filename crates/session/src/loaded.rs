@@ -9668,7 +9668,9 @@ impl LoadedSession {
                 (Some(SavedPoiData::Missing), None) => {}
                 (Some(SavedPoiData::Present(actual)), Some(expected)) => {
                     anyhow::ensure!(
-                        actual.document.as_ref() == expected.as_ref(),
+                        Arc::ptr_eq(&actual.document, expected)
+                            || native_persistence::nbt::write(&actual.document)?
+                                == native_persistence::nbt::write(expected)?,
                         "live POI differs from captured input at {position:?}"
                     );
                 }
@@ -42186,6 +42188,10 @@ pub(crate) mod tests {
                     Tag::Int(native_persistence::world::TARGET_DATA_VERSION),
                 ),
                 ("Sections".into(), Tag::Compound(vec![])),
+                (
+                    "unknown_nan".into(),
+                    Tag::Float(f32::from_bits(0x7fc0_1234)),
+                ),
             ]),
         };
         let saved = native_persistence::world::SavedPoiChunk::from_document(
@@ -42198,6 +42204,13 @@ pub(crate) mod tests {
             .insert(pos, SavedPoiData::Present(Arc::new(saved.clone())));
         assert!(session.verify_generation_poi(&guard).is_err());
         assert!(session.capture_generation_poi(&sources).is_err());
+        let mut changed_document = document.clone();
+        let Tag::Compound(fields) = &mut changed_document.value else {
+            unreachable!()
+        };
+        fields.last_mut().unwrap().1 = Tag::Float(f32::from_bits(0x7fc0_1235));
+        let changed = BTreeMap::from([(pos, Some(Arc::new(changed_document)))]);
+        assert!(session.capture_generation_poi(&changed).is_err());
         let captured = BTreeMap::from([(pos, Some(Arc::new(document)))]);
         let present = session.capture_generation_poi(&captured).unwrap();
         session.verify_generation_poi(&present).unwrap();

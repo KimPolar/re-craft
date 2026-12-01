@@ -3209,6 +3209,10 @@ impl CarvedTerrainWorld {
         use native_persistence::nbt::{Tag, TagType};
         use native_world::loaded::BlockState;
 
+        ensure!(
+            !self.converted_feature_chunks.contains(&pos) || self.feature_block_entities.is_none(),
+            "converted block entities require postprocessing reconciliation"
+        );
         let chunk = self
             .world
             .chunks

@@ -4796,7 +4796,10 @@ impl DecorationRegion<'_> {
         let same = original == state;
         let entity_types = if converted && self.feature_block_entities.is_some() {
             let classify = |block: &BlockState| {
-                if block.name == "minecraft:chest" {
+                if matches!(
+                    block.name.as_str(),
+                    "minecraft:chest" | "minecraft:bee_nest" | "minecraft:beehive"
+                ) {
                     Some(true)
                 } else if is_air(block) {
                     Some(false)
@@ -4863,10 +4866,22 @@ impl DecorationRegion<'_> {
         let context = Arc::make_mut(context);
         if state.name == "minecraft:chest" {
             monster_block_flags(state)?;
+            let pending_unknown = context.is_pending_unknown(pos);
             let entities = context
                 .chunks
                 .get_mut(&chunk(pos))
                 .context("converted block entity chunk missing")?;
+            if changed {
+                ensure!(
+                    !pending_unknown || !entities.needs_worldgen_promotion(pos),
+                    "converted pending chest effects are unknown"
+                );
+                Arc::make_mut(entities).worldgen_prepare_entity_write(
+                    pos,
+                    state.clone(),
+                    "minecraft:chest",
+                )?;
+            }
             Arc::make_mut(entities).worldgen_set_chest(pos, state.clone());
             context.clear_unknown(pos);
             if matches!(
@@ -4879,6 +4894,30 @@ impl DecorationRegion<'_> {
             ) {
                 Arc::make_mut(&mut self.monster_entities).remove(&pos);
             }
+        } else if matches!(
+            state.name.as_str(),
+            "minecraft:bee_nest" | "minecraft:beehive"
+        ) {
+            super::postprocessing_world::validate_beehive_state(state)?;
+            let pending_unknown = context.is_pending_unknown(pos);
+            let entities = context
+                .chunks
+                .get_mut(&chunk(pos))
+                .context("converted block entity chunk missing")?;
+            if changed {
+                ensure!(
+                    !pending_unknown || !entities.needs_worldgen_promotion(pos),
+                    "converted pending beehive effects are unknown"
+                );
+                Arc::make_mut(entities).worldgen_prepare_entity_write(
+                    pos,
+                    state.clone(),
+                    "minecraft:beehive",
+                )?;
+            }
+            Arc::make_mut(entities).worldgen_set_beehive(pos);
+            context.clear_unknown(pos);
+            Arc::make_mut(&mut self.bee_nests).remove(&pos);
         } else if changed && before == Some(true) && after == Some(false) {
             let entities = context
                 .chunks
@@ -6202,21 +6241,43 @@ impl BeehiveWorld for DecorationRegion<'_> {
             ]),
         };
         self.set_proto_block(pos, &state)?;
-        Arc::make_mut(self.pending_order.entry(chunk(pos)).or_default()).insert(pos);
+        let converted = self.target.converted_feature_chunks.contains(&chunk(pos))
+            && self.feature_block_entities.is_some();
+        if !converted {
+            Arc::make_mut(self.pending_order.entry(chunk(pos)).or_default()).insert(pos);
+        }
         Ok(true)
     }
     fn store_bees(&mut self, pos: [i32; 3], ticks: &[i32]) -> Result<()> {
         let nest = super::GeneratedBeeNest::new(pos, ticks.to_vec())?;
         ensure!(
-            Arc::make_mut(&mut self.bee_nests)
-                .insert(pos, nest)
-                .is_none(),
+            !self.bee_nests.contains_key(&pos),
             "duplicate generated bee nest"
         );
-        if let Some(pending) = self.pending_order.get_mut(&chunk(pos)) {
-            Arc::make_mut(pending).remove(pos);
+        let converted = self.target.converted_feature_chunks.contains(&chunk(pos))
+            && self.feature_block_entities.is_some();
+        if converted {
+            let context = Arc::make_mut(
+                self.feature_block_entities
+                    .as_mut()
+                    .context("converted block entities missing")?,
+            );
+            ensure!(
+                !context.is_unknown(pos),
+                "converted beehive effects are unknown"
+            );
+            let entities = context
+                .chunks
+                .get_mut(&chunk(pos))
+                .context("converted block entity chunk missing")?;
+            Arc::make_mut(entities).worldgen_update_beehive(&nest)?;
+        } else {
+            if let Some(pending) = self.pending_order.get_mut(&chunk(pos)) {
+                Arc::make_mut(pending).remove(pos);
+            }
+            Arc::make_mut(self.entity_order.entry(chunk(pos)).or_default()).insert(pos);
         }
-        Arc::make_mut(self.entity_order.entry(chunk(pos)).or_default()).insert(pos);
+        Arc::make_mut(&mut self.bee_nests).insert(pos, nest);
         Ok(())
     }
 }

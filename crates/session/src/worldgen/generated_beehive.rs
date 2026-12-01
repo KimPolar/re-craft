@@ -27,9 +27,17 @@ impl GeneratedBeeNest {
 
     /// Full block-entity NBT suitable for a 26.3 chunk.
     pub fn block_entity(&self) -> Tag {
-        let [x, y, z] = self.position;
-        let bees = self
-            .ticks
+        Self::block_entity_with_ticks(self.position, &self.ticks)
+    }
+
+    /// The empty entity immediately created when a FULL chunk receives a nest.
+    pub fn empty_block_entity(position: [i32; 3]) -> Tag {
+        Self::block_entity_with_ticks(position, &[])
+    }
+
+    fn block_entity_with_ticks(position: [i32; 3], ticks: &[i32]) -> Tag {
+        let [x, y, z] = position;
+        let bees = ticks
             .iter()
             .map(|ticks| {
                 Tag::Compound(vec![
@@ -50,7 +58,11 @@ impl GeneratedBeeNest {
             (
                 "bees".into(),
                 Tag::List {
-                    element_type: TagType::Compound,
+                    element_type: if ticks.is_empty() {
+                        TagType::End
+                    } else {
+                        TagType::Compound
+                    },
                     values: bees,
                 },
             ),

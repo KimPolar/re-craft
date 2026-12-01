@@ -14,7 +14,7 @@ public class GeneratedBeeNestOracle {
   var out=System.out;SharedConstants.tryDetectVersion();Bootstrap.bootStrap();
   var lookup=VanillaRegistries.createWorldLookup();var registries=VanillaRegistries.createReloadableLookup(lookup);
   for(var pending:BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(registries))pending.apply();
-  int[][] ticks={{0,598},{1,2,3},{598,0,300},{400,599-1}};
+  int[][] ticks={{0,598},{1,2,3},{598,0,300},{400,599-1},{}};
   for(int i=0;i<ticks.length;i++){
    var pos=new BlockPos(-17+i,63-i,31+i);var path=Path.of(args[1]).resolve(args[0]+"-"+i+".nbt");
    if(args[0].equals("java")){

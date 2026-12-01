@@ -26,7 +26,10 @@ impl ResourceProvider for Tags {
         if path.ends_with("blocks_motion_in_heightmap.json")
             || path.ends_with("blocks_motion_in_heightmap_no_leaves.json")
         {
-            Ok(Some(br#"{"values":["minecraft:stone"]}"#.to_vec()))
+            Ok(Some(
+                br#"{"values":["minecraft:stone","minecraft:bee_nest","minecraft:beehive"]}"#
+                    .to_vec(),
+            ))
         } else {
             Ok(None)
         }
@@ -42,6 +45,8 @@ fn height_tags() -> HeightmapTags {
         "minecraft:diamond_ore",
         "minecraft:diamond_block",
         "minecraft:chest",
+        "minecraft:bee_nest",
+        "minecraft:beehive",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -587,6 +592,7 @@ fn converted_feature_chest_scenario() -> Result<Vec<String>> {
     let shadow = [1, 8, 1];
     let pending = [2, 8, 1];
     let absent = [3, 8, 1];
+    let placed = [4, 8, 1];
     let world = Arc::make_mut(&mut terrain.world);
     let id = world.intern_state(chest_state.clone());
     for pos in [shadow, pending, absent] {
@@ -595,7 +601,7 @@ fn converted_feature_chest_scenario() -> Result<Vec<String>> {
     stage.source = terrain.snapshot();
     stage.world = terrain.snapshot();
     let entities = stage.block_entities.get_mut(&chunk).unwrap();
-    for pos in [shadow, pending] {
+    for pos in [shadow, pending, placed] {
         entities.pending_records.insert(
             pos,
             Tag::Compound(vec![
@@ -708,6 +714,14 @@ fn converted_feature_chest_scenario() -> Result<Vec<String>> {
         matches!(saved.get("LootTable"), Some(Tag::String(value)) if value.matches("minecraft:chests/buried_treasure")),
         matches!(saved.get("LootTableSeed"), Some(Tag::Long(103)))));
 
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    region.set_proto_block_for_test(placed, &chest_state)?;
+    region.finish()?;
+    rows.push(format!(
+        "placed_pending {}",
+        pending_positions(&input).contains(&placed)
+    ));
+
     let before = Arc::clone(input.terrain.feature_block_entities.as_ref().unwrap());
     let mut failed = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
     failed.set_proto_block_for_test(shadow, &chest_state)?;
@@ -751,7 +765,8 @@ fn converted_features_resolve_and_replace_chests_without_mutating_source() -> Re
             "rewrite_loot false",
             "pending_after_rewrite true",
             "new_loot true true",
-            "treasure_loot true true"
+            "treasure_loot true true",
+            "placed_pending false"
         ]
     );
     Ok(())
@@ -830,6 +845,192 @@ fn converted_feature_chest_operations_match_java() -> Result<()> {
             && !row.starts_with("ruin_loot ")
     });
     assert_eq!(converted_feature_chest_scenario()?, actual);
+    Ok(())
+}
+
+fn converted_feature_beehive_scenario() -> Result<Vec<String>> {
+    use crate::worldgen::GeneratedBeeNest;
+    use native_persistence::nbt::Tag;
+    use native_resources::tree_beehive::BeehiveWorld;
+
+    let (mut terrain, mut stage, chunk) = fixture(true, "none");
+    let shadow = [1, 8, 1];
+    let placed = [2, 8, 1];
+    let state = BlockState {
+        name: "minecraft:bee_nest".into(),
+        properties: [
+            ("facing".into(), "south".into()),
+            ("honey_level".into(), "0".into()),
+        ]
+        .into(),
+    };
+    let world = Arc::make_mut(&mut terrain.world);
+    let state_id = world.intern_state(state.clone());
+    world.set_block_id(shadow[0], shadow[1], shadow[2], state_id)?;
+    stage.source = terrain.snapshot();
+    stage.world = terrain.snapshot();
+    let entities = stage.block_entities.get_mut(&chunk).unwrap();
+    for pos in [shadow, placed] {
+        entities.pending_records.insert(
+            pos,
+            Tag::Compound(vec![
+                ("id".into(), Tag::String("DUMMY".into())),
+                ("x".into(), Tag::Int(pos[0])),
+                ("y".into(), Tag::Int(pos[1])),
+                ("z".into(), Tag::Int(pos[2])),
+            ]),
+        );
+        entities.pending.insert(pos);
+    }
+    let initial = GeneratedBeeNest::new(shadow, vec![17, 18])?.block_entity();
+    entities.live_records.insert(shadow, initial.clone());
+    entities.live.insert(shadow);
+    let source_entities = entities.clone();
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let tags = ore_tags();
+    let motion = height_tags();
+    let count_and_pending = |input: &super::CapturedPostprocessingFeatureInput, pos| {
+        let context = input.terrain.feature_block_entities.as_ref().unwrap();
+        assert!(!context.is_unknown(pos));
+        let entities = &context.chunks[&chunk];
+        let Some(Tag::List { values, .. }) = entities.live_records[&pos].get("bees") else {
+            panic!("missing bee list");
+        };
+        (values.len(), entities.pending.members().contains(&pos))
+    };
+    let mut rows = Vec::new();
+    let (count, pending) = count_and_pending(&input, shadow);
+    rows.push(format!("initial {count} {pending}"));
+    let before = Arc::clone(input.terrain.feature_block_entities.as_ref().unwrap());
+    let mut rejected = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    assert!(rejected.store_bees(shadow, &[1, 2]).is_err());
+    drop(rejected);
+    assert!(Arc::ptr_eq(
+        &before,
+        input.terrain.feature_block_entities.as_ref().unwrap()
+    ));
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    region.set_proto_block_for_test(shadow, &state)?;
+    region.finish()?;
+    let (count, pending) = count_and_pending(&input, shadow);
+    let current = &input
+        .terrain
+        .feature_block_entities
+        .as_ref()
+        .unwrap()
+        .chunks[&chunk]
+        .live_records[&shadow];
+    rows.push(format!("reset {} {count} {pending}", current != &initial));
+    assert!(input.block_writes()?.is_empty());
+
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    region.store_bees(shadow, &[79, 103])?;
+    region.finish()?;
+    let (count, pending) = count_and_pending(&input, shadow);
+    rows.push(format!("stored {count} {pending}"));
+
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    assert!(region.place_bee_nest(placed)?);
+    region.finish()?;
+    let (count, pending) = count_and_pending(&input, placed);
+    rows.push(format!("placed {count} {pending}"));
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    region.store_bees(placed, &[12, 34, 56])?;
+    region.finish()?;
+    let (count, pending) = count_and_pending(&input, placed);
+    rows.push(format!("fresh_stored {count} {pending}"));
+
+    let context = input.terrain.feature_block_entities.as_ref().unwrap();
+    assert_eq!(
+        context.chunks[&chunk].live_records[&placed],
+        GeneratedBeeNest::new(placed, vec![12, 34, 56])?.block_entity()
+    );
+    assert_eq!(
+        stage.block_entities[&chunk].live_records,
+        source_entities.live_records
+    );
+    assert_eq!(
+        stage.block_entities[&chunk].pending_records,
+        source_entities.pending_records
+    );
+    assert!(
+        input
+            .terrain
+            .generated_block_entity_data_with(chunk, |_| Some(false))
+            .is_err()
+    );
+
+    let before = Arc::clone(input.terrain.feature_block_entities.as_ref().unwrap());
+    let mut failed = input.decoration_region(&tags, &motion, BTreeSet::from([chunk]))?;
+    assert!(failed.store_bees([3, 8, 1], &[0, 599]).is_err());
+    drop(failed);
+    assert!(Arc::ptr_eq(
+        &before,
+        input.terrain.feature_block_entities.as_ref().unwrap()
+    ));
+    Ok(rows)
+}
+
+#[test]
+fn converted_feature_beehives_preserve_live_and_pending_entities() -> Result<()> {
+    assert_eq!(
+        converted_feature_beehive_scenario()?,
+        [
+            "initial 2 true",
+            "reset true 0 true",
+            "stored 2 true",
+            "placed 0 false",
+            "fresh_stored 3 false",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn pending_beehive_promotion_requires_a_valid_state() -> Result<()> {
+    use native_persistence::nbt::{Tag, TagType};
+
+    let pos = [1, 8, 1];
+    let mut entities = super::ConvertedBlockEntities::default();
+    entities.pending_records.insert(
+        pos,
+        Tag::Compound(vec![
+            ("id".into(), Tag::String("DUMMY".into())),
+            ("x".into(), Tag::Int(pos[0])),
+            ("y".into(), Tag::Int(pos[1])),
+            ("z".into(), Tag::Int(pos[2])),
+        ]),
+    );
+    entities.pending.insert(pos);
+    let mut state = BlockState {
+        name: "minecraft:bee_nest".into(),
+        properties: [
+            ("facing".into(), "south".into()),
+            ("honey_level".into(), "6".into()),
+        ]
+        .into(),
+    };
+    assert!(entities.promote(pos, state.clone()).is_err());
+    assert!(entities.pending.members().contains(&pos));
+    assert!(!entities.has_live(pos));
+    state.properties.insert("honey_level".into(), "0".into());
+    entities.promote(pos, state)?;
+    assert!(!entities.pending.members().contains(&pos));
+    assert!(matches!(
+        entities.live_records[&pos].get("bees"),
+        Some(Tag::List { element_type: TagType::End, values }) if values.is_empty()
+    ));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn converted_feature_beehive_operations_match_java() -> Result<()> {
+    let actual = super::tests::java_results(
+        "ConvertedFeatureBeeNestOracle",
+        include_str!("../../tests/java/ConvertedFeatureBeeNestOracle.java"),
+    );
+    assert_eq!(converted_feature_beehive_scenario()?, actual);
     Ok(())
 }
 

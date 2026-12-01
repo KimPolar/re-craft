@@ -92,10 +92,11 @@ public class ConvertedFeatureChestOracle {
         var shadow = new BlockPos(1, 8, 1);
         var queued = new BlockPos(2, 8, 1);
         var absent = new BlockPos(3, 8, 1);
+        var placed = new BlockPos(4, 8, 1);
         for (var pos : List.of(shadow, queued, absent))
             proto.getSection(0).setBlockState(pos.getX(), pos.getY(), pos.getZ(),
                 Blocks.CHEST.defaultBlockState(), false);
-        for (var pos : List.of(shadow, queued)) {
+        for (var pos : List.of(shadow, queued, placed)) {
             var dummy = new CompoundTag();
             dummy.putString("id", "DUMMY");
             dummy.putInt("x", pos.getX());
@@ -151,6 +152,8 @@ public class ConvertedFeatureChestOracle {
         var treasure = (ChestBlockEntity) region.getBlockEntity(queued);
         treasure.setLootTable(buried, 103L);
         lines.add("treasure_loot " + buried.equals(treasure.getLootTable()) + " " + (treasure.getLootTableSeed() == 103L));
+        region.setBlock(placed, Blocks.CHEST.defaultBlockState(), 18);
+        lines.add("placed_pending " + pending(full).containsKey(placed));
         var pieceClass = Class.forName("net.minecraft.world.level.levelgen.structure.structures.OceanRuinPieces$OceanRuinPiece");
         var piece = unsafe.allocateInstance(pieceClass);
         var large = pieceClass.getDeclaredField("isLarge");

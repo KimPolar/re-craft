@@ -74,24 +74,25 @@ fn generated_bee_nests_roundtrip_java_nbt() {
         vec![1, 2, 3],
         vec![598, 0, 300],
         vec![400, 598],
+        vec![],
     ]
     .into_iter()
     .enumerate()
     {
         let pos = [-17 + i as i32, 63 - i as i32, 31 + i as i32];
-        let nest = GeneratedBeeNest::new(pos, ticks).unwrap();
+        let entity = if ticks.is_empty() {
+            GeneratedBeeNest::empty_block_entity(pos)
+        } else {
+            GeneratedBeeNest::new(pos, ticks).unwrap().block_entity()
+        };
         let expected =
             nbt::read(&std::fs::read(temp.path().join(format!("java-{i}.nbt"))).unwrap()).unwrap();
-        assert_eq!(
-            normalized(&nest.block_entity()),
-            normalized(&expected.value),
-            "case {i}"
-        );
+        assert_eq!(normalized(&entity), normalized(&expected.value), "case {i}");
         std::fs::write(
             temp.path().join(format!("rust-{i}.nbt")),
             nbt::write(&NamedTag {
                 name: "".into(),
-                value: nest.block_entity(),
+                value: entity,
             })
             .unwrap(),
         )

@@ -53,6 +53,25 @@ pub(super) struct ConvertedBlockEntities {
     live: LivePositions,
 }
 
+pub(super) fn validate_beehive_state(state: &BlockState) -> Result<()> {
+    ensure!(
+        matches!(
+            state.name.as_str(),
+            "minecraft:bee_nest" | "minecraft:beehive"
+        ) && state.properties.len() == 2
+            && matches!(
+                state.properties.get("facing").map(String::as_str),
+                Some("north" | "south" | "east" | "west")
+            )
+            && matches!(
+                state.properties.get("honey_level").map(String::as_str),
+                Some("0" | "1" | "2" | "3" | "4" | "5")
+            ),
+        "invalid beehive block state"
+    );
+    Ok(())
+}
+
 fn materialize_pending_block_entity(
     pos: [i32; 3],
     state: BlockState,
@@ -63,6 +82,10 @@ fn materialize_pending_block_entity(
             state,
         }
         .block_entity()),
+        "minecraft:bee_nest" | "minecraft:beehive" => {
+            validate_beehive_state(&state)?;
+            Ok(super::GeneratedBeeNest::empty_block_entity(pos))
+        }
         "minecraft:potent_sulfur" => {
             Ok(super::GeneratedPotentSulfur::new(pos, state)?.block_entity())
         }
@@ -154,6 +177,50 @@ impl ConvertedBlockEntities {
             .block_entity(),
         );
         self.live.insert(pos);
+    }
+
+    pub(super) fn worldgen_prepare_entity_write(
+        &mut self,
+        pos: [i32; 3],
+        state: BlockState,
+        expected_type: &str,
+    ) -> Result<()> {
+        use native_persistence::nbt::Tag;
+
+        // LevelChunk checks and may promote pending NBT before WorldGenRegion
+        // replaces the live entity. A live record shadows the pending record.
+        if self.needs_worldgen_promotion(pos) {
+            self.promote(pos, state)?;
+        }
+        if let Some(entity) = self.live_records.get(&pos) {
+            ensure!(
+                matches!(entity.get("id"), Some(Tag::String(id)) if id.matches(expected_type)),
+                "converted block entity replacement effects are unsupported"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn worldgen_set_beehive(&mut self, pos: [i32; 3]) {
+        self.live_records
+            .insert(pos, super::GeneratedBeeNest::empty_block_entity(pos));
+        self.live.insert(pos);
+    }
+
+    pub(super) fn worldgen_update_beehive(&mut self, nest: &super::GeneratedBeeNest) -> Result<()> {
+        let current = self
+            .live_records
+            .get(&nest.position)
+            .context("converted live beehive is missing")?;
+        ensure!(
+            crate::inventory::equal_tag(
+                current,
+                &super::GeneratedBeeNest::empty_block_entity(nest.position)
+            ),
+            "converted beehive is not freshly empty"
+        );
+        self.live_records.insert(nest.position, nest.block_entity());
+        Ok(())
     }
 
     pub(super) fn worldgen_remove_live(&mut self, pos: [i32; 3]) {

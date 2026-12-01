@@ -2,6 +2,7 @@ import java.util.*;
 import java.lang.reflect.Proxy;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.*;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerChunkCache;
@@ -42,6 +43,8 @@ public class ConvertedFeatureInputOracle {
     }
     static class TracingSection extends LevelChunkSection {
         final List<String> writes = new ArrayList<>();
+        final List<String> states = new ArrayList<>();
+        String operation = "";
         TracingSection(PalettedContainerFactory factory) { super(factory); }
         void copyFrom(LevelChunkSection source) {
             for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++)
@@ -49,7 +52,11 @@ public class ConvertedFeatureInputOracle {
         }
         @Override public BlockState setBlockState(int x, int y, int z, BlockState state, boolean lock) {
             var previous = super.setBlockState(x, y, z, state, lock);
-            if (previous != state) writes.add(x + "," + y + "," + z);
+            if (previous != state) {
+                writes.add(x + "," + y + "," + z);
+                states.add(operation + ":" + BuiltInRegistries.BLOCK.getKey(previous.getBlock())
+                    + ">" + BuiltInRegistries.BLOCK.getKey(state.getBlock()));
+            }
             return previous;
         }
     }
@@ -204,6 +211,24 @@ public class ConvertedFeatureInputOracle {
             + hasMap(oreFull, WORLDGEN[1]) + " " + hasMap(oreFull, WORLDGEN[0]) + " "
             + String.join(";", orePositions));
         lines.add("ore_order " + String.join(";", traceSection.writes));
+        var historyProto = new ProtoChunk(new ChunkPos(0, 0), UpgradeData.EMPTY,
+            LevelHeightAccessor.create(0, 16), factory, null);
+        historyProto.setPersistedStatus(ChunkStatus.TERRAIN);
+        for (int y = 0; y < 8; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++)
+            historyProto.getSection(0).setBlockState(x, y, z, Blocks.STONE.defaultBlockState(), false);
+        Heightmap.primeHeightmaps(historyProto, EnumSet.copyOf(Arrays.asList(FINAL)));
+        var historyFull = new LevelChunk(level, historyProto, null);
+        var historySection = new TracingSection(factory);
+        historySection.copyFrom(historyFull.getSection(0));
+        historyFull.getSections()[0] = historySection;
+        var historyPos = new BlockPos(0, 10, 0);
+        historySection.operation = "postprocessing";
+        historyFull.setBlockState(historyPos, Blocks.STONE.defaultBlockState(), 2);
+        historySection.operation = "direct";
+        historySection.setBlockState(0, 10, 0, Blocks.AIR.defaultBlockState(), false);
+        historySection.operation = "chunk";
+        historyFull.setBlockState(historyPos, Blocks.ANCIENT_DEBRIS.defaultBlockState(), 2);
+        lines.add("history " + String.join(";", historySection.states));
         out.println("BEGIN_RESULT");
         lines.forEach(out::println);
         out.println("END_RESULT");

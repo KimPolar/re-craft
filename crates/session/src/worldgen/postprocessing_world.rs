@@ -422,6 +422,85 @@ pub struct CapturedPostprocessingFeatureInput {
     converted: BTreeSet<ChunkPos>,
 }
 
+/// The block-writing operation that produced a transition in a captured
+/// postprocessing pass followed by feature placement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CapturedGenerationWriteKind {
+    Postprocessing,
+    Feature(super::CapturedFeatureWriteKind),
+}
+
+/// An ordered state change. IDs belong to the resulting feature world.
+/// No-op calls and non-block effects are deliberately not represented.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CapturedGenerationBlockWrite {
+    pub position: [i32; 3],
+    pub before: BlockStateId,
+    pub after: BlockStateId,
+    pub kind: CapturedGenerationWriteKind,
+    pub converted: bool,
+}
+
+/// Validate every changed block in the shared snapshots, including changes
+/// missing from the journal. Unchanged chunk and section arrays are skipped.
+fn validate_block_delta(
+    before: &World,
+    after: &World,
+    latest: &BTreeMap<[i32; 3], BlockStateId>,
+) -> Result<()> {
+    ensure!(
+        before.dimension == after.dimension
+            && before.chunks.keys().eq(after.chunks.keys())
+            && before
+                .states()
+                .all(|(id, state)| after.state(id) == Some(state)),
+        "captured block snapshots differ"
+    );
+    for (position, old_chunk) in &before.chunks {
+        let new_chunk = &after.chunks[position];
+        if Arc::ptr_eq(old_chunk, new_chunk) {
+            continue;
+        }
+        ensure!(
+            old_chunk.sections.keys().eq(new_chunk.sections.keys()),
+            "captured block sections differ"
+        );
+        for (&section_y, old_section) in &old_chunk.sections {
+            let new_section = &new_chunk.sections[&section_y];
+            if Arc::ptr_eq(old_section, new_section) {
+                continue;
+            }
+            match (&old_section.blocks, &new_section.blocks) {
+                (None, None) => continue,
+                (Some(old), Some(new)) => {
+                    for (index, (&old, &new)) in old.iter().zip(new.iter()).enumerate() {
+                        if old == new {
+                            continue;
+                        }
+                        let x = position
+                            .x
+                            .checked_mul(16)
+                            .and_then(|base| base.checked_add((index % 16) as i32))
+                            .context("captured block X overflow")?;
+                        let y = i32::from(section_y) * 16 + (index / 256) as i32;
+                        let z = position
+                            .z
+                            .checked_mul(16)
+                            .and_then(|base| base.checked_add(((index % 256) / 16) as i32))
+                            .context("captured block Z overflow")?;
+                        ensure!(
+                            latest.get(&[x, y, z]) == Some(&new),
+                            "captured block change is absent from its history"
+                        );
+                    }
+                }
+                _ => bail!("captured block section availability changed"),
+            }
+        }
+    }
+    Ok(())
+}
+
 impl CapturedPostprocessingFeatureInput {
     /// Read converted blocks and their copied final heightmaps, alongside
     /// unchanged unconverted terrain. The snapshot shares immutable chunks.
@@ -444,13 +523,8 @@ impl CapturedPostprocessingFeatureInput {
         ensure!(
             self.converted
                 .iter()
-                .eq(self.terrain.converted_feature_chunks.iter())
-                && before.dimension == after.dimension
-                && before.chunks.keys().eq(after.chunks.keys())
-                && before
-                    .states()
-                    .all(|(id, state)| after.state(id) == Some(state)),
-            "captured feature block inputs changed"
+                .eq(self.terrain.converted_feature_chunks.iter()),
+            "captured feature conversion membership changed"
         );
         let mut latest = BTreeMap::<[i32; 3], BlockStateId>::new();
         for write in &writes {
@@ -483,54 +557,76 @@ impl CapturedPostprocessingFeatureInput {
                 "captured feature block history result differs"
             );
         }
-        // Most chunks and sections are shared. Scan only the changed section
-        // data to detect block edits omitted from the ordered history.
-        for (position, old_chunk) in &before.chunks {
-            let new_chunk = after
-                .chunks
-                .get(position)
-                .context("feature chunk is missing")?;
-            if Arc::ptr_eq(old_chunk, new_chunk) {
-                continue;
-            }
-            ensure!(
-                old_chunk.sections.keys().eq(new_chunk.sections.keys()),
-                "feature chunk sections changed"
-            );
-            for (&section_y, old_section) in &old_chunk.sections {
-                let new_section = &new_chunk.sections[&section_y];
-                if Arc::ptr_eq(old_section, new_section) {
-                    continue;
-                }
-                match (&old_section.blocks, &new_section.blocks) {
-                    (None, None) => continue,
-                    (Some(old), Some(new)) => {
-                        for (index, (&old, &new)) in old.iter().zip(new.iter()).enumerate() {
-                            if old == new {
-                                continue;
-                            }
-                            let x = position
-                                .x
-                                .checked_mul(16)
-                                .and_then(|base| base.checked_add((index % 16) as i32))
-                                .context("feature block X overflow")?;
-                            let y = i32::from(section_y) * 16 + (index / 256) as i32;
-                            let z = position
-                                .z
-                                .checked_mul(16)
-                                .and_then(|base| base.checked_add(((index % 256) / 16) as i32))
-                                .context("feature block Z overflow")?;
-                            ensure!(
-                                latest.get(&[x, y, z]) == Some(&new),
-                                "feature block change is absent from its history"
-                            );
-                        }
-                    }
-                    _ => bail!("feature block section availability changed"),
-                }
-            }
-        }
+        validate_block_delta(before, after, &latest)?;
         Ok(writes)
+    }
+
+    /// Validate and combine all earlier postprocessing transitions with this
+    /// feature input's transitions. The original pass and both snapshots are
+    /// unchanged. Heightmaps, light, ticks, entities and POIs need separate
+    /// reconciliation before this history can be published.
+    pub fn ordered_block_writes(
+        &self,
+        terrain: &super::CarvedTerrainWorld,
+        stage: &GeneratedPostprocessing,
+    ) -> Result<Vec<CapturedGenerationBlockWrite>> {
+        ensure!(
+            self.has_current_block_snapshot(terrain, stage),
+            "postprocessing block snapshot is stale"
+        );
+        ensure!(
+            stage.edits.len() == stage.edit_states.len(),
+            "postprocessing block history is incomplete"
+        );
+        let feature_writes = self.block_writes()?;
+        let mut result = Vec::with_capacity(stage.edits.len().saturating_add(feature_writes.len()));
+        let mut latest = BTreeMap::<[i32; 3], BlockStateId>::new();
+        for (position, &(before, after)) in stage.edits.iter().zip(&stage.edit_states) {
+            let coords = [position.x, position.y, position.z];
+            ensure!(
+                self.converted.contains(&position.chunk())
+                    && before != after
+                    && self.processed.state(before).is_some()
+                    && self.processed.state(after).is_some(),
+                "invalid postprocessing block transition"
+            );
+            let expected = latest
+                .get(&coords)
+                .copied()
+                .or_else(|| self.source.block_id(coords[0], coords[1], coords[2]))
+                .context("postprocessing source block is missing")?;
+            ensure!(
+                expected == before,
+                "postprocessing block history is discontinuous"
+            );
+            latest.insert(coords, after);
+            result.push(CapturedGenerationBlockWrite {
+                position: coords,
+                before,
+                after,
+                kind: CapturedGenerationWriteKind::Postprocessing,
+                converted: true,
+            });
+        }
+        for (&coords, &state) in &latest {
+            ensure!(
+                self.processed.block_id(coords[0], coords[1], coords[2]) == Some(state),
+                "postprocessing block history result differs"
+            );
+        }
+        validate_block_delta(&self.source, &self.processed, &latest)?;
+        result.extend(
+            feature_writes
+                .into_iter()
+                .map(|write| CapturedGenerationBlockWrite {
+                    position: write.position,
+                    before: write.before,
+                    after: write.after,
+                    kind: CapturedGenerationWriteKind::Feature(write.kind),
+                    converted: write.converted,
+                }),
+        );
+        Ok(result)
     }
 
     /// Execute feature placement on this detached candidate. Converted chunk

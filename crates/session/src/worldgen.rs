@@ -138,10 +138,10 @@ pub use ore::{
     ScheduledDecorationFeature,
 };
 pub use postprocessing_world::{
-    CapturedPostprocessingFeatureInput, CapturedTerrainAppend, GeneratedLavaRules,
-    GeneratedPostprocessing, GeneratedTerrainAppendProof, InitialBonusChestAttempt,
-    PostprocessedGeneratedRegion, PostprocessedTickRebase, PostprocessingAttempt,
-    PreparedPostprocessedTickRebase,
+    CapturedGenerationBlockWrite, CapturedGenerationWriteKind, CapturedPostprocessingFeatureInput,
+    CapturedTerrainAppend, GeneratedLavaRules, GeneratedPostprocessing,
+    GeneratedTerrainAppendProof, InitialBonusChestAttempt, PostprocessedGeneratedRegion,
+    PostprocessedTickRebase, PostprocessingAttempt, PreparedPostprocessedTickRebase,
 };
 pub use terrain_batch::{
     FreshBatchLight, FreshTerrainBatch, PostprocessedChunkComponents, PostprocessedChunkDraft,

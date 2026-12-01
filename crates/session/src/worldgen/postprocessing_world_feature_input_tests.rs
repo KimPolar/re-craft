@@ -217,7 +217,64 @@ fn feature_heightmap_trace() -> Vec<String> {
     }
     lines.extend(feature_write_trace());
     lines.extend(converted_ore_trace());
+    lines.push(converted_history_trace());
     lines
+}
+
+fn converted_history_trace() -> String {
+    use crate::worldgen::{
+        CapturedFeatureWriteKind as Feature, CapturedGenerationWriteKind as Kind,
+    };
+    let (terrain, stage, pos) = fixture(true, "stone");
+    let mut input = terrain
+        .captured_postprocessing_feature_input(&stage)
+        .unwrap();
+    let tags = ore_tags();
+    let motion = height_tags();
+    let mut region = input
+        .decoration_region(&tags, &motion, BTreeSet::from([pos]))
+        .unwrap();
+    region
+        .set_section_block(
+            [0, 10, 0],
+            &BlockState {
+                name: "minecraft:air".into(),
+                properties: Default::default(),
+            },
+        )
+        .unwrap();
+    assert!(
+        region
+            .set_block(
+                [0, 10, 0],
+                &BlockState {
+                    name: "minecraft:ancient_debris".into(),
+                    properties: Default::default(),
+                },
+                2
+            )
+            .unwrap()
+    );
+    region.finish().unwrap();
+    let world = input.terrain().snapshot();
+    let writes = input.ordered_block_writes(&terrain, &stage).unwrap();
+    let entries = writes
+        .iter()
+        .map(|write| {
+            let operation = match write.kind {
+                Kind::Postprocessing => "postprocessing",
+                Kind::Feature(Feature::DirectSection) => "direct",
+                Kind::Feature(Feature::ChunkSetBlock) => "chunk",
+            };
+            format!(
+                "{operation}:{}>{}",
+                world.state(write.before).unwrap().name,
+                world.state(write.after).unwrap().name
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    format!("history {entries}")
 }
 
 fn converted_ore_trace() -> Vec<String> {
@@ -405,6 +462,10 @@ fn feature_write_trace() -> Vec<String> {
 #[test]
 fn converted_feature_input_preserves_stale_full_maps_and_recalculates_worldgen_maps() {
     let mut trace = feature_heightmap_trace();
+    assert_eq!(
+        trace.pop().unwrap(),
+        "history postprocessing:minecraft:air>minecraft:stone;direct:minecraft:stone>minecraft:air;chunk:minecraft:air>minecraft:ancient_debris"
+    );
     let order = trace.pop().expect("ore write order");
     assert_eq!(
         order.strip_prefix("ore_order ").unwrap().split(';').count(),
@@ -596,6 +657,121 @@ fn captured_feature_journal_preserves_order_and_shares_prior_segments() -> Resul
     assert!(failed.finish().is_err());
     assert_eq!(input.block_writes()?, all);
     assert!(Arc::ptr_eq(&snapshot, &input.terrain().snapshot()));
+    Ok(())
+}
+
+#[test]
+fn captured_generation_history_combines_postprocessing_and_mixed_feature_writes() -> Result<()> {
+    use crate::worldgen::{
+        CapturedFeatureWriteKind as Feature, CapturedGenerationWriteKind as Kind,
+    };
+
+    let (terrain, stage, original) = fixture(true, "stone");
+    let neighbor = ChunkPos { x: 1, z: 0 };
+    let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+    append.insert(&tests::append_chunk(neighbor, 42))?;
+    let (terrain, stage, _) = append.finish()?;
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let state = |name: &str| BlockState {
+        name: format!("minecraft:{name}"),
+        properties: Default::default(),
+    };
+    let tags = ore_tags();
+    let motion = height_tags();
+    let mut region =
+        input.decoration_region(&tags, &motion, BTreeSet::from([original, neighbor]))?;
+    region.set_section_block([0, 10, 0], &state("air"))?;
+    assert!(region.set_block([0, 10, 0], &state("ancient_debris"), 2)?);
+    region.set_section_block([16, 12, 0], &state("stone"))?;
+    region.finish()?;
+
+    let writes = input.ordered_block_writes(&terrain, &stage)?;
+    let world = input.terrain().snapshot();
+    let actual = writes
+        .iter()
+        .map(|write| {
+            (
+                write.position,
+                write.kind,
+                write.converted,
+                world.state(write.before).unwrap().name.as_str(),
+                world.state(write.after).unwrap().name.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        [
+            (
+                [0, 10, 0],
+                Kind::Postprocessing,
+                true,
+                "minecraft:air",
+                "minecraft:stone"
+            ),
+            (
+                [0, 10, 0],
+                Kind::Feature(Feature::DirectSection),
+                true,
+                "minecraft:stone",
+                "minecraft:air"
+            ),
+            (
+                [0, 10, 0],
+                Kind::Feature(Feature::ChunkSetBlock),
+                true,
+                "minecraft:air",
+                "minecraft:ancient_debris"
+            ),
+            (
+                [16, 12, 0],
+                Kind::Feature(Feature::DirectSection),
+                false,
+                "minecraft:diamond_block",
+                "minecraft:stone"
+            ),
+        ]
+    );
+    assert_eq!(stage.world.block(0, 10, 0).unwrap().name, "minecraft:stone");
+    assert_eq!(terrain.world.block(0, 10, 0).unwrap().name, "minecraft:air");
+    Ok(())
+}
+
+#[test]
+fn captured_generation_history_rejects_stale_or_incomplete_postprocessing() -> Result<()> {
+    let (terrain, stage, pos) = fixture(true, "stone");
+    let input = terrain.captured_postprocessing_feature_input(&stage)?;
+    assert_eq!(input.ordered_block_writes(&terrain, &stage)?.len(), 1);
+
+    let mut missing = stage.clone();
+    missing.edits.clear();
+    missing.edit_states.clear();
+    assert!(input.ordered_block_writes(&terrain, &missing).is_err());
+
+    let mut incomplete = stage.clone();
+    incomplete.edit_states.clear();
+    assert!(input.ordered_block_writes(&terrain, &incomplete).is_err());
+
+    let mut discontinuous = stage.clone();
+    discontinuous.edit_states[0].0 = discontinuous.edit_states[0].1;
+    assert!(
+        input
+            .ordered_block_writes(&terrain, &discontinuous)
+            .is_err()
+    );
+
+    let mut out_of_order = stage.clone();
+    out_of_order.edits.push(BlockPosition { x: 0, y: 10, z: 0 });
+    out_of_order.edit_states.push(stage.edit_states[0]);
+    assert!(input.ordered_block_writes(&terrain, &out_of_order).is_err());
+
+    let mut stale = stage.clone();
+    let world = Arc::make_mut(&mut stale.world);
+    let air = world.block_id(0, 11, 0).unwrap();
+    world.set_block_id(0, 10, 0, air).unwrap();
+    assert!(input.ordered_block_writes(&terrain, &stale).is_err());
+    assert_eq!(stage.world.block(0, 10, 0).unwrap().name, "minecraft:stone");
+    assert!(stage.region.tasks.contains_key(&pos));
     Ok(())
 }
 

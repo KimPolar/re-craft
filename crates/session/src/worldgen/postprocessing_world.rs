@@ -3239,6 +3239,7 @@ pub(crate) fn inert_generated_full_cube(name: &str) -> bool {
             | "minecraft:rooted_dirt"
             | "minecraft:moss_block"
             | "minecraft:clay"
+            | "minecraft:pumpkin"
             | "minecraft:bedrock"
             | "minecraft:netherrack"
             | "minecraft:soul_soil"
@@ -9581,6 +9582,7 @@ pub(crate) mod tests {
             "rooted_dirt",
             "moss_block",
             "clay",
+            "pumpkin",
             "bedrock",
             "netherrack",
             "soul_soil",
@@ -9879,7 +9881,7 @@ pub(crate) mod tests {
 
     #[test]
     fn inert_natural_cubes_complete_postprocessing_without_side_effects() {
-        assert_eq!(inert_cube_postprocessing_trace().len(), 468);
+        assert_eq!(inert_cube_postprocessing_trace().len(), 471);
         for unsupported in [
             "minecraft:oak_log",
             "minecraft:oak_slab",
@@ -9896,6 +9898,11 @@ pub(crate) mod tests {
             properties: BTreeMap::from([("extra".into(), "true".into())]),
         };
         assert!(supported_postprocessing_block(&invalid).is_err());
+        let invalid_pumpkin = BlockState {
+            name: "minecraft:pumpkin".into(),
+            properties: BTreeMap::from([("extra".into(), "true".into())]),
+        };
+        assert!(supported_postprocessing_block(&invalid_pumpkin).is_err());
     }
 
     #[test]

@@ -819,6 +819,8 @@ pub struct DecorationRegion<'a> {
     pending_order: BTreeMap<ChunkPos, Arc<super::entity_order::PendingPositions>>,
     generated_entities: Arc<BTreeMap<ChunkPos, Arc<Vec<native_persistence::nbt::Tag>>>>,
     poi_changes: Arc<BTreeMap<ChunkPos, Arc<Vec<native_persistence::poi::PoiBlockChange>>>>,
+    feature_writes: Option<Vec<super::CapturedFeatureBlockWrite>>,
+    chunk_set_block: bool,
     pending_monster_spawners: usize,
     light_guard: Option<DecorationLightGuard<'a>>,
     tree_block_write: bool,
@@ -4210,6 +4212,7 @@ impl CarvedTerrainWorld {
         let pending_order = self.generated_pending_order.clone();
         let generated_entities = self.generated_entities.clone();
         let poi_changes = self.generated_poi_changes.clone();
+        let feature_writes = self.feature_write_journal.as_ref().map(|_| Vec::new());
         Ok(DecorationRegion {
             target: self,
             world,
@@ -4243,6 +4246,8 @@ impl CarvedTerrainWorld {
             pending_order,
             generated_entities,
             poi_changes,
+            feature_writes,
+            chunk_set_block: false,
             pending_monster_spawners: 0,
             light_guard: None,
             tree_block_write: false,
@@ -4478,6 +4483,12 @@ impl DecorationRegion<'_> {
             self.pending_monster_spawners == 0,
             "unfinished generated spawner data"
         );
+        let feature_write_journal =
+            match (&self.target.feature_write_journal, self.feature_writes) {
+                (Some(journal), Some(writes)) => Some(journal.append(writes)?),
+                (None, None) => None,
+                _ => bail!("feature write history changed during decoration"),
+            };
         let mut world = self.world;
         let mut affected = BTreeSet::new();
         for (pos, chunk) in &world.chunks {
@@ -4537,6 +4548,7 @@ impl DecorationRegion<'_> {
         self.target.generated_pending_order = self.pending_order;
         self.target.generated_entities = self.generated_entities;
         self.target.generated_poi_changes = self.poi_changes;
+        self.target.feature_write_journal = feature_write_journal;
         Ok(Arc::clone(&self.target.world))
     }
 
@@ -4776,7 +4788,11 @@ impl DecorationRegion<'_> {
             return Ok(());
         }
         let changed_poi = native_world::poi::change(original, state).map(|_| original.clone());
-        self.set_section_block(p, state)?;
+        let previous_kind = self.chunk_set_block;
+        self.chunk_set_block = true;
+        let write = self.set_section_block(p, state);
+        self.chunk_set_block = previous_kind;
+        write?;
         self.update_final_heightmaps(p, state)?;
         if let Some(original) = changed_poi {
             let changes = Arc::make_mut(&mut self.poi_changes)
@@ -9454,6 +9470,21 @@ impl OreVeinWorld for DecorationRegion<'_> {
             + p[1].rem_euclid(16) as usize * 256;
         let previous = blocks[index];
         blocks[index] = id;
+        if previous != id {
+            if let Some(writes) = &mut self.feature_writes {
+                writes.push(super::CapturedFeatureBlockWrite {
+                    position: p,
+                    before: previous,
+                    after: id,
+                    kind: if self.chunk_set_block {
+                        super::CapturedFeatureWriteKind::ChunkSetBlock
+                    } else {
+                        super::CapturedFeatureWriteKind::DirectSection
+                    },
+                    converted: self.target.converted_feature_chunks.contains(&key.0),
+                });
+            }
+        }
         if registered_write {
             self.light_guard
                 .as_mut()
@@ -10349,6 +10380,7 @@ mod tests {
             completed_decoration: BTreeSet::new(),
             has_published_light: false,
             converted_feature_chunks: Arc::new(BTreeSet::new()),
+            feature_write_journal: None,
             ore_ocean_floor_heights: BTreeMap::new(),
             feature_world_surface_heights: BTreeMap::new(),
             final_heightmaps: BTreeMap::new(),

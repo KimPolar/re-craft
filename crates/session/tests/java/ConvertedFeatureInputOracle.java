@@ -10,6 +10,7 @@ import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.*;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.*;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.*;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.Heightmap;
@@ -38,6 +39,19 @@ public class ConvertedFeatureInputOracle {
         FakeCache() { super(null, null, null, null, null, null, 0, 0, false, null); }
         @Override public ThreadedLevelLightEngine getLightEngine() { return light; }
         @Override public void onSectionEmptinessChanged(int x, int y, int z, boolean empty) { }
+    }
+    static class TracingSection extends LevelChunkSection {
+        final List<String> writes = new ArrayList<>();
+        TracingSection(PalettedContainerFactory factory) { super(factory); }
+        void copyFrom(LevelChunkSection source) {
+            for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++)
+                super.setBlockState(x, y, z, source.getBlockState(x, y, z), false);
+        }
+        @Override public BlockState setBlockState(int x, int y, int z, BlockState state, boolean lock) {
+            var previous = super.setBlockState(x, y, z, state, lock);
+            if (previous != state) writes.add(x + "," + y + "," + z);
+            return previous;
+        }
     }
     static class TestLevel extends ServerLevel {
         FakeCache cache;
@@ -155,6 +169,9 @@ public class ConvertedFeatureInputOracle {
             oreProto.getSection(0).setBlockState(x, y, z, Blocks.STONE.defaultBlockState(), false);
         Heightmap.primeHeightmaps(oreProto, EnumSet.copyOf(Arrays.asList(FINAL)));
         var oreFull = new LevelChunk(level, oreProto, null);
+        var traceSection = new TracingSection(factory);
+        traceSection.copyFrom(oreFull.getSection(0));
+        oreFull.getSections()[0] = traceSection;
         var generationLevel = (WorldGenLevel) Proxy.newProxyInstance(WorldGenLevel.class.getClassLoader(),
             new Class[] { WorldGenLevel.class }, (object, method, values) -> switch (method.getName()) {
                 case "getHeight" -> values == null || values.length == 0 ? 16
@@ -186,6 +203,7 @@ public class ConvertedFeatureInputOracle {
         lines.add("ore " + orePlaced + " " + oreRandom.nextLong() + " "
             + hasMap(oreFull, WORLDGEN[1]) + " " + hasMap(oreFull, WORLDGEN[0]) + " "
             + String.join(";", orePositions));
+        lines.add("ore_order " + String.join(";", traceSection.writes));
         out.println("BEGIN_RESULT");
         lines.forEach(out::println);
         out.println("END_RESULT");

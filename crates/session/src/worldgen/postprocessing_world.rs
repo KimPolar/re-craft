@@ -429,6 +429,110 @@ impl CapturedPostprocessingFeatureInput {
         &self.terrain
     }
 
+    /// Validate block transitions against the captured and resulting worlds,
+    /// then return them in execution order. The IDs resolve in `terrain()`.
+    /// Ticks, POIs, lighting and block-entity effects are separate inputs.
+    pub fn block_writes(&self) -> Result<Vec<super::CapturedFeatureBlockWrite>> {
+        let writes = self
+            .terrain
+            .feature_write_journal
+            .as_ref()
+            .context("captured feature write history is missing")?
+            .writes();
+        let before = &self.processed;
+        let after = &self.terrain.world;
+        ensure!(
+            self.converted
+                .iter()
+                .eq(self.terrain.converted_feature_chunks.iter())
+                && before.dimension == after.dimension
+                && before.chunks.keys().eq(after.chunks.keys())
+                && before
+                    .states()
+                    .all(|(id, state)| after.state(id) == Some(state)),
+            "captured feature block inputs changed"
+        );
+        let mut latest = BTreeMap::<[i32; 3], BlockStateId>::new();
+        for write in &writes {
+            let [x, y, z] = write.position;
+            let chunk = ChunkPos {
+                x: x.div_euclid(16),
+                z: z.div_euclid(16),
+            };
+            ensure!(
+                write.converted == self.converted.contains(&chunk)
+                    && write.before != write.after
+                    && after.state(write.before).is_some()
+                    && after.state(write.after).is_some(),
+                "invalid captured feature block transition"
+            );
+            let expected = latest
+                .get(&write.position)
+                .copied()
+                .or_else(|| before.block_id(x, y, z))
+                .context("captured feature source block is missing")?;
+            ensure!(
+                expected == write.before,
+                "captured feature block history is discontinuous"
+            );
+            latest.insert(write.position, write.after);
+        }
+        for (&position, &state) in &latest {
+            ensure!(
+                after.block_id(position[0], position[1], position[2]) == Some(state),
+                "captured feature block history result differs"
+            );
+        }
+        // Most chunks and sections are shared. Scan only the changed section
+        // data to detect block edits omitted from the ordered history.
+        for (position, old_chunk) in &before.chunks {
+            let new_chunk = after
+                .chunks
+                .get(position)
+                .context("feature chunk is missing")?;
+            if Arc::ptr_eq(old_chunk, new_chunk) {
+                continue;
+            }
+            ensure!(
+                old_chunk.sections.keys().eq(new_chunk.sections.keys()),
+                "feature chunk sections changed"
+            );
+            for (&section_y, old_section) in &old_chunk.sections {
+                let new_section = &new_chunk.sections[&section_y];
+                if Arc::ptr_eq(old_section, new_section) {
+                    continue;
+                }
+                match (&old_section.blocks, &new_section.blocks) {
+                    (None, None) => continue,
+                    (Some(old), Some(new)) => {
+                        for (index, (&old, &new)) in old.iter().zip(new.iter()).enumerate() {
+                            if old == new {
+                                continue;
+                            }
+                            let x = position
+                                .x
+                                .checked_mul(16)
+                                .and_then(|base| base.checked_add((index % 16) as i32))
+                                .context("feature block X overflow")?;
+                            let y = i32::from(section_y) * 16 + (index / 256) as i32;
+                            let z = position
+                                .z
+                                .checked_mul(16)
+                                .and_then(|base| base.checked_add(((index % 256) / 16) as i32))
+                                .context("feature block Z overflow")?;
+                            ensure!(
+                                latest.get(&[x, y, z]) == Some(&new),
+                                "feature block change is absent from its history"
+                            );
+                        }
+                    }
+                    _ => bail!("feature block section availability changed"),
+                }
+            }
+        }
+        Ok(writes)
+    }
+
     /// Execute feature placement on this detached candidate. Converted chunk
     /// block and heightmap writes use LevelChunk rules; callers must still
     /// reconcile block entities, light, ticks, POIs and live-world effects.
@@ -517,6 +621,7 @@ impl super::CarvedTerrainWorld {
         let mut terrain = self.clone();
         terrain.world = Arc::clone(&stage.world);
         terrain.converted_feature_chunks = Arc::new(stage.region.tasks.keys().copied().collect());
+        terrain.feature_write_journal = Some(super::FeatureWriteJournal::default());
         for (&pos, maps) in &stage.heightmaps {
             ensure!(
                 terrain.world.chunks.contains_key(&pos),

@@ -76,6 +76,7 @@ fn terrain() -> CarvedTerrainWorld {
         completed_decoration: BTreeSet::new(),
         has_published_light: false,
         converted_feature_chunks: Arc::new(BTreeSet::new()),
+        feature_write_journal: None,
         ore_ocean_floor_heights: BTreeMap::new(),
         feature_world_surface_heights: BTreeMap::new(),
         final_heightmaps: BTreeMap::new(),

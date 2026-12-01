@@ -40,6 +40,7 @@ fn height_tags() -> HeightmapTags {
         "minecraft:water",
         "minecraft:ancient_debris",
         "minecraft:diamond_ore",
+        "minecraft:diamond_block",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -54,6 +55,7 @@ fn ore_tags() -> OreBlockTags {
         "minecraft:water",
         "minecraft:ancient_debris",
         "minecraft:diamond_ore",
+        "minecraft:diamond_block",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -214,11 +216,11 @@ fn feature_heightmap_trace() -> Vec<String> {
         lines.push(format!("{primed} ordered {ocean_absent} {surface} {ocean}"));
     }
     lines.extend(feature_write_trace());
-    lines.push(converted_ore_trace());
+    lines.extend(converted_ore_trace());
     lines
 }
 
-fn converted_ore_trace() -> String {
+fn converted_ore_trace() -> Vec<String> {
     let (terrain, stage, pos) = fixture(true, "none");
     let mut input = terrain
         .captured_postprocessing_feature_input(&stage)
@@ -268,11 +270,26 @@ fn converted_ore_trace() -> String {
             }
         }
     }
-    format!(
-        "ore {placed} {} {ocean_primed} {surface_primed} {}",
-        random.next_long(),
-        positions.join(";")
-    )
+    let writes = input.block_writes().unwrap();
+    assert!(writes.iter().all(|write| {
+        write.converted && write.kind == crate::worldgen::CapturedFeatureWriteKind::DirectSection
+    }));
+    let order = writes
+        .iter()
+        .map(|write| {
+            let [x, y, z] = write.position;
+            format!("{x},{y},{z}")
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    vec![
+        format!(
+            "ore {placed} {} {ocean_primed} {surface_primed} {}",
+            random.next_long(),
+            positions.join(";")
+        ),
+        format!("ore_order {order}"),
+    ]
 }
 
 fn feature_write_trace() -> Vec<String> {
@@ -388,6 +405,11 @@ fn feature_write_trace() -> Vec<String> {
 #[test]
 fn converted_feature_input_preserves_stale_full_maps_and_recalculates_worldgen_maps() {
     let mut trace = feature_heightmap_trace();
+    let order = trace.pop().expect("ore write order");
+    assert_eq!(
+        order.strip_prefix("ore_order ").unwrap().split(';').count(),
+        85
+    );
     let ore = trace.pop().expect("ore placement trace");
     assert!(ore.starts_with("ore true 7882559469615681306 true false "));
     assert_eq!(
@@ -423,6 +445,158 @@ fn converted_feature_input_preserves_stale_full_maps_and_recalculates_worldgen_m
             )
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn captured_feature_journal_drops_long_shared_histories_iteratively() -> Result<()> {
+    use crate::worldgen::{CapturedFeatureBlockWrite, CapturedFeatureWriteKind};
+    use native_world::loaded::BlockStateId;
+    let write = CapturedFeatureBlockWrite {
+        position: [0, 0, 0],
+        before: BlockStateId(0),
+        after: BlockStateId(1),
+        kind: CapturedFeatureWriteKind::DirectSection,
+        converted: true,
+    };
+    let mut journal = super::super::FeatureWriteJournal::default();
+    let mut shared = None;
+    for index in 0..20_000 {
+        journal = journal.append(vec![write])?;
+        if index == 9_999 {
+            shared = Some(journal.clone());
+        }
+    }
+    drop(journal);
+    let shared = shared.unwrap();
+    assert_eq!(shared.writes().len(), 10_000);
+    drop(shared);
+    Ok(())
+}
+
+#[test]
+fn captured_feature_journal_rejects_missing_or_discontinuous_writes() -> Result<()> {
+    let (terrain, stage, pos) = fixture(true, "none");
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let tags = ore_tags();
+    let motion = height_tags();
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([pos]))?;
+    region.set_section_block(
+        [0, 12, 0],
+        &BlockState {
+            name: "minecraft:stone".into(),
+            properties: Default::default(),
+        },
+    )?;
+    region.finish()?;
+    let writes = input.block_writes()?;
+    assert_eq!(writes.len(), 1);
+    let mut reversed = writes[0];
+    std::mem::swap(&mut reversed.before, &mut reversed.after);
+    input.terrain.feature_write_journal =
+        Some(super::super::FeatureWriteJournal::default().append(vec![reversed])?);
+    assert!(input.block_writes().is_err());
+    input.terrain.feature_write_journal = Some(super::super::FeatureWriteJournal::default());
+    assert!(input.block_writes().is_err());
+    assert_eq!(
+        terrain.snapshot().block(0, 12, 0).unwrap().name,
+        "minecraft:air"
+    );
+    Ok(())
+}
+
+#[test]
+fn captured_feature_journal_preserves_order_and_shares_prior_segments() -> Result<()> {
+    use crate::worldgen::CapturedFeatureWriteKind as Kind;
+    let (terrain, stage, original) = fixture(true, "none");
+    let neighbor = ChunkPos { x: 1, z: 0 };
+    let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+    append.insert(&tests::append_chunk(neighbor, 42))?;
+    let (terrain, stage, _) = append.finish()?;
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let tags = ore_tags();
+    let motion = height_tags();
+    let state = |name: &str| BlockState {
+        name: format!("minecraft:{name}"),
+        properties: Default::default(),
+    };
+    let mut region =
+        input.decoration_region(&tags, &motion, BTreeSet::from([original, neighbor]))?;
+    region.set_section_block([0, 12, 0], &state("stone"))?;
+    assert!(region.set_block([0, 12, 0], &state("ancient_debris"), 2)?);
+    assert!(region.set_block([0, 12, 0], &state("ancient_debris"), 2)?);
+    region.set_section_block([0, 12, 0], &state("air"))?;
+    region.finish()?;
+    let previous = input
+        .terrain
+        .feature_write_journal
+        .as_ref()
+        .unwrap()
+        .last
+        .clone()
+        .unwrap();
+    let first = input.block_writes()?;
+    assert_eq!(first.len(), 3);
+    let world = input.terrain().snapshot();
+    let readable = first
+        .iter()
+        .map(|entry| {
+            (
+                entry.kind,
+                world.state(entry.before).unwrap().name.as_str(),
+                world.state(entry.after).unwrap().name.as_str(),
+                entry.converted,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        readable,
+        [
+            (
+                Kind::DirectSection,
+                "minecraft:air",
+                "minecraft:stone",
+                true
+            ),
+            (
+                Kind::ChunkSetBlock,
+                "minecraft:stone",
+                "minecraft:ancient_debris",
+                true
+            ),
+            (
+                Kind::DirectSection,
+                "minecraft:ancient_debris",
+                "minecraft:air",
+                true
+            ),
+        ]
+    );
+    let mut region =
+        input.decoration_region(&tags, &motion, BTreeSet::from([original, neighbor]))?;
+    region.set_section_block([16, 12, 0], &state("stone"))?;
+    region.finish()?;
+    let journal = input.terrain.feature_write_journal.as_ref().unwrap();
+    assert!(Arc::ptr_eq(
+        journal.last.as_ref().unwrap().previous.as_ref().unwrap(),
+        &previous
+    ));
+    let all = input.block_writes()?;
+    assert_eq!(&all[..3], first.as_slice());
+    assert_eq!(all[3].position, [16, 12, 0]);
+    assert_eq!(all[3].kind, Kind::DirectSection);
+    assert!(!all[3].converted);
+    let snapshot = input.terrain().snapshot();
+    let mut failed =
+        input.decoration_region(&tags, &motion, BTreeSet::from([original, neighbor]))?;
+    assert!(
+        failed
+            .set_block([0, 12, 0], &state("diamond_ore"), 2)
+            .is_err()
+    );
+    assert!(failed.finish().is_err());
+    assert_eq!(input.block_writes()?, all);
+    assert!(Arc::ptr_eq(&snapshot, &input.terrain().snapshot()));
+    Ok(())
 }
 
 #[test]

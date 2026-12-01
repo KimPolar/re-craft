@@ -811,8 +811,13 @@ Java 결과 비교는 아니다.
 블록 쓰기도 반영한다. 변환 전 높이맵 유무와 변환 후 돌·물 변경 및 생성용 높이맵의
 조회 순서를 Java 26.3과 비교했다. 이 격리 입력에서 준비된 특징 순서를 실행할 수
 있으며, FULL 청크의 직접 섹션 쓰기는 높이맵을 건드리지 않고 일반 블록 쓰기는 네
-최종 높이맵만 갱신한다. FULL 청크에 생성 엔티티를 추가하는 작업은 Java처럼 프로토청크 엔티티
-목록에 추가하지 않는다. Java의 실제 `LevelChunk` 쓰기와 테스트 결과를 비교한다.
+최종 높이맵만 갱신한다. FULL 청크에 생성 엔티티를 추가하는 작업은 Java처럼
+프로토청크 엔티티 목록에 추가하지 않는다. Java의 실제 `LevelChunk` 쓰기와 테스트
+결과를 비교한다.
+특징 생성의 실제 블록 변경은 직접 섹션 쓰기와 청크 쓰기를 구분해 순서대로 기록한다.
+여러 작업은 이전 기록 구간을 공유하며, 기록을 넘길 때 원본부터 최종 블록까지의
+연결과 누락된 변경을 검사한다. 이 이력만으로 조명이나 다른 부수 효과의 순서가
+검증된 것은 아니다.
 변환된 청크의 블록 엔티티, 조명과 틱 순서, POI·스폰의 결합 및 세션 게시·저장은
 아직 연결되지 않았다.
 
@@ -846,6 +851,14 @@ Java 결과 비교는 아니다.
    열어 비교하기 전에는 전체 왕복 호환성으로 표시하지 않는다.
 
 ## 회귀 검사
+
+`converted_feature_input_heightmaps_match_java`는 설치된 26.3과 Java 25를 사용해
+FULL 청크의 높이맵과 광맥 블록 85개의 위치·쓰기 순서·난수 상태를 비교한다. 조명
+엔진은 이 검사에서 대체하므로 실제 조명 전파를 검증하지 않는다.
+
+```powershell
+cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib converted_feature_input_heightmaps_match_java -- --ignored --nocapture
+```
 
 `live_saved_holder_runtime_prepares_ocean_neighbor_after_play`는
 `RECRAFT_SAVED_TICKING_TEST_WORLD`로 지정한 전용 시드 `-1` 포털 월드에서

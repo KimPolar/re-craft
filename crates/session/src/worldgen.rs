@@ -263,6 +263,8 @@ pub struct CarvedTerrainWorld {
     // FULL chunks in a detached feature input use LevelChunk write semantics.
     // This does not by itself reconcile their live side effects.
     converted_feature_chunks: Arc<BTreeSet<native_world::loaded::ChunkPos>>,
+    // Captured only for detached work that may later be reconciled.
+    feature_write_journal: Option<FeatureWriteJournal>,
     // Direct feature section writes do not update Java's primed heightmap.
     ore_ocean_floor_heights: BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>>,
     feature_world_surface_heights: BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>>,
@@ -294,6 +296,84 @@ pub struct CarvedTerrainWorld {
 pub enum WorldgenHeightmapKind {
     WorldSurface,
     OceanFloor,
+}
+
+/// How a feature changed a block. Direct section writes bypass LevelChunk's
+/// heightmap, POI and block-entity handling; chunk writes do not.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CapturedFeatureWriteKind {
+    DirectSection,
+    ChunkSetBlock,
+}
+
+/// One actual block transition, ordered within the detached feature input.
+/// State IDs belong to that input's world registry. This is not an exhaustive
+/// list of feature side effects or permission to publish the result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CapturedFeatureBlockWrite {
+    pub position: [i32; 3],
+    pub before: native_world::loaded::BlockStateId,
+    pub after: native_world::loaded::BlockStateId,
+    pub kind: CapturedFeatureWriteKind,
+    pub converted: bool,
+}
+
+#[derive(Clone, Default)]
+struct FeatureWriteJournal {
+    last: Option<Arc<FeatureWriteSegment>>,
+    len: usize,
+}
+
+struct FeatureWriteSegment {
+    previous: Option<Arc<FeatureWriteSegment>>,
+    writes: Box<[CapturedFeatureBlockWrite]>,
+}
+
+impl Drop for FeatureWriteSegment {
+    fn drop(&mut self) {
+        // Long chains may be uniquely owned when a private draft is dropped.
+        // Unlink them iteratively instead of recursively dropping every Arc.
+        let mut previous = self.previous.take();
+        while let Some(segment) = previous {
+            match Arc::try_unwrap(segment) {
+                Ok(mut segment) => previous = segment.previous.take(),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+impl FeatureWriteJournal {
+    fn append(&self, writes: Vec<CapturedFeatureBlockWrite>) -> Result<Self> {
+        if writes.is_empty() {
+            return Ok(self.clone());
+        }
+        let len = self
+            .len
+            .checked_add(writes.len())
+            .context("feature write history overflow")?;
+        Ok(Self {
+            last: Some(Arc::new(FeatureWriteSegment {
+                previous: self.last.clone(),
+                writes: writes.into_boxed_slice(),
+            })),
+            len,
+        })
+    }
+
+    fn writes(&self) -> Vec<CapturedFeatureBlockWrite> {
+        let mut segments = Vec::new();
+        let mut current = self.last.as_deref();
+        while let Some(segment) = current {
+            segments.push(&*segment.writes);
+            current = segment.previous.as_deref();
+        }
+        let mut writes = Vec::with_capacity(self.len);
+        for segment in segments.into_iter().rev() {
+            writes.extend_from_slice(segment);
+        }
+        writes
+    }
 }
 
 /// Registration history for a newly created generation light engine. The
@@ -2668,6 +2748,7 @@ impl CarvedTerrainWorld {
             completed_decoration: std::collections::BTreeSet::new(),
             has_published_light: false,
             converted_feature_chunks: Arc::new(BTreeSet::new()),
+            feature_write_journal: None,
             ore_ocean_floor_heights: BTreeMap::new(),
             feature_world_surface_heights: BTreeMap::new(),
             final_heightmaps: BTreeMap::new(),

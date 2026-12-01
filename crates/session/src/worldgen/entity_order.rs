@@ -160,6 +160,13 @@ impl Default for PendingPositions {
 }
 
 impl PendingPositions {
+    /// HashMap.clear retains its table allocation for subsequent insertions.
+    pub(super) fn clear(&mut self) {
+        self.buckets.fill(Bin::Empty);
+        self.members.clear();
+        self.exact = true;
+    }
+
     /// LevelChunk copies the pending map with HashMap.putAll, which sizes its
     /// initially empty table from the number of entries before inserting them.
     pub(super) fn converted_copy(&self) -> Result<Self> {

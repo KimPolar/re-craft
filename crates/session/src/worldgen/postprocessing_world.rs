@@ -47,7 +47,8 @@ mod wall_shape_tests;
 /// Block entities owned by the converted LevelChunk, isolated from the protochunk.
 #[derive(Clone, Default)]
 pub(super) struct ConvertedBlockEntities {
-    records: BTreeMap<[i32; 3], native_persistence::nbt::Tag>,
+    live_records: BTreeMap<[i32; 3], native_persistence::nbt::Tag>,
+    pending_records: BTreeMap<[i32; 3], native_persistence::nbt::Tag>,
     pending: PendingPositions,
     live: LivePositions,
 }
@@ -123,6 +124,16 @@ fn materialize_saved_block_entity(
 }
 
 impl ConvertedBlockEntities {
+    fn validate_pending_records(&self) -> Result<()> {
+        ensure!(
+            self.pending_records
+                .keys()
+                .eq(self.pending.members().iter()),
+            "pending block entity records do not match their order"
+        );
+        Ok(())
+    }
+
     /// Restore the saved FULL chunk's actual insertion histories. Only records
     /// whose complete contents can be reproduced are admitted here.
     pub(super) fn from_saved(
@@ -224,12 +235,15 @@ impl ConvertedBlockEntities {
                 );
             }
             ensure!(
-                result.records.insert(pos, tag).is_none(),
+                !result.live_records.contains_key(&pos)
+                    && !result.pending_records.contains_key(&pos),
                 "duplicate saved block entity position"
             );
             if packed {
+                result.pending_records.insert(pos, tag);
                 result.pending.insert(pos);
             } else {
+                result.live_records.insert(pos, tag);
                 result.live.insert(pos);
             }
         }
@@ -240,8 +254,12 @@ impl ConvertedBlockEntities {
 
     fn promote(&mut self, pos: [i32; 3], state: BlockState) -> Result<()> {
         use native_persistence::nbt::Tag;
+        // A live entity shadows, but does not remove, a pending entry.
+        if self.live_records.contains_key(&pos) {
+            return Ok(());
+        }
         let original = self
-            .records
+            .pending_records
             .get(&pos)
             .context("pending block entity is missing")?;
         let dummy = matches!(original.get("id"), Some(Tag::String(id)) if id.matches("DUMMY"));
@@ -255,8 +273,9 @@ impl ConvertedBlockEntities {
             );
             entity
         };
+        self.pending_records.remove(&pos);
         self.pending.remove(pos);
-        self.records.insert(pos, entity);
+        self.live_records.insert(pos, entity);
         self.live.insert(pos);
         Ok(())
     }
@@ -304,8 +323,13 @@ impl ConvertedBlockEntities {
                     .all(|pos| records.contains_key(pos) && !pending_keys.contains(pos)),
             "materialized block entities do not match history"
         );
+        let mut pending_records = BTreeMap::new();
+        for pos in &pending_keys {
+            pending_records.insert(*pos, records.remove(pos).expect("validated pending entity"));
+        }
         Ok(Self {
-            records,
+            live_records: records,
+            pending_records,
             pending,
             live,
         })
@@ -313,7 +337,7 @@ impl ConvertedBlockEntities {
 
     fn saved(&self) -> Result<native_persistence::nbt::Tag> {
         ensure!(
-            self.pending.members().is_empty(),
+            self.pending.members().is_empty() && self.pending_records.is_empty(),
             "postprocessed block entities remain pending"
         );
         self.saved_in_order(self.live.saving_order()?)
@@ -325,7 +349,7 @@ impl ConvertedBlockEntities {
             .into_iter()
             .map(|pos| {
                 let mut data = self
-                    .records
+                    .live_records
                     .get(&pos)
                     .context("postprocessed block entity is missing")?
                     .clone();
@@ -341,7 +365,7 @@ impl ConvertedBlockEntities {
             })
             .collect::<Result<Vec<_>>>()?;
         ensure!(
-            values.len() == self.records.len(),
+            values.len() == self.live_records.len(),
             "postprocessed block entity order is incomplete"
         );
         Ok(Tag::List {
@@ -1974,12 +1998,15 @@ impl GeneratedPostprocessing {
             .get(&pos)
             .context("converted block entities are missing")?
             .clone();
+        entities.validate_pending_records()?;
         let order = entities
             .live
             .saving_order_with_pending(Some(&entities.pending))?;
         let mut read_world = false;
         for &position in &order {
-            if !entities.pending.members().contains(&position) {
+            if !entities.pending.members().contains(&position)
+                || entities.live_records.contains_key(&position)
+            {
                 continue;
             }
             ensure!(
@@ -1995,8 +2022,12 @@ impl GeneratedPostprocessing {
             read_world = true;
         }
         ensure!(
-            entities.pending.members().is_empty(),
-            "pending block entities remain"
+            entities
+                .pending
+                .members()
+                .iter()
+                .all(|pos| entities.live_records.contains_key(pos)),
+            "unresolved pending block entities remain"
         );
         let saved = entities.saved_in_order(order)?;
         self.block_entities.insert(pos, entities);
@@ -2308,10 +2339,7 @@ fn event_block_entities(
                 .context("event block entity chunk is missing")?
         };
         let mut records = Vec::new();
-        for (&pos, record) in &entities.records {
-            if entities.pending.members().contains(&pos) {
-                continue;
-            }
+        for (&pos, record) in &entities.live_records {
             ensure!(
                 pos[0].div_euclid(16) == chunk.x && pos[2].div_euclid(16) == chunk.z,
                 "event block entity belongs to another chunk"
@@ -6246,15 +6274,25 @@ impl PostprocessingChunk for GeneratedBlockView<'_> {
             self.block_entities.pending.members().contains(&pos),
             "pending block entity is missing"
         );
+        if self.block_entities.live_records.contains_key(&pos) {
+            return Ok(());
+        }
         let state = self.read(pos)?;
         self.block_entities.promote(pos, state)?;
         Ok(())
     }
     fn clear_pending_block_entities(&mut self) -> Result<()> {
+        self.block_entities.validate_pending_records()?;
         ensure!(
-            self.block_entities.pending.members().is_empty(),
-            "pending generated block entities remain"
+            self.block_entities
+                .pending
+                .members()
+                .iter()
+                .all(|pos| self.block_entities.live_records.contains_key(pos)),
+            "unresolved pending generated block entities remain"
         );
+        self.block_entities.pending_records.clear();
+        self.block_entities.pending.clear();
         Ok(())
     }
     fn apply_upgrade_data(&mut self) -> Result<()> {
@@ -6339,7 +6377,8 @@ impl native_resources::bonus_chest::BonusChestWorld for GeneratedBlockView<'_> {
             "bonus chest replacement effects are unsupported"
         );
         ensure!(
-            !self.block_entities.records.contains_key(&pos),
+            !self.block_entities.live_records.contains_key(&pos)
+                && !self.block_entities.pending_records.contains_key(&pos),
             "bonus chest entity already exists"
         );
         let state = BlockState {
@@ -6357,7 +6396,7 @@ impl native_resources::bonus_chest::BonusChestWorld for GeneratedBlockView<'_> {
             state: state.clone(),
         };
         self.block_entities
-            .records
+            .live_records
             .insert(pos, entity.block_entity());
         self.block_entities.live.insert(pos);
         self.block_entity_edits.insert(
@@ -6373,12 +6412,12 @@ impl native_resources::bonus_chest::BonusChestWorld for GeneratedBlockView<'_> {
     }
 
     fn has_randomizable_container(&mut self, pos: [i32; 3]) -> Result<bool> {
-        Ok(self.block_entities.records.contains_key(&pos))
+        Ok(self.block_entities.live_records.contains_key(&pos))
     }
 
     fn set_bonus_chest_loot(&mut self, pos: [i32; 3], seed: i64) -> Result<()> {
         ensure!(
-            self.block_entities.records.contains_key(&pos),
+            self.block_entities.live_records.contains_key(&pos),
             "bonus chest entity is missing"
         );
         let chest = super::GeneratedLootChest::new(
@@ -6388,7 +6427,7 @@ impl native_resources::bonus_chest::BonusChestWorld for GeneratedBlockView<'_> {
             seed,
         )?;
         self.block_entities
-            .records
+            .live_records
             .insert(pos, chest.block_entity());
         Ok(())
     }
@@ -6695,14 +6734,16 @@ pub(crate) mod tests {
         let distant = ChunkPos { x: 1, z: 0 };
         let tag = |id: &str| Tag::Compound(vec![("id".into(), Tag::String(id.into()))]);
         let mut current = ConvertedBlockEntities::default();
-        current.records.insert([-1, 1, 1], tag("live"));
+        current.live_records.insert([-1, 1, 1], tag("live"));
         current.live.insert([-1, 1, 1]);
-        current.records.insert([-2, 1, 1], tag("pending"));
+        current.pending_records.insert([-1, 1, 1], tag("shadowed"));
+        current.pending.insert([-1, 1, 1]);
+        current.pending_records.insert([-2, 1, 1], tag("pending"));
         current.pending.insert([-2, 1, 1]);
-        current.records.insert([-1, 32, 1], tag("above"));
+        current.live_records.insert([-1, 32, 1], tag("above"));
         current.live.insert([-1, 32, 1]);
         let mut neighbor = ConvertedBlockEntities::default();
-        neighbor.records.insert([-17, 1, 1], tag("neighbor"));
+        neighbor.live_records.insert([-17, 1, 1], tag("neighbor"));
         neighbor.live.insert([-17, 1, 1]);
         let others = BTreeMap::from([(west, neighbor)]);
         let captured = event_block_entities(
@@ -6716,7 +6757,7 @@ pub(crate) mod tests {
         assert_eq!(captured.len(), 2);
         assert_eq!(captured[&current_pos], vec![tag("live")]);
         assert_eq!(captured[&west], vec![tag("neighbor")]);
-        current.records.insert([-1, 1, 1], tag("later"));
+        current.live_records.insert([-1, 1, 1], tag("later"));
         assert_eq!(captured[&current_pos], vec![tag("live")]);
         assert!(
             event_block_entities(
@@ -6728,6 +6769,194 @@ pub(crate) mod tests {
             )
             .is_err()
         );
+    }
+
+    fn shadowed_block_entity_scenario() -> Vec<String> {
+        use native_persistence::nbt::{Tag, TagType};
+
+        let (mut stage, _, chunk) = fixture(false);
+        let state = BlockState {
+            name: "minecraft:chest".into(),
+            properties: BTreeMap::from([
+                ("facing".into(), "north".into()),
+                ("type".into(), "single".into()),
+                ("waterlogged".into(), "false".into()),
+            ]),
+        };
+        let world = Arc::make_mut(&mut stage.world);
+        let id = world.intern_state(state.clone());
+        for i in 0..24 {
+            assert!(world.set_block_id(i % 16, 8, i / 16, id).unwrap());
+        }
+        stage.source = Arc::clone(&stage.world);
+
+        let mut pending = PendingPositions::default();
+        let mut pending_records = BTreeMap::new();
+        let mut live = LivePositions::default();
+        let mut live_records = BTreeMap::new();
+        for i in 0..24 {
+            let pos = [i % 16, 8, i / 16];
+            pending.insert(pos);
+            pending_records.insert(
+                pos,
+                Tag::Compound(vec![
+                    ("id".into(), Tag::String("DUMMY".into())),
+                    ("x".into(), Tag::Int(pos[0])),
+                    ("y".into(), Tag::Int(pos[1])),
+                    ("z".into(), Tag::Int(pos[2])),
+                ]),
+            );
+            if i % 2 == 0 {
+                live.insert(pos);
+                live_records.insert(
+                    pos,
+                    super::super::GeneratedEmptyChest {
+                        position: pos,
+                        state: state.clone(),
+                    }
+                    .block_entity(),
+                );
+            }
+        }
+        let entities = ConvertedBlockEntities {
+            live_records,
+            pending_records,
+            pending: pending.converted_copy().unwrap(),
+            live,
+        };
+        stage
+            .set_block_entities(BTreeMap::from([(chunk, entities)]))
+            .unwrap();
+        let format_positions = |positions: Vec<[i32; 3]>| {
+            positions
+                .into_iter()
+                .map(|pos| (pos[0] + pos[2] * 16).to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let format_saved = |value: Tag| {
+            let Tag::List {
+                element_type: TagType::Compound,
+                values,
+            } = value
+            else {
+                panic!("missing saved block entity list")
+            };
+            let positions = values
+                .into_iter()
+                .map(|tag| {
+                    assert_eq!(tag.get("id"), Some(&Tag::String("minecraft:chest".into())));
+                    assert_eq!(tag.get("keepPacked"), Some(&Tag::Byte(0)));
+                    let number = |name| match tag.get(name) {
+                        Some(Tag::Int(value)) => *value,
+                        _ => panic!("missing saved entity coordinate"),
+                    };
+                    [number("x"), number("y"), number("z")]
+                })
+                .collect();
+            format_positions(positions)
+        };
+
+        let mut rows = vec![format!(
+            "pending_before {}",
+            format_positions(stage.block_entities[&chunk].pending.positions().unwrap())
+        )];
+        stage.required.clear();
+        let saved = stage.capture_deferred_block_entities(chunk).unwrap();
+        rows.push(format!("save {}", format_saved(saved)));
+        let entities = &stage.block_entities[&chunk];
+        assert_eq!(entities.live_records.len(), 24);
+        assert_eq!(entities.pending_records.len(), 12);
+        assert!(
+            entities
+                .pending
+                .members()
+                .iter()
+                .all(|pos| entities.live_records.contains_key(pos))
+        );
+        rows.push(format!(
+            "pending_after_save {}",
+            format_positions(entities.pending.positions().unwrap())
+        ));
+
+        stage.required.insert(chunk);
+        while !stage.poll(chunk, 10).unwrap() {}
+        let entities = &stage.block_entities[&chunk];
+        assert!(entities.pending_records.is_empty());
+        rows.push(format!(
+            "pending_after_post {}",
+            format_positions(entities.pending.positions().unwrap())
+        ));
+        rows.push(format!(
+            "post_save {}",
+            format_saved(entities.saved().unwrap())
+        ));
+        let mut pending_after_post = entities.pending.clone();
+        stage.finish().unwrap();
+        for pos in [
+            [0, 8, 2],
+            [11, 0, 0],
+            [9, 8, 1],
+            [11, 8, 1],
+            [14, 8, 1],
+            [15, 8, 1],
+        ] {
+            pending_after_post.insert(pos);
+        }
+        rows.push(format!(
+            "pending_reinsert {}",
+            format_positions(pending_after_post.positions().unwrap())
+        ));
+        rows
+    }
+
+    #[test]
+    fn shadowed_pending_entities_survive_save_and_clear_after_postprocessing() {
+        let rows = shadowed_block_entity_scenario();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[3], "pending_after_post ");
+        assert_eq!(rows[5], "pending_reinsert 25,27,30,31,11,32");
+    }
+
+    #[test]
+    fn inconsistent_pending_records_cannot_be_saved_or_discarded() {
+        use native_persistence::nbt::Tag;
+
+        let (mut stage, _, chunk) = fixture(false);
+        let position = [1, 8, 1];
+        stage
+            .block_entities
+            .get_mut(&chunk)
+            .unwrap()
+            .pending_records
+            .insert(position, Tag::Compound(vec![]));
+        assert!(stage.block_entities[&chunk].saved().is_err());
+        stage.required.clear();
+        assert!(stage.capture_deferred_block_entities(chunk).is_err());
+        assert!(
+            stage.block_entities[&chunk]
+                .pending_records
+                .contains_key(&position)
+        );
+        stage.required.insert(chunk);
+        assert!(stage.poll(chunk, 100).is_err());
+        assert!(
+            stage.block_entities[&chunk]
+                .pending_records
+                .contains_key(&position)
+        );
+        assert!(stage.finish().is_err());
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn shadowed_pending_entities_match_java_level_chunk() {
+        let java = java_results(
+            "ConvertedBlockEntityShadowOracle",
+            include_str!("../../tests/java/ConvertedBlockEntityShadowOracle.java"),
+        );
+        assert_eq!(java[0], "replaced true");
+        assert_eq!(java[1..], shadowed_block_entity_scenario());
     }
 
     #[test]
@@ -10392,8 +10621,12 @@ pub(crate) mod tests {
                 original_entities.pending.members()
             );
             assert_eq!(
-                unsupported.block_entities[&chunk].records,
-                original_entities.records
+                unsupported.block_entities[&chunk].live_records,
+                original_entities.live_records
+            );
+            assert_eq!(
+                unsupported.block_entities[&chunk].pending_records,
+                original_entities.pending_records
             );
             assert_eq!(*unsupported.read_chunks.borrow(), original_reads);
             let mut saved_stage = stage.clone();

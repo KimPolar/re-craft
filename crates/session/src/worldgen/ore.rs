@@ -861,6 +861,7 @@ struct DecorationLightWrite {
     previous: BlockStateId,
     replacement: BlockStateId,
     check: bool,
+    active_incremental: bool,
 }
 
 enum DecorationLightTracking<'a> {
@@ -3608,7 +3609,10 @@ fn finish_decoration_with_light(
             let sources = feature_sky_sources(&region, guard, &tracker.sky_sources, bounds)?;
             let mut needs_incremental = !engine.incremental_columns.is_empty()
                 || !guard.section_statuses.is_empty()
-                || !guard.vine_light_positions.is_empty();
+                || !guard.vine_light_positions.is_empty()
+                || guard.light_writes.iter().any(|write| {
+                    write.active_incremental && active.contains(&chunk(write.position))
+                });
             for pos in chunks {
                 // A registered inactive chunk can contain light that was
                 // propagated from an active neighbor. Apply its checks to
@@ -5221,6 +5225,29 @@ fn tree_generated_log(state: &BlockState) -> bool {
             state.properties.get("axis").map(String::as_str),
             Some("x" | "y" | "z")
         )
+}
+
+/// Tree placement may replace dry leaves with a log. Both states have
+/// verified light properties; the replacement must be replayed as a check.
+fn tree_dry_leaf_log_transition(old: &BlockState, new: &BlockState) -> Result<bool> {
+    if !tree_generated_log(new) || !tree_generated_leaf(old)? {
+        return Ok(false);
+    }
+    Ok(old.properties.get("waterlogged").map(String::as_str) == Some("false")
+        && native_world::block_light::same_light_behavior(old, new) == Some(false))
+}
+
+fn tree_light_from_air_or_litter(state: &BlockState) -> Result<bool> {
+    if matches!(
+        state.name.as_str(),
+        "minecraft:oak_leaves" | "minecraft:dark_oak_leaves" | "minecraft:birch_leaves"
+    ) && state.properties.get("waterlogged").map(String::as_str) == Some("false")
+    {
+        return tree_generated_leaf(state);
+    }
+    Ok(tree_generated_log(state)
+        || (matches!(state.name.as_str(), "minecraft:dirt" | "minecraft:rooted_dirt")
+            && state.properties.is_empty()))
 }
 
 fn tree_leaf_litter(state: &BlockState) -> Result<bool> {
@@ -9203,6 +9230,7 @@ impl OreVeinWorld for DecorationRegion<'_> {
         let mut unchanged_registered = false;
         let mut registered_write = false;
         let mut light_check = false;
+        let mut active_incremental = false;
         if let Some(guard) = &self.light_guard {
             if guard.registered.contains(&chunk(p)) {
                 let old = self.raw_read(p)?;
@@ -9214,26 +9242,13 @@ impl OreVeinWorld for DecorationRegion<'_> {
                         .context("registered light old state is unknown")?;
                     let new_air = super::generated_state_is_air(guard.registry, state)
                         .context("registered light new state is unknown")?;
-                    let tree_light_update = self.tree_block_write
-                        && (old_air || tree_leaf_litter(&old)?)
-                        && ((matches!(
-                            state.name.as_str(),
-                            "minecraft:oak_leaves"
-                                | "minecraft:dark_oak_leaves"
-                                | "minecraft:birch_leaves"
-                        ) && state.properties.get("waterlogged").map(String::as_str)
-                            == Some("false")
-                            && tree_generated_leaf(state)?)
-                            || (matches!(
-                                state.name.as_str(),
-                                "minecraft:oak_log"
-                                    | "minecraft:dark_oak_log"
-                                    | "minecraft:birch_log"
-                            ) && tree_generated_log(state))
-                            || (matches!(
-                                state.name.as_str(),
-                                "minecraft:dirt" | "minecraft:rooted_dirt"
-                            ) && state.properties.is_empty()));
+                    let tree_leaf_log_update = self.tree_block_write
+                        && tree_dry_leaf_log_transition(&old, state)?;
+                    active_incremental = tree_leaf_log_update && guard.require_unchanged_light;
+                    let tree_light_update = tree_leaf_log_update
+                        || (self.tree_block_write
+                            && (old_air || tree_leaf_litter(&old)?)
+                            && tree_light_from_air_or_litter(state)?);
                     // Block piles only replace air with one of the verified
                     // vanilla states accepted by set_pile_block.
                     let pile_light_update = self.pile_block_write
@@ -9770,6 +9785,7 @@ impl OreVeinWorld for DecorationRegion<'_> {
                     previous,
                     replacement: id,
                     check: light_check,
+                    active_incremental,
                 });
         }
         if let Some(count) = updated_count {
@@ -13599,6 +13615,109 @@ mod tests {
     }
 
     #[test]
+    fn leaf_to_log_light_transition_rejects_unverified_states() {
+        let mut leaf = state("dark_oak_leaves");
+        leaf.properties = BTreeMap::from([
+            ("distance".into(), "3".into()),
+            ("persistent".into(), "false".into()),
+            ("waterlogged".into(), "false".into()),
+        ]);
+        let mut log = state("dark_oak_log");
+        log.properties.insert("axis".into(), "y".into());
+        assert!(tree_dry_leaf_log_transition(&leaf, &log).unwrap());
+
+        leaf.properties.insert("waterlogged".into(), "true".into());
+        assert!(!tree_dry_leaf_log_transition(&leaf, &log).unwrap());
+        leaf.properties.insert("waterlogged".into(), "false".into());
+        leaf.properties.insert("distance".into(), "03".into());
+        assert!(!tree_dry_leaf_log_transition(&leaf, &log).unwrap());
+        leaf.properties.remove("distance");
+        assert!(tree_dry_leaf_log_transition(&leaf, &log).is_err());
+        log.properties.insert("axis".into(), "invalid".into());
+        assert!(!tree_dry_leaf_log_transition(&leaf, &log).unwrap());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn leaf_to_log_light_properties_match_java_26_3() -> Result<()> {
+        use std::{path::PathBuf, process::Command};
+
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let version = game.join("versions/26.3");
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(version.join("26.3.json"))?)?;
+        ensure!(manifest["id"] == "26.3", "unexpected Minecraft version");
+        let temp = tempfile::tempdir()?;
+        let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+        for library in manifest["libraries"].as_array().context("libraries missing")? {
+            if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+                let path = game.join("libraries").join(path);
+                if path.is_file() {
+                    paths.push(path);
+                }
+            }
+        }
+        let classpath = std::env::join_paths(paths)?;
+        let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+            .or_else(|| std::env::var_os("JAVA_HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
+                    "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon",
+                )
+            })
+            .join("bin");
+        let source = temp.path().join("TreeLeafLogLightOracle.java");
+        let output = temp.path().join("leaf-log.txt");
+        std::fs::write(&source, include_str!("../../tests/java/TreeLeafLogLightOracle.java"))?;
+        for command in [
+            Command::new(java.join("javac.exe"))
+                .arg("-classpath")
+                .arg(&classpath)
+                .arg(&source),
+            Command::new(java.join("java.exe"))
+                .arg("-classpath")
+                .arg(&classpath)
+                .arg("TreeLeafLogLightOracle")
+                .arg(&output),
+        ] {
+            let result = command.output()?;
+            ensure!(
+                result.status.success(),
+                "Java leaf light oracle failed: {}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        let text = std::fs::read_to_string(output)?;
+        let mut checked = BTreeSet::new();
+        for row in text.lines() {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            ensure!(fields.len() == 5, "invalid leaf-light row: {row}");
+            let leaf = BlockState {
+                name: fields[0].into(),
+                properties: BTreeMap::from([
+                    ("distance".into(), fields[1].into()),
+                    ("persistent".into(), fields[2].into()),
+                    ("waterlogged".into(), "false".into()),
+                ]),
+            };
+            let log = BlockState {
+                name: fields[3].into(),
+                properties: BTreeMap::from([("axis".into(), fields[4].into())]),
+            };
+            assert!(tree_dry_leaf_log_transition(&leaf, &log)?, "{row}");
+            assert_eq!(native_world::sky_light::same_sky_behavior(&leaf, &log), Some(false), "{row}");
+            assert!(checked.insert(row.to_owned()), "duplicate Java case: {row}");
+        }
+        ensure!(checked.len() == 630, "unexpected transition count: {}", checked.len());
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
     fn tree_soil_light_updates_match_java() {
         check_tracked_light_updates(&[
@@ -13607,6 +13726,12 @@ mod tests {
             "log_active_dirt_full",
             "log_active_rooted_dirt_full",
         ]);
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn fresh_tree_leaf_replacement_light_matches_java() {
+        check_tracked_light_updates(&["tree_fresh_replace_dark_log"]);
     }
 
     #[test]
@@ -13747,6 +13872,16 @@ mod tests {
                 ]);
                 let dripleaf = world.intern_state(dripleaf);
                 world.set_block_id(16, 10, 8, dripleaf).unwrap();
+            }
+            if mode == "tree_fresh_replace_dark_log" {
+                let mut leaf = state("dark_oak_leaves");
+                leaf.properties = BTreeMap::from([
+                    ("distance".into(), "3".into()),
+                    ("persistent".into(), "false".into()),
+                    ("waterlogged".into(), "false".into()),
+                ]);
+                let leaf = world.intern_state(leaf);
+                world.set_block_id(16, 10, 8, leaf).unwrap();
             }
             let registered: Vec<_> = if mode.starts_with("pile_fresh_") {
                 (-2..=2)
@@ -14167,6 +14302,17 @@ mod tests {
         ]);
     }
 
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn staged_tree_leaf_replacement_light_matches_java_in_25_columns() {
+        check_staged_tree_section_updates(&[
+            ("log_active_sparse_replace_dark_to_dark_wide", false),
+            ("log_active_sparse_replace_oak_to_birch_wide", false),
+            ("log_active_sparse_replace_azalea_to_oak_self_wide", false),
+            ("log_active_sparse_replace_dark_to_dark_far_wide", false),
+        ]);
+    }
+
     fn check_staged_tree_section_updates(cases: &[(&str, bool)]) {
         use std::{path::PathBuf, process::Command};
         let game = std::env::var_os("MINECRAFT_DIR")
@@ -14208,6 +14354,9 @@ mod tests {
         let mut resources = native_resources::packs::ResourceStack::open(&game).unwrap();
         let registry = resources.vanilla_generated_block_registry().unwrap();
         for &(mode, fallen) in cases {
+            let replace_leaf = mode.starts_with("log_active_sparse_replace_");
+            let replace_leaf_self = replace_leaf && mode.ends_with("_self_wide");
+            let replace_leaf_far = replace_leaf && mode.ends_with("_far_wide");
             let path = temp.path().join("staged-wide.json");
             let output = Command::new(java.join("java.exe"))
                 .arg("-classpath")
@@ -14233,7 +14382,8 @@ mod tests {
             let world = Arc::make_mut(&mut terrain.world);
             let template = Arc::clone(world.chunks.get(&center).unwrap());
             let halo =
-                if mode == "tree_empty_active_wide" || mode == "tree_empty_birch_leaf_self_wide" {
+                if mode == "tree_empty_active_wide" || mode == "tree_empty_birch_leaf_self_wide"
+                    || replace_leaf_self || replace_leaf_far {
                     3
                 } else {
                     2
@@ -14279,9 +14429,26 @@ mod tests {
                 let id = world.intern_state(litter);
                 world.set_block_id(16, 10, 8, id).unwrap();
             }
+            if replace_leaf {
+                let mut leaf = state(if mode.contains("_replace_oak_") {
+                    "oak_leaves"
+                } else if mode.contains("_replace_azalea_") {
+                    "azalea_leaves"
+                } else {
+                    "dark_oak_leaves"
+                });
+                leaf.properties = BTreeMap::from([
+                    ("distance".into(), "3".into()),
+                    ("persistent".into(), "false".into()),
+                    ("waterlogged".into(), "false".into()),
+                ]);
+                let id = world.intern_state(leaf);
+                world.set_block_id(16, 10, 8, id).unwrap();
+            }
             let registered: Vec<_> = if mode == "tree_empty_full_activate"
                 || mode == "tree_empty_active_wide"
                 || mode == "tree_empty_birch_leaf_self_wide"
+                || replace_leaf_self
             {
                 (-2..=2)
                     .flat_map(|z| (-2..=2).map(move |x| ChunkPos { x, z }))
@@ -14308,8 +14475,11 @@ mod tests {
                 .activate(
                     &terrain,
                     if mode == "tree_empty_active_wide" || mode == "tree_empty_birch_leaf_self_wide"
+                        || replace_leaf_self
                     {
                         east
+                    } else if replace_leaf_far {
+                        ChunkPos { x: -1, z: 0 }
                     } else {
                         center
                     },
@@ -14333,7 +14503,11 @@ mod tests {
                 section_statuses: Vec::new(),
                 non_air_counts: BTreeMap::new(),
             });
-            let mut block = if mode.contains("birch_leaf") {
+            let mut block = if replace_leaf && mode.contains("_to_birch_") {
+                state("birch_log")
+            } else if replace_leaf && mode.contains("_to_oak_") {
+                state("oak_log")
+            } else if mode.contains("birch_leaf") {
                 state("birch_leaves")
             } else if mode.contains("birch_log") {
                 state("birch_log")
@@ -14347,7 +14521,14 @@ mod tests {
                     ("waterlogged".into(), "false".into()),
                 ]);
             } else {
-                block.properties.insert("axis".into(), "y".into());
+                let axis = if replace_leaf && mode.contains("_to_birch_") {
+                    "x"
+                } else if replace_leaf && mode.contains("_to_oak_") {
+                    "z"
+                } else {
+                    "y"
+                };
+                block.properties.insert("axis".into(), axis.into());
             }
             if fallen {
                 draft.fallen_write_log([16, 10, 8], block, None).unwrap();
@@ -14357,6 +14538,9 @@ mod tests {
             let mut tracking = Some(DecorationLightTracking::Staged(&mut engine, &registry));
             finish_decoration_with_light(draft, &mut tracking).unwrap();
             drop(tracking);
+            if replace_leaf_far {
+                assert!(engine.incremental_columns.is_empty());
+            }
             let after = engine
                 .snapshot(&terrain, covered.iter().copied(), &registry)
                 .unwrap();

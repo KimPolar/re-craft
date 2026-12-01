@@ -284,12 +284,16 @@ public class StagedGenerationLightEngineOracle implements LightChunkGetter, Bloc
         boolean vineActiveMany=vineActive && (args[1].equals("vine_active_many") || args[1].equals("vine_active_self_many"));
         boolean vineActiveTransition=vineActive && args[1].endsWith("_plain_then_glowing");
         boolean stagedActivate=args.length>1 && args[1].equals("tree_empty_full_activate");
-        boolean activeEmptyWide=args.length>1 && (args[1].equals("tree_empty_active_wide") || args[1].equals("tree_empty_birch_leaf_self_wide"));
+        boolean replaceLeaf=args.length>1 && args[1].startsWith("log_active_sparse_replace_");
+        boolean replaceLeafFresh=args.length>1 && args[1].equals("tree_fresh_replace_dark_log");
+        boolean replaceLeafSelf=replaceLeaf && args[1].endsWith("_self_wide");
+        boolean replaceLeafFar=replaceLeaf && args[1].endsWith("_far_wide");
+        boolean activeEmptyWide=args.length>1 && (args[1].equals("tree_empty_active_wide") || args[1].equals("tree_empty_birch_leaf_self_wide") || replaceLeafSelf);
         boolean emptyFullWide=args.length>1 && (args[1].equals("tree_empty_full_wide") || args[1].equals("tree_empty_birch_leaf_wide") || args[1].equals("tree_empty_birch_log_wide") || stagedActivate || activeEmptyWide);
         boolean registerAfter=args.length>1 && args[1].startsWith("tree_empty_partial_register");
         w.emptyWest=registerAfter && args[1].endsWith("_empty");
         boolean emptyPartialWide=args.length>1 && (args[1].equals("tree_empty_partial_wide") || registerAfter);
-        boolean skyWide=skyShadow || skyDark || emptyFullWide || emptyPartialWide || (args.length>1 && (args[1].equals("log_active_sparse_wide") || args[1].equals("log_active_sparse_litter_wide") || args[1].equals("log_active_sparse_birch_leaf_wide") || args[1].equals("log_active_sparse_birch_log_wide")));
+        boolean skyWide=skyShadow || skyDark || emptyFullWide || emptyPartialWide || replaceLeaf || (args.length>1 && (args[1].equals("log_active_sparse_wide") || args[1].equals("log_active_sparse_litter_wide") || args[1].equals("log_active_sparse_birch_leaf_wide") || args[1].equals("log_active_sparse_birch_log_wide")));
         boolean treeSparse=args.length>1 && (args[1].startsWith("log_active_sparse") || skyShadow || skyDark);
         boolean treeEmptyFull=args.length>1 && (args[1].equals("tree_empty_full") || emptyFullWide || emptyPartialWide);
         boolean treeFreshEmpty=args.length>1 && args[1].equals("tree_fresh_empty");
@@ -338,6 +342,15 @@ public class StagedGenerationLightEngineOracle implements LightChunkGetter, Bloc
             if(args.length>1 && args[1].equals("log_active_sparse_litter_wide") && x==1 && z==0) {
                 var pos=new BlockPos(16,10,8); var litter=Blocks.LEAF_LITTER.defaultBlockState();
                 fake.section.setBlockState(0,10,8,litter); w.edits.put(pos,litter);
+            }
+            if((replaceLeaf || replaceLeafFresh) && x==1 && z==0) {
+                var leaves=args[1].contains("_replace_oak_") ? Blocks.OAK_LEAVES
+                    : args[1].contains("_replace_azalea_") ? Blocks.AZALEA_LEAVES : Blocks.DARK_OAK_LEAVES;
+                var source=leaves.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.DISTANCE,3)
+                    .setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.PERSISTENT,false)
+                    .setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED,false);
+                fake.section.setBlockState(0,10,8,source); w.edits.put(new BlockPos(16,10,8),source);
             }
             if(skyMany && x==1 && z==0){ fake.section.setBlockState(0,11,9,Blocks.STONE.defaultBlockState()); fake.section.setBlockState(1,11,8,Blocks.STONE.defaultBlockState()); }
             if(x==1 && z==0 && !blockCase && !magma && !magmaActive && !portalActive && !treeEmpty && !treeSparse && !vineActiveEmpty) fake.section.setBlockState(1,10,8,Blocks.TORCH.defaultBlockState());
@@ -503,7 +516,7 @@ public class StagedGenerationLightEngineOracle implements LightChunkGetter, Bloc
         if(args.length>1 && (args[1].startsWith("tree_fresh_") || pileFresh || patchFreshWater || freshWaterDripleaf || freshWaterlogDripleaf || freshDripleafSequence)){
             var before=new JsonArray(); before.add(capture(engine,0)); before.add(capture(engine,1)); stages.add(before);
             var pile=args[1].endsWith("_snow") ? Blocks.SNOW : args[1].endsWith("_hay") ? Blocks.HAY_BLOCK : args[1].endsWith("_ice") ? Blocks.BLUE_ICE : Blocks.JACK_O_LANTERN;
-            var state=pileFresh ? pile.defaultBlockState() : (freshWaterDripleaf || freshWaterlogDripleaf || freshDripleafSequence) ? Blocks.BIG_DRIPLEAF.defaultBlockState().setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.HORIZONTAL_FACING,net.minecraft.core.Direction.NORTH).setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED,freshWaterlogDripleaf) : patchFreshWater ? Blocks.WATER.defaultBlockState() : args[1].equals("tree_fresh_birch_log") ? Blocks.BIRCH_LOG.defaultBlockState() : args[1].equals("tree_fresh_birch_leaf") ? Blocks.BIRCH_LEAVES.defaultBlockState() : args[1].equals("tree_fresh_oak_log") ? Blocks.OAK_LOG.defaultBlockState() : args[1].equals("tree_fresh_oak_leaf") ? Blocks.OAK_LEAVES.defaultBlockState() : (args[1].equals("tree_fresh_log") || treeFreshEmpty) ? Blocks.DARK_OAK_LOG.defaultBlockState() : Blocks.DARK_OAK_LEAVES.defaultBlockState();
+            var state=pileFresh ? pile.defaultBlockState() : (freshWaterDripleaf || freshWaterlogDripleaf || freshDripleafSequence) ? Blocks.BIG_DRIPLEAF.defaultBlockState().setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.HORIZONTAL_FACING,net.minecraft.core.Direction.NORTH).setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED,freshWaterlogDripleaf) : patchFreshWater ? Blocks.WATER.defaultBlockState() : args[1].equals("tree_fresh_birch_log") ? Blocks.BIRCH_LOG.defaultBlockState() : args[1].equals("tree_fresh_birch_leaf") ? Blocks.BIRCH_LEAVES.defaultBlockState() : args[1].equals("tree_fresh_oak_log") ? Blocks.OAK_LOG.defaultBlockState() : args[1].equals("tree_fresh_oak_leaf") ? Blocks.OAK_LEAVES.defaultBlockState() : (args[1].equals("tree_fresh_log") || treeFreshEmpty || replaceLeafFresh) ? Blocks.DARK_OAK_LOG.defaultBlockState() : Blocks.DARK_OAK_LEAVES.defaultBlockState();
             if(args[1].equals("tree_fresh_dirt"))state=Blocks.DIRT.defaultBlockState();
             if(args[1].equals("tree_fresh_rooted_dirt"))state=Blocks.ROOTED_DIRT.defaultBlockState();
             var pos=new BlockPos(16,10,8);
@@ -570,8 +583,10 @@ public class StagedGenerationLightEngineOracle implements LightChunkGetter, Bloc
             Files.writeString(Path.of(args[0]),stages.toString()); return;
         }
         if(leafActive){
-            engine.propagateLightSources(new ChunkPos(activeEmptyWide?1:leafFull?0:1,0)); drain(engine); stages.add(skyWide ? captureWide(engine) : capture(engine));
+            engine.propagateLightSources(new ChunkPos(activeEmptyWide?1:replaceLeafFar?-1:leafFull?0:1,0)); drain(engine); stages.add(skyWide ? captureWide(engine) : capture(engine));
             var state=args[1].contains("birch_leaf") ? Blocks.BIRCH_LEAVES.defaultBlockState() : args[1].contains("birch_log") ? Blocks.BIRCH_LOG.defaultBlockState() : args[1].contains("oak_leaf") || args[1].equals("leaf_active_oak_full") ? Blocks.OAK_LEAVES.defaultBlockState() : args[1].contains("oak_log") || args[1].equals("log_active_oak_full") ? Blocks.OAK_LOG.defaultBlockState() : vineNoSky ? Blocks.CAVE_VINES_PLANT.defaultBlockState().setValue(net.minecraft.world.level.block.CaveVines.BERRIES,true) : emptyLeaf ? Blocks.DARK_OAK_LEAVES.defaultBlockState() : (logActive || treeEmpty || treeSparse) ? Blocks.DARK_OAK_LOG.defaultBlockState() : Blocks.DARK_OAK_LEAVES.defaultBlockState();
+            if(replaceLeaf && args[1].contains("_to_birch_")) state=Blocks.BIRCH_LOG.defaultBlockState().setValue(net.minecraft.world.level.block.RotatedPillarBlock.AXIS,Direction.Axis.X);
+            if(replaceLeaf && args[1].contains("_to_oak_")) state=Blocks.OAK_LOG.defaultBlockState().setValue(net.minecraft.world.level.block.RotatedPillarBlock.AXIS,Direction.Axis.Z);
             if(args[1].equals("log_active_dirt_full"))state=Blocks.DIRT.defaultBlockState();
             if(args[1].equals("log_active_rooted_dirt_full"))state=Blocks.ROOTED_DIRT.defaultBlockState();
             int[][] positions=skyMany ? new int[][]{{16,10,8},{16,10,9},{17,10,8}} : leafMany ? new int[][]{{16,10,8},{17,11,8},{31,10,4},{16,9,10}} : new int[][]{{16,10,8}};

@@ -59,6 +59,15 @@ pub(crate) struct PreparedExistingGenerator {
 struct KnownEntityIds(BTreeSet<[i32; 4]>);
 
 impl KnownEntityIds {
+    fn observe_source(&mut self, source: &native_persistence::world::GenerationChunkSource) {
+        if let Some(terrain) = &source.terrain {
+            self.observe_document(&terrain.document, "entities");
+        }
+        if let Some(entities) = &source.entities {
+            self.observe_document(&entities.document, "Entities");
+        }
+    }
+
     fn observe_document(&mut self, document: &NamedTag, list_name: &str) {
         if let Tag::Compound(fields) = &document.value {
             for (_, list) in fields.iter().filter(|(name, _)| name.matches(list_name)) {
@@ -94,6 +103,24 @@ impl KnownEntityIds {
             }
         }
     }
+}
+
+fn validate_added_entity_ids<'a>(
+    sources: impl IntoIterator<Item = &'a native_persistence::world::GenerationChunkSource>,
+    feature_ids: &KnownEntityIds,
+    completed_uuids: &BTreeSet<[i32; 4]>,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<KnownEntityIds> {
+    let mut added = KnownEntityIds::default();
+    for source in sources {
+        check()?;
+        added.observe_source(source);
+    }
+    ensure!(
+        added.0.is_disjoint(completed_uuids) && added.0.is_disjoint(&feature_ids.0),
+        "neighbor source entity conflicts with an already generated entity"
+    );
+    Ok(added)
 }
 
 fn reserve_mineshaft_entity_id(
@@ -7745,12 +7772,7 @@ impl PreparedExistingGenerator {
         self.captured_entity_ids.get_or_insert_with(|| {
             let mut ids = KnownEntityIds::default();
             for chunk in self.context.inputs().sources().chunks().values() {
-                if let Some(terrain) = &chunk.terrain {
-                    ids.observe_document(&terrain.document, "entities");
-                }
-                if let Some(entities) = &chunk.entities {
-                    ids.observe_document(&entities.document, "Entities");
-                }
+                ids.observe_source(chunk);
             }
             ids
         });
@@ -8394,6 +8416,191 @@ impl PreparedExistingGenerator {
         extension: &native_persistence::world::GenerationContextExtension,
     ) -> bool {
         extension.is_current_for(&self.context)
+    }
+
+    /// Expand a private batch without repeating its completed stages. Newly
+    /// requested structure starts are restored or generated before the new
+    /// schedule is installed. Live inputs, terrain, lighting, ticks and saves
+    /// still need their own validation. On error the caller must discard this
+    /// private generator and batch, since the context may already be extended.
+    pub fn prepare_captured_neighbor_starts(
+        &mut self,
+        batch: &mut CapturedTerrainBatch,
+        mut expanded: GenerationSchedule,
+        extension: native_persistence::world::GenerationContextExtension,
+        completed_uuids: &BTreeSet<[i32; 4]>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<native_world::loaded::ChunkPos>> {
+        use native_session::worldgen::schedule::GenerationStage;
+
+        check()?;
+        ensure!(
+            Arc::ptr_eq(&self.identity, &batch.identity) && extension.is_current_for(&self.context),
+            "neighbor sources belong to another generation capture"
+        );
+        let sources = self.context.inputs().sources().chunks();
+        for (position, required) in batch.schedule.requirements() {
+            ensure!(
+                expanded
+                    .required(position)
+                    .is_some_and(|next| next >= required)
+                    && expanded.completed(position) == batch.schedule.completed(position),
+                "expanded schedule changed completed generation"
+            );
+        }
+        for (position, _) in expanded.requirements() {
+            let key = native_persistence::world::ChunkPos {
+                x: position.x,
+                z: position.z,
+            };
+            ensure!(
+                sources.contains_key(&key) || extension.additions().contains_key(&key),
+                "expanded schedule includes an uncaptured chunk"
+            );
+            if batch.schedule.required(position).is_none() {
+                ensure!(
+                    expanded.completed(position) == Some(GenerationStage::Empty),
+                    "new schedule entry already has completed stages"
+                );
+            }
+        }
+        for position in extension.additions().keys() {
+            ensure!(
+                expanded
+                    .required(native_world::loaded::ChunkPos {
+                        x: position.x,
+                        z: position.z,
+                    })
+                    .is_some(),
+                "neighbor capture contains an unrequested chunk"
+            );
+        }
+
+        let positions: Vec<_> = expanded
+            .requirements()
+            .filter_map(|(position, required)| {
+                (required >= GenerationStage::StructureStarts
+                    && expanded.completed(position) == Some(GenerationStage::Empty))
+                .then_some(position)
+            })
+            .collect();
+        // Previously completed reference stages must not have overlooked a
+        // structure start now being added to their eight-chunk neighborhood.
+        for (previous, _) in batch.schedule.requirements() {
+            if batch
+                .schedule
+                .completed(previous)
+                .is_some_and(|stage| stage >= GenerationStage::StructureReferences)
+            {
+                ensure!(
+                    positions.iter().all(|position| {
+                        (i64::from(position.x) - i64::from(previous.x)).abs() > 8
+                            || (i64::from(position.z) - i64::from(previous.z)).abs() > 8
+                    }),
+                    "new structure starts overlap completed references"
+                );
+            }
+        }
+
+        self.refresh_terrain_entity_ids(
+            &batch.terrain,
+            &batch.revision,
+            batch
+                .sources
+                .keys()
+                .map(|position| native_world::loaded::ChunkPos {
+                    x: position.x,
+                    z: position.z,
+                }),
+        )?;
+        let added_ids = validate_added_entity_ids(
+            extension.additions().values(),
+            &self
+                .generated_entity_ids
+                .as_ref()
+                .context("generated entity identity index missing")?
+                .1,
+            completed_uuids,
+            &mut check,
+        )?;
+        check()?;
+        extension.attach(&mut self.context)?;
+        if let Some(ids) = &mut self.captured_entity_ids {
+            ids.0.extend(added_ids.0);
+        }
+
+        let mut imported = Vec::new();
+        let mut missing = Vec::new();
+        let mut restored = BTreeMap::new();
+        for &position in &positions {
+            check()?;
+            let key = native_persistence::world::ChunkPos {
+                x: position.x,
+                z: position.z,
+            };
+            let source = self.context.inputs().sources().chunks()[&key]
+                .terrain
+                .as_ref();
+            if let Some(saved) = source {
+                ensure!(
+                    saved.data_version == native_persistence::world::TARGET_DATA_VERSION,
+                    "unsupported saved generation data version"
+                );
+                reject_saved_blending(&saved.document)?;
+                let status = saved
+                    .status
+                    .as_ref()
+                    .context("saved chunk status is missing")?;
+                let status = String::from_utf16(&status.0).context("invalid saved chunk status")?;
+                let stage =
+                    GenerationStage::from_id(&status).context("unknown saved chunk status")?;
+                let starts = self.restore_captured_structure_starts(
+                    key,
+                    stage < GenerationStage::StructureStarts,
+                )?;
+                ensure!(
+                    restored.insert(position, Arc::new(starts)).is_none()
+                        && !self.captured_structure_starts.contains_key(&position),
+                    "duplicate saved structure starts"
+                );
+                if stage >= GenerationStage::StructureStarts {
+                    imported.push((position, GenerationStage::StructureStarts));
+                }
+            } else {
+                missing.push(position);
+            }
+        }
+        let generated = self.generate_captured_starts(&missing, &mut check)?;
+        ensure!(
+            generated
+                .keys()
+                .all(|position| !batch.generated_starts.contains_key(position)),
+            "duplicate generated structure starts"
+        );
+        expanded.restore_imported(imported)?;
+        for &position in &positions {
+            check()?;
+            if expanded.completed(position) == Some(GenerationStage::Empty) {
+                let key = native_persistence::world::ChunkPos {
+                    x: position.x,
+                    z: position.z,
+                };
+                ensure!(
+                    self.context.inputs().sources().chunks()[&key]
+                        .terrain
+                        .is_some()
+                        || !self.generate_structures
+                        || generated.contains_key(&position),
+                    "generated structure starts are missing"
+                );
+                expanded.complete(position, GenerationStage::StructureStarts)?;
+            }
+        }
+        check()?;
+        self.captured_structure_starts.extend(restored);
+        batch.generated_starts.extend(generated);
+        batch.schedule = expanded;
+        Ok(positions)
     }
 
     /// Build a source-bound partial structure draft. No status, terrain,
@@ -12754,6 +12961,20 @@ impl PreparedExistingGenerator {
             "terrain belongs to another generation capture"
         );
         session.verify_generation_terrain_stage(&stage.terrain)
+    }
+
+    /// Bind an event-loop capture to the fully restored, expanded disk input.
+    /// The returned stage is still checked on the simulation thread before use.
+    pub fn bind_expanded_live_terrain_draft(
+        &self,
+        draft: native_session::loaded::GenerationTerrainLiveDraft,
+        restored: &RestoredSavedTerrain,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<native_session::loaded::GenerationTerrainStage> {
+        self.validate_restored_capture(restored)?;
+        draft
+            .bind_saved_source(Arc::clone(&restored.world))?
+            .validate_checked(check)
     }
 
     fn validate_restored_capture(&self, restored: &RestoredSavedTerrain) -> Result<()> {
@@ -22568,6 +22789,78 @@ mod tests {
         );
         assert!(
             reserve_generated_entity_ids(&mut BTreeSet::new(), &[Tag::Compound(vec![])]).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn expanded_sources_reject_existing_generated_entity_uuids() -> Result<()> {
+        let parent = [1, 2, 3, 4];
+        let passenger = [5, 6, 7, 8];
+        let sidecar = [9, 10, 11, 12];
+        let entity = |uuid: [i32; 4], children: Vec<Tag>| {
+            Tag::Compound(vec![
+                ("UUID".into(), Tag::IntArray(uuid.to_vec())),
+                (
+                    "Passengers".into(),
+                    Tag::List {
+                        element_type: TagType::Compound,
+                        values: children,
+                    },
+                ),
+            ])
+        };
+        let list = |values| Tag::List {
+            element_type: TagType::Compound,
+            values,
+        };
+        let position = native_persistence::world::ChunkPos { x: 10, z: -4 };
+        let source = native_persistence::world::GenerationChunkSource {
+            terrain: Some(native_persistence::world::LoadedChunk {
+                position,
+                data_version: 5023,
+                status: Some("minecraft:structure_starts".into()),
+                document: Arc::new(NamedTag {
+                    name: "".into(),
+                    value: Tag::Compound(vec![(
+                        "entities".into(),
+                        list(vec![entity(parent, vec![entity(passenger, vec![])])]),
+                    )]),
+                }),
+                sections: Vec::new(),
+            }),
+            entities: Some(native_persistence::world::SavedEntityChunk {
+                position,
+                document: Arc::new(NamedTag {
+                    name: "".into(),
+                    value: Tag::Compound(vec![(
+                        "Entities".into(),
+                        list(vec![entity(sidecar, vec![])]),
+                    )]),
+                }),
+            }),
+            poi: None,
+        };
+        let feature_ids = KnownEntityIds(BTreeSet::from([passenger]));
+        assert!(
+            validate_added_entity_ids([&source], &feature_ids, &BTreeSet::new(), || Ok(()))
+                .is_err()
+        );
+        let feature_ids = KnownEntityIds::default();
+        assert!(
+            validate_added_entity_ids([&source], &feature_ids, &BTreeSet::from([sidecar]), || Ok(
+                ()
+            ))
+            .is_err()
+        );
+        let captured =
+            validate_added_entity_ids([&source], &feature_ids, &BTreeSet::new(), || Ok(()))?;
+        assert_eq!(captured.0, BTreeSet::from([parent, passenger, sidecar]));
+        assert!(
+            validate_added_entity_ids([&source], &feature_ids, &BTreeSet::new(), || bail!(
+                "cancelled"
+            ))
+            .is_err()
         );
         Ok(())
     }

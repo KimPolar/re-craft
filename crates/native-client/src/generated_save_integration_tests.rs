@@ -2278,6 +2278,104 @@ fn write_private_protochunk(world: &std::path::Path, position: ChunkPos) -> Resu
     Ok(path)
 }
 
+/// Add an early saved chunk to a copied fixture without replacing its region.
+fn append_private_structure_start(world: &std::path::Path, position: ChunkPos) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    use flate2::{Compression, write::ZlibEncoder};
+    use native_persistence::nbt::{self, NamedTag, Tag};
+
+    let document = NamedTag {
+        name: "".into(),
+        value: Tag::Compound(vec![
+            ("DataVersion".into(), Tag::Int(5023)),
+            ("xPos".into(), Tag::Int(position.x)),
+            ("zPos".into(), Tag::Int(position.z)),
+            (
+                "Status".into(),
+                Tag::String("minecraft:structure_starts".into()),
+            ),
+            (
+                "structures".into(),
+                Tag::Compound(vec![("starts".into(), Tag::Compound(vec![]))]),
+            ),
+            ("example:retain".into(), Tag::String("unchanged".into())),
+        ]),
+    };
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&nbt::write(&document)?)?;
+    let compressed = encoder.finish()?;
+    let length = compressed.len() + 1;
+    let sectors = (length + 4).div_ceil(4096);
+    let sectors = u8::try_from(sectors).context("test chunk is too large")?;
+    let path = world.join(format!(
+        "dimensions/minecraft/overworld/region/r.{}.{}.mca",
+        position.x.div_euclid(32),
+        position.z.div_euclid(32)
+    ));
+    let mut region = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let file_length = region.metadata()?.len();
+    ensure!(
+        file_length >= 8192 && file_length % 4096 == 0,
+        "invalid test region"
+    );
+    let start = u32::try_from(file_length / 4096)?;
+    ensure!(start <= 0x00ff_ffff, "test region is too large");
+    let index = position.x.rem_euclid(32) + 32 * position.z.rem_euclid(32);
+    let header_offset = u64::try_from(index)? * 4;
+    region.seek(SeekFrom::Start(header_offset))?;
+    let mut previous = [0; 4];
+    region.read_exact(&mut previous)?;
+    ensure!(previous == [0; 4], "test structure chunk already exists");
+    let mut record = vec![0u8; usize::from(sectors) * 4096];
+    record[..4].copy_from_slice(&u32::try_from(length)?.to_be_bytes());
+    record[4] = 2;
+    record[5..5 + compressed.len()].copy_from_slice(&compressed);
+    region.seek(SeekFrom::End(0))?;
+    region.write_all(&record)?;
+    region.seek(SeekFrom::Start(header_offset))?;
+    region.write_all(&((start << 8) | u32::from(sectors)).to_be_bytes())?;
+    Ok(())
+}
+
+#[test]
+fn private_structure_start_append_keeps_existing_region_chunks() -> Result<()> {
+    use native_persistence::anvil::RegionReader;
+
+    let directory = tempfile::tempdir()?;
+    let original = ChunkPos { x: 0, z: 0 };
+    let added = ChunkPos { x: 2, z: 20 };
+    let path = write_private_protochunk(directory.path(), original)?;
+    let before = RegionReader::open(&path)?
+        .read_chunk(original.x, original.z)?
+        .context("original private chunk missing")?;
+    append_private_structure_start(directory.path(), added)?;
+    let mut reader = RegionReader::open(&path)?;
+    let after = reader
+        .read_chunk(original.x, original.z)?
+        .context("original chunk lost")?;
+    assert_eq!(
+        native_persistence::nbt::write(&before)?,
+        native_persistence::nbt::write(&after)?
+    );
+    let chunk = reader
+        .read_chunk(added.x, added.z)?
+        .context("new test chunk missing")?;
+    assert_eq!(
+        chunk.value.get("xPos"),
+        Some(&native_persistence::nbt::Tag::Int(added.x))
+    );
+    assert_eq!(
+        chunk.value.get("zPos"),
+        Some(&native_persistence::nbt::Tag::Int(added.z))
+    );
+    assert!(append_private_structure_start(directory.path(), added).is_err());
+    Ok(())
+}
+
 #[test]
 fn private_biome_protochunk_has_complete_saved_biomes() -> Result<()> {
     use native_persistence::{anvil::RegionReader, world::LoadedChunk};
@@ -3268,25 +3366,31 @@ fn saved_holder_stream_waits_for_an_actual_outside_chunk() -> Result<()> {
 #[test]
 #[ignore = "requires the generated seed -1 portal fixture with FULL ticking neighbors"]
 fn live_saved_holder_runtime_processes_real_ticking_callbacks() -> Result<()> {
-    verify_live_saved_holder_runtime(false, None, None)
+    verify_live_saved_holder_runtime(false, None, None, false)
 }
 
 #[test]
 #[ignore = "requires the generated seed -1 portal fixture, Minecraft 26.3 and Java 25"]
 fn live_saved_holder_runtime_prepares_missing_terrain_after_play() -> Result<()> {
-    verify_live_saved_holder_runtime(true, None, None)
+    verify_live_saved_holder_runtime(true, None, None, false)
 }
 
 #[test]
 #[ignore = "requires the generated seed -1 portal fixture, Minecraft 26.3 and Java 25"]
 fn live_saved_holder_runtime_prepares_ocean_neighbor_after_play() -> Result<()> {
-    verify_live_saved_holder_runtime(true, Some(ChunkPos { x: 22, z: 20 }), None)
+    verify_live_saved_holder_runtime(true, Some(ChunkPos { x: 22, z: 20 }), None, false)
 }
 
 #[test]
 #[ignore = "requires the generated seed -1 portal fixture, Minecraft 26.3 and Java 25"]
 fn live_saved_holder_runtime_spawns_without_mobs_with_observed_light() -> Result<()> {
-    verify_live_saved_holder_runtime(true, Some(ChunkPos { x: 22, z: 20 }), Some(false))
+    verify_live_saved_holder_runtime(true, Some(ChunkPos { x: 22, z: 20 }), Some(false), false)
+}
+
+#[test]
+#[ignore = "requires the generated seed -1 portal fixture, Minecraft 26.3 and Java 25"]
+fn live_saved_holder_runtime_restores_neighbor_structure_source() -> Result<()> {
+    verify_live_saved_holder_runtime(true, Some(ChunkPos { x: 22, z: 20 }), None, true)
 }
 
 #[test]
@@ -3399,6 +3503,7 @@ fn verify_live_saved_holder_runtime(
     generate_after_ticks: bool,
     required_target: Option<ChunkPos>,
     spawn_mobs_override: Option<bool>,
+    extra_saved_source: bool,
 ) -> Result<()> {
     use native_persistence::nbt::{self, NamedTag, Tag, TagType};
     use native_session::ticking_preparation::TickingFutureState;
@@ -3420,6 +3525,10 @@ fn verify_live_saved_holder_runtime(
     copy_private_world(&fixture, &path)?;
     if let Some(target) = required_target {
         omit_private_test_terrain_chunk(&path, target)?;
+    }
+    let added_source = ChunkPos { x: 34, z: 20 };
+    if extra_saved_source {
+        append_private_structure_start(&path, added_source)?;
     }
     let center = ChunkPos { x: 20, z: 20 };
     let absent = ChunkPos {
@@ -3474,6 +3583,16 @@ fn verify_live_saved_holder_runtime(
     let before = reader
         .read_chunk(center.x, center.z)?
         .context("saved center missing")?;
+    let added_before = if extra_saved_source {
+        Some(nbt::fingerprint(
+            &reader
+                .read_chunk(added_source.x, added_source.z)?
+                .context("saved structure source missing")?
+                .document,
+        )?)
+    } else {
+        None
+    };
     let saved_proto = reader
         .read_chunk(proto.x, proto.z)?
         .context("saved protochunk missing")?;
@@ -3714,6 +3833,7 @@ fn verify_live_saved_holder_runtime(
             &path,
             reader.session_guard().context("test world lock missing")?,
             required_target.is_some(),
+            extra_saved_source.then_some(added_source),
         )?;
     } else {
         crate::generation_staging::discard_async(captured);
@@ -3743,6 +3863,12 @@ fn verify_live_saved_holder_runtime(
         nbt::fingerprint(&after.document)?
     );
     assert_eq!(std::fs::read(proto_region)?, proto_bytes);
+    if let Some(before) = added_before {
+        let after = reader
+            .read_chunk(added_source.x, added_source.z)?
+            .context("saved structure source disappeared")?;
+        assert_eq!(nbt::fingerprint(&after.document)?, before);
+    }
     Ok(())
 }
 
@@ -3931,17 +4057,21 @@ fn verify_live_missing_terrain(
     world_dir: &std::path::Path,
     world_guard: native_persistence::save::WorldSessionGuard,
     through_features: bool,
+    expected_saved_source: Option<ChunkPos>,
 ) -> Result<()> {
     use crate::chunk_stream::{
-        MissingGenerationBiomeWorker, MissingGenerationNeighborCaptureResult,
-        MissingGenerationNeighborCaptureWorker, MissingGenerationObservedDraftWorker,
-        MissingGenerationObservedSpawnWorker, MissingGenerationPausedTickReplayResult,
-        MissingGenerationPausedTickReplayWorker, MissingGenerationPostprocessingInputs,
-        MissingGenerationPostprocessingResult, MissingGenerationPostprocessingWorker,
-        MissingGenerationPrepareWorker, MissingGenerationSaveWorker, MissingGenerationSpawnInputs,
+        CapturedMissingNeighborDependencies, MissingGenerationBiomeWorker,
+        MissingGenerationNeighborCaptureResult, MissingGenerationNeighborCaptureWorker,
+        MissingGenerationObservedDraftWorker, MissingGenerationObservedSpawnWorker,
+        MissingGenerationPausedTickReplayResult, MissingGenerationPausedTickReplayWorker,
+        MissingGenerationPostprocessingInputs, MissingGenerationPostprocessingResult,
+        MissingGenerationPostprocessingWorker, MissingGenerationPrepareWorker,
+        MissingGenerationSaveWorker, MissingGenerationSpawnInputs,
         MissingGenerationStagedAssemblyWorker, MissingGenerationStagedFeatureWorker,
-        MissingGenerationStagedLightWorker, MissingGenerationTerrainWorker, StagedLightOperation,
-        StagedMissingFeatureResult, StagedMissingLightResult, StagedMissingObservedDraftResult,
+        MissingGenerationStagedLightWorker, MissingGenerationTerrainWorker,
+        MissingNeighborStartPreparationResult, MissingNeighborStartPreparationWorker,
+        StagedLightOperation, StagedMissingFeatureResult, StagedMissingLightResult,
+        StagedMissingObservedDraftResult,
     };
     use native_session::ticking_preparation::FullFutureResult;
 
@@ -4695,14 +4825,143 @@ fn verify_live_missing_terrain(
                 paused.waiting_neighbor() == Some(position),
                 "capture changed the paused callback"
             );
-            crate::generation_staging::discard_async((schedule, extension));
             eprintln!("captured {added} additional dependencies for {position:?}");
+            let captured = CapturedMissingNeighborDependencies::bind_replayed_parts(
+                paused,
+                schedule,
+                extension,
+                streamer,
+                session,
+                post_inputs.clone(),
+            )?;
+            let begin = Instant::now();
+            let mut prepare = MissingNeighborStartPreparationWorker::start(
+                captured,
+                streamer,
+                session,
+                post_inputs.clone(),
+            )
+            .map_err(|failure| failure.error)?;
+            eprintln!("captured expanded live inputs in {:?}", begin.elapsed());
+            let post_inputs = if advanced_tick {
+                advance_saved_play_tick(runtime, session, streamer)?;
+                MissingGenerationPostprocessingInputs::capture(session)?
+            } else {
+                post_inputs
+            };
+            let deadline = Instant::now() + Duration::from_secs(180);
+            let (prepared, needs_replay) = loop {
+                runtime.update(session, streamer, Duration::ZERO)?;
+                check(runtime, streamer, session)?;
+                if let Some(result) = prepare.try_result(streamer, session, &post_inputs)? {
+                    match result {
+                        MissingNeighborStartPreparationResult::Completed(prepared) => {
+                            break (prepared, false);
+                        }
+                        MissingNeighborStartPreparationResult::NeedsTickReplay(prepared) => {
+                            break (prepared, true);
+                        }
+                    }
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "neighbor structure starts timed out"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            ensure!(
+                needs_replay == advanced_tick,
+                "wrong prepared start timing result"
+            );
+            ensure!(prepared.neighbor() == position, "prepared another neighbor");
+            ensure!(
+                prepared.added_positions().len() == added,
+                "source coverage changed"
+            );
+            if let Some(saved) = expected_saved_source {
+                ensure!(
+                    prepared
+                        .saved_positions()
+                        .contains(&native_persistence::world::ChunkPos {
+                            x: saved.x,
+                            z: saved.z,
+                        }),
+                    "saved neighbor source was not restored"
+                );
+            }
+            let start_count = prepared.prepared_starts().len();
+            ensure!(
+                start_count >= added,
+                "additional structure starts are missing"
+            );
+            let prepared = if needs_replay {
+                let (paused, live) = prepared.into_replay_parts(streamer, session, &post_inputs)?;
+                let mut replay = MissingGenerationPausedTickReplayWorker::start(
+                    paused,
+                    streamer,
+                    session,
+                    post_inputs.clone(),
+                )
+                .map_err(|failure| failure.error)?;
+                let deadline = Instant::now() + Duration::from_secs(180);
+                let replayed = loop {
+                    runtime.update(session, streamer, Duration::ZERO)?;
+                    check(runtime, streamer, session)?;
+                    if let Some(result) = replay.try_result(streamer, session, &post_inputs)? {
+                        match result {
+                            MissingGenerationPausedTickReplayResult::Completed(replayed) => {
+                                break replayed;
+                            }
+                            MissingGenerationPausedTickReplayResult::Failed { error, .. } => {
+                                return Err(error);
+                            }
+                            _ => {
+                                anyhow::bail!("expanded paused tick replay returned another result")
+                            }
+                        }
+                    }
+                    ensure!(
+                        Instant::now() < deadline,
+                        "expanded paused tick replay timed out"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                let (paused, replayed_ticks) = replayed
+                    .into_checked_parts(streamer, session, &post_inputs)
+                    .map_err(|failure| failure.error)?;
+                crate::generation_staging::discard_async(replayed_ticks);
+                live.bind_replayed(paused, streamer, session, post_inputs.clone())?
+            } else {
+                prepared
+            };
+            ensure!(
+                prepared.is_current(streamer, session, &post_inputs),
+                "prepared starts are stale"
+            );
+            let (paused, live) = prepared.into_checked_parts(streamer, session, &post_inputs)?;
+            ensure!(
+                paused.waiting_neighbor() == Some(position),
+                "preparation changed the paused callback"
+            );
+            ensure!(
+                paused
+                    .waiting_neighbor_progress()
+                    .is_some_and(|(required, completed, _)| {
+                        required == Some(native_session::worldgen::schedule::GenerationStage::Spawn)
+                            && completed.is_some_and(|stage| {
+                                stage < native_session::worldgen::schedule::GenerationStage::Spawn
+                            })
+                    }),
+                "unfinished neighbor was marked spawn-complete"
+            );
+            let prepared = live.bind_replayed(paused, streamer, session, post_inputs.clone())?;
+            eprintln!("prepared {start_count} additional structure starts for {position:?}");
             session.end_terrain_observation(&observation)?;
             ensure!(
-                paused.is_current(streamer, session, &post_inputs) != bound,
-                "ended observation invalidated the wrong paused terrain"
+                prepared.is_current(streamer, session, &post_inputs) != bound,
+                "ended observation invalidated the wrong prepared terrain"
             );
-            crate::generation_staging::discard_async(paused);
+            crate::generation_staging::discard_async(prepared);
             eprintln!("observed postprocessing for {target:?} waits for {position:?}");
         }
         MissingGenerationPostprocessingResult::Failed { error, .. } => return Err(error),

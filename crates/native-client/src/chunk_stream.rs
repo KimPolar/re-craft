@@ -3602,6 +3602,7 @@ pub(crate) struct MissingGenerationPostprocessingStartError {
 /// The completed callbacks and tick ordering belong to the same captured
 /// inputs and cannot be published without the later live and save checks.
 pub(crate) struct PausedMissingPostprocessing {
+    identity: Arc<()>,
     spawned: SpawnedMissingGeneration,
     inputs: MissingGenerationPostprocessingInputs,
     targets: Vec<ChunkPos>,
@@ -3776,6 +3777,36 @@ impl CapturedMissingNeighborDependencies {
             anyhow::bail!("neighbor capture cannot be replayed against current ticks");
         }
         Ok((self.paused, self.schedule, self.extension))
+    }
+
+    /// Recover the same source capture after the paused tick pass is replayed.
+    pub fn bind_replayed_parts(
+        paused: PausedMissingPostprocessing,
+        schedule: native_session::worldgen::schedule::GenerationSchedule,
+        extension: native_persistence::world::GenerationContextExtension,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: MissingGenerationPostprocessingInputs,
+    ) -> Result<Self> {
+        let neighbor = match paused.waiting_neighbor() {
+            Some(neighbor) => neighbor,
+            None => {
+                crate::generation_staging::discard_async((paused, schedule, extension));
+                anyhow::bail!("replayed postprocessing is not waiting for a neighbor");
+            }
+        };
+        let captured = Self {
+            paused,
+            inputs,
+            neighbor,
+            schedule,
+            extension,
+        };
+        if !captured.is_current(streamer, session, &captured.inputs) {
+            crate::generation_staging::discard_async(captured);
+            anyhow::bail!("replayed neighbor capture is stale");
+        }
+        Ok(captured)
     }
 
     /// Discard the separate capture without changing the paused callback.
@@ -4033,6 +4064,392 @@ impl Drop for MissingGenerationNeighborCaptureWorker {
     }
 }
 
+/// Live evidence for the expanded source neighborhood. This is retained
+/// separately from the paused callback and never authorizes publication.
+pub(crate) struct PreparedNeighborLiveInputs {
+    terrain: native_session::loaded::GenerationTerrainStage,
+    entities: Option<native_session::loaded::GenerationEntityGuard>,
+    poi: Option<native_session::loaded::GenerationPoiGuard>,
+    paused_identity: Arc<()>,
+    source_count: usize,
+    covered: Vec<ChunkPos>,
+    neighbor: ChunkPos,
+    added: Vec<SavedChunkPos>,
+    saved: Vec<SavedChunkPos>,
+    starts: Vec<ChunkPos>,
+}
+
+impl PreparedNeighborLiveInputs {
+    fn is_current(&self, session: &LoadedSession) -> bool {
+        session
+            .verify_generation_terrain_stage(&self.terrain)
+            .is_ok()
+            && self
+                .entities
+                .as_ref()
+                .is_none_or(|guard| session.verify_generation_entities(guard).is_ok())
+            && self
+                .poi
+                .as_ref()
+                .is_none_or(|guard| session.verify_generation_poi(guard).is_ok())
+    }
+
+    /// Reattach the same live evidence after the paused pass's tick replay.
+    pub fn bind_replayed(
+        self,
+        paused: PausedMissingPostprocessing,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: MissingGenerationPostprocessingInputs,
+    ) -> Result<PreparedMissingNeighborStarts> {
+        let prepared = PreparedMissingNeighborStarts {
+            paused,
+            inputs,
+            live: self,
+        };
+        if !prepared.is_current(streamer, session, &prepared.inputs) {
+            crate::generation_staging::discard_async(prepared);
+            anyhow::bail!("replayed neighbor inputs are stale");
+        }
+        Ok(prepared)
+    }
+}
+
+/// An expanded private schedule with its newly required structure starts.
+/// Missing biomes, terrain, light and spawn stages have not yet been run.
+pub(crate) struct PreparedMissingNeighborStarts {
+    paused: PausedMissingPostprocessing,
+    inputs: MissingGenerationPostprocessingInputs,
+    live: PreparedNeighborLiveInputs,
+}
+
+impl PreparedMissingNeighborStarts {
+    fn matches_schedule(&self) -> bool {
+        use native_session::worldgen::schedule::GenerationStage;
+        let state = &self.paused.spawned.initialized.state;
+        let batch = &state.batch;
+        Arc::ptr_eq(&self.paused.identity, &self.live.paused_identity)
+            && state.generator.inputs().sources().chunks().len() == self.live.source_count
+            && batch
+                .schedule()
+                .requirements()
+                .map(|(position, _)| position)
+                .eq(self.live.covered.iter().copied())
+            && self.paused.waiting_neighbor() == Some(self.live.neighbor)
+            && batch
+                .schedule()
+                .required(self.live.neighbor)
+                .is_some_and(|stage| stage >= GenerationStage::Spawn)
+            && self.live.starts.iter().all(|&position| {
+                batch
+                    .schedule()
+                    .completed(position)
+                    .is_some_and(|stage| stage >= GenerationStage::StructureStarts)
+            })
+    }
+
+    pub fn is_current(
+        &self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> bool {
+        self.inputs == *inputs
+            && self.paused.is_current(streamer, session, inputs)
+            && self.matches_schedule()
+            && self.live.is_current(session)
+    }
+
+    fn can_replay_ticks(
+        &self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> bool {
+        self.inputs == self.paused.inputs
+            && self.paused.can_replay_ticks(streamer, session, inputs)
+            && self.matches_schedule()
+            && self.live.is_current(session)
+    }
+
+    pub fn neighbor(&self) -> ChunkPos {
+        self.live.neighbor
+    }
+
+    pub fn added_positions(&self) -> &[SavedChunkPos] {
+        &self.live.added
+    }
+
+    pub fn saved_positions(&self) -> &[SavedChunkPos] {
+        &self.live.saved
+    }
+
+    pub fn prepared_starts(&self) -> &[ChunkPos] {
+        &self.live.starts
+    }
+
+    pub fn into_checked_parts(
+        self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> Result<(PausedMissingPostprocessing, PreparedNeighborLiveInputs)> {
+        if !self.is_current(streamer, session, inputs) {
+            crate::generation_staging::discard_async(self);
+            anyhow::bail!("prepared neighbor starts are stale");
+        }
+        Ok((self.paused, self.live))
+    }
+
+    pub fn into_replay_parts(
+        self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> Result<(PausedMissingPostprocessing, PreparedNeighborLiveInputs)> {
+        if !self.can_replay_ticks(streamer, session, inputs) {
+            crate::generation_staging::discard_async(self);
+            anyhow::bail!("prepared neighbor starts cannot replay current ticks");
+        }
+        Ok((self.paused, self.live))
+    }
+}
+
+pub(crate) struct MissingNeighborStartPreparationError {
+    pub captured: CapturedMissingNeighborDependencies,
+    pub error: anyhow::Error,
+}
+
+pub(crate) enum MissingNeighborStartPreparationResult {
+    Completed(PreparedMissingNeighborStarts),
+    NeedsTickReplay(PreparedMissingNeighborStarts),
+}
+
+pub(crate) struct MissingNeighborStartPreparationWorker {
+    observed: MissingGenerationTargets,
+    inputs: MissingGenerationPostprocessingInputs,
+    cancelled: Arc<AtomicBool>,
+    result: Receiver<Result<PreparedMissingNeighborStarts>>,
+    finished: bool,
+}
+
+impl MissingNeighborStartPreparationWorker {
+    /// Capture live inputs before preparing starts on a worker. A failure or
+    /// cancellation after spawning discards the private partial batch; the
+    /// running session and disk are never modified.
+    pub fn start(
+        captured: CapturedMissingNeighborDependencies,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: MissingGenerationPostprocessingInputs,
+    ) -> std::result::Result<Self, MissingNeighborStartPreparationError> {
+        if !captured.is_current(streamer, session, &inputs) {
+            return Err(MissingNeighborStartPreparationError {
+                captured,
+                error: anyhow::anyhow!("neighbor capture is stale"),
+            });
+        }
+        let draft = match session.capture_generation_terrain_live_draft(
+            captured
+                .schedule
+                .requirements()
+                .map(|(position, _)| position),
+        ) {
+            Ok(draft) => draft,
+            Err(error) => {
+                return Err(MissingNeighborStartPreparationError { captured, error });
+            }
+        };
+        let mut entity_sources = BTreeMap::new();
+        let mut poi_sources = BTreeMap::new();
+        for (position, source) in captured.extension.additions() {
+            let position = ChunkPos {
+                x: position.x,
+                z: position.z,
+            };
+            entity_sources.insert(
+                position,
+                source
+                    .entities
+                    .as_ref()
+                    .map(|chunk| Arc::clone(&chunk.document)),
+            );
+            poi_sources.insert(
+                position,
+                source.poi.as_ref().map(|chunk| Arc::clone(&chunk.document)),
+            );
+        }
+        let guards = (|| -> Result<_> {
+            if entity_sources.is_empty() {
+                return Ok((None, None));
+            }
+            Ok((
+                Some(session.capture_generation_entities(&entity_sources)?),
+                Some(
+                    session.capture_generation_poi_with_deferred_shapes_and_unstarted_ticks(
+                        &poi_sources,
+                    )?,
+                ),
+            ))
+        })();
+        let (entities, poi) = match guards {
+            Ok(guards) => guards,
+            Err(error) => {
+                return Err(MissingNeighborStartPreparationError { captured, error });
+            }
+        };
+        let observed = captured.paused.spawned.initialized.state.observed.clone();
+        let worker_inputs = inputs.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let (sender, result) = mpsc::channel();
+        crate::generation_staging::spawn_with_payload(
+            (captured, draft, entities, poi),
+            move |(captured, draft, entities, poi)| {
+                let work = (|| -> Result<_> {
+                    let CapturedMissingNeighborDependencies {
+                        mut paused,
+                        neighbor,
+                        schedule,
+                        extension,
+                        ..
+                    } = captured;
+                    let stamp = paused.spawned.initialized.state.observed.stamp.clone();
+                    let check = || -> Result<()> {
+                        anyhow::ensure!(
+                            !worker_cancelled.load(Ordering::Acquire) && stamp.is_current(),
+                            "neighbor start preparation was cancelled or became stale"
+                        );
+                        Ok(())
+                    };
+                    check()?;
+                    let added: Vec<_> = extension.additions().keys().copied().collect();
+                    let covered: Vec<_> = schedule
+                        .requirements()
+                        .map(|(position, _)| position)
+                        .collect();
+                    let saved: Vec<_> = extension
+                        .additions()
+                        .iter()
+                        .filter_map(|(&position, source)| {
+                            source.terrain.is_some().then_some(position)
+                        })
+                        .collect();
+                    let mut used_uuids = paused.spawned.used_uuids.clone();
+                    used_uuids.extend(paused.stage.generated_drop_uuids());
+                    let state = &mut paused.spawned.initialized.state;
+                    let starts = state.generator.prepare_captured_neighbor_starts(
+                        &mut state.batch,
+                        schedule,
+                        extension,
+                        &used_uuids,
+                        &check,
+                    )?;
+                    check()?;
+                    if !saved.is_empty() {
+                        state.restored = state.generator.restore_captured_terrain()?;
+                    }
+                    let terrain = state.generator.bind_expanded_live_terrain_draft(
+                        draft,
+                        &state.restored,
+                        &check,
+                    )?;
+                    let source_count = state.generator.inputs().sources().chunks().len();
+                    check()?;
+                    Ok(PreparedMissingNeighborStarts {
+                        live: PreparedNeighborLiveInputs {
+                            terrain,
+                            entities,
+                            poi,
+                            paused_identity: Arc::clone(&paused.identity),
+                            source_count,
+                            covered,
+                            neighbor,
+                            added,
+                            saved,
+                            starts,
+                        },
+                        paused,
+                        inputs: worker_inputs,
+                    })
+                })();
+                let _ = sender.send(work);
+            },
+            |task| {
+                thread::Builder::new()
+                    .name("missing-neighbor-structure-starts".into())
+                    .spawn(task)
+                    .map(|_| ())
+            },
+        )
+        .map_err(|((captured, draft, entities, poi), error)| {
+            crate::generation_staging::discard_async((draft, entities, poi));
+            MissingNeighborStartPreparationError {
+                captured,
+                error: anyhow::Error::new(error).context("cannot start neighbor preparation"),
+            }
+        })?;
+        Ok(Self {
+            observed,
+            inputs,
+            cancelled,
+            result,
+            finished: false,
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn try_result(
+        &mut self,
+        streamer: &ChunkStreamer,
+        session: &LoadedSession,
+        inputs: &MissingGenerationPostprocessingInputs,
+    ) -> Result<Option<MissingNeighborStartPreparationResult>> {
+        if self.finished {
+            return Ok(None);
+        }
+        let result = match self.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                self.finished = true;
+                anyhow::bail!("neighbor start preparation stopped unexpectedly");
+            }
+        };
+        self.finished = true;
+        let prepared = result?;
+        if self.cancelled.load(Ordering::Acquire)
+            || !self.observed.is_current(streamer, session)
+            || prepared.inputs != self.inputs
+        {
+            crate::generation_staging::discard_async(prepared);
+            anyhow::bail!("neighbor start preparation was cancelled or became stale");
+        }
+        if prepared.is_current(streamer, session, inputs) {
+            Ok(Some(MissingNeighborStartPreparationResult::Completed(
+                prepared,
+            )))
+        } else if prepared.can_replay_ticks(streamer, session, inputs) {
+            Ok(Some(
+                MissingNeighborStartPreparationResult::NeedsTickReplay(prepared),
+            ))
+        } else {
+            crate::generation_staging::discard_async(prepared);
+            anyhow::bail!("live inputs changed during neighbor start preparation");
+        }
+    }
+}
+
+impl Drop for MissingNeighborStartPreparationWorker {
+    fn drop(&mut self) {
+        self.cancel();
+        crate::generation_staging::discard_receiver(&mut self.result);
+    }
+}
+
 pub(crate) struct MissingGenerationPostprocessingResumeError {
     pub paused: PausedMissingPostprocessing,
     pub error: anyhow::Error,
@@ -4252,6 +4669,7 @@ impl MissingGenerationPostprocessingWorker {
                         position,
                     }) => MissingGenerationPostprocessingResult::NeedsChunk {
                         paused: PausedMissingPostprocessing {
+                            identity: Arc::new(()),
                             spawned,
                             inputs: worker_inputs,
                             targets,
@@ -4344,6 +4762,7 @@ impl MissingGenerationPostprocessingWorker {
             paused,
             move |paused| {
                 let PausedMissingPostprocessing {
+                    identity: _,
                     mut spawned,
                     inputs: worker_inputs,
                     targets,
@@ -4440,6 +4859,7 @@ impl MissingGenerationPostprocessingWorker {
                         position,
                     }) => MissingGenerationPostprocessingResult::NeedsChunk {
                         paused: PausedMissingPostprocessing {
+                            identity: Arc::new(()),
                             spawned,
                             inputs: worker_inputs,
                             targets,

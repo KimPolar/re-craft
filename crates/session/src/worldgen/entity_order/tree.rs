@@ -8,7 +8,7 @@ fn key(pos: Pos) -> i32 {
     (h ^ (h >> 16)) as i32
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Node {
     pos: Pos,
     key: i32,
@@ -20,7 +20,7 @@ struct Node {
 }
 
 /// A red-black tree plus the independent linked iteration order of its bin.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct TreeBin {
     nodes: Vec<Node>,
     free: Vec<usize>,

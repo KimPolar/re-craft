@@ -21,7 +21,7 @@ fn fast_hash(pos: Pos) -> u32 {
 }
 
 /// The non-null keys of fastutil's default Object2ObjectOpenHashMap.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct LivePositions {
     slots: Vec<Option<Pos>>,
     len: usize,
@@ -142,7 +142,7 @@ impl LivePositions {
 }
 
 /// Java HashMap insertion history for protochunk block entity placeholders.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PendingPositions {
     buckets: Vec<Bin>,
     members: BTreeSet<Pos>,
@@ -295,7 +295,7 @@ fn insert_set(buckets: &mut Vec<Bin>, size: &mut usize, pos: Pos) -> Result<()> 
     Ok(())
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 enum Bin {
     #[default]
     Empty,

@@ -53,6 +53,51 @@ pub(super) struct ConvertedBlockEntities {
     live: LivePositions,
 }
 
+// Preserve the exact captured NBT, including signed zero and NaN payloads.
+// Compound order is retained as part of the source snapshot.
+fn same_entity_tag(
+    left: &native_persistence::nbt::Tag,
+    right: &native_persistence::nbt::Tag,
+) -> bool {
+    use native_persistence::nbt::Tag;
+    match (left, right) {
+        (Tag::Float(a), Tag::Float(b)) => a.to_bits() == b.to_bits(),
+        (Tag::Double(a), Tag::Double(b)) => a.to_bits() == b.to_bits(),
+        (Tag::Compound(a), Tag::Compound(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|((a_key, a_value), (b_key, b_value))| {
+                    a_key == b_key && same_entity_tag(a_value, b_value)
+                })
+        }
+        (
+            Tag::List {
+                element_type: a_type,
+                values: a,
+            },
+            Tag::List {
+                element_type: b_type,
+                values: b,
+            },
+        ) => {
+            a_type == b_type
+                && a.len() == b.len()
+                && a.iter().zip(b).all(|(a, b)| same_entity_tag(a, b))
+        }
+        _ => left == right,
+    }
+}
+
+fn same_entity_records(
+    left: &BTreeMap<[i32; 3], native_persistence::nbt::Tag>,
+    right: &BTreeMap<[i32; 3], native_persistence::nbt::Tag>,
+) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|((a_pos, a), (b_pos, b))| a_pos == b_pos && same_entity_tag(a, b))
+}
+
 pub(super) fn validate_beehive_state(state: &BlockState) -> Result<()> {
     ensure!(
         matches!(
@@ -147,6 +192,13 @@ fn materialize_saved_block_entity(
 }
 
 impl ConvertedBlockEntities {
+    fn same_snapshot(&self, other: &Self) -> bool {
+        self.live == other.live
+            && self.pending == other.pending
+            && same_entity_records(&self.live_records, &other.live_records)
+            && same_entity_records(&self.pending_records, &other.pending_records)
+    }
+
     pub(super) fn has_live(&self, pos: [i32; 3]) -> bool {
         self.live_records.contains_key(&pos)
     }
@@ -604,6 +656,7 @@ pub struct CapturedPostprocessingFeatureInput {
     processed: Arc<World>,
     converted: BTreeSet<ChunkPos>,
     source_ticks: Arc<super::FeatureTickContext>,
+    source_entities: Arc<super::FeatureBlockEntities>,
 }
 
 /// The block-writing operation that produced a transition in a captured
@@ -749,6 +802,23 @@ impl CapturedPostprocessingFeatureInput {
             && self.converted.iter().eq(stage.region.tasks.keys())
             && stage.region.ticks == self.source_ticks.ticks
             && stage.lava_rules.map(|rules| rules.fast_lava) == self.source_ticks.fast_lava
+    }
+
+    /// Check the exact live and pending block-entity contents and Java map
+    /// histories. Blocks, ticks, lighting and other state need separate checks.
+    pub fn has_current_block_entity_snapshot(&self, stage: &GeneratedPostprocessing) -> bool {
+        !stage.failed
+            && Arc::ptr_eq(&self.source, &stage.source)
+            && self.converted.iter().eq(stage.region.tasks.keys())
+            && self.source_entities.chunks.len() == stage.block_entities.len()
+            && self
+                .source_entities
+                .chunks
+                .iter()
+                .zip(&stage.block_entities)
+                .all(|((source_pos, source), (current_pos, current))| {
+                    source_pos == current_pos && source.same_snapshot(current)
+                })
     }
 
     /// Validate block transitions against the captured and resulting worlds,
@@ -981,7 +1051,7 @@ impl super::CarvedTerrainWorld {
             fast_lava: stage.lava_rules.map(|rules| rules.fast_lava),
         });
         terrain.feature_tick_context = Some(Arc::clone(&source_ticks));
-        terrain.feature_block_entities = Some(Arc::new(super::FeatureBlockEntities {
+        let source_entities = Arc::new(super::FeatureBlockEntities {
             chunks: stage
                 .block_entities
                 .iter()
@@ -989,7 +1059,8 @@ impl super::CarvedTerrainWorld {
                 .collect(),
             unknown: BTreeMap::new(),
             pending_unknown: BTreeMap::new(),
-        }));
+        });
+        terrain.feature_block_entities = Some(Arc::clone(&source_entities));
         for (&pos, maps) in &stage.heightmaps {
             ensure!(
                 terrain.world.chunks.contains_key(&pos),
@@ -1027,6 +1098,7 @@ impl super::CarvedTerrainWorld {
             processed: Arc::clone(&stage.world),
             converted: stage.region.tasks.keys().copied().collect(),
             source_ticks,
+            source_entities,
         })
     }
 

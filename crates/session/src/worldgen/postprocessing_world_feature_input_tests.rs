@@ -1024,6 +1024,82 @@ fn pending_beehive_promotion_requires_a_valid_state() -> Result<()> {
 }
 
 #[test]
+fn captured_block_entity_snapshot_detects_content_and_map_history_changes() -> Result<()> {
+    use native_persistence::nbt::Tag;
+
+    let (terrain, mut stage, chunk) = fixture(true, "none");
+    let pos = [1, 8, 1];
+    let entity = Tag::Compound(vec![
+        ("id".into(), Tag::String("minecraft:beehive".into())),
+        (
+            "nested".into(),
+            Tag::List {
+                element_type: native_persistence::nbt::TagType::Compound,
+                values: vec![Tag::Compound(vec![
+                    ("nan".into(), Tag::Float(f32::from_bits(0x7fc0_0001))),
+                    ("zero".into(), Tag::Double(0.0)),
+                ])],
+            },
+        ),
+    ]);
+    let entities = stage.block_entities.get_mut(&chunk).unwrap();
+    entities.live_records.insert(pos, entity);
+    entities.live.insert(pos);
+    let input = terrain.captured_postprocessing_feature_input(&stage)?;
+    assert!(input.has_current_block_entity_snapshot(&stage));
+    assert!(input.has_current_block_entity_snapshot(&stage.clone()));
+
+    let mut changed = stage.clone();
+    let set_nested = |stage: &mut GeneratedPostprocessing, nan: u32, zero: f64| {
+        let Tag::Compound(fields) = stage
+            .block_entities
+            .get_mut(&chunk)
+            .unwrap()
+            .live_records
+            .get_mut(&pos)
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let Tag::List { values, .. } = &mut fields[1].1 else {
+            unreachable!()
+        };
+        let Tag::Compound(nested) = &mut values[0] else {
+            unreachable!()
+        };
+        nested[0].1 = Tag::Float(f32::from_bits(nan));
+        nested[1].1 = Tag::Double(zero);
+    };
+    set_nested(&mut changed, 0x7fc0_0001, -0.0);
+    assert!(input.has_current_block_snapshot(&terrain, &changed));
+    assert!(input.has_current_tick_snapshot(&changed));
+    assert!(!input.has_current_block_entity_snapshot(&changed));
+
+    set_nested(&mut changed, 0x7fc0_0002, 0.0);
+    assert!(!input.has_current_block_entity_snapshot(&changed));
+    set_nested(&mut changed, 0x7fc0_0001, 0.0);
+    assert!(input.has_current_block_entity_snapshot(&changed));
+
+    // HashMap.clear retains its capacity. Equal members and NBT do not imply
+    // the same future Java iteration order after insertions.
+    let history = &mut changed.block_entities.get_mut(&chunk).unwrap().pending;
+    for x in 0..40 {
+        history.insert([x, 8, 0]);
+    }
+    history.clear();
+    assert!(history.members().is_empty());
+    assert!(!input.has_current_block_entity_snapshot(&changed));
+
+    let mut missing = stage.clone();
+    missing.block_entities.remove(&chunk);
+    assert!(!input.has_current_block_entity_snapshot(&missing));
+    let mut failed = stage.clone();
+    failed.failed = true;
+    assert!(!input.has_current_block_entity_snapshot(&failed));
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
 fn converted_feature_beehive_operations_match_java() -> Result<()> {
     let actual = super::tests::java_results(

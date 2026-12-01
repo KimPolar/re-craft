@@ -654,6 +654,11 @@ fn full_predicates(flags: BlockHeightFlags) -> [bool; 4] {
 }
 
 impl FullHeightmaps {
+    /// Build bounds shared by all four copied FULL maps.
+    pub fn bounds(&self) -> HeightBounds {
+        self.bounds
+    }
+
     /// First available Y for each FULL map, in the order WORLD_SURFACE,
     /// OCEAN_FLOOR, MOTION_BLOCKING, and MOTION_BLOCKING_NO_LEAVES.
     pub fn first_available_heights(&self, x: i32, z: i32) -> [i32; 4] {

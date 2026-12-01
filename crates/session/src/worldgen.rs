@@ -138,9 +138,10 @@ pub use ore::{
     ScheduledDecorationFeature,
 };
 pub use postprocessing_world::{
-    CapturedTerrainAppend, GeneratedLavaRules, GeneratedPostprocessing,
-    GeneratedTerrainAppendProof, InitialBonusChestAttempt, PostprocessedGeneratedRegion,
-    PostprocessedTickRebase, PostprocessingAttempt, PreparedPostprocessedTickRebase,
+    CapturedPostprocessingFeatureInput, CapturedTerrainAppend, GeneratedLavaRules,
+    GeneratedPostprocessing, GeneratedTerrainAppendProof, InitialBonusChestAttempt,
+    PostprocessedGeneratedRegion, PostprocessedTickRebase, PostprocessingAttempt,
+    PreparedPostprocessedTickRebase,
 };
 pub use terrain_batch::{
     FreshBatchLight, FreshTerrainBatch, PostprocessedChunkComponents, PostprocessedChunkDraft,
@@ -283,6 +284,13 @@ pub struct CarvedTerrainWorld {
     generated_poi_changes: Arc<
         BTreeMap<native_world::loaded::ChunkPos, Arc<Vec<native_persistence::poi::PoiBlockChange>>>,
     >,
+}
+
+/// The two lazily primed heightmaps used by generation features.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorldgenHeightmapKind {
+    WorldSurface,
+    OceanFloor,
 }
 
 /// Registration history for a newly created generation light engine. The
@@ -2424,10 +2432,37 @@ impl CarvedTerrainWorld {
         pos: native_world::loaded::ChunkPos,
         tags: &native_resources::heightmap_tags::HeightmapTags,
     ) -> Result<()> {
+        self.ensure_requested_worldgen_heightmaps(pos, tags, true, true)
+    }
+
+    /// Prime only the requested map, so a later first access can observe
+    /// intervening direct section writes just as Java does.
+    pub fn ensure_worldgen_heightmap(
+        &mut self,
+        pos: native_world::loaded::ChunkPos,
+        kind: WorldgenHeightmapKind,
+        tags: &native_resources::heightmap_tags::HeightmapTags,
+    ) -> Result<()> {
+        self.ensure_requested_worldgen_heightmaps(
+            pos,
+            tags,
+            kind == WorldgenHeightmapKind::WorldSurface,
+            kind == WorldgenHeightmapKind::OceanFloor,
+        )
+    }
+
+    fn ensure_requested_worldgen_heightmaps(
+        &mut self,
+        pos: native_world::loaded::ChunkPos,
+        tags: &native_resources::heightmap_tags::HeightmapTags,
+        surface_requested: bool,
+        ocean_requested: bool,
+    ) -> Result<()> {
         use native_world::loaded::BlockStateId;
 
-        let need_surface = !self.feature_world_surface_heights.contains_key(&pos);
-        let need_ocean = !self.ore_ocean_floor_heights.contains_key(&pos);
+        let need_surface =
+            surface_requested && !self.feature_world_surface_heights.contains_key(&pos);
+        let need_ocean = ocean_requested && !self.ore_ocean_floor_heights.contains_key(&pos);
         if !need_surface && !need_ocean {
             return Ok(());
         }
@@ -2547,6 +2582,19 @@ impl CarvedTerrainWorld {
             self.feature_world_surface_heights.get(&pos)?.as_ref(),
             self.ore_ocean_floor_heights.get(&pos)?.as_ref(),
         ))
+    }
+
+    /// Read one map without causing either map to be primed.
+    pub fn worldgen_heightmap(
+        &self,
+        pos: native_world::loaded::ChunkPos,
+        kind: WorldgenHeightmapKind,
+    ) -> Option<&[i32; 256]> {
+        match kind {
+            WorldgenHeightmapKind::WorldSurface => self.feature_world_surface_heights.get(&pos),
+            WorldgenHeightmapKind::OceanFloor => self.ore_ocean_floor_heights.get(&pos),
+        }
+        .map(AsRef::as_ref)
     }
 
     /// Encode the currently present maps without priming or recomputing them.

@@ -29,6 +29,10 @@ use super::{
 mod kelp_shape_tests;
 
 #[cfg(test)]
+#[path = "postprocessing_world_feature_input_tests.rs"]
+mod feature_input_tests;
+
+#[cfg(test)]
 #[path = "postprocessing_world_tall_tests.rs"]
 mod tall_shape_tests;
 
@@ -408,7 +412,127 @@ pub struct GeneratedTerrainAppendProof {
     pub(super) after: Arc<World>,
 }
 
+/// A detached view of terrain after the captured LevelChunk conversions.
+/// It is an input snapshot only: it does not reconcile feature writes,
+/// lighting, block entities, ticks, spawned entities, or live-world changes.
+pub struct CapturedPostprocessingFeatureInput {
+    terrain: super::CarvedTerrainWorld,
+    source: Arc<World>,
+    processed: Arc<World>,
+    converted: BTreeSet<ChunkPos>,
+}
+
+impl CapturedPostprocessingFeatureInput {
+    /// Read converted blocks and their copied final heightmaps, alongside
+    /// unchanged unconverted terrain. The snapshot shares immutable chunks.
+    pub fn terrain(&self) -> &super::CarvedTerrainWorld {
+        &self.terrain
+    }
+
+    /// Prime generation maps from the blocks visible at this checkpoint.
+    /// A converted chunk has no generation maps until they are requested.
+    pub fn prime_worldgen_heightmaps(
+        &mut self,
+        pos: ChunkPos,
+        tags: &native_resources::heightmap_tags::HeightmapTags,
+    ) -> Result<()> {
+        self.terrain.ensure_worldgen_heightmaps(pos, tags)
+    }
+
+    /// Prime just one map when the other has not yet been read by a feature.
+    pub fn prime_worldgen_heightmap(
+        &mut self,
+        pos: ChunkPos,
+        kind: super::WorldgenHeightmapKind,
+        tags: &native_resources::heightmap_tags::HeightmapTags,
+    ) -> Result<()> {
+        self.terrain.ensure_worldgen_heightmap(pos, kind, tags)
+    }
+
+    /// Check only the block snapshots and conversion membership. Heightmaps,
+    /// ticks, light, and other live inputs still need separate validation.
+    pub fn has_current_block_snapshot(
+        &self,
+        terrain: &super::CarvedTerrainWorld,
+        stage: &GeneratedPostprocessing,
+    ) -> bool {
+        !stage.failed
+            && Arc::ptr_eq(&self.source, &terrain.world)
+            && Arc::ptr_eq(&self.source, &stage.source)
+            && Arc::ptr_eq(&self.processed, &stage.world)
+            && self.converted.iter().eq(stage.region.tasks.keys())
+    }
+}
+
 impl super::CarvedTerrainWorld {
+    /// Capture the blocks and heightmaps a later feature would observe after
+    /// these conversions. Java copies the four FULL maps, including stale
+    /// values, but discards the two world-generation maps on conversion.
+    /// Unconverted chunks retain their existing maps and shared block data.
+    /// This does not authorize executing or merging feature effects.
+    pub fn captured_postprocessing_feature_input(
+        &self,
+        stage: &GeneratedPostprocessing,
+    ) -> Result<CapturedPostprocessingFeatureInput> {
+        ensure!(!stage.failed, "postprocessing attempt failed");
+        ensure!(
+            stage.batch_revision.is_none(),
+            "postprocessing belongs to a fresh batch"
+        );
+        ensure!(
+            Arc::ptr_eq(&self.world, &stage.source),
+            "postprocessing terrain revision differs"
+        );
+        ensure!(
+            stage.min_y == self.min_y && self.min_y.checked_add(self.height) == Some(stage.max_y),
+            "postprocessing terrain bounds differ"
+        );
+        ensure!(
+            stage.region.tasks.keys().eq(stage.heightmaps.keys()),
+            "converted chunk heightmap coverage differs"
+        );
+
+        let mut terrain = self.clone();
+        terrain.world = Arc::clone(&stage.world);
+        for (&pos, maps) in &stage.heightmaps {
+            ensure!(
+                terrain.world.chunks.contains_key(&pos),
+                "converted chunk is missing from postprocessing terrain"
+            );
+            ensure!(
+                maps.bounds()
+                    == (native_persistence::heightmap::HeightBounds {
+                        min_y: stage.min_y,
+                        max_y: stage.max_y,
+                    }),
+                "converted chunk heightmap bounds differ"
+            );
+            let mut values = Box::new([[self.min_y; 256]; 4]);
+            for index in 0..256 {
+                let heights =
+                    maps.first_available_heights((index % 16) as i32, (index / 16) as i32);
+                for kind in 0..4 {
+                    values[kind][index] = heights[kind];
+                }
+            }
+            terrain.final_heightmaps.insert(
+                pos,
+                Arc::new(super::ore::FinalHeightmaps {
+                    values,
+                    primed: 0b1111,
+                }),
+            );
+            terrain.feature_world_surface_heights.remove(&pos);
+            terrain.ore_ocean_floor_heights.remove(&pos);
+        }
+        Ok(CapturedPostprocessingFeatureInput {
+            terrain,
+            source: Arc::clone(&self.world),
+            processed: Arc::clone(&stage.world),
+            converted: stage.region.tasks.keys().copied().collect(),
+        })
+    }
+
     /// Start an isolated expansion using the paused pass's registry order.
     /// The caller must separately validate generation inputs and lighting.
     pub fn begin_captured_postprocessing_append<'a>(
@@ -6799,7 +6923,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn captured_append_fixture() -> (
+    pub(super) fn captured_append_fixture() -> (
         super::super::CarvedTerrainWorld,
         GeneratedPostprocessing,
         ChunkPos,
@@ -6821,7 +6945,7 @@ pub(crate) mod tests {
         (terrain, stage, pos)
     }
 
-    fn append_chunk(position: ChunkPos, seed: i64) -> super::super::MaterializedTerrain {
+    pub(super) fn append_chunk(position: ChunkPos, seed: i64) -> super::super::MaterializedTerrain {
         let mut world = World::new("minecraft:overworld");
         let id = world.intern_state(BlockState {
             name: "minecraft:diamond_block".into(),

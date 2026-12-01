@@ -1687,6 +1687,10 @@ fn prepare_world_with_session(
                     Ok(tags) => session.set_sugar_cane_support_tags(Arc::new(tags)),
                     Err(error) => eprintln!("Sugar cane support tags are unavailable: {error:#}"),
                 }
+                match native_session::cactus::CactusSupportTags::load(&mut resources, &registry) {
+                    Ok(tags) => session.set_cactus_support_tags(Arc::new(tags)),
+                    Err(error) => eprintln!("Cactus support tags are unavailable: {error:#}"),
+                }
                 let fence_tags = [
                     "minecraft:fences",
                     "minecraft:wooden_fences",

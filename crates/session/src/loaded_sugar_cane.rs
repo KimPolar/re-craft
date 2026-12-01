@@ -3,7 +3,7 @@
 use super::*;
 use anyhow::{Context, Result, ensure};
 
-enum SugarCaneEffect {
+pub(super) enum PlantUpdateEffect {
     Falling(IVec3, FallingKind),
     Water(IVec3, FluidState),
     Bubble(IVec3),
@@ -17,7 +17,7 @@ impl LoadedSession {
         self.sugar_cane_support = Some(tags);
     }
 
-    fn sugar_cane_block(
+    pub(super) fn plant_update_block(
         &self,
         relative: IVec3,
         changes: &[(IVec3, BlockState)],
@@ -36,12 +36,12 @@ impl LoadedSession {
             relative,
             self.states[0],
         ) else {
-            anyhow::bail!("sugar cane neighbor is unavailable")
+            anyhow::bail!("plant neighbor is unavailable")
         };
         self.world
             .state(id)
             .cloned()
-            .context("invalid sugar cane neighbor")
+            .context("invalid plant neighbor")
     }
 
     fn sugar_cane_survives(
@@ -50,7 +50,7 @@ impl LoadedSession {
         changes: &[(IVec3, BlockState)],
     ) -> Result<bool> {
         let below = add(relative, IVec3::NEG_Y).context("sugar cane support overflow")?;
-        let base = self.sugar_cane_block(below, changes)?;
+        let base = self.plant_update_block(below, changes)?;
         if base.name == "minecraft:sugar_cane" {
             ensure!(
                 crate::sugar_cane::age(&base).is_some(),
@@ -67,14 +67,14 @@ impl LoadedSession {
         }
         for direction in [IVec3::NEG_Z, IVec3::X, IVec3::Z, IVec3::NEG_X] {
             let neighbor = add(below, direction).context("sugar cane support overflow")?;
-            if tags.adjacent(&self.sugar_cane_block(neighbor, changes)?)? {
+            if tags.adjacent(&self.plant_update_block(neighbor, changes)?)? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    fn sugar_cane_water_bubble_effect(
+    fn plant_update_water_bubble_effect(
         &self,
         position: IVec3,
         changes: &[(IVec3, BlockState)],
@@ -87,15 +87,15 @@ impl LoadedSession {
             return Ok(false);
         }
         let below = add(position, IVec3::NEG_Y).context("water support overflow")?;
-        Ok(tags.enables(&self.sugar_cane_block(below, changes)?.name))
+        Ok(tags.enables(&self.plant_update_block(below, changes)?.name))
     }
 
     /// The upper placement first sends neighborChanged in this order.
-    fn sugar_cane_neighbor_effects(
+    pub(super) fn plant_update_neighbor_effects(
         &self,
         relative: IVec3,
         changes: &[(IVec3, BlockState)],
-    ) -> Result<Vec<SugarCaneEffect>> {
+    ) -> Result<Vec<PlantUpdateEffect>> {
         let mut effects = Vec::new();
         for direction in [
             IVec3::NEG_X,
@@ -105,8 +105,8 @@ impl LoadedSession {
             IVec3::NEG_Z,
             IVec3::Z,
         ] {
-            let neighbor = add(relative, direction).context("sugar cane neighbor overflow")?;
-            let block = self.sugar_cane_block(neighbor, changes)?;
+            let neighbor = add(relative, direction).context("plant neighbor overflow")?;
+            let block = self.plant_update_block(neighbor, changes)?;
             if block.name != "minecraft:water" {
                 continue;
             }
@@ -118,20 +118,20 @@ impl LoadedSession {
                 lava_tag & (1 << 1) == 0,
                 "water tagged as lava requires an unsupported reaction"
             );
-            effects.push(SugarCaneEffect::Water(neighbor, fluid));
-            if fluid.source && self.sugar_cane_water_bubble_effect(neighbor, changes)? {
-                effects.push(SugarCaneEffect::Bubble(neighbor));
+            effects.push(PlantUpdateEffect::Water(neighbor, fluid));
+            if fluid.source && self.plant_update_water_bubble_effect(neighbor, changes)? {
+                effects.push(PlantUpdateEffect::Bubble(neighbor));
             }
         }
         Ok(effects)
     }
 
     /// Preflight shape updates before either block is written.
-    fn sugar_cane_shape_effects(
+    pub(super) fn plant_update_shape_effects(
         &self,
         relative: IVec3,
         changes: &[(IVec3, BlockState)],
-    ) -> Result<Vec<SugarCaneEffect>> {
+    ) -> Result<Vec<PlantUpdateEffect>> {
         let mut effects = Vec::new();
         for direction in [
             IVec3::NEG_X,
@@ -141,18 +141,18 @@ impl LoadedSession {
             IVec3::NEG_Y,
             IVec3::Y,
         ] {
-            let neighbor = add(relative, direction).context("sugar cane neighbor overflow")?;
-            let block = self.sugar_cane_block(neighbor, changes)?;
+            let neighbor = add(relative, direction).context("plant neighbor overflow")?;
+            let block = self.plant_update_block(neighbor, changes)?;
             if block.name == "minecraft:water" {
                 let fluid = bubble_proof_water(&block).context("invalid neighboring water")?;
-                // The changed sugar cane has no fluid, so only a source water
+                // The changed plant has no fluid, so only a source water
                 // neighbor schedules a fluid tick from updateShape.
                 if fluid.source {
-                    effects.push(SugarCaneEffect::Water(neighbor, fluid));
+                    effects.push(PlantUpdateEffect::Water(neighbor, fluid));
                     if direction == IVec3::Y
-                        && self.sugar_cane_water_bubble_effect(neighbor, changes)?
+                        && self.plant_update_water_bubble_effect(neighbor, changes)?
                     {
-                        effects.push(SugarCaneEffect::Bubble(neighbor));
+                        effects.push(PlantUpdateEffect::Bubble(neighbor));
                     }
                 }
             } else if block.name == "minecraft:sugar_cane" {
@@ -164,9 +164,23 @@ impl LoadedSession {
                     self.sugar_cane_survives(neighbor, changes)?,
                     "neighboring sugar cane requires a survival tick"
                 );
+            } else if block.name == "minecraft:cactus" {
+                ensure!(
+                    crate::cactus::age(&block).is_some(),
+                    "invalid neighboring cactus"
+                );
+                ensure!(
+                    self.cactus_survives(neighbor, changes)?,
+                    "neighboring cactus requires a survival tick"
+                );
+            } else if block.name == "minecraft:cactus_flower" && block.properties.is_empty() {
+                ensure!(
+                    self.cactus_flower_survives(neighbor, changes)?,
+                    "neighboring cactus flower would break"
+                );
             } else if block.properties.is_empty() && sugar_cane_plain_vegetation(&block.name) {
                 let below = add(neighbor, IVec3::NEG_Y).context("vegetation support overflow")?;
-                let support = self.sugar_cane_block(below, changes)?;
+                let support = self.plant_update_block(below, changes)?;
                 let tags = self
                     .sugar_cane_support
                     .as_ref()
@@ -181,7 +195,7 @@ impl LoadedSession {
                     "minecraft:sand" | "minecraft:red_sand" | "minecraft:gravel"
                 )
             {
-                effects.push(SugarCaneEffect::Falling(
+                effects.push(PlantUpdateEffect::Falling(
                     neighbor,
                     FallingKind::from_id(&block.name).expect("known falling block"),
                 ));
@@ -204,20 +218,20 @@ impl LoadedSession {
             {
                 // These callbacks leave the neighboring state and queues unchanged.
             } else {
-                anyhow::bail!("unsupported sugar cane neighbor {}", block.name);
+                anyhow::bail!("unsupported plant neighbor {}", block.name);
             }
         }
         Ok(effects)
     }
 
-    fn apply_sugar_cane_effects(&mut self, effects: Vec<SugarCaneEffect>) {
+    pub(super) fn apply_plant_update_effects(&mut self, effects: Vec<PlantUpdateEffect>) {
         for effect in effects {
             match effect {
-                SugarCaneEffect::Falling(position, kind) => self.schedule_sand(position, kind),
-                SugarCaneEffect::Water(position, fluid) => {
+                PlantUpdateEffect::Falling(position, kind) => self.schedule_sand(position, kind),
+                PlantUpdateEffect::Water(position, fluid) => {
                     self.schedule_fluid(position, fluid, self.fluid_settings().delay(fluid.kind));
                 }
-                SugarCaneEffect::Bubble(position) => {
+                PlantUpdateEffect::Bubble(position) => {
                     self.schedule_bubble(position, BubbleTickKind::Water, 20);
                 }
             }
@@ -236,7 +250,7 @@ impl LoadedSession {
         let growth = crate::sugar_cane::random_tick(state, absolute, |position| {
             let relative =
                 subtract(position, self.origin).context("sugar cane position is unavailable")?;
-            self.sugar_cane_block(relative, &[])
+            self.plant_update_block(relative, &[])
         })?;
         let relative =
             subtract(absolute, self.origin).context("sugar cane position is unavailable")?;
@@ -257,12 +271,12 @@ impl LoadedSession {
             && position.y < self.bounds.max_y
         {
             changes.push((upper, crate::sugar_cane::state(0)));
-            let mut effects = self.sugar_cane_neighbor_effects(upper, &changes)?;
-            effects.extend(self.sugar_cane_shape_effects(upper, &changes)?);
+            let mut effects = self.plant_update_neighbor_effects(upper, &changes)?;
+            effects.extend(self.plant_update_shape_effects(upper, &changes)?);
             placement = Some((upper, effects));
         }
         changes.push((relative, reset.clone()));
-        let reset_effects = self.sugar_cane_shape_effects(relative, &changes)?;
+        let reset_effects = self.plant_update_shape_effects(relative, &changes)?;
         let reset_id = self.intern_block(reset);
         self.check_block_set(relative, reset_id, false, false)
             .context("sugar cane age update is unavailable")?;
@@ -284,13 +298,13 @@ impl LoadedSession {
                 self.apply_block_set(upper, id, false, checked),
                 "sugar cane placement failed"
             );
-            self.apply_sugar_cane_effects(effects);
+            self.apply_plant_update_effects(effects);
         }
         let checked = self
             .check_block_set(relative, reset_id, false, false)
             .expect("preflighted sugar cane age update");
         assert!(self.apply_block_set(relative, reset_id, false, checked));
-        self.apply_sugar_cane_effects(reset_effects);
+        self.apply_plant_update_effects(reset_effects);
         Ok(recheck_upper_section)
     }
 }

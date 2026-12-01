@@ -19,6 +19,7 @@ use native_world::{Block, World};
 pub mod animation;
 pub mod attack_range;
 pub mod bubble_column;
+pub mod cactus;
 pub mod camera;
 pub mod chest_lid;
 pub mod chest_placement;

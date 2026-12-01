@@ -74,6 +74,9 @@ mod player_loading;
 #[path = "loaded_sugar_cane.rs"]
 mod sugar_cane;
 
+#[path = "loaded_cactus.rs"]
+mod cactus;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{
@@ -1962,6 +1965,7 @@ pub struct LoadedSession {
     vanilla_block_ids: Option<Arc<BTreeSet<String>>>,
     lava_fire_spread_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     sugar_cane_support: Option<Arc<crate::sugar_cane::SugarCaneSupportTags>>,
+    cactus_support: Option<Arc<crate::cactus::CactusSupportTags>>,
     vibration_event_tags: Option<Arc<native_resources::game_event_tags::GameEventTags>>,
     vibration_block_tags: Option<Arc<native_resources::game_event_tags::VibrationBlockTags>>,
     landing_listener_sources: BTreeMap<ChunkPos, LandingListenerSource>,
@@ -11299,6 +11303,7 @@ impl LoadedSession {
             vanilla_block_ids: None,
             lava_fire_spread_tags: None,
             sugar_cane_support: None,
+            cactus_support: None,
             vibration_event_tags: None,
             vibration_block_tags: None,
             landing_listener_sources: BTreeMap::new(),
@@ -20172,6 +20177,16 @@ impl LoadedSession {
                             }
                             Err(error) => {
                                 Some(format!("minecraft:sugar_cane at {absolute:?}: {error:#}"))
+                            }
+                        }
+                    } else if state.name == "minecraft:cactus" {
+                        match self.random_tick_cactus(&state, absolute) {
+                            Ok(recheck) => {
+                                recheck_upper_section |= recheck;
+                                None
+                            }
+                            Err(error) => {
+                                Some(format!("minecraft:cactus at {absolute:?}: {error:#}"))
                             }
                         }
                     } else {

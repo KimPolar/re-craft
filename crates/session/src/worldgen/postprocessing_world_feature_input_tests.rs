@@ -2456,6 +2456,221 @@ fn stone_feature_neighbor(position: ChunkPos) -> crate::worldgen::MaterializedTe
     added
 }
 
+#[test]
+fn observed_mineshaft_reconciles_only_proven_unlit_arrivals() -> Result<()> {
+    use crate::worldgen::{
+        MixedMineshaftPlacementContext, MixedOceanRuinPlacement, PreparedDecoration,
+        PreparedStructureStart, SavedMineshaftPiece,
+        structure_batch::{PlannedMixedStructureDecoration, PlannedStructureStart},
+    };
+    use native_core::{
+        beardifier::{BoundingBox, TerrainAdjustment},
+        random::DecorationRandom,
+    };
+    use native_resources::{
+        feature_order::FeatureSchedule,
+        mineshaft::{MineshaftGraphPiece, MineshaftGraphPieceKind, MineshaftVariant},
+        packs::ResourceId,
+        structure_decoration::StructureDecorationEntry,
+    };
+
+    struct Data;
+    impl ResourceProvider for Data {
+        fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+            match path {
+                "data/minecraft/worldgen/biome/plains.json" => {
+                    Ok(Some(br#"{"features":[]}"#.to_vec()))
+                }
+                "data/minecraft/tags/block/unstable_bottom_center.json"
+                | "data/minecraft/tags/worldgen/biome/mineshaft_blocking.json" => {
+                    Ok(Some(br#"{"values":[]}"#.to_vec()))
+                }
+                _ => Tags.read_data(path),
+            }
+        }
+        fn list_data(&mut self, folder: &str) -> Result<Vec<ResourceId>> {
+            anyhow::ensure!(folder == "worldgen/biome", "unexpected registry");
+            Ok(vec![ResourceId::parse("minecraft:plains")?])
+        }
+    }
+
+    #[derive(Clone)]
+    struct NoOcean;
+    impl MixedOceanRuinPlacement for NoOcean {
+        fn place(
+            &mut self,
+            _: &mut crate::worldgen::DecorationRegion<'_>,
+            _: &mut crate::worldgen::ocean_ruin::PreparedStart,
+            _: BoundingBox,
+            _: &mut DecorationRandom,
+        ) -> Result<()> {
+            anyhow::bail!("unexpected ocean ruin")
+        }
+    }
+
+    let plains = ResourceId::parse("minecraft:plains")?;
+    let schedule = FeatureSchedule::load(&mut Data, &[plains.clone()], &BTreeSet::new())?;
+    let mut biomes = crate::worldgen::BiomeNeighborhood::new(42, 0, 16)?;
+    for z in -1..=1 {
+        for x in 0..=2 {
+            biomes.insert(Arc::new(crate::worldgen::QuartBiomeChunk::from_values(
+                [x, z],
+                42,
+                0,
+                16,
+                vec![plains.clone(); 64],
+            )?))?;
+        }
+    }
+    let mut random = DecorationRandom::new(0);
+    let plan = crate::worldgen::DecorationPlan {
+        origin: [16, 0, 0],
+        decoration_seed: random.set_decoration_seed(42, 16, 0),
+        features: schedule.select([&plains]),
+        schedule: &schedule,
+        biomes: &biomes,
+        generator_min_y: 0,
+        generator_height: 16,
+        sea_level: 8,
+    };
+    let registry = [
+        "minecraft:air",
+        "minecraft:cave_air",
+        "minecraft:void_air",
+        "minecraft:stone",
+        "minecraft:bee_nest",
+        "minecraft:beehive",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let prepared = PreparedDecoration::load_with_mineshaft(
+        &mut Data,
+        &plan,
+        &registry,
+        &mut |value| {
+            Ok(BlockState {
+                name: value.as_str().unwrap().to_owned(),
+                properties: Default::default(),
+            })
+        },
+        true,
+    )?;
+    let entry = StructureDecorationEntry {
+        id: ResourceId::parse("minecraft:mineshaft")?,
+        step: 0,
+        index: 0,
+    };
+    let room = MineshaftGraphPiece {
+        bounds: BoundingBox::new([18, 1, 2], [26, 6, 10]).unwrap(),
+        direction: None,
+        depth: 0,
+        kind: MineshaftGraphPieceKind::Room { entrances: vec![] },
+    };
+    let start = crate::worldgen::mineshaft::PreparedStart {
+        chunk: [1, 0],
+        generation_point: [24, 1, 0],
+        terrain_adjustment: TerrainAdjustment::None,
+        variant: MineshaftVariant::Normal,
+        pieces: vec![SavedMineshaftPiece::capture(
+            &room,
+            MineshaftVariant::Normal,
+            false,
+        )?],
+    };
+    let structures = [PlannedMixedStructureDecoration {
+        entry: &entry,
+        starts: vec![PlannedStructureStart::Mineshaft(&start)],
+    }];
+    let placement = MixedMineshaftPlacementContext {
+        other: NoOcean,
+        blocking_biomes: prepared.mineshaft_blocking_biomes().unwrap(),
+        uuid_factory: |_: [f64; 3]| Ok(Some([1, 2, 3, 4])),
+    };
+
+    let (base, stage, original) = fixture(true, "none");
+    let base_engine = observed_feature_light(&base, &[original], original, false)?;
+    let mut append = base.begin_captured_postprocessing_append(&stage)?;
+    let mut arrivals = BTreeSet::new();
+    for z in -1..=1 {
+        for x in 0..=2 {
+            let position = ChunkPos { x, z };
+            if position != original {
+                append.insert(&stone_feature_neighbor(position))?;
+                arrivals.insert(position);
+            }
+        }
+    }
+    let (terrain, stage, append_proof) = append.finish()?;
+    let engine = base_engine.rebase_after_unlit_terrain_append(
+        &append_proof,
+        &base,
+        &terrain,
+        &arrivals,
+        || Ok(()),
+    )?;
+    let before = terrain.snapshot();
+    let mut classify = |state: &BlockState| match state.name.as_str() {
+        "minecraft:cave_air" => Some((true, false)),
+        _ => fixture_state(state),
+    };
+
+    let target = ChunkPos { x: 1, z: 0 };
+    let registered = observed_feature_light(&terrain, &[original, target], original, false)?;
+    let error = terrain
+        .captured_postprocessing_feature_input(&stage)?
+        .execute_mixed_with_observed_light_using(
+            &terrain,
+            &stage,
+            &prepared,
+            &structures,
+            &placement,
+            &registered,
+            &mut classify,
+        )
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("feature block updates need callback reconciliation"));
+    assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+    assert!(registered.verify_terrain(&terrain).is_ok());
+
+    let (after, after_stage, rebound, effects, _) = terrain
+        .captured_postprocessing_feature_input(&stage)?
+        .execute_mixed_with_observed_light_using(
+            &terrain,
+            &stage,
+            &prepared,
+            &structures,
+            &placement,
+            &engine,
+            &mut classify,
+        )?;
+    assert!(effects.placements.is_empty());
+    assert!(matches!(
+        &effects.starts[0][0],
+        PreparedStructureStart::Mineshaft(updated) if updated.pieces == start.pieces
+    ));
+    assert_eq!(before.block(19, 2, 3).unwrap().name, "minecraft:stone");
+    assert_eq!(
+        after.snapshot().block(19, 2, 3).unwrap().name,
+        "minecraft:cave_air"
+    );
+    assert_eq!(stage.world.block(19, 2, 3).unwrap().name, "minecraft:stone");
+    assert_eq!(
+        after_stage.world.block(19, 2, 3).unwrap().name,
+        "minecraft:cave_air"
+    );
+    assert!(!terrain.completed_decoration.contains(&target));
+    assert!(after.completed_decoration.contains(&target));
+    assert!(engine.verify_terrain(&terrain).is_ok());
+    assert!(rebound.verify_terrain(&after).is_ok());
+    assert!(rebound.tracker().snapshot() == engine.tracker().snapshot());
+    Ok(())
+}
+
 fn observed_feature_light(
     terrain: &CarvedTerrainWorld,
     registered: &[ChunkPos],
@@ -5125,6 +5340,69 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
         .err()
         .unwrap();
     assert!(format!("{error:#}").contains("feature block updates need callback reconciliation"));
+    assert!(!terrain.completed_decoration.contains(&original));
+
+    let mut classify = |state: &BlockState| {
+        if state.name == "minecraft:cave_air" {
+            Some((true, false))
+        } else {
+            fixture_state(state)
+        }
+    };
+    let rejected = terrain
+        .captured_postprocessing_feature_input(&stage)?
+        .execute_mixed_with_observed_light_using(
+            &terrain,
+            &stage,
+            &prepared_mineshaft,
+            &structures,
+            &runner,
+            &bright,
+            &mut classify,
+        )
+        .err()
+        .unwrap();
+    assert!(format!("{rejected:#}").contains("feature block updates need callback reconciliation"));
+    assert_eq!(runner.calls, 0);
+    assert_eq!(stage.world.block(3, 2, 3).unwrap().name, "minecraft:stone");
+    assert!(bright.verify_terrain(&terrain).is_ok());
+
+    let mut distant = start.clone();
+    distant.pieces[0].piece.bounds = BoundingBox::new([34, 1, 2], [42, 6, 10]).unwrap();
+    let distant_structures = [
+        crate::worldgen::structure_batch::PlannedMixedStructureDecoration {
+            entry: &entry,
+            starts: vec![
+                crate::worldgen::structure_batch::PlannedStructureStart::Mineshaft(&distant),
+            ],
+        },
+    ];
+    let (observed, observed_stage, rebound, effects, _) = terrain
+        .captured_postprocessing_feature_input(&stage)?
+        .execute_mixed_with_observed_light_using(
+            &terrain,
+            &stage,
+            &prepared_mineshaft,
+            &distant_structures,
+            &runner,
+            &bright,
+            &mut classify,
+        )?;
+    assert_eq!(effects.placements, [false]);
+    assert_eq!(effects.placement.calls, 1);
+    assert_eq!(runner.calls, 0);
+    assert!(matches!(
+        &effects.starts[0][0],
+        crate::worldgen::PreparedStructureStart::Mineshaft(updated)
+            if updated.pieces == distant.pieces
+    ));
+    assert_eq!(
+        *observed_stage.light_reads.borrow(),
+        BTreeSet::from([neighbor])
+    );
+    assert!(rebound.tracker().snapshot() == bright.tracker().snapshot());
+    assert!(rebound.verify_terrain(&observed).is_ok());
+    assert!(observed.completed_decoration.contains(&original));
     assert!(!terrain.completed_decoration.contains(&original));
 
     let mut stale_light = stage.clone();

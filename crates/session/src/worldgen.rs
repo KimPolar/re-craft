@@ -141,8 +141,8 @@ pub use postprocessing_world::{
     CapturedGenerationBlockWrite, CapturedGenerationWriteKind, CapturedPostprocessingFeatureInput,
     CapturedTerrainAppend, GeneratedLavaRules, GeneratedLightInvariantFeatureProof,
     GeneratedNoLightTaskFeatureProof, GeneratedPostprocessing, GeneratedTerrainAppendProof,
-    InitialBonusChestAttempt, PostprocessedGeneratedRegion, PostprocessedTickRebase,
-    PostprocessingAttempt, PreparedPostprocessedTickRebase,
+    InitialBonusChestAttempt, ObservedMixedFeatureEffects, PostprocessedGeneratedRegion,
+    PostprocessedTickRebase, PostprocessingAttempt, PreparedPostprocessedTickRebase,
 };
 pub use terrain_batch::{
     FreshBatchLight, FreshTerrainBatch, PostprocessedChunkComponents, PostprocessedChunkDraft,

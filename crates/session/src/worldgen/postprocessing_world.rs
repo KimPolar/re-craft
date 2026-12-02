@@ -760,6 +760,15 @@ pub struct GeneratedNoLightTaskFeatureProof {
     pub(super) unlit_callbacks: BTreeSet<ChunkPos>,
 }
 
+/// Private structure and feature results returned after terrain and observed
+/// light reconciliation. Structure sources and live publication still require
+/// independent validation by the caller.
+pub struct ObservedMixedFeatureEffects<R> {
+    pub placements: Vec<bool>,
+    pub starts: Vec<Vec<super::PreparedStructureStart>>,
+    pub placement: R,
+}
+
 /// A detached view of terrain after the captured LevelChunk conversions.
 /// Only explicitly supported feature effects can be reconciled into a new
 /// postprocessing draft. Light-changing callbacks require an observed engine
@@ -2284,7 +2293,7 @@ impl CapturedPostprocessingFeatureInput {
     }
 
     fn execute_prepared_with_observed_light_using(
-        mut self,
+        self,
         terrain: &super::CarvedTerrainWorld,
         stage: &GeneratedPostprocessing,
         prepared: &super::PreparedDecoration<'_, '_>,
@@ -2296,6 +2305,115 @@ impl CapturedPostprocessingFeatureInput {
         GeneratedPostprocessing,
         super::QueuedGenerationLightEngine,
         Vec<bool>,
+        GeneratedNoLightTaskFeatureProof,
+    )> {
+        self.execute_with_observed_light_using(
+            terrain,
+            stage,
+            prepared,
+            !structures_enabled,
+            engine,
+            classify,
+            |input, visible| {
+                input.execute_prepared_with_visible_light(prepared, structures_enabled, visible)
+            },
+        )
+    }
+
+    /// Reconcile a mixed structure pass with the observed light revision.
+    /// The returned structure and placement state is still a private draft:
+    /// callers must validate its sources, scheduling, spawn order, live state,
+    /// and eventual save before applying it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_mixed_with_observed_light_and_proof<R: super::MixedOceanRuinPlacement + Clone>(
+        self,
+        terrain: &super::CarvedTerrainWorld,
+        stage: &GeneratedPostprocessing,
+        prepared: &super::PreparedDecoration<'_, '_>,
+        structures: &[super::structure_batch::PlannedMixedStructureDecoration<'_>],
+        placement: &R,
+        engine: &super::QueuedGenerationLightEngine,
+        registry: &native_resources::block_registry::GeneratedBlockRegistry,
+    ) -> Result<(
+        super::CarvedTerrainWorld,
+        GeneratedPostprocessing,
+        super::QueuedGenerationLightEngine,
+        ObservedMixedFeatureEffects<R>,
+        GeneratedNoLightTaskFeatureProof,
+    )> {
+        self.execute_mixed_with_observed_light_using(
+            terrain,
+            stage,
+            prepared,
+            structures,
+            placement,
+            engine,
+            &mut |state| {
+                if !registry.is_canonical_state(&state.name, &state.properties) {
+                    return None;
+                }
+                Some((
+                    super::generated_state_is_air(registry, state)?,
+                    registry.has_block_entity(&state.name)?,
+                ))
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_mixed_with_observed_light_using<R: super::MixedOceanRuinPlacement + Clone>(
+        self,
+        terrain: &super::CarvedTerrainWorld,
+        stage: &GeneratedPostprocessing,
+        prepared: &super::PreparedDecoration<'_, '_>,
+        structures: &[super::structure_batch::PlannedMixedStructureDecoration<'_>],
+        placement: &R,
+        engine: &super::QueuedGenerationLightEngine,
+        classify: &mut impl FnMut(&BlockState) -> Option<(bool, bool)>,
+    ) -> Result<(
+        super::CarvedTerrainWorld,
+        GeneratedPostprocessing,
+        super::QueuedGenerationLightEngine,
+        ObservedMixedFeatureEffects<R>,
+        GeneratedNoLightTaskFeatureProof,
+    )> {
+        // Structure reads need a separate audit before FULL chunks can be
+        // hidden from this private generation view.
+        self.execute_with_observed_light_using(
+            terrain,
+            stage,
+            prepared,
+            false,
+            engine,
+            classify,
+            |input, visible| {
+                let (placements, starts, placement) = input.execute_mixed_with_visible_light(
+                    prepared, structures, placement, visible,
+                )?;
+                Ok(ObservedMixedFeatureEffects {
+                    placements,
+                    starts,
+                    placement,
+                })
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_with_observed_light_using<T>(
+        mut self,
+        terrain: &super::CarvedTerrainWorld,
+        stage: &GeneratedPostprocessing,
+        prepared: &super::PreparedDecoration<'_, '_>,
+        isolate_full: bool,
+        engine: &super::QueuedGenerationLightEngine,
+        classify: &mut impl FnMut(&BlockState) -> Option<(bool, bool)>,
+        execute: impl FnOnce(&mut Self, &VisibleLightSnapshot) -> Result<T>,
+    ) -> Result<(
+        super::CarvedTerrainWorld,
+        GeneratedPostprocessing,
+        super::QueuedGenerationLightEngine,
+        T,
         GeneratedNoLightTaskFeatureProof,
     )> {
         ensure!(
@@ -2358,7 +2476,7 @@ impl CapturedPostprocessingFeatureInput {
             .chunks
             .iter()
             .filter_map(|(&pos, chunk)| {
-                (!structures_enabled
+                (isolate_full
                     && chunk.position == pos
                     && chunk.status.as_deref() == Some("minecraft:full")
                     // This also avoids the light-invalidation halo around a
@@ -2420,8 +2538,7 @@ impl CapturedPostprocessingFeatureInput {
                 light_only.insert(pos);
             }
         }
-        let placements =
-            self.execute_prepared_with_visible_light(prepared, structures_enabled, visible)?;
+        let effects = execute(&mut self, visible)?;
         ensure!(
             self.feature_light_reads.is_disjoint(&light_only),
             "feature queried an isolated saved-light chunk"
@@ -2488,7 +2605,7 @@ impl CapturedPostprocessingFeatureInput {
         // cloning or returning any updated engine state.
         let rebound =
             engine.rebase_after_features_without_light_tasks(&proof, terrain, &next_terrain)?;
-        Ok((next_terrain, next_stage, rebound, placements, proof))
+        Ok((next_terrain, next_stage, rebound, effects, proof))
     }
 }
 

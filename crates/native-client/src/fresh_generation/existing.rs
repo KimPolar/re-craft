@@ -63,6 +63,70 @@ fn entity_records_start_with(records: &[Tag], expected: &[Tag]) -> bool {
         && records.iter().zip(expected).all(|(a, b)| a.exact_eq(b))
 }
 
+/// Borrow the protochunk entity list without copying its potentially large NBT.
+fn proto_entity_records(document: Option<&NamedTag>) -> Result<&[Tag]> {
+    use native_persistence::nbt::TagType;
+
+    let Some(document) = document else {
+        return Ok(&[]);
+    };
+    match unique_root_field(document, "entities")? {
+        None => Ok(&[]),
+        Some(Tag::List {
+            element_type,
+            values,
+        }) => {
+            ensure!(
+                *element_type == TagType::Compound
+                    || (*element_type == TagType::End && values.is_empty()),
+                "proto entities must be a list of compounds"
+            );
+            ensure!(
+                values.iter().all(|value| matches!(value, Tag::Compound(_))),
+                "proto entity is not a compound"
+            );
+            Ok(values)
+        }
+        Some(_) => bail!("proto entities must be a list"),
+    }
+}
+
+/// Split only after the completed draft proves both source prefixes exactly.
+fn completed_spawn_record_groups<'a>(
+    source: Option<&NamedTag>,
+    features: &[Tag],
+    completed: &'a NamedTag,
+) -> Result<[&'a [Tag]; 3]> {
+    let original = proto_entity_records(source)?;
+    let records = proto_entity_records(Some(completed))?;
+    ensure!(
+        entity_records_start_with(records, original),
+        "completed spawn differs from its original entity records"
+    );
+    let (original, remaining) = records.split_at(original.len());
+    ensure!(
+        entity_records_start_with(remaining, features),
+        "completed spawn differs from its feature entity records"
+    );
+    let (features, spawned) = remaining.split_at(features.len());
+    Ok([original, features, spawned])
+}
+
+/// Compare independent source, feature and spawn records across these groups.
+fn completed_spawn_added_entity_ids<'a>(
+    groups: impl IntoIterator<Item = [&'a [Tag]; 3]>,
+) -> Result<BTreeSet<[i32; 4]>> {
+    let mut observed = native_persistence::entity_identity::EntityIdentityIndex::default();
+    let mut spawned = native_persistence::entity_identity::EntityIdentityIndex::default();
+    for [original, features, additions] in groups {
+        observed.add_disjoint(original)?;
+        observed.add_disjoint(features)?;
+        observed.add_disjoint(additions)?;
+        spawned.add_disjoint(additions)?;
+    }
+    Ok(spawned.ids().collect())
+}
+
 /// Validate only feature records actually captured in this terrain revision.
 /// Unrecorded sources and live entities still need independent checks.
 fn captured_generated_entity_ids<'a>(
@@ -1910,11 +1974,43 @@ pub(crate) struct CapturedCreatureSpawnInputs<'a> {
     pub last_update: i64,
 }
 
-impl CapturedPostprocessingSpawn<'_> {
+impl<'a> CapturedPostprocessingSpawn<'a> {
     fn position(&self) -> native_world::loaded::ChunkPos {
         match self {
             Self::Empty(spawn) => spawn.position,
             Self::Planned(spawn) => spawn.position,
+        }
+    }
+
+    fn document(&self) -> &'a NamedTag {
+        match self {
+            Self::Empty(spawn) => spawn.document(),
+            Self::Planned(spawn) => spawn.document(),
+        }
+    }
+
+    fn matches_source(&self, source: Option<&NamedTag>) -> Result<bool> {
+        match self {
+            Self::Empty(spawn) => spawn.matches_source(source),
+            Self::Planned(spawn) => spawn.matches_source(source),
+        }
+    }
+
+    fn matches_state(
+        &self,
+        batch: &CapturedTerrainBatch,
+        light: &CapturedStagedLight,
+        inputs: CapturedCreatureSpawnInputs<'_>,
+    ) -> bool {
+        match self {
+            Self::Empty(spawn) => spawn.matches_state(batch, light, inputs.spawn_mobs),
+            Self::Planned(spawn) => spawn.matches_state(
+                batch,
+                light,
+                inputs.spawn_mobs,
+                inputs.clocks,
+                spawn.border.map(|_| inputs.border),
+            ),
         }
     }
 
@@ -5221,6 +5317,101 @@ impl PreparedExistingGenerator {
                 Ok((CapturedPostprocessingProof::Planned(proof), converted))
             }
         }
+    }
+
+    /// Inspect only the supplied completed spawn drafts. The returned IDs are
+    /// not a durable proof: disk, live entities, unlisted chunks and spawn
+    /// inputs must be revalidated before any result is attached or saved.
+    #[allow(dead_code)] // Used when interrupted structure entities are reconciled.
+    pub(crate) fn capture_completed_spawn_entity_ids<'a>(
+        &self,
+        batch: &CapturedTerrainBatch,
+        light: &CapturedStagedLight,
+        spawns: impl IntoIterator<Item = CapturedPostprocessingSpawn<'a>>,
+        inputs: CapturedCreatureSpawnInputs<'_>,
+    ) -> Result<BTreeSet<[i32; 4]>> {
+        use native_session::worldgen::schedule::GenerationStage;
+
+        ensure!(
+            Arc::ptr_eq(&self.identity, &batch.identity)
+                && light.matches_batch(batch)
+                && self.context.stamp().is_current(),
+            "completed spawn capture is stale"
+        );
+        let captured = self.context.inputs().sources().chunks();
+        let mut positions = BTreeSet::new();
+        let mut groups = Vec::new();
+        for spawn in spawns {
+            let position = spawn.position();
+            ensure!(
+                positions.insert(position),
+                "duplicate completed spawn chunk"
+            );
+            ensure!(
+                spawn.matches_state(batch, light, inputs),
+                "completed spawn inputs changed"
+            );
+            let key = native_persistence::world::ChunkPos {
+                x: position.x,
+                z: position.z,
+            };
+            let captured = captured
+                .get(&key)
+                .context("spawn source was not captured")?;
+            let source = batch
+                .sources
+                .get(&key)
+                .context("spawn terrain is missing")?;
+            match (&captured.terrain, source) {
+                (None, None) => {}
+                (Some(terrain), Some(source)) => {
+                    ensure!(
+                        terrain.position == key && Arc::ptr_eq(&terrain.document, source),
+                        "completed spawn terrain source differs"
+                    );
+                    let Some(Tag::String(status)) = unique_root_field(source, "Status")? else {
+                        bail!("completed spawn source status is missing")
+                    };
+                    ensure!(
+                        terrain.status.as_ref() == Some(status),
+                        "completed spawn source status differs"
+                    );
+                    let status = String::from_utf16(&status.0)?;
+                    let stage = GenerationStage::from_id(&status)
+                        .context("completed spawn source status is unknown")?;
+                    ensure!(stage < GenerationStage::Full, "FULL is not a protochunk");
+                }
+                _ => bail!("completed spawn terrain source differs"),
+            }
+            ensure!(
+                spawn.matches_source(source.as_deref())?,
+                "completed spawn draft source differs"
+            );
+            let document = spawn.document();
+            ensure!(
+                unique_root_field(document, "xPos")? == Some(&Tag::Int(position.x))
+                    && unique_root_field(document, "zPos")? == Some(&Tag::Int(position.z))
+                    && matches!(unique_root_field(document, "Status")?, Some(Tag::String(status)) if status.matches("minecraft:spawn")),
+                "completed spawn document differs"
+            );
+            let records = completed_spawn_record_groups(
+                source.as_deref(),
+                batch.terrain.recorded_generated_entities(position)?,
+                document,
+            )?;
+            ensure!(
+                !matches!(&spawn, CapturedPostprocessingSpawn::Empty(_)) || records[2].is_empty(),
+                "empty spawn contains additional entity records"
+            );
+            groups.push(records);
+        }
+        ensure!(!positions.is_empty(), "no completed spawn chunks");
+        let ids = completed_spawn_added_entity_ids(groups)?;
+        ensure!(
+            self.context.stamp().is_current(),
+            "completed spawn capture is stale"
+        );
+        Ok(ids)
     }
 
     /// Convert empty and creature-bearing chunks in the supplied tick order.
@@ -22322,6 +22513,75 @@ mod tests {
             Some(existing_entity_source.document.as_ref())
         );
         assert!(saved_spawn.has_entity_free_feature_coverage());
+        let native_session::worldgen::GeneratedEntityRecord::Saved(creature) =
+            &animal.inner.additions[0].record
+        else {
+            bail!("captured creature record is missing")
+        };
+        let Some(Tag::IntArray(words)) = creature.get("UUID") else {
+            bail!("captured creature UUID is missing")
+        };
+        let creature_uuid: [i32; 4] = words.as_slice().try_into()?;
+        let creature_inputs = CapturedCreatureSpawnInputs {
+            spawn_mobs: true,
+            clocks: &clocks,
+            border: changed_border,
+            last_update: 42,
+        };
+        let selected_spawns = || {
+            [
+                CapturedPostprocessingSpawn::Planned(&spawn),
+                CapturedPostprocessingSpawn::Planned(&saved_spawn),
+            ]
+        };
+        assert_eq!(
+            actual.capture_completed_spawn_entity_ids(
+                &batch,
+                &staged,
+                selected_spawns(),
+                creature_inputs,
+            )?,
+            BTreeSet::from([creature_uuid])
+        );
+        assert!(
+            actual
+                .capture_completed_spawn_entity_ids(
+                    &batch,
+                    &staged,
+                    [
+                        CapturedPostprocessingSpawn::Planned(&spawn),
+                        CapturedPostprocessingSpawn::Planned(&spawn),
+                    ],
+                    creature_inputs,
+                )
+                .is_err()
+        );
+        assert!(
+            actual
+                .capture_completed_spawn_entity_ids(
+                    &batch,
+                    &staged,
+                    selected_spawns(),
+                    CapturedCreatureSpawnInputs {
+                        spawn_mobs: false,
+                        ..creature_inputs
+                    },
+                )
+                .is_err()
+        );
+        let previous_light_revision = Arc::clone(&staged.light_revision);
+        staged.light_revision = Arc::new(());
+        assert!(
+            actual
+                .capture_completed_spawn_entity_ids(
+                    &batch,
+                    &staged,
+                    selected_spawns(),
+                    creature_inputs,
+                )
+                .is_err()
+        );
+        staged.light_revision = previous_light_revision;
         let saved_proof = actual.convert_captured_planned_heightmaps(
             &batch,
             &staged,
@@ -22997,7 +23257,7 @@ mod tests {
                 .draft_captured_empty_spawn(&batch, &staged, saved_target, true, 42)
                 .is_err()
         );
-        let new_spawn =
+        let mut new_spawn =
             actual.draft_captured_empty_spawn(&batch, &staged, saved_target, false, 42)?;
         let saved_spawn =
             actual.draft_captured_empty_spawn(&batch, &staged, saved_second, false, 42)?;
@@ -23005,6 +23265,48 @@ mod tests {
             actual.draft_captured_empty_spawn(&batch, &staged, saved_third, false, 42)?;
         let neighbor_spawn =
             actual.draft_captured_empty_spawn(&batch, &staged, saved_neighbor, false, 42)?;
+        assert!(
+            actual
+                .capture_completed_spawn_entity_ids(
+                    &batch,
+                    &staged,
+                    [
+                        CapturedPostprocessingSpawn::Empty(&new_spawn),
+                        CapturedPostprocessingSpawn::Empty(&saved_spawn),
+                    ],
+                    spawn_inputs,
+                )?
+                .is_empty()
+        );
+        let previous_document = new_spawn.document().clone();
+        let document = match &mut new_spawn.lit {
+            CapturedLitChunkDraft::New(draft) => &mut draft.document,
+            CapturedLitChunkDraft::Saved(_) => bail!("expected a new spawn draft"),
+        };
+        replace_unique_root_field(
+            document,
+            "entities",
+            Tag::List {
+                element_type: TagType::Compound,
+                values: vec![Tag::Compound(vec![(
+                    "UUID".into(),
+                    Tag::IntArray(vec![91, 92, 93, 94]),
+                )])],
+            },
+        )?;
+        assert!(
+            actual
+                .capture_completed_spawn_entity_ids(
+                    &batch,
+                    &staged,
+                    [CapturedPostprocessingSpawn::Empty(&new_spawn)],
+                    spawn_inputs,
+                )
+                .is_err()
+        );
+        if let CapturedLitChunkDraft::New(draft) = &mut new_spawn.lit {
+            draft.document = previous_document;
+        }
         let empty_inputs = CapturedPostprocessingInputs {
             spawn_mobs: false,
             clocks: &clocks,
@@ -24067,6 +24369,124 @@ mod tests {
             ));
             assert!(merge_captured_entity_candidates(position, &sidecar, &[changed]).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn completed_spawn_ids_exclude_original_and_feature_records() -> Result<()> {
+        let entity = |uuid: [i32; 4], passengers: Vec<Tag>| {
+            let mut fields = vec![("UUID".into(), Tag::IntArray(uuid.to_vec()))];
+            if !passengers.is_empty() {
+                fields.push((
+                    "Passengers".into(),
+                    Tag::List {
+                        element_type: TagType::Compound,
+                        values: passengers,
+                    },
+                ));
+            }
+            Tag::Compound(fields)
+        };
+        let document = |values: Vec<Tag>| NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![(
+                "entities".into(),
+                Tag::List {
+                    element_type: TagType::Compound,
+                    values,
+                },
+            )]),
+        };
+        let original_id = [1; 4];
+        let feature_id = [2; 4];
+        let spawn_id = [3; 4];
+        let passenger_id = [4; 4];
+        let mut original = entity(original_id, vec![]);
+        if let Tag::Compound(fields) = &mut original {
+            fields.push(("marker".into(), Tag::Float(f32::from_bits(0x7fc0_1234))));
+            fields.push(("zero".into(), Tag::Double(-0.0)));
+        }
+        let feature = entity(feature_id, vec![]);
+        let addition = entity(spawn_id, vec![entity(passenger_id, vec![])]);
+        let source = document(vec![original.clone()]);
+        let completed = document(vec![original.clone(), feature.clone(), addition.clone()]);
+        let groups = completed_spawn_record_groups(
+            Some(&source),
+            std::slice::from_ref(&feature),
+            &completed,
+        )?;
+        assert_eq!(
+            completed_spawn_added_entity_ids([groups])?,
+            BTreeSet::from([spawn_id, passenger_id])
+        );
+
+        for changed in [
+            document(vec![original.clone()]),
+            document(vec![feature.clone(), original.clone(), addition.clone()]),
+            document(vec![
+                {
+                    let mut changed = original.clone();
+                    if let Tag::Compound(fields) = &mut changed {
+                        fields[1].1 = Tag::Float(f32::from_bits(0x7fc0_4321));
+                    }
+                    changed
+                },
+                feature.clone(),
+                addition.clone(),
+            ]),
+            document(vec![
+                {
+                    let mut changed = original.clone();
+                    if let Tag::Compound(fields) = &mut changed {
+                        fields[2].1 = Tag::Double(0.0);
+                    }
+                    changed
+                },
+                feature.clone(),
+                addition.clone(),
+            ]),
+        ] {
+            assert!(
+                completed_spawn_record_groups(
+                    Some(&source),
+                    std::slice::from_ref(&feature),
+                    &changed,
+                )
+                .is_err()
+            );
+        }
+
+        let duplicate = document(vec![entity(passenger_id, vec![])]);
+        let duplicate_groups = completed_spawn_record_groups(None, &[], &duplicate)?;
+        assert!(completed_spawn_added_entity_ids([groups, duplicate_groups]).is_err());
+        let duplicate_source = document(vec![original.clone(), entity(original_id, vec![])]);
+        let duplicate_groups =
+            completed_spawn_record_groups(Some(&source), &[], &duplicate_source)?;
+        assert!(completed_spawn_added_entity_ids([duplicate_groups]).is_err());
+        let invalid = document(vec![Tag::Compound(vec![])]);
+        let invalid_groups = completed_spawn_record_groups(None, &[], &invalid)?;
+        assert!(completed_spawn_added_entity_ids([invalid_groups]).is_err());
+        let malformed = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![("entities".into(), Tag::Int(1))]),
+        };
+        assert!(completed_spawn_record_groups(None, &[], &malformed).is_err());
+        let duplicated_field = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![
+                ("entities".into(), Tag::Int(1)),
+                ("entities".into(), Tag::Int(2)),
+            ]),
+        };
+        assert!(completed_spawn_record_groups(None, &[], &duplicated_field).is_err());
+        let empty = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![]),
+        };
+        assert!(
+            completed_spawn_added_entity_ids([completed_spawn_record_groups(None, &[], &empty)?])?
+                .is_empty()
+        );
         Ok(())
     }
 

@@ -1374,6 +1374,161 @@ fn converted_feature_postprocessing_marks_are_ignored() -> Result<()> {
     Ok(())
 }
 
+fn resumed_mark_fixture() -> Result<(
+    CarvedTerrainWorld,
+    GeneratedPostprocessing,
+    ChunkPos,
+    ChunkPos,
+)> {
+    use native_core::postprocessing::PostProcessing;
+
+    let (terrain, stage, converted) = fixture(true, "none");
+    let neighbor = ChunkPos { x: 1, z: 0 };
+    let mut added = tests::append_chunk(neighbor, 42);
+    Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap()).status =
+        Some("minecraft:terrain".into());
+    let mut carver = PostProcessing::new(0, 16).unwrap();
+    carver.mark(16, 7, 0);
+    added.carver_postprocessing = Some(Arc::new(carver));
+    let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+    append.insert(&added)?;
+    let (mut terrain, stage, _) = append.finish()?;
+    let mut previous = PostProcessing::new(0, 16).unwrap();
+    previous.mark(17, 8, 1);
+    terrain
+        .feature_postprocessing
+        .insert(neighbor, Arc::new(previous));
+    Ok((terrain, stage, converted, neighbor))
+}
+
+#[test]
+fn resumed_feature_marks_preserve_protochunk_order_and_conversion() -> Result<()> {
+    use crate::worldgen::{
+        chunk_ticks::{ChunkTicks, ConvertedChunkTicks},
+        postprocessing::{ConvertedChunkPostprocessing, PostprocessingTask},
+    };
+    use native_resources::disk_feature::DiskWorld;
+
+    let (terrain, stage, converted, neighbor) = resumed_mark_fixture()?;
+    let before = Arc::clone(&terrain.feature_postprocessing[&neighbor]);
+    let ticks = stage.ticks().activated_snapshot();
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let tags = ore_tags();
+    let motion = height_tags();
+    let mut region =
+        input.decoration_region(&tags, &motion, BTreeSet::from([converted, neighbor]))?;
+    for pos in [[18, 8, 1], [18, 8, 1], [19, 9, 1], [2, 8, 1]] {
+        DiskWorld::mark_postprocessing(&mut region, pos)?;
+    }
+    region.finish()?;
+    let (after, mut stage) =
+        input.reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)?;
+    assert!(Arc::ptr_eq(
+        &before,
+        &terrain.feature_postprocessing[&neighbor]
+    ));
+    assert_eq!(before.sections()[0], [0x181]);
+    assert_eq!(
+        after.feature_postprocessing[&neighbor].sections()[0],
+        [0x181, 0x182, 0x182, 0x193]
+    );
+    assert!(!after.feature_postprocessing.contains_key(&converted));
+    assert_eq!(stage.ticks().activated_snapshot(), ticks);
+
+    let marks = after.postprocessing_marks_to_date(neighbor).unwrap();
+    assert_eq!(marks.sections()[0], [0x070, 0x181, 0x182, 0x182, 0x193]);
+    stage.register_retry_neighbor(
+        neighbor,
+        ConvertedChunkPostprocessing {
+            task: PostprocessingTask::new(Arc::new(marks.clone()), neighbor),
+            ticks: ConvertedChunkTicks {
+                blocks: ChunkTicks::from_saved(neighbor, vec![])?,
+                fluids: ChunkTicks::from_saved(neighbor, vec![])?,
+            },
+        },
+        super::ConvertedBlockEntities::default(),
+        converted_maps_at(16),
+        None,
+    )?;
+    assert_eq!(stage.region.tasks[&neighbor].unstarted_marks()?, &marks);
+    Ok(())
+}
+
+#[test]
+fn resumed_feature_marks_reject_unverifiable_changes() -> Result<()> {
+    use native_core::postprocessing::PostProcessing;
+
+    let (terrain, stage, converted, neighbor) = resumed_mark_fixture()?;
+    let before = Arc::clone(&terrain.feature_postprocessing[&neighbor]);
+    for case in 0..5 {
+        let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+        match case {
+            0 => {
+                input.terrain.feature_postprocessing.remove(&neighbor);
+            }
+            1 => {
+                let mut reordered = PostProcessing::new(0, 16).unwrap();
+                reordered.mark(19, 8, 1);
+                input
+                    .terrain
+                    .feature_postprocessing
+                    .insert(neighbor, Arc::new(reordered));
+            }
+            2 => {
+                let wrong_bounds = PostProcessing::new(-16, 16).unwrap();
+                input
+                    .terrain
+                    .feature_postprocessing
+                    .insert(neighbor, Arc::new(wrong_bounds));
+            }
+            3 => {
+                let marks = PostProcessing::new(0, 16).unwrap();
+                input
+                    .terrain
+                    .feature_postprocessing
+                    .insert(converted, Arc::new(marks));
+            }
+            _ => {
+                let marks = PostProcessing::new(0, 16).unwrap();
+                input
+                    .terrain
+                    .feature_postprocessing
+                    .insert(ChunkPos { x: 2, z: 0 }, Arc::new(marks));
+            }
+        }
+        assert!(
+            input
+                .reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)
+                .is_err(),
+            "unverifiable mark case {case} was accepted"
+        );
+        assert!(Arc::ptr_eq(
+            &before,
+            &terrain.feature_postprocessing[&neighbor]
+        ));
+    }
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    Arc::make_mut(
+        input
+            .terrain
+            .feature_postprocessing
+            .get_mut(&neighbor)
+            .unwrap(),
+    )
+    .mark(18, 8, 1);
+    assert!(
+        input
+            .reconcile_light_invariant_features_proved_with(
+                &terrain,
+                &stage,
+                &BTreeSet::from([neighbor]),
+                &mut fixture_state,
+            )
+            .is_err()
+    );
+    Ok(())
+}
+
 #[test]
 #[cfg(target_os = "windows")]
 #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]

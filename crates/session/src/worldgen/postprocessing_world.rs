@@ -1133,8 +1133,11 @@ impl CapturedPostprocessingFeatureInput {
             candidate.seed == source.seed
                 && candidate.min_y == source.min_y
                 && candidate.height == source.height
-                && candidate.has_published_light == source.has_published_light
-                && same_shared_map(&candidate.postprocessing, &source.postprocessing)
+                && candidate.has_published_light == source.has_published_light,
+            "feature terrain metadata needs separate reconciliation"
+        );
+        ensure!(
+            same_shared_map(&candidate.postprocessing, &source.postprocessing)
                 && same_shared_map(
                     &candidate.noise_postprocessing,
                     &source.noise_postprocessing
@@ -1146,30 +1149,93 @@ impl CapturedPostprocessingFeatureInput {
                 && same_shared_map(
                     &candidate.carver_postprocessing,
                     &source.carver_postprocessing
-                )
-                && same_shared_map(
-                    &candidate.feature_postprocessing,
-                    &source.feature_postprocessing
-                )
-                && Arc::ptr_eq(&candidate.generated_bee_nests, &source.generated_bee_nests)
+                ),
+            "earlier postprocessing marks need separate reconciliation"
+        );
+        ensure!(
+            source
+                .feature_postprocessing
+                .keys()
+                .all(|pos| candidate.feature_postprocessing.contains_key(pos)),
+            "feature postprocessing marks were removed"
+        );
+        let mut changed_marks = Vec::new();
+        let max_y = source
+            .min_y
+            .checked_add(source.height)
+            .context("feature postprocessing bounds overflow")?;
+        for (&pos, marks) in &candidate.feature_postprocessing {
+            let previous = source.feature_postprocessing.get(&pos);
+            if previous.is_some_and(|previous| Arc::ptr_eq(previous, marks)) {
+                continue;
+            }
+            ensure!(
+                !self.converted.contains(&pos) && !light_only.contains(&pos),
+                "feature postprocessing marks changed a converted or saved-light chunk"
+            );
+            let chunk = terrain
+                .world
+                .chunks
+                .get(&pos)
+                .context("feature postprocessing chunk is missing from terrain")?;
+            let processed = self
+                .processed
+                .chunks
+                .get(&pos)
+                .context("feature postprocessing chunk is missing from the pass")?;
+            let status = chunk
+                .status
+                .as_deref()
+                .and_then(super::schedule::GenerationStage::from_id);
+            ensure!(
+                chunk.position == pos
+                    && processed.position == pos
+                    && chunk.status == processed.status
+                    && status.is_some_and(|status| {
+                        status >= super::schedule::GenerationStage::Terrain
+                            && status < super::schedule::GenerationStage::Full
+                    }),
+                "feature postprocessing chunk is not a known protochunk"
+            );
+            ensure!(
+                marks.bounds() == (source.min_y, max_y)
+                    && previous.is_none_or(|previous| {
+                        previous.bounds() == marks.bounds()
+                            && previous.sections().len() == marks.sections().len()
+                            && previous
+                                .sections()
+                                .iter()
+                                .zip(marks.sections())
+                                .all(|(old, new)| new.starts_with(old))
+                    }),
+                "feature postprocessing marks are not an ordered extension"
+            );
+            changed_marks.push((pos, Arc::clone(marks)));
+        }
+        ensure!(
+            Arc::ptr_eq(&candidate.generated_bee_nests, &source.generated_bee_nests)
                 && Arc::ptr_eq(
                     &candidate.generated_monster_entities,
                     &source.generated_monster_entities
-                )
-                && same_shared_map(
-                    &candidate.generated_entity_order,
-                    &source.generated_entity_order
-                )
-                && same_shared_map(
-                    &candidate.generated_pending_order,
-                    &source.generated_pending_order
-                )
-                && Arc::ptr_eq(&candidate.generated_entities, &source.generated_entities)
-                && Arc::ptr_eq(
-                    &candidate.generated_poi_changes,
-                    &source.generated_poi_changes
                 ),
-            "feature side effects need separate reconciliation"
+            "feature block entities need separate reconciliation"
+        );
+        ensure!(
+            same_shared_map(
+                &candidate.generated_entity_order,
+                &source.generated_entity_order
+            ) && same_shared_map(
+                &candidate.generated_pending_order,
+                &source.generated_pending_order
+            ) && Arc::ptr_eq(&candidate.generated_entities, &source.generated_entities),
+            "feature entities need separate reconciliation"
+        );
+        ensure!(
+            Arc::ptr_eq(
+                &candidate.generated_poi_changes,
+                &source.generated_poi_changes
+            ),
+            "feature points of interest need separate reconciliation"
         );
         let before = &self.processed;
         let after = &candidate.world;
@@ -1328,6 +1394,9 @@ impl CapturedPostprocessingFeatureInput {
             }
         }
         let mut next_terrain = terrain.clone();
+        for (pos, marks) in changed_marks {
+            next_terrain.feature_postprocessing.insert(pos, marks);
+        }
         if !changed_protochunks.is_empty() {
             let baseline = Arc::make_mut(&mut next_terrain.world);
             ensure!(

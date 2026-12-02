@@ -52,6 +52,11 @@ impl PostProcessing {
         &self.sections
     }
 
+    /// The inclusive minimum and exclusive maximum of this chunk's lists.
+    pub fn bounds(&self) -> (i32, i32) {
+        (self.min_y, self.max_y)
+    }
+
     /// Append a later generation stage without changing earlier ordering or
     /// duplicate entries. Incompatible dimension bounds leave this unchanged.
     pub fn append(&mut self, later: &Self) -> bool {

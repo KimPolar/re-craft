@@ -1379,6 +1379,7 @@ impl CapturedPostprocessingFeatureInput {
         let mut feature_writes = Vec::new();
         let mut changed_protochunks = BTreeSet::new();
         let mut unlit_callbacks = BTreeSet::new();
+        let mut unlit_section_counts = BTreeMap::new();
         for write in combined.into_iter().skip(stage.edits.len()) {
             let [x, _, z] = write.position;
             let position = ChunkPos {
@@ -1411,10 +1412,15 @@ impl CapturedPostprocessingFeatureInput {
                         super::CapturedFeatureWriteKind::ChunkSetBlock
                     )
                 );
+            let known_unlit_solid =
+                (matches!(old.name.as_str(), "minecraft:sulfur" | "minecraft:stone")
+                    && old.properties.is_empty())
+                    || (old.name == "minecraft:deepslate"
+                        && old.properties.len() == 1
+                        && old.properties.get("axis").map(String::as_str) == Some("y"));
             let unlit_water_write = !write.converted
                 && unlit_arrivals.contains(&position)
-                && matches!(old.name.as_str(), "minecraft:sulfur" | "minecraft:stone")
-                && old.properties.is_empty()
+                && known_unlit_solid
                 && new.name == "minecraft:water"
                 && new.properties.len() == 1
                 && new.properties.get("level").map(String::as_str) == Some("0")
@@ -1424,7 +1430,19 @@ impl CapturedPostprocessingFeatureInput {
                         super::CapturedFeatureWriteKind::ChunkSetBlock
                     )
                 );
-            if unlit_water_write {
+            let unlit_cave_air_write = !write.converted
+                && unlit_arrivals.contains(&position)
+                && known_unlit_solid
+                && new.name == "minecraft:cave_air"
+                && new.properties.is_empty()
+                && matches!(
+                    write.kind,
+                    CapturedGenerationWriteKind::Feature(
+                        super::CapturedFeatureWriteKind::ChunkSetBlock
+                    )
+                );
+            let unlit_write = unlit_water_write || unlit_cave_air_write;
+            if unlit_write {
                 let chunk = before
                     .chunks
                     .get(&position)
@@ -1437,13 +1455,47 @@ impl CapturedPostprocessingFeatureInput {
                             .values()
                             .all(|section| section.block_light.is_none()
                                 && section.sky_light.is_none()),
-                    "feature water source is not an unlit terrain protochunk"
+                    "feature source is not an unlit terrain protochunk"
                 );
+                if unlit_cave_air_write {
+                    let section_y = i8::try_from(write.position[1].div_euclid(16))
+                        .context("feature section is out of range")?;
+                    let key = (position, section_y);
+                    if !unlit_section_counts.contains_key(&key) {
+                        let blocks = chunk
+                            .sections
+                            .get(&section_y)
+                            .and_then(|section| section.blocks.as_deref())
+                            .context("unlit feature section is missing")?;
+                        let mut states = BTreeMap::<BlockStateId, usize>::new();
+                        for &state in blocks.iter() {
+                            *states.entry(state).or_default() += 1;
+                        }
+                        let mut non_air = 0;
+                        for (id, count) in states {
+                            let state = before
+                                .state(id)
+                                .context("feature section state is missing")?;
+                            let (air, _) =
+                                classify(state).context("unknown feature section state")?;
+                            if !air {
+                                non_air += count;
+                            }
+                        }
+                        unlit_section_counts.insert(key, non_air);
+                    }
+                    let count = unlit_section_counts.get_mut(&key).expect("checked section");
+                    ensure!(
+                        *count > 1,
+                        "feature would empty an unlit protochunk section"
+                    );
+                    *count -= 1;
+                }
                 unlit_callbacks.insert(position);
             }
             ensure!(
                 sulfur_write
-                    || unlit_water_write
+                    || unlit_write
                     || matches!(
                         write.kind,
                         CapturedGenerationWriteKind::Feature(
@@ -1462,10 +1514,10 @@ impl CapturedPostprocessingFeatureInput {
                         && new_entity == (new.name == "minecraft:potent_sulfur")
                 } else {
                     !old_entity && !new_entity
-                }) && old_air == new_air
-                    && (!unlit_water_write || !old_air)
+                }) && (old_air == new_air || (unlit_cave_air_write && !old_air && new_air))
+                    && (!unlit_write || !old_air)
                     && native_world::block_light::same_light_behavior(old, new)
-                        == Some(!unlit_water_write)
+                        == Some(!unlit_write)
                     && native_world::poi::change(old, new).is_none(),
                 "feature transition needs light, POI or block-entity reconciliation"
             );

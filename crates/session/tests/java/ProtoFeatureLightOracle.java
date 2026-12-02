@@ -27,18 +27,31 @@ public class ProtoFeatureLightOracle {
 
     static String probe(String stage, ChunkStatus status, String name, BlockState before, BlockState after)
             throws InstantiationException {
+        return probe(stage, status, name, before, after, false);
+    }
+
+    static String probe(String stage, ChunkStatus status, String name, BlockState before, BlockState after,
+            boolean keepNonempty) throws InstantiationException {
         var chunk = new ProtoChunk(new ChunkPos(0, 0), UpgradeData.EMPTY,
             LevelHeightAccessor.create(0, 16), factory, null);
         var position = new BlockPos(1, 7, 1);
         chunk.setBlockState(position, before, 2);
+        if (keepNonempty) chunk.setBlockState(new BlockPos(2, 7, 1), Blocks.STONE.defaultBlockState(), 2);
         var light = (RecordingLight) unsafe.allocateInstance(RecordingLight.class);
         chunk.setLightEngine(light);
         chunk.setPersistedStatus(status);
         var old = chunk.setBlockState(position, after, 2);
-        if (old != before || chunk.getBlockState(position) != after) {
+        var visible = chunk.getBlockState(position);
+        if (old != before || ((!after.is(Blocks.CAVE_AIR) || keepNonempty) && visible != after)) {
             throw new AssertionError("block transition differs");
         }
-        return stage + " " + name + " " + light.checks + " " + light.sections;
+        var result = stage + " " + name + " " + light.checks + " " + light.sections;
+        if (after.is(Blocks.CAVE_AIR)) {
+            var stored = chunk.getSection(0).getBlockState(1, 7, 1);
+            result += " " + BuiltInRegistries.BLOCK.getKey(visible.getBlock())
+                + " " + BuiltInRegistries.BLOCK.getKey(stored.getBlock());
+        }
+        return result;
     }
 
     public static void main(String[] args) throws Exception {
@@ -58,7 +71,12 @@ public class ProtoFeatureLightOracle {
         var sulfur = Blocks.SULFUR.defaultBlockState();
         var water = Blocks.WATER.defaultBlockState();
         var stone = Blocks.STONE.defaultBlockState();
+        var deepslate = Blocks.DEEPSLATE.defaultBlockState();
+        if (deepslate.getValue(RotatedPillarBlock.AXIS) != Direction.Axis.Y) {
+            throw new AssertionError("unexpected default deepslate axis");
+        }
         var air = Blocks.AIR.defaultBlockState();
+        var caveAir = Blocks.CAVE_AIR.defaultBlockState();
         var lines = new ArrayList<String>();
         var statuses = List.of(ChunkStatus.TERRAIN, ChunkStatus.FEATURES, ChunkStatus.INITIALIZE_LIGHT);
         var names = List.of("terrain", "features", "initialize_light");
@@ -69,6 +87,13 @@ public class ProtoFeatureLightOracle {
             lines.add(probe(name, status, "stone_water", stone, water));
             lines.add(probe(name, status, "sulfur_stone", sulfur, stone));
             lines.add(probe(name, status, "air_stone", air, stone));
+            lines.add(probe(name, status, "sulfur_cave_air", sulfur, caveAir));
+            lines.add(probe(name, status, "stone_cave_air", stone, caveAir));
+            lines.add(probe(name, status, "sulfur_cave_air_nonempty", sulfur, caveAir, true));
+            lines.add(probe(name, status, "stone_cave_air_nonempty", stone, caveAir, true));
+            lines.add(probe(name, status, "deepslate_water", deepslate, water));
+            lines.add(probe(name, status, "deepslate_cave_air", deepslate, caveAir));
+            lines.add(probe(name, status, "deepslate_cave_air_nonempty", deepslate, caveAir, true));
         }
         out.println("BEGIN_RESULT");
         lines.forEach(out::println);

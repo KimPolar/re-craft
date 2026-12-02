@@ -2652,7 +2652,7 @@ fn interrupted_unlit_water_features_preserve_observed_light() -> Result<()> {
 
             fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
                 Ok(path.contains("blocks_motion_in_heightmap").then(|| {
-                br#"{"values":["minecraft:stone","minecraft:sulfur","minecraft:bee_nest","minecraft:beehive"]}"#.to_vec()
+                br#"{"values":["minecraft:stone","minecraft:sulfur","minecraft:deepslate","minecraft:bee_nest","minecraft:beehive"]}"#.to_vec()
             }))
             }
         }
@@ -2663,7 +2663,11 @@ fn interrupted_unlit_water_features_preserve_observed_light() -> Result<()> {
         let mut added = stone_feature_neighbor(neighbor);
         let source_id = added.world.intern_state(BlockState {
             name: format!("minecraft:{source}"),
-            properties: Default::default(),
+            properties: if source == "deepslate" {
+                [("axis".into(), "y".into())].into()
+            } else {
+                Default::default()
+            },
         });
         Arc::make_mut(
             Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap())
@@ -2697,6 +2701,7 @@ fn interrupted_unlit_water_features_preserve_observed_light() -> Result<()> {
             "stone",
             "water",
             "sulfur",
+            "deepslate",
             "diamond_block",
             "bee_nest",
             "beehive",
@@ -2709,7 +2714,7 @@ fn interrupted_unlit_water_features_preserve_observed_light() -> Result<()> {
         assert!(region.set_lake_block([16, 7, 0], &water)?);
         region.finish()?;
         let mut classify = |state: &BlockState| match state.name.as_str() {
-            "minecraft:water" | "minecraft:sulfur" => Some((false, false)),
+            "minecraft:water" | "minecraft:sulfur" | "minecraft:deepslate" => Some((false, false)),
             _ => fixture_state(state),
         };
         assert!(
@@ -2754,9 +2759,129 @@ fn interrupted_unlit_water_features_preserve_observed_light() -> Result<()> {
         Ok(())
     }
 
-    for source in ["sulfur", "stone"] {
+    for source in ["sulfur", "stone", "deepslate"] {
         for has_sky in [false, true] {
             check(source, has_sky)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_unlit_cave_air_keeps_sections_nonempty() -> Result<()> {
+    use native_resources::lake_feature::LakeWorld;
+
+    struct CaveTags;
+    impl ResourceProvider for CaveTags {
+        fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+            Ok(path.contains("blocks_motion_in_heightmap").then(|| {
+                br#"{"values":["minecraft:stone","minecraft:sulfur","minecraft:deepslate"]}"#
+                    .to_vec()
+            }))
+        }
+    }
+
+    for has_sky in [false, true] {
+        for source in ["sulfur", "stone", "deepslate"] {
+            for writes in [1, 2] {
+                let (terrain, stage, original) = fixture(true, "none");
+                let neighbor = ChunkPos { x: 1, z: 0 };
+                let retained = ChunkPos { x: 5, z: 0 };
+                let engine = observed_feature_light(&terrain, &[original], retained, has_sky)?;
+                let mut added = stone_feature_neighbor(neighbor);
+                let solid = added.world.intern_state(BlockState {
+                    name: format!("minecraft:{source}"),
+                    properties: if source == "deepslate" {
+                        [("axis".into(), "y".into())].into()
+                    } else {
+                        Default::default()
+                    },
+                });
+                let air = added.world.intern_state(BlockState {
+                    name: "minecraft:air".into(),
+                    properties: Default::default(),
+                });
+                let blocks = Arc::make_mut(
+                    Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap())
+                        .sections
+                        .get_mut(&0)
+                        .unwrap(),
+                )
+                .blocks
+                .as_mut()
+                .unwrap();
+                blocks.fill(air);
+                blocks[7 * 256] = solid;
+                blocks[7 * 256 + 1] = solid;
+                let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+                append.insert(&added)?;
+                let (expanded, stage, append_proof) = append.finish()?;
+                let engine = engine.rebase_after_unlit_terrain_append(
+                    &append_proof,
+                    &terrain,
+                    &expanded,
+                    &BTreeSet::from([neighbor]),
+                    || Ok(()),
+                )?;
+                let terrain = expanded;
+                let cave_air = BlockState {
+                    name: "minecraft:cave_air".into(),
+                    properties: Default::default(),
+                };
+                let tags = ore_tags();
+                let registry = ["air", "cave_air", "stone", "sulfur", "deepslate"]
+                    .into_iter()
+                    .map(|name| format!("minecraft:{name}"))
+                    .collect();
+                let motion = HeightmapTags::load(&mut CaveTags, &registry)?;
+                let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+                let mut region =
+                    input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+                for x in 16..16 + writes {
+                    assert!(region.set_lake_block([x, 7, 0], &cave_air)?);
+                }
+                region.finish()?;
+                let mut classify = |state: &BlockState| match state.name.as_str() {
+                    "minecraft:cave_air" => Some((true, false)),
+                    "minecraft:sulfur" | "minecraft:deepslate" => Some((false, false)),
+                    _ => fixture_state(state),
+                };
+                let result = input.reconcile_features_without_light_tasks_proved_with(
+                    &terrain,
+                    &stage,
+                    &BTreeSet::new(),
+                    &BTreeSet::from([neighbor]),
+                    &mut classify,
+                );
+                if writes == 2 {
+                    match result {
+                        Err(error) => assert!(
+                            error
+                                .to_string()
+                                .contains("feature would empty an unlit protochunk section")
+                        ),
+                        Ok(_) => panic!("feature incorrectly emptied the section"),
+                    }
+                    assert_eq!(
+                        terrain.world.block(16, 7, 0).unwrap().name,
+                        format!("minecraft:{source}")
+                    );
+                    assert!(engine.verify_terrain(&terrain).is_ok());
+                } else {
+                    let (after, resumed, proof) = result?;
+                    assert_eq!(after.world.block(16, 7, 0), Some(&cave_air));
+                    assert_eq!(resumed.world.block(16, 7, 0), Some(&cave_air));
+                    let rebound = engine
+                        .rebase_after_features_without_light_tasks(&proof, &terrain, &after)?;
+                    assert!(rebound.verify_terrain(&after).is_ok());
+                    assert!(rebound.tracker().snapshot() == engine.tracker().snapshot());
+                    assert!(rebound.tracker().has_pending_saved_data(retained));
+                }
+            }
         }
     }
     Ok(())
@@ -2769,6 +2894,8 @@ fn proto_feature_light_trace() -> Vec<String> {
         name: format!("minecraft:{name}"),
         properties: if name == "water" {
             [("level".into(), "0".into())].into()
+        } else if name == "deepslate" {
+            [("axis".into(), "y".into())].into()
         } else {
             Default::default()
         },
@@ -2778,6 +2905,33 @@ fn proto_feature_light_trace() -> Vec<String> {
         ("stone_water", state("stone"), state("water"), false),
         ("sulfur_stone", state("sulfur"), state("stone"), false),
         ("air_stone", state("air"), state("stone"), true),
+        ("sulfur_cave_air", state("sulfur"), state("cave_air"), true),
+        ("stone_cave_air", state("stone"), state("cave_air"), true),
+        (
+            "sulfur_cave_air_nonempty",
+            state("sulfur"),
+            state("cave_air"),
+            false,
+        ),
+        (
+            "stone_cave_air_nonempty",
+            state("stone"),
+            state("cave_air"),
+            false,
+        ),
+        ("deepslate_water", state("deepslate"), state("water"), false),
+        (
+            "deepslate_cave_air",
+            state("deepslate"),
+            state("cave_air"),
+            true,
+        ),
+        (
+            "deepslate_cave_air_nonempty",
+            state("deepslate"),
+            state("cave_air"),
+            false,
+        ),
     ];
     let mut trace = Vec::new();
     for (name, stage) in [
@@ -2785,16 +2939,24 @@ fn proto_feature_light_trace() -> Vec<String> {
         ("features", GenerationStage::Features),
         ("initialize_light", GenerationStage::InitializeLight),
     ] {
-        for (transition, before, after, was_empty) in &transitions {
+        for (transition, before, after, section_changes) in &transitions {
             let initialized = stage >= GenerationStage::InitializeLight;
             let checks = initialized
                 && !native_world::block_light::same_light_behavior(before, after).unwrap();
-            let sections = initialized && *was_empty;
-            trace.push(format!(
+            let sections = initialized && *section_changes;
+            let mut line = format!(
                 "{name} {transition} {} {}",
                 u8::from(checks),
                 u8::from(sections)
-            ));
+            );
+            if after.name == "minecraft:cave_air" {
+                line.push_str(if *section_changes {
+                    " minecraft:air minecraft:cave_air"
+                } else {
+                    " minecraft:cave_air minecraft:cave_air"
+                });
+            }
+            trace.push(line);
         }
     }
     trace

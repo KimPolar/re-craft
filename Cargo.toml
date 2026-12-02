@@ -14,6 +14,13 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 
+# Hundreds of integration-test executables otherwise duplicate large Windows
+# debug symbols and incremental state. Normal development builds keep their
+# own profile and caches; test debugging can be enabled through Cargo's env.
+[profile.test]
+debug = 0
+incremental = false
+
 [workspace.dependencies]
 anyhow = "1.0"
 bytemuck = { version = "1.25", features = ["derive"] }

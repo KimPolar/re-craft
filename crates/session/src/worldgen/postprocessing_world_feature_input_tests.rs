@@ -4674,8 +4674,14 @@ fn captured_resume_checks_light_read_outside_registered_chunks() -> Result<()> {
 
 #[test]
 fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Result<()> {
+    use native_core::beardifier::{BoundingBox, TerrainAdjustment};
     use native_core::random::DecorationRandom;
-    use native_resources::{feature_order::FeatureSchedule, packs::ResourceId};
+    use native_resources::{
+        feature_order::FeatureSchedule,
+        mineshaft::{MineshaftGraphPiece, MineshaftGraphPieceKind, MineshaftVariant},
+        packs::ResourceId,
+        structure_decoration::StructureDecorationEntry,
+    };
     use native_world::generation_light::{
         LightChannel, QueuedLightEvent, QueuedSectionLightTracker,
     };
@@ -4708,10 +4714,20 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
                     }]]
                 }))?));
             }
-            if path == "data/minecraft/tags/block/overrides_mushroom_light_requirement.json" {
+            if matches!(
+                path,
+                "data/minecraft/tags/block/overrides_mushroom_light_requirement.json"
+                    | "data/minecraft/tags/block/unstable_bottom_center.json"
+                    | "data/minecraft/tags/worldgen/biome/mineshaft_blocking.json"
+            ) {
                 return Ok(Some(br#"{"values":[]}"#.to_vec()));
             }
             Tags.read_data(path)
+        }
+
+        fn list_data(&mut self, folder: &str) -> Result<Vec<ResourceId>> {
+            anyhow::ensure!(folder == "worldgen/biome", "unexpected registry");
+            Ok(vec![ResourceId::parse("minecraft:plains")?])
         }
     }
 
@@ -4925,6 +4941,191 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
     assert!(!terrain.completed_decoration.contains(&original));
     assert_eq!(stage.world.block(16, 8, 8).unwrap().name, "minecraft:air");
     assert!(dark.verify_terrain(&terrain).is_ok());
+
+    // Run the light-sensitive feature before an intersecting mineshaft room.
+    // A later structure failure must roll back both its writes and the light
+    // reads already observed by the feature.
+    #[derive(Clone)]
+    struct MineshaftRunner<'a> {
+        blocking: &'a native_resources::mineshaft::MineshaftBlockingBiomes,
+        calls: usize,
+        fail: bool,
+    }
+    impl crate::worldgen::MixedOceanRuinPlacement for MineshaftRunner<'_> {
+        fn place(
+            &mut self,
+            _: &mut crate::worldgen::DecorationRegion<'_>,
+            _: &mut crate::worldgen::ocean_ruin::PreparedStart,
+            _: BoundingBox,
+            _: &mut DecorationRandom,
+        ) -> Result<()> {
+            anyhow::bail!("unexpected ocean ruin")
+        }
+
+        fn place_mineshaft(
+            &mut self,
+            region: &mut crate::worldgen::DecorationRegion<'_>,
+            start: &mut crate::worldgen::mineshaft::PreparedStart,
+            clip: BoundingBox,
+            random: &mut DecorationRandom,
+            biomes: &crate::worldgen::BiomeNeighborhood,
+        ) -> Result<()> {
+            self.calls += 1;
+            region.place_mineshaft_start(
+                start,
+                clip,
+                biomes,
+                self.blocking,
+                random,
+                &mut |_: [f64; 3]| Ok(Some([1, 2, 3, 4])),
+            )?;
+            anyhow::ensure!(!self.fail, "injected mineshaft failure");
+            Ok(())
+        }
+    }
+
+    let prepared_mineshaft = crate::worldgen::PreparedDecoration::load_with_mineshaft(
+        &mut MushroomData {
+            read_auxiliary: false,
+        },
+        &plan,
+        &registry,
+        &mut |value| {
+            Ok(BlockState {
+                name: value
+                    .as_str()
+                    .or_else(|| value.get("id").and_then(serde_json::Value::as_str))
+                    .unwrap()
+                    .to_owned(),
+                properties: Default::default(),
+            })
+        },
+        true,
+    )?;
+    let entry = StructureDecorationEntry {
+        id: ResourceId::parse("minecraft:mineshaft")?,
+        step: 1,
+        index: 0,
+    };
+    let room = MineshaftGraphPiece {
+        bounds: BoundingBox::new([2, 1, 2], [10, 6, 10]).unwrap(),
+        direction: None,
+        depth: 0,
+        kind: MineshaftGraphPieceKind::Room { entrances: vec![] },
+    };
+    let start = crate::worldgen::mineshaft::PreparedStart {
+        chunk: [0, 0],
+        generation_point: [8, 1, 0],
+        terrain_adjustment: TerrainAdjustment::None,
+        variant: MineshaftVariant::Normal,
+        pieces: vec![crate::worldgen::SavedMineshaftPiece::capture(
+            &room,
+            MineshaftVariant::Normal,
+            false,
+        )?],
+    };
+    let structures = [
+        crate::worldgen::structure_batch::PlannedMixedStructureDecoration {
+            entry: &entry,
+            starts: vec![
+                crate::worldgen::structure_batch::PlannedStructureStart::Mineshaft(&start),
+            ],
+        },
+    ];
+    let mut runner = MineshaftRunner {
+        blocking: prepared_mineshaft.mineshaft_blocking_biomes().unwrap(),
+        calls: 0,
+        fail: true,
+    };
+    let mut failed = terrain.captured_postprocessing_feature_input(&stage)?;
+    let error = failed
+        .execute_mixed_with_visible_light(
+            &prepared_mineshaft,
+            &structures,
+            &runner,
+            bright.tracker().snapshot(),
+        )
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("injected mineshaft failure"));
+    assert_eq!(runner.calls, 0);
+    assert!(Arc::ptr_eq(&failed.terrain.world, &stage.world));
+    assert!(failed.feature_light.is_none());
+    assert!(failed.feature_light_reads.is_empty());
+
+    runner.fail = false;
+    let mut missing_light = terrain.captured_postprocessing_feature_input(&stage)?;
+    assert!(
+        missing_light
+            .execute_mixed_with_visible_light(
+                &prepared_mineshaft,
+                &structures,
+                &runner,
+                &native_world::generation_light::VisibleLightSnapshot::new(true, false),
+            )
+            .is_err()
+    );
+    assert_eq!(runner.calls, 0);
+    assert!(Arc::ptr_eq(&missing_light.terrain.world, &stage.world));
+    assert!(missing_light.feature_light_reads.is_empty());
+
+    let mut mixed = terrain.captured_postprocessing_feature_input(&stage)?;
+    let (results, starts, candidate_runner) = mixed.execute_mixed_with_visible_light(
+        &prepared_mineshaft,
+        &structures,
+        &runner,
+        bright.tracker().snapshot(),
+    )?;
+    assert_eq!(results, [false]);
+    assert_eq!(runner.calls, 0);
+    assert_eq!(candidate_runner.calls, 1);
+    assert!(matches!(
+        &starts[0][0],
+        crate::worldgen::PreparedStructureStart::Mineshaft(_)
+    ));
+    assert_eq!(mixed.feature_light_reads, BTreeSet::from([neighbor]));
+    assert!(mixed.feature_light.as_ref() == Some(bright.tracker().snapshot()));
+    assert_eq!(
+        mixed.terrain.world.block(3, 2, 3).unwrap().name,
+        "minecraft:cave_air"
+    );
+    assert_eq!(stage.world.block(3, 2, 3).unwrap().name, "minecraft:stone");
+    let mut direct = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut direct_runner = runner.clone();
+    let (direct_results, direct_starts) = prepared_mineshaft.execute_mixed_with_visible_light(
+        &mut direct.terrain,
+        &structures,
+        &mut direct_runner,
+        bright.tracker().snapshot(),
+    )?;
+    assert_eq!(direct_results, results);
+    assert_eq!(direct_runner.calls, candidate_runner.calls);
+    assert!(matches!(
+        &direct_starts[0][0],
+        crate::worldgen::PreparedStructureStart::Mineshaft(_)
+    ));
+    for z in 0..16 {
+        for y in 0..16 {
+            for x in 0..16 {
+                assert_eq!(
+                    mixed.terrain.world.block(x, y, z),
+                    direct.terrain.world.block(x, y, z)
+                );
+            }
+        }
+    }
+    let error = mixed
+        .reconcile_light_invariant_features_with(&terrain, &stage, &mut |state| {
+            if state.name == "minecraft:cave_air" {
+                Some((true, false))
+            } else {
+                fixture_state(state)
+            }
+        })
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("feature block updates need callback reconciliation"));
+    assert!(!terrain.completed_decoration.contains(&original));
 
     let mut stale_light = stage.clone();
     stale_light.light = Some(dark.tracker().snapshot().clone());

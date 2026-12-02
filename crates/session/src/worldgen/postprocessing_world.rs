@@ -2125,6 +2125,38 @@ impl CapturedPostprocessingFeatureInput {
         structures_enabled: bool,
         light: &VisibleLightSnapshot,
     ) -> Result<Vec<bool>> {
+        self.execute_with_tracked_visible_light(light, |terrain, block, raw| {
+            prepared.execute_with_lighting(terrain, structures_enabled, block, raw)
+        })
+    }
+
+    /// Run structures and features on this private candidate while recording
+    /// visible-light reads. The returned placement state is a private candidate;
+    /// callers must reconcile every world and structure effect before use.
+    pub fn execute_mixed_with_visible_light<R: super::MixedOceanRuinPlacement + Clone>(
+        &mut self,
+        prepared: &super::PreparedDecoration<'_, '_>,
+        structures: &[super::structure_batch::PlannedMixedStructureDecoration<'_>],
+        placement: &R,
+        light: &VisibleLightSnapshot,
+    ) -> Result<(Vec<bool>, Vec<Vec<super::PreparedStructureStart>>, R)> {
+        let mut candidate = placement.clone();
+        let (features, starts) =
+            self.execute_with_tracked_visible_light(light, |terrain, block, raw| {
+                prepared.execute_mixed_with_lighting(terrain, structures, &mut candidate, block, raw)
+            })?;
+        Ok((features, starts, candidate))
+    }
+
+    fn execute_with_tracked_visible_light<T>(
+        &mut self,
+        light: &VisibleLightSnapshot,
+        execute: impl FnOnce(
+            &mut super::CarvedTerrainWorld,
+            &dyn Fn([i32; 3]) -> Result<u8>,
+            &dyn Fn(&World, [i32; 3]) -> Result<u8>,
+        ) -> Result<T>,
+    ) -> Result<T> {
         ensure!(
             self.source_light_checkpoint.is_none(),
             "postprocessing light drain needs separate reconciliation"
@@ -2170,14 +2202,13 @@ impl CapturedPostprocessingFeatureInput {
             reads.borrow_mut().insert(chunk);
             Ok(value)
         };
-        let placements =
-            prepared.execute_with_lighting(&mut self.terrain, structures_enabled, &block, &raw)?;
+        let result = execute(&mut self.terrain, &block, &raw)?;
         let reads = reads.into_inner();
         if !reads.is_empty() {
             self.feature_light = Some(light.clone());
             self.feature_light_reads.extend(reads);
         }
-        Ok(placements)
+        Ok(result)
     }
 
     /// Prime generation maps from the blocks visible at this checkpoint.

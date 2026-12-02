@@ -2284,6 +2284,36 @@ impl<'p, 's> PreparedDecoration<'p, 's> {
         self.execute_mixed_with_optional_light(terrain, structures, ocean, None, Some(light))
     }
 
+    /// Supply tracked light queries to a detached mixed-structure attempt.
+    /// The caller must reconcile any changes before publishing the result.
+    pub(super) fn execute_mixed_with_lighting<R: MixedOceanRuinPlacement + Clone>(
+        &self,
+        terrain: &mut CarvedTerrainWorld,
+        structures: &[PlannedMixedStructureDecoration<'_>],
+        ocean: &mut R,
+        block_light: &dyn Fn([i32; 3]) -> Result<u8>,
+        raw_brightness: &dyn Fn(&World, [i32; 3]) -> Result<u8>,
+    ) -> Result<(Vec<bool>, Vec<Vec<PreparedStructureStart>>)> {
+        ensure!(
+            !terrain.has_published_light,
+            "structure decoration requires unpublished lighting"
+        );
+        let mut updated = clone_mixed_structure_starts(structures);
+        let mut staged_ocean = ocean.clone();
+        let features = self.execute_inner(
+            terrain,
+            true,
+            Some(block_light),
+            Some(raw_brightness),
+            None,
+            None,
+            None,
+            Some((structures, &mut updated, &mut staged_ocean)),
+        )?;
+        *ocean = staged_ocean;
+        Ok((features, updated))
+    }
+
     /// Execute a mixed plan with a fresh, unpropagated light tracker.
     pub fn execute_mixed_with_tracked_light<R: MixedOceanRuinPlacement + Clone>(
         &self,
@@ -2350,44 +2380,29 @@ impl<'p, 's> PreparedDecoration<'p, 's> {
             tracking.is_none() || visible.is_none(),
             "lighting modes are mutually exclusive"
         );
+        if let Some(light) = visible {
+            let block = |p| {
+                light
+                    .block_light(p)
+                    .context("block-light column not captured")
+            };
+            let raw = |_: &World, p| {
+                light
+                    .raw_brightness(p, 0)
+                    .context("raw-brightness column not captured")
+            };
+            return self.execute_mixed_with_lighting(terrain, structures, ocean, &block, &raw);
+        }
         if tracking.is_none() {
             ensure!(
                 !terrain.has_published_light,
                 "structure decoration requires unpublished lighting"
             );
         }
-        let mut updated: Vec<Vec<_>> = structures
-            .iter()
-            .map(|entry| {
-                entry
-                    .starts
-                    .iter()
-                    .map(|start| match start {
-                        PlannedStructureStart::Simple(start) => {
-                            PreparedStructureStart::Simple((*start).clone())
-                        }
-                        PlannedStructureStart::OceanRuin(start) => {
-                            PreparedStructureStart::OceanRuin((*start).clone())
-                        }
-                        PlannedStructureStart::Mineshaft(start) => {
-                            PreparedStructureStart::Mineshaft((*start).clone())
-                        }
-                        PlannedStructureStart::Jigsaw(start) => {
-                            PreparedStructureStart::Jigsaw((*start).clone())
-                        }
-                        PlannedStructureStart::RuinedPortal(start) => {
-                            PreparedStructureStart::RuinedPortal((*start).clone())
-                        }
-                        PlannedStructureStart::Shipwreck(start) => {
-                            PreparedStructureStart::Shipwreck((*start).clone())
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
+        let mut updated = clone_mixed_structure_starts(structures);
         let mut staged_ocean = ocean.clone();
-        let features = match (tracking, visible) {
-            (Some(tracking), None) => self.execute_with_light_tracking(
+        let features = match tracking {
+            Some(tracking) => self.execute_with_light_tracking(
                 terrain,
                 true,
                 tracking,
@@ -2395,29 +2410,7 @@ impl<'p, 's> PreparedDecoration<'p, 's> {
                 None,
                 Some((structures, &mut updated, &mut staged_ocean)),
             )?,
-            (None, Some(light)) => {
-                let block = |p| {
-                    light
-                        .block_light(p)
-                        .context("block-light column not captured")
-                };
-                let raw = |_: &World, p| {
-                    light
-                        .raw_brightness(p, 0)
-                        .context("raw-brightness column not captured")
-                };
-                self.execute_inner(
-                    terrain,
-                    true,
-                    Some(&block),
-                    Some(&raw),
-                    None,
-                    None,
-                    None,
-                    Some((structures, &mut updated, &mut staged_ocean)),
-                )?
-            }
-            (None, None) => self.execute_inner(
+            None => self.execute_inner(
                 terrain,
                 true,
                 None,
@@ -2427,7 +2420,6 @@ impl<'p, 's> PreparedDecoration<'p, 's> {
                 None,
                 Some((structures, &mut updated, &mut staged_ocean)),
             )?,
-            (Some(_), Some(_)) => unreachable!("lighting modes checked"),
         };
         *ocean = staged_ocean;
         Ok((features, updated))
@@ -3208,6 +3200,40 @@ fn clone_structure_starts(
                 .starts
                 .iter()
                 .map(|start| (*start).clone())
+                .collect()
+        })
+        .collect()
+}
+
+fn clone_mixed_structure_starts(
+    structures: &[PlannedMixedStructureDecoration<'_>],
+) -> Vec<Vec<PreparedStructureStart>> {
+    structures
+        .iter()
+        .map(|entry| {
+            entry
+                .starts
+                .iter()
+                .map(|start| match start {
+                    PlannedStructureStart::Simple(start) => {
+                        PreparedStructureStart::Simple((*start).clone())
+                    }
+                    PlannedStructureStart::OceanRuin(start) => {
+                        PreparedStructureStart::OceanRuin((*start).clone())
+                    }
+                    PlannedStructureStart::Mineshaft(start) => {
+                        PreparedStructureStart::Mineshaft((*start).clone())
+                    }
+                    PlannedStructureStart::Jigsaw(start) => {
+                        PreparedStructureStart::Jigsaw((*start).clone())
+                    }
+                    PlannedStructureStart::RuinedPortal(start) => {
+                        PreparedStructureStart::RuinedPortal((*start).clone())
+                    }
+                    PlannedStructureStart::Shipwreck(start) => {
+                        PreparedStructureStart::Shipwreck((*start).clone())
+                    }
+                })
                 .collect()
         })
         .collect()

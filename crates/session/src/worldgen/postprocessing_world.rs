@@ -1412,16 +1412,27 @@ impl CapturedPostprocessingFeatureInput {
                         super::CapturedFeatureWriteKind::ChunkSetBlock
                     )
                 );
-            let known_unlit_solid = (matches!(
+            let known_solid = (matches!(
                 old.name.as_str(),
                 "minecraft:sulfur" | "minecraft:stone" | "minecraft:cinnabar"
             ) && old.properties.is_empty())
                 || (old.name == "minecraft:deepslate"
                     && old.properties.len() == 1
                     && old.properties.get("axis").map(String::as_str) == Some("y"));
+            let solid_sulfur_write = !write.converted
+                && known_solid
+                && new.name == "minecraft:sulfur"
+                && new.properties.is_empty()
+                && matches!(
+                    write.kind,
+                    CapturedGenerationWriteKind::Feature(
+                        super::CapturedFeatureWriteKind::ChunkSetBlock
+                    )
+                )
+                && native_world::block_light::skips_light_check_for_edit(old, new) == Some(true);
             let unlit_water_write = !write.converted
                 && unlit_arrivals.contains(&position)
-                && known_unlit_solid
+                && known_solid
                 && new.name == "minecraft:water"
                 && new.properties.len() == 1
                 && new.properties.get("level").map(String::as_str) == Some("0")
@@ -1433,7 +1444,7 @@ impl CapturedPostprocessingFeatureInput {
                 );
             let unlit_cave_air_write = !write.converted
                 && unlit_arrivals.contains(&position)
-                && known_unlit_solid
+                && known_solid
                 && new.name == "minecraft:cave_air"
                 && new.properties.is_empty()
                 && matches!(
@@ -1515,6 +1526,7 @@ impl CapturedPostprocessingFeatureInput {
             }
             ensure!(
                 sulfur_write
+                    || solid_sulfur_write
                     || unlit_write
                     || matches!(
                         write.kind,

@@ -7,6 +7,7 @@ import net.minecraft.server.Bootstrap;
 import net.minecraft.world.level.*;
 import net.minecraft.world.level.biome.*;
 import net.minecraft.world.level.block.*;
+import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.*;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
@@ -45,6 +46,10 @@ public class ProtoFeatureLightOracle {
         if (old != before || ((!after.is(Blocks.CAVE_AIR) || keepNonempty) && visible != after)) {
             throw new AssertionError("block transition differs");
         }
+        if (after.is(Blocks.SULFUR) && (before.hasBlockEntity() || after.hasBlockEntity()
+                || after.getPostProcessPos(chunk, position) != null)) {
+            throw new AssertionError("unexpected sulfur block side effect");
+        }
         var result = stage + " " + name + " " + light.checks + " " + light.sections;
         if (after.is(Blocks.CAVE_AIR)) {
             var stored = chunk.getSection(0).getBlockState(1, 7, 1);
@@ -69,6 +74,16 @@ public class ProtoFeatureLightOracle {
             Blocks.AIR.defaultBlockState(), null, Strategy.createForBiomes(ids), biome, null);
 
         var sulfur = Blocks.SULFUR.defaultBlockState();
+        var statePostProcess = BlockBehaviour.BlockStateBase.class.getDeclaredField("postProcess");
+        var defaultPostProcess = BlockBehaviour.Properties.class.getDeclaredField("postProcess");
+        statePostProcess.setAccessible(true);
+        defaultPostProcess.setAccessible(true);
+        var sulfurRule = statePostProcess.get(sulfur);
+        var defaultRule = defaultPostProcess.get(BlockBehaviour.Properties.of());
+        if (sulfurRule.getClass() != defaultRule.getClass()
+                || sulfurRule.getClass().getDeclaredFields().length != 0) {
+            throw new AssertionError("sulfur has a non-default postprocess rule");
+        }
         var water = Blocks.WATER.defaultBlockState();
         var stone = Blocks.STONE.defaultBlockState();
         var deepslate = Blocks.DEEPSLATE.defaultBlockState();
@@ -103,6 +118,9 @@ public class ProtoFeatureLightOracle {
             lines.add(probe(name, status, "cinnabar_water", cinnabar, water));
             lines.add(probe(name, status, "cinnabar_cave_air", cinnabar, caveAir));
             lines.add(probe(name, status, "cinnabar_cave_air_nonempty", cinnabar, caveAir, true));
+            lines.add(probe(name, status, "deepslate_sulfur", deepslate, sulfur));
+            lines.add(probe(name, status, "stone_sulfur", stone, sulfur));
+            lines.add(probe(name, status, "cinnabar_sulfur", cinnabar, sulfur));
         }
         out.println("BEGIN_RESULT");
         lines.forEach(out::println);

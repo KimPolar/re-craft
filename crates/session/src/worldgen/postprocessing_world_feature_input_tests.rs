@@ -2462,12 +2462,23 @@ fn observed_feature_light(
     retained: ChunkPos,
     has_sky: bool,
 ) -> Result<crate::worldgen::QueuedGenerationLightEngine> {
+    observed_feature_light_using(terrain, registered, retained, has_sky, |state| {
+        fixture_state(state).map(|(air, _)| air)
+    })
+}
+
+fn observed_feature_light_using(
+    terrain: &CarvedTerrainWorld,
+    registered: &[ChunkPos],
+    retained: ChunkPos,
+    has_sky: bool,
+    is_air: fn(&BlockState) -> Option<bool>,
+) -> Result<crate::worldgen::QueuedGenerationLightEngine> {
     use native_world::{
         block_light::LightBounds,
         generation_light::{QueuedLightEvent, QueuedSectionLightTracker},
     };
     let bounds = LightBounds::new(0, 16).unwrap();
-    let is_air = |state: &BlockState| fixture_state(state).map(|(air, _)| air);
     let mut tracker = QueuedSectionLightTracker::fresh(true, has_sky, []).unwrap();
     let mut sources = std::collections::BTreeMap::new();
     for &position in registered {
@@ -2636,6 +2647,112 @@ fn appended_unlit_terrain_preserves_observed_light_and_rejects_stale_inputs() ->
             )
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn interrupted_solid_sulfur_updates_preserve_registered_light() -> Result<()> {
+    use native_resources::lake_feature::LakeWorld;
+
+    struct SolidTags;
+    impl ResourceProvider for SolidTags {
+        fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+            Ok(path.contains("blocks_motion_in_heightmap").then(|| {
+                br#"{"values":["minecraft:stone","minecraft:sulfur","minecraft:deepslate","minecraft:cinnabar","minecraft:dirt"]}"#.to_vec()
+            }))
+        }
+    }
+
+    fn classify(state: &BlockState) -> Option<(bool, bool)> {
+        match state.name.as_str() {
+            "minecraft:sulfur"
+            | "minecraft:deepslate"
+            | "minecraft:cinnabar"
+            | "minecraft:dirt" => Some((false, false)),
+            _ => fixture_state(state),
+        }
+    }
+
+    for has_sky in [false, true] {
+        for source in ["stone", "deepslate", "cinnabar", "dirt"] {
+            let (terrain, stage, original) = fixture(true, "none");
+            let neighbor = ChunkPos { x: 1, z: 0 };
+            let retained = ChunkPos { x: 5, z: 0 };
+            let mut added = stone_feature_neighbor(neighbor);
+            let id = added.world.intern_state(BlockState {
+                name: format!("minecraft:{source}"),
+                properties: if source == "deepslate" {
+                    [("axis".into(), "y".into())].into()
+                } else {
+                    Default::default()
+                },
+            });
+            Arc::make_mut(
+                Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap())
+                    .sections
+                    .get_mut(&0)
+                    .unwrap(),
+            )
+            .blocks
+            .as_mut()
+            .unwrap()
+            .fill(id);
+            let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+            append.insert(&added)?;
+            let (terrain, stage, _) = append.finish()?;
+            let engine = observed_feature_light_using(
+                &terrain,
+                &[original, neighbor],
+                retained,
+                has_sky,
+                |state| classify(state).map(|(air, _)| air),
+            )?;
+            let tags = ore_tags();
+            let registry = ["air", "stone", "sulfur", "deepslate", "cinnabar", "dirt"]
+                .into_iter()
+                .map(|name| format!("minecraft:{name}"))
+                .collect();
+            let motion = HeightmapTags::load(&mut SolidTags, &registry)?;
+            let sulfur = BlockState {
+                name: "minecraft:sulfur".into(),
+                properties: Default::default(),
+            };
+            let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+            let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+            assert!(region.set_lake_block([16, 7, 0], &sulfur)?);
+            region.finish()?;
+            let result = input.reconcile_light_invariant_features_proved_with(
+                &terrain,
+                &stage,
+                &BTreeSet::new(),
+                &mut classify,
+            );
+            if source == "dirt" {
+                assert!(result.is_err());
+                assert!(engine.verify_terrain(&terrain).is_ok());
+                assert_eq!(
+                    terrain.world.block(16, 7, 0).unwrap().name,
+                    "minecraft:dirt"
+                );
+            } else {
+                let (after, resumed, proof) = result?;
+                assert_eq!(after.world.block(16, 7, 0), Some(&sulfur));
+                assert_eq!(resumed.world.block(16, 7, 0), Some(&sulfur));
+                assert_eq!(resumed.light_checks, stage.light_checks);
+                let rebound =
+                    engine.rebase_after_light_invariant_features(&proof, &terrain, &after)?;
+                assert!(rebound.verify_terrain(&after).is_ok());
+                assert!(rebound.is_registered(neighbor));
+                assert!(rebound.tracker().snapshot() == engine.tracker().snapshot());
+                assert!(rebound.tracker().has_pending_saved_data(retained));
+                assert_eq!(rebound.sky_sources(), engine.sky_sources());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3073,6 +3190,14 @@ fn proto_feature_light_trace() -> Vec<String> {
             state("cave_air"),
             false,
         ),
+        (
+            "deepslate_sulfur",
+            state("deepslate"),
+            state("sulfur"),
+            false,
+        ),
+        ("stone_sulfur", state("stone"), state("sulfur"), false),
+        ("cinnabar_sulfur", state("cinnabar"), state("sulfur"), false),
     ];
     let mut trace = Vec::new();
     for (name, stage) in [

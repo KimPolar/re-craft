@@ -53,7 +53,7 @@ pub(crate) struct PreparedExistingGenerator {
         Arc<super::InitialOceanGeneration>,
         Arc<native_resources::moon_phase::Environment>,
     )>,
-    captured_entity_ids: Option<KnownEntityIds>,
+    captured_entity_ids: Option<native_persistence::world::CapturedGenerationEntityIdentities>,
     generated_entity_ids: Option<(Arc<()>, KnownEntityIds)>,
 }
 
@@ -63,29 +63,6 @@ pub(crate) struct PreparedExistingGenerator {
 struct KnownEntityIds(BTreeSet<[i32; 4]>);
 
 impl KnownEntityIds {
-    fn observe_source(&mut self, source: &native_persistence::world::GenerationChunkSource) {
-        if let Some(terrain) = &source.terrain {
-            self.observe_document(&terrain.document, "entities");
-        }
-        if let Some(entities) = &source.entities {
-            self.observe_document(&entities.document, "Entities");
-        }
-    }
-
-    fn observe_document(&mut self, document: &NamedTag, list_name: &str) {
-        if let Tag::Compound(fields) = &document.value {
-            for (_, list) in fields.iter().filter(|(name, _)| name.matches(list_name)) {
-                self.observe_list(list);
-            }
-        }
-    }
-
-    fn observe_list(&mut self, list: &Tag) {
-        if let Tag::List { values, .. } = list {
-            self.observe_records(values);
-        }
-    }
-
     fn observe_records(&mut self, records: &[Tag]) {
         let mut pending: Vec<&Tag> = records.iter().collect();
         while let Some(entity) = pending.pop() {
@@ -110,21 +87,39 @@ impl KnownEntityIds {
 }
 
 fn validate_added_entity_ids<'a>(
-    sources: impl IntoIterator<Item = &'a native_persistence::world::GenerationChunkSource>,
+    sources: impl IntoIterator<
+        Item = (
+            &'a native_persistence::world::ChunkPos,
+            &'a native_persistence::world::GenerationChunkSource,
+        ),
+    >,
+    captured_ids: &BTreeSet<[i32; 4]>,
     feature_ids: &KnownEntityIds,
     completed_uuids: &BTreeSet<[i32; 4]>,
     mut check: impl FnMut() -> Result<()>,
-) -> Result<KnownEntityIds> {
-    let mut added = KnownEntityIds::default();
-    for source in sources {
+) -> Result<()> {
+    let mut added = native_persistence::entity_identity::EntityIdentityIndex::default();
+    for (&position, source) in sources {
         check()?;
-        added.observe_source(source);
+        if let Some(terrain) = &source.terrain {
+            ensure!(terrain.position == position, "neighbor terrain source differs");
+            if !terrain.is_full() {
+                added.add_disjoint_document(&terrain.document, "entities")?;
+            }
+        }
+        if let Some(entities) = &source.entities {
+            ensure!(entities.position == position, "neighbor entity source differs");
+            added.add_disjoint_document(&entities.document, "Entities")?;
+        }
     }
+    check()?;
     ensure!(
-        added.0.is_disjoint(completed_uuids) && added.0.is_disjoint(&feature_ids.0),
-        "neighbor source entity conflicts with an already generated entity"
+        added.ids().all(|uuid| !captured_ids.contains(&uuid)
+            && !completed_uuids.contains(&uuid)
+            && !feature_ids.0.contains(&uuid)),
+        "neighbor source entity conflicts with an observed entity"
     );
-    Ok(added)
+    Ok(())
 }
 
 fn reserve_mineshaft_entity_id(
@@ -8003,7 +7998,7 @@ impl PreparedExistingGenerator {
                 .captured_entity_ids
                 .as_ref()
                 .context("captured entity identity index missing")?
-                .0
+                .ids()
                 .contains(&uuid),
             "generated creature UUID conflicts with a captured entity"
         );
@@ -8026,13 +8021,14 @@ impl PreparedExistingGenerator {
         revision: &Arc<()>,
         positions: impl Iterator<Item = native_world::loaded::ChunkPos>,
     ) -> Result<()> {
-        self.captured_entity_ids.get_or_insert_with(|| {
-            let mut ids = KnownEntityIds::default();
-            for chunk in self.context.inputs().sources().chunks().values() {
-                ids.observe_source(chunk);
-            }
-            ids
-        });
+        if !self
+            .captured_entity_ids
+            .as_ref()
+            .is_some_and(|ids| ids.is_current_for(&self.context))
+        {
+            self.captured_entity_ids =
+                Some(self.context.capture_entity_identities_checked(|| Ok(()))?);
+        }
         if !self
             .generated_entity_ids
             .as_ref()
@@ -8770,8 +8766,12 @@ impl PreparedExistingGenerator {
                     z: position.z,
                 }),
         )?;
-        let added_ids = validate_added_entity_ids(
-            extension.additions().values(),
+        validate_added_entity_ids(
+            extension.additions().iter(),
+            self.captured_entity_ids
+                .as_ref()
+                .context("captured entity identity index missing")?
+                .ids(),
             &self
                 .generated_entity_ids
                 .as_ref()
@@ -8782,9 +8782,7 @@ impl PreparedExistingGenerator {
         )?;
         check()?;
         extension.attach(&mut self.context)?;
-        if let Some(ids) = &mut self.captured_entity_ids {
-            ids.0.extend(added_ids.0);
-        }
+        self.captured_entity_ids = None;
 
         let mut imported = Vec::new();
         let mut missing = Vec::new();
@@ -11708,11 +11706,11 @@ impl PreparedExistingGenerator {
                         .keys()
                         .map(|pos| native_world::loaded::ChunkPos { x: pos.x, z: pos.z }),
                 )?;
-                let captured = &self
+                let captured = self
                     .captured_entity_ids
                     .as_ref()
                     .context("captured entity identity index missing")?
-                    .0;
+                    .ids();
                 let generated = &self
                     .generated_entity_ids
                     .as_ref()
@@ -21897,10 +21895,32 @@ mod tests {
                     .map(|pos| native_world::loaded::ChunkPos { x: pos.x, z: pos.z }),
                 construction.uuid,
             )?;
+            assert!(
+                actual
+                    .captured_entity_ids
+                    .as_ref()
+                    .unwrap()
+                    .ids()
+                    .contains(&[11, 22, 33, 44])
+            );
+            assert!(
+                actual
+                    .check_terrain_entity_id(
+                        &batch.terrain,
+                        &batch.revision,
+                        batch
+                            .sources
+                            .keys()
+                            .map(|pos| native_world::loaded::ChunkPos { x: pos.x, z: pos.z }),
+                        [11, 22, 33, 44],
+                    )
+                    .is_err()
+            );
             actual
-                .captured_entity_ids
+                .generated_entity_ids
                 .as_mut()
                 .unwrap()
+                .1
                 .0
                 .insert(construction.uuid);
             assert!(
@@ -21917,9 +21937,10 @@ mod tests {
                     .is_err()
             );
             actual
-                .captured_entity_ids
+                .generated_entity_ids
                 .as_mut()
                 .unwrap()
+                .1
                 .0
                 .remove(&construction.uuid);
             let pose = actual.construct_captured_creature(
@@ -23910,40 +23931,26 @@ mod tests {
     }
 
     #[test]
-    fn known_entity_ids_include_proto_sidecar_and_nested_passengers() {
+    fn known_generated_entity_ids_include_nested_passengers() {
         let entity = |uuid| Tag::Compound(vec![("UUID".into(), Tag::IntArray(uuid))]);
         let list = |values| Tag::List {
             element_type: TagType::Compound,
             values,
         };
-        let proto = NamedTag {
-            name: "".into(),
-            value: Tag::Compound(vec![(
-                "entities".into(),
-                list(vec![Tag::Compound(vec![
-                    ("UUID".into(), Tag::IntArray(vec![1, 2, 3, 4])),
-                    (
-                        "Passengers".into(),
-                        list(vec![entity(vec![5, 6, 7, 8]), Tag::Int(99)]),
-                    ),
-                ])]),
-            )]),
-        };
-        let sidecar = NamedTag {
-            name: "".into(),
-            value: Tag::Compound(vec![(
-                "Entities".into(),
-                list(vec![
-                    entity(vec![9, 10, 11, 12]),
-                    entity(vec![1, 2]),
-                    Tag::Compound(vec![]),
-                ]),
-            )]),
-        };
         let mut ids = KnownEntityIds::default();
-        ids.observe_document(&proto, "entities");
-        ids.observe_document(&sidecar, "Entities");
-        ids.observe_records(&[entity(vec![13, 14, 15, 16])]);
+        ids.observe_records(&[
+            Tag::Compound(vec![
+                ("UUID".into(), Tag::IntArray(vec![1, 2, 3, 4])),
+                (
+                    "Passengers".into(),
+                    list(vec![entity(vec![5, 6, 7, 8]), Tag::Int(99)]),
+                ),
+            ]),
+            entity(vec![9, 10, 11, 12]),
+            entity(vec![1, 2]),
+            Tag::Compound(vec![]),
+            entity(vec![13, 14, 15, 16]),
+        ]);
         assert_eq!(
             ids.0,
             BTreeSet::from([
@@ -24060,25 +24067,126 @@ mod tests {
         };
         let feature_ids = KnownEntityIds(BTreeSet::from([passenger]));
         assert!(
-            validate_added_entity_ids([&source], &feature_ids, &BTreeSet::new(), || Ok(()))
-                .is_err()
+            validate_added_entity_ids(
+                [(&position, &source)],
+                &BTreeSet::new(),
+                &feature_ids,
+                &BTreeSet::new(),
+                || Ok(()),
+            )
+            .is_err()
         );
         let feature_ids = KnownEntityIds::default();
         assert!(
-            validate_added_entity_ids([&source], &feature_ids, &BTreeSet::from([sidecar]), || Ok(
-                ()
-            ))
+            validate_added_entity_ids(
+                [(&position, &source)],
+                &BTreeSet::new(),
+                &feature_ids,
+                &BTreeSet::from([sidecar]),
+                || Ok(()),
+            )
             .is_err()
         );
-        let captured =
-            validate_added_entity_ids([&source], &feature_ids, &BTreeSet::new(), || Ok(()))?;
-        assert_eq!(captured.0, BTreeSet::from([parent, passenger, sidecar]));
         assert!(
-            validate_added_entity_ids([&source], &feature_ids, &BTreeSet::new(), || bail!(
-                "cancelled"
-            ))
+            validate_added_entity_ids(
+                [(&position, &source)],
+                &BTreeSet::from([parent]),
+                &feature_ids,
+                &BTreeSet::new(),
+                || Ok(()),
+            )
             .is_err()
         );
+        validate_added_entity_ids(
+            [(&position, &source)],
+            &BTreeSet::new(),
+            &feature_ids,
+            &BTreeSet::new(),
+            || Ok(()),
+        )?;
+        assert!(
+            validate_added_entity_ids(
+                [(&position, &source)],
+                &BTreeSet::new(),
+                &feature_ids,
+                &BTreeSet::new(),
+                || bail!("cancelled"),
+            )
+            .is_err()
+        );
+
+        let other = native_persistence::world::ChunkPos { x: 11, z: -4 };
+        let mut duplicate = native_persistence::world::GenerationChunkSource {
+            terrain: None,
+            entities: Some(native_persistence::world::SavedEntityChunk {
+                position: other,
+                document: Arc::new(NamedTag {
+                    name: "".into(),
+                    value: Tag::Compound(vec![(
+                        "Entities".into(),
+                        list(vec![entity(passenger, vec![])]),
+                    )]),
+                }),
+            }),
+            poi: None,
+        };
+        assert!(
+            validate_added_entity_ids(
+                [(&position, &source), (&other, &duplicate)],
+                &BTreeSet::new(),
+                &feature_ids,
+                &BTreeSet::new(),
+                || Ok(()),
+            )
+            .is_err()
+        );
+        duplicate.entities.as_mut().unwrap().document = Arc::new(NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![("Entities".into(), list(vec![Tag::Compound(vec![])]))]),
+        });
+        assert!(
+            validate_added_entity_ids(
+                [(&other, &duplicate)],
+                &BTreeSet::new(),
+                &feature_ids,
+                &BTreeSet::new(),
+                || Ok(()),
+            )
+            .is_err()
+        );
+        duplicate.entities.as_mut().unwrap().position = position;
+        assert!(
+            validate_added_entity_ids(
+                [(&other, &duplicate)],
+                &BTreeSet::new(),
+                &feature_ids,
+                &BTreeSet::new(),
+                || Ok(()),
+            )
+            .is_err()
+        );
+
+        let full = native_persistence::world::GenerationChunkSource {
+            terrain: Some(native_persistence::world::LoadedChunk {
+                position: other,
+                data_version: 5023,
+                status: Some("minecraft:full".into()),
+                document: Arc::new(NamedTag {
+                    name: "".into(),
+                    value: Tag::Compound(vec![("entities".into(), Tag::Int(7))]),
+                }),
+                sections: Vec::new(),
+            }),
+            entities: None,
+            poi: None,
+        };
+        validate_added_entity_ids(
+            [(&other, &full)],
+            &BTreeSet::new(),
+            &feature_ids,
+            &BTreeSet::new(),
+            || Ok(()),
+        )?;
         Ok(())
     }
 

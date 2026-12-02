@@ -80,32 +80,7 @@ fn same_entity_tag(
     left: &native_persistence::nbt::Tag,
     right: &native_persistence::nbt::Tag,
 ) -> bool {
-    use native_persistence::nbt::Tag;
-    match (left, right) {
-        (Tag::Float(a), Tag::Float(b)) => a.to_bits() == b.to_bits(),
-        (Tag::Double(a), Tag::Double(b)) => a.to_bits() == b.to_bits(),
-        (Tag::Compound(a), Tag::Compound(b)) => {
-            a.len() == b.len()
-                && a.iter().zip(b).all(|((a_key, a_value), (b_key, b_value))| {
-                    a_key == b_key && same_entity_tag(a_value, b_value)
-                })
-        }
-        (
-            Tag::List {
-                element_type: a_type,
-                values: a,
-            },
-            Tag::List {
-                element_type: b_type,
-                values: b,
-            },
-        ) => {
-            a_type == b_type
-                && a.len() == b.len()
-                && a.iter().zip(b).all(|(a, b)| same_entity_tag(a, b))
-        }
-        _ => left == right,
-    }
+    left.exact_eq(right)
 }
 
 fn same_entity_records(

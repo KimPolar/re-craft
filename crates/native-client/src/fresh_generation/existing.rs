@@ -57,6 +57,12 @@ pub(crate) struct PreparedExistingGenerator {
     generated_entity_ids: Option<(Arc<()>, BTreeSet<[i32; 4]>)>,
 }
 
+/// Compare ordered entity prefixes without losing floating-point bit patterns.
+fn entity_records_start_with(records: &[Tag], expected: &[Tag]) -> bool {
+    records.len() >= expected.len()
+        && records.iter().zip(expected).all(|(a, b)| a.exact_eq(b))
+}
+
 /// Validate only feature records actually captured in this terrain revision.
 /// Unrecorded sources and live entities still need independent checks.
 fn captured_generated_entity_ids<'a>(
@@ -3047,7 +3053,7 @@ fn merge_captured_entity_candidates(
         _ => bail!("captured entity records are invalid"),
     };
     ensure!(
-        candidates.starts_with(existing),
+        entity_records_start_with(candidates, existing),
         "captured entity candidates differ from their sidecar"
     );
     native_persistence::generated_chunk::append_entity_chunk_records(
@@ -11912,7 +11918,7 @@ impl PreparedExistingGenerator {
                     let before = previous_terrain.recorded_generated_entities(pos)?;
                     let after = batch.terrain.recorded_generated_entities(pos)?;
                     ensure!(
-                        after.starts_with(before),
+                        entity_records_start_with(after, before),
                         "generated entity history changed"
                     );
                     reserve_generated_entity_ids(&mut known, &after[before.len()..])?;
@@ -24017,6 +24023,50 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn generated_entity_prefix_preserves_exact_float_records() -> Result<()> {
+        let position = native_world::loaded::ChunkPos { x: 1, z: 2 };
+        let record = |float_bits, zero| {
+            Tag::Compound(vec![
+                ("UUID".into(), Tag::IntArray(vec![1, 2, 3, 4])),
+                ("marker".into(), Tag::Float(f32::from_bits(float_bits))),
+                (
+                    "position".into(),
+                    Tag::List {
+                        element_type: TagType::Double,
+                        values: vec![Tag::Double(zero)],
+                    },
+                ),
+            ])
+        };
+        let original = record(0x7fc0_1234, -0.0);
+        let extra = Tag::Compound(vec![("UUID".into(), Tag::IntArray(vec![5, 6, 7, 8]))]);
+        let sidecar = native_persistence::generated_chunk::assemble_entity_chunk(
+            position,
+            &[original.clone()],
+        )?;
+        let records = vec![original.clone(), extra.clone()];
+        assert!(entity_records_start_with(&records, &[original.clone()]));
+        assert!(!entity_records_start_with(&[], &[original.clone()]));
+        let merged = merge_captured_entity_candidates(position, &sidecar, &records)?;
+        let expected = native_persistence::generated_chunk::assemble_entity_chunk(
+            position,
+            &[original.clone(), extra],
+        )?;
+        assert_eq!(
+            native_persistence::nbt::write(&merged)?,
+            native_persistence::nbt::write(&expected)?
+        );
+        for changed in [record(0x7fc0_4321, -0.0), record(0x7fc0_1234, 0.0)] {
+            assert!(!entity_records_start_with(
+                &[changed.clone()],
+                &[original.clone()]
+            ));
+            assert!(merge_captured_entity_candidates(position, &sidecar, &[changed]).is_err());
+        }
         Ok(())
     }
 

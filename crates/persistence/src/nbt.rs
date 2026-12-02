@@ -90,6 +90,40 @@ pub enum Tag {
 }
 
 impl Tag {
+    /// Compare the stored structure and floating-point bits without encoding.
+    /// Compound order and list element types are significant. This does not
+    /// validate whether an in-memory tag can be serialized.
+    pub fn exact_eq(&self, other: &Self) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        match (self, other) {
+            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
+            (Self::Double(a), Self::Double(b)) => a.to_bits() == b.to_bits(),
+            (Self::Compound(a), Self::Compound(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|((a_key, a_value), (b_key, b_value))| {
+                        a_key == b_key && a_value.exact_eq(b_value)
+                    })
+            }
+            (
+                Self::List {
+                    element_type: a_type,
+                    values: a,
+                },
+                Self::List {
+                    element_type: b_type,
+                    values: b,
+                },
+            ) => {
+                a_type == b_type
+                    && a.len() == b.len()
+                    && a.iter().zip(b).all(|(a, b)| a.exact_eq(b))
+            }
+            _ => self == other,
+        }
+    }
+
     /// Match `Number.longValue()` for Java dynamic numeric values.
     pub fn as_java_long(&self) -> Option<i64> {
         match self {
@@ -555,6 +589,58 @@ mod tests {
         let bytes = write(&root).unwrap();
         assert_eq!(read(&bytes).unwrap(), root);
         assert!(bytes.windows(2).any(|window| window == [0xc0, 0x80]));
+    }
+
+    #[test]
+    fn exact_equality_retains_float_bits_and_nbt_order() {
+        let record = |nan_bits, zero| {
+            Tag::Compound(vec![
+                ("nan".into(), Tag::Float(f32::from_bits(nan_bits))),
+                (
+                    "values".into(),
+                    Tag::List {
+                        element_type: TagType::Double,
+                        values: vec![
+                            Tag::Double(zero),
+                            Tag::Double(f64::from_bits(0x7ff8_0000_0000_1234)),
+                        ],
+                    },
+                ),
+                ("name".into(), Tag::String(JavaString(vec![0xd800, 0x41]))),
+            ])
+        };
+        let original = record(0x7fc0_1234, -0.0);
+        let clone = original.clone();
+        assert!(original.exact_eq(&clone));
+        assert!(!original.exact_eq(&record(0x7fc0_4321, -0.0)));
+        assert!(!original.exact_eq(&record(0x7fc0_1234, 0.0)));
+        let Tag::Compound(mut reversed) = clone else {
+            unreachable!()
+        };
+        reversed.reverse();
+        assert!(!original.exact_eq(&Tag::Compound(reversed)));
+        assert!(
+            !Tag::List {
+                element_type: TagType::End,
+                values: vec![]
+            }
+            .exact_eq(&Tag::List {
+                element_type: TagType::Compound,
+                values: vec![]
+            },)
+        );
+        let encoded = |value: Tag| {
+            write(&NamedTag {
+                name: "".into(),
+                value,
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            encoded(original.clone()),
+            encoded(record(0x7fc0_1234, -0.0))
+        );
+        assert_ne!(encoded(original), encoded(record(0x7fc0_1234, 0.0)));
     }
 
     #[test]

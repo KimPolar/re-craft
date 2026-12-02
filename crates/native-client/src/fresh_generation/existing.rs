@@ -7284,6 +7284,32 @@ impl PreparedExistingGenerator {
 
         check()?;
         ensure!(inputs.border.is_valid(), "invalid mob spawn border");
+        if !used_uuids.is_empty() {
+            self.validate_captured_spawn(batch, light, position)?;
+            self.refresh_terrain_entity_ids(
+                &batch.terrain,
+                &batch.revision,
+                batch
+                    .sources
+                    .keys()
+                    .map(|pos| native_world::loaded::ChunkPos { x: pos.x, z: pos.z }),
+            )?;
+            let captured = self
+                .captured_entity_ids
+                .as_ref()
+                .context("captured entity identity index missing")?
+                .ids();
+            let generated = &self
+                .generated_entity_ids
+                .as_ref()
+                .context("generated entity identity index missing")?
+                .1;
+            ensure!(
+                used_uuids.is_disjoint(captured) && used_uuids.is_disjoint(generated),
+                "reserved entity UUID conflicts with a captured or generated entity"
+            );
+            check()?;
+        }
         let disabled = self
             .generator
             .disable_mob_generation()
@@ -22882,7 +22908,52 @@ mod tests {
             batch.schedule().completed(target),
             Some(GenerationStage::Light)
         );
-        actual.complete_captured_spawn_without_mobs(&mut batch, &mut staged, target, false)?;
+        let spawn_inputs = CapturedCreatureSpawnInputs {
+            spawn_mobs: false,
+            clocks: &clocks,
+            border: changed_border,
+            last_update: 42,
+        };
+        let mut reserved = BTreeSet::from([[11, 22, 33, 44]]);
+        let before = batch.terrain.snapshot();
+        let revision = Arc::clone(&batch.revision);
+        let light_revision = Arc::clone(&staged.light_revision);
+        let mut construct = |_: &ResourceId| -> Result<_> { bail!("unexpected construction") };
+        let mut check = || Ok(());
+        let error = actual
+            .complete_captured_spawn(
+                &mut batch,
+                &mut staged,
+                target,
+                spawn_inputs,
+                &mut reserved,
+                &mut construct,
+                &mut check,
+            )
+            .err()
+            .context("reserved saved UUID was accepted")?;
+        assert!(error.to_string().contains("reserved entity UUID"));
+        assert!(Arc::ptr_eq(&before, &batch.terrain.snapshot()));
+        assert!(Arc::ptr_eq(&revision, &batch.revision));
+        assert!(Arc::ptr_eq(&light_revision, &staged.light_revision));
+        assert_eq!(reserved, BTreeSet::from([[11, 22, 33, 44]]));
+        assert_eq!(
+            batch.schedule().completed(target),
+            Some(GenerationStage::Light)
+        );
+        reserved = BTreeSet::from([[101, 102, 103, 104]]);
+        assert!(matches!(
+            actual.complete_captured_spawn(
+                &mut batch,
+                &mut staged,
+                target,
+                spawn_inputs,
+                &mut reserved,
+                &mut construct,
+                &mut check,
+            )?,
+            CapturedCompletedSpawn::Empty(_)
+        ));
         assert!(
             captured_plan
                 .advance(&batch, &staged, true, &clocks)

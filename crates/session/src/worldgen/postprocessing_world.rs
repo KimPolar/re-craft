@@ -1213,12 +1213,17 @@ impl CapturedPostprocessingFeatureInput {
             changed_marks.push((pos, Arc::clone(marks)));
         }
         ensure!(
-            Arc::ptr_eq(&candidate.generated_bee_nests, &source.generated_bee_nests)
-                && Arc::ptr_eq(
-                    &candidate.generated_monster_entities,
-                    &source.generated_monster_entities
-                ),
-            "feature block entities need separate reconciliation"
+            Arc::ptr_eq(&candidate.generated_bee_nests, &source.generated_bee_nests),
+            "feature bee nests need separate reconciliation"
+        );
+        ensure!(
+            Arc::ptr_eq(
+                &candidate.generated_monster_entities,
+                &source.generated_monster_entities
+            ),
+            "feature generated block entities need separate reconciliation ({} before, {} after)",
+            source.generated_monster_entities.len(),
+            candidate.generated_monster_entities.len()
         );
         ensure!(
             same_shared_map(

@@ -9,6 +9,8 @@ import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtAccounter;
+import net.minecraft.nbt.NbtIo;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.players.NameAndId;
 import net.minecraft.util.ProblemReporter;
@@ -42,6 +44,23 @@ public class LevelStorageRoundtripOracle {
         var source = LevelStorageSource.createDefault(root);
         try (var access = source.validateAndCreateAccess("roundtrip")) {
             var summary = access.fixAndGetSummary();
+            if (args.length > 1 && args[1].equals("verify-rust-player")) {
+                var id = new UUID(0x0000000100000002L, 0x0000000300000004L);
+                var player = access.createPlayerStorage()
+                    .load(new NameAndId(id, "ReCraftTest")).orElseThrow();
+                var position = player.getListOrEmpty("Pos");
+                if (summary == null || !summary.getLevelName().equals("Java 저장 월드")
+                        || !Arrays.equals(player.getIntArray("UUID").orElseThrow(), new int[] {1, 2, 3, 4})
+                        || player.getIntOr("XpSeed", -1) != 55
+                        || player.getCompoundOrEmpty("future_player").getLongOr("marker", -1) != 7123456789L
+                        || position.size() != 3 || position.getDoubleOr(0, Double.NaN) != 14.5
+                        || position.getDoubleOr(1, Double.NaN) != 72.0
+                        || position.getDoubleOr(2, Double.NaN) != -17.5) {
+                    throw new AssertionError("Java could not reopen the Rust player update");
+                }
+                System.out.println("PLAYER_STORAGE_RUST_UPDATE_OK");
+                return;
+            }
             if (args.length > 1 && args[1].equals("verify-rust")) {
                 var data = access.getUnfixedDataTag(false);
                 if (summary == null || !summary.getLevelName().equals("Java 저장 월드")
@@ -83,6 +102,14 @@ public class LevelStorageRoundtripOracle {
                         || !Files.isRegularFile(root.resolve("roundtrip/players/data/" + id + ".dat_old"))) {
                     throw new AssertionError("Java player storage did not save the changed player");
                 }
+                // Simulate an external extension after Java's ordinary player save.
+                var playerPath = root.resolve("roundtrip/players/data/" + id + ".dat");
+                var extended = NbtIo.readCompressed(playerPath, NbtAccounter.unlimitedHeap());
+                var future = new CompoundTag();
+                future.putLong("marker", 7123456789L);
+                future.putString("note", "확장 데이터");
+                extended.put("future_player", future);
+                NbtIo.writeCompressed(extended, playerPath);
                 System.out.println("LEVEL_STORAGE_RUST_WRITE_OK");
                 return;
             }

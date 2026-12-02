@@ -14,7 +14,7 @@ use native_session::{
     GameMode,
     experience::Experience,
     inventory::PlayerInventory,
-    player_data::{PlayerSaveState, SavedPlayerMotion, draft_new_player_state},
+    player_data::{PlayerSaveState, SavedPlayerMotion, draft_new_player_state, draft_player_state},
     survival::PlayerVitals,
 };
 
@@ -60,7 +60,7 @@ fn replace_field(document: &mut NamedTag, name: &str, value: Tag) -> Result<()> 
 
 #[test]
 #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
-fn java_level_storage_opens_and_saves_rust_metadata() -> Result<()> {
+fn java_and_rust_level_and_player_storage_roundtrip() -> Result<()> {
     let game = match std::env::var_os("MINECRAFT_DIR") {
         Some(path) => PathBuf::from(path),
         None => native_resources::default_minecraft_dir()?,
@@ -261,6 +261,15 @@ fn java_level_storage_opens_and_saves_rust_metadata() -> Result<()> {
     );
     let reader = WorldReader::open(&world, DimensionId::parse("minecraft:overworld")?)?;
     let java_player = reader.read_player()?.context("Java-saved player missing")?;
+    let future_player = java_player
+        .value
+        .get("future_player")
+        .context("future player data missing")?;
+    assert_eq!(future_player.get("marker"), Some(&Tag::Long(7123456789)));
+    assert_eq!(
+        future_player.get("note"),
+        Some(&Tag::String("확장 데이터".into()))
+    );
     assert_eq!(
         native_session::player_data::read_saved_position(&java_player)?,
         Some(DVec3::new(13.5, 72.0, -17.5))
@@ -274,5 +283,54 @@ fn java_level_storage_opens_and_saves_rust_metadata() -> Result<()> {
     canonicalize(&mut player_backup.value);
     canonicalize(&mut expected_player.value);
     assert_eq!(player_backup, expected_player);
+
+    let mut updated_state = player_state.clone();
+    updated_state.position = DVec3::new(14.5, 72.0, -17.5);
+    let updated = draft_player_state(&java_player, &updated_state, &PlayerInventory::default())?;
+    assert_eq!(
+        updated.document().value.get("future_player"),
+        Some(future_player)
+    );
+    let mut plan = WorldSavePlan::new();
+    updated.add_to_save_plan(&mut plan, uuid, &java_player)?;
+    let prior_java_backup =
+        fs::read(world.join("players/data/00000001-0000-0002-0000-000300000004.dat_old"))?;
+    let mut guard = WorldWriteGuard::acquire(&world)?;
+    let written = guard.write_plan(plan, |_, _| Ok(()))?;
+    drop(guard);
+    assert_eq!(written.player_paths, vec![player_path.canonicalize()?]);
+    assert_eq!(
+        fs::read(world.join("players/data/00000001-0000-0002-0000-000300000004.dat_old"))?,
+        prior_java_backup
+    );
+    let mut saved_backup = nbt::read_gzip(fs::File::open(
+        written
+            .backup_directory
+            .join("players/00000001-0000-0002-0000-000300000004.dat"),
+    )?)?;
+    let mut expected_backup = java_player.clone();
+    canonicalize(&mut saved_backup.value);
+    canonicalize(&mut expected_backup.value);
+    assert_eq!(saved_backup, expected_backup);
+    let reader = WorldReader::open(&world, DimensionId::parse("minecraft:overworld")?)?;
+    assert_eq!(reader.read_player()?.as_ref(), Some(updated.document()));
+    drop(reader);
+    let checked = Command::new(java.join("java.exe"))
+        .arg("-cp")
+        .arg(&classpath)
+        .arg("LevelStorageRoundtripOracle")
+        .arg(&saves)
+        .arg("verify-rust-player")
+        .output()?;
+    ensure!(
+        checked.status.success(),
+        "Java could not reopen the Rust player update: {} {}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    ensure!(
+        String::from_utf8_lossy(&checked.stdout).contains("PLAYER_STORAGE_RUST_UPDATE_OK"),
+        "Java player-update verification result missing"
+    );
     Ok(())
 }

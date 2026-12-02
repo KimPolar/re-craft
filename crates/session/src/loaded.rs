@@ -79,7 +79,9 @@ mod cactus;
 
 #[path = "loaded_generation_entity_ids.rs"]
 mod generation_entity_ids;
-pub use generation_entity_ids::TrackedGenerationEntityIdentities;
+pub use generation_entity_ids::{
+    ComparedGenerationEntityIdentities, TrackedGenerationEntityIdentities,
+};
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},

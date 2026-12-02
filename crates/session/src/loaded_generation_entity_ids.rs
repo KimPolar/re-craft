@@ -6,10 +6,16 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use native_persistence::{entity_identity::EntityIdentityIndex, world::SavedEntityChunk};
+use native_persistence::{
+    entity_identity::EntityIdentityIndex,
+    world::{
+        CapturedGenerationEntityIdentities, DimensionId, GenerationContextSnapshot,
+        SavedEntityChunk,
+    },
+};
 use native_world::loaded::ChunkPos;
 
-use super::{LoadedSession, SavedEntityData};
+use super::{GenerationEntityGuard, LoadedSession, SavedEntityData};
 
 /// UUIDs represented by the observed player, entity sidecars, and tracked
 /// item, orb and falling-block drafts. This is not a complete world inventory
@@ -36,7 +42,117 @@ impl TrackedGenerationEntityIdentities {
     }
 }
 
+/// A comparison of captured disk records with the represented live entities.
+/// This does not cover other dimensions, uncaptured disk chunks, unrepresented
+/// entity types, generation order, or permission to save.
+pub struct ComparedGenerationEntityIdentities<'a> {
+    context: &'a GenerationContextSnapshot,
+    disk: &'a CapturedGenerationEntityIdentities,
+    sidecars: GenerationEntityGuard,
+    live: TrackedGenerationEntityIdentities,
+    ids: BTreeSet<[i32; 4]>,
+}
+
+impl ComparedGenerationEntityIdentities<'_> {
+    pub fn ids(&self) -> &BTreeSet<[i32; 4]> {
+        &self.ids
+    }
+}
+
 impl LoadedSession {
+    /// Compare the observed disk and live UUIDs. Only the same, unchanged
+    /// sidecar may appear in both inventories; all other identities must be
+    /// disjoint. A read lease is still required while attaching a result.
+    pub fn capture_compared_generation_entity_identities<'a>(
+        &self,
+        context: &'a GenerationContextSnapshot,
+        disk: &'a CapturedGenerationEntityIdentities,
+    ) -> Result<ComparedGenerationEntityIdentities<'a>> {
+        let world_session = self
+            .saved_world_session
+            .as_ref()
+            .context("loaded session has no bound world lock")?;
+        ensure!(
+            context.stamp().belongs_to_session(world_session)
+                && DimensionId::parse(&self.world.dimension)?
+                    == *context.inputs().sources().dimension()
+                && disk.is_current_for(context),
+            "entity inputs belong to another world, dimension, or revision"
+        );
+        let disk_sources = disk
+            .sources()
+            .context("entity source details are missing")?;
+        let sidecar_sources = disk_sources
+            .iter()
+            .map(|(&pos, source)| {
+                (
+                    ChunkPos { x: pos.x, z: pos.z },
+                    source.sidecar_document().cloned(),
+                )
+            })
+            .collect();
+        let sidecars = self.capture_generation_entities(&sidecar_sources)?;
+        let live = self.capture_tracked_generation_entity_identities()?;
+        let mut ids = disk.ids().clone();
+        for (&pos, live_ids) in live.chunks() {
+            let disk_pos = native_persistence::world::ChunkPos { x: pos.x, z: pos.z };
+            if let Some(source) = disk_sources.get(&disk_pos) {
+                ensure!(
+                    live_ids == source.sidecar_ids(),
+                    "live entity identities differ from the captured sidecar at {pos:?}"
+                );
+            } else {
+                for id in live_ids {
+                    ensure!(
+                        ids.insert(*id),
+                        "live entity UUID conflicts with disk input"
+                    );
+                }
+            }
+        }
+        ensure!(
+            ids.insert(live.player_uuid()),
+            "player UUID conflicts with disk input"
+        );
+        ensure!(
+            disk.is_current_for(context),
+            "entity input revision changed"
+        );
+        Ok(ComparedGenerationEntityIdentities {
+            context,
+            disk,
+            sidecars,
+            live,
+            ids,
+        })
+    }
+
+    /// Recheck on the simulation thread. Hold exclusive access to this session
+    /// and a current disk read lease through any operation using the result.
+    pub fn verify_compared_generation_entity_identities(
+        &self,
+        compared: &ComparedGenerationEntityIdentities<'_>,
+    ) -> Result<()> {
+        let world_session = self
+            .saved_world_session
+            .as_ref()
+            .context("loaded session has no bound world lock")?;
+        ensure!(
+            compared.context.stamp().belongs_to_session(world_session)
+                && DimensionId::parse(&self.world.dimension)?
+                    == *compared.context.inputs().sources().dimension()
+                && compared.disk.is_current_for(compared.context),
+            "entity inputs belong to another world, dimension, or revision"
+        );
+        self.verify_generation_entities(&compared.sidecars)?;
+        self.verify_tracked_generation_entity_identities(&compared.live)?;
+        ensure!(
+            compared.disk.is_current_for(compared.context),
+            "entity input revision changed"
+        );
+        Ok(())
+    }
+
     /// Capture represented entity identities at this session instant. Pending
     /// chunk inputs, unavailable sidecars and uncoordinated tracked changes
     /// are rejected instead of being treated as empty.
@@ -327,6 +443,286 @@ mod tests {
                 .is_err()
         );
         session.verify_tracked_generation_entity_identities(&after)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn disk_and_live_identity_comparison_requires_same_unchanged_sources() -> Result<()> {
+        use flate2::{Compression, write::GzEncoder};
+        use native_persistence::{
+            nbt::{self, NamedTag},
+            world::{ChunkPos as DiskPos, TARGET_DATA_VERSION, WorldReader},
+        };
+        use std::io::Write;
+
+        fn write_region(
+            root: &std::path::Path,
+            kind: &str,
+            pos: ChunkPos,
+            document: &NamedTag,
+        ) -> Result<()> {
+            let encoded = nbt::write(document)?;
+            ensure!(encoded.len() + 5 <= 4096, "test entity record is too large");
+            let mut region = vec![0u8; 3 * 4096];
+            let index = (pos.x.rem_euclid(32) + pos.z.rem_euclid(32) * 32) as usize;
+            region[index * 4..index * 4 + 4].copy_from_slice(&((2u32 << 8) | 1).to_be_bytes());
+            region[8192..8196].copy_from_slice(&((encoded.len() + 1) as u32).to_be_bytes());
+            region[8196] = 3;
+            region[8197..8197 + encoded.len()].copy_from_slice(&encoded);
+            let directory = root.join("dimensions/minecraft/overworld").join(kind);
+            std::fs::create_dir_all(&directory)?;
+            std::fs::write(
+                directory.join(format!(
+                    "r.{}.{}.mca",
+                    pos.x.div_euclid(32),
+                    pos.z.div_euclid(32)
+                )),
+                region,
+            )?;
+            Ok(())
+        }
+
+        let parent_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/session-save-test-temp");
+        std::fs::create_dir_all(&parent_dir)?;
+        let directory = tempfile::Builder::new()
+            .prefix("entity-source-comparison-")
+            .tempdir_in(&parent_dir)?;
+        let foreign_directory = tempfile::Builder::new()
+            .prefix("entity-source-foreign-")
+            .tempdir_in(&parent_dir)?;
+        let mut session = super::super::tests::session();
+        let home = session.player_chunk().context("player chunk missing")?;
+        let proto = ChunkPos {
+            x: home.x + 4,
+            z: home.z,
+        };
+        let outside = ChunkPos {
+            x: home.x + 8,
+            z: home.z,
+        };
+        let player = [1, 2, 3, 4];
+        let parent = [5, 6, 7, 8];
+        let passenger = [9, 10, 11, 12];
+        let proto_id = [13, 14, 15, 16];
+        let extra = [17, 18, 19, 20];
+
+        let level = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![(
+                "Data".into(),
+                Tag::Compound(vec![("DataVersion".into(), Tag::Int(TARGET_DATA_VERSION))]),
+            )]),
+        };
+        let mut compressed = GzEncoder::new(Vec::new(), Compression::default());
+        compressed.write_all(&nbt::write(&level)?)?;
+        let compressed_level = compressed.finish()?;
+        std::fs::write(directory.path().join("level.dat"), &compressed_level)?;
+        std::fs::write(
+            foreign_directory.path().join("level.dat"),
+            &compressed_level,
+        )?;
+        let settings = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![
+                ("DataVersion".into(), Tag::Int(TARGET_DATA_VERSION)),
+                (
+                    "data".into(),
+                    Tag::Compound(vec![("seed".into(), Tag::Long(42))]),
+                ),
+            ]),
+        };
+        let settings_dir = directory.path().join("data/minecraft");
+        std::fs::create_dir_all(&settings_dir)?;
+        std::fs::write(
+            settings_dir.join("world_gen_settings.dat"),
+            nbt::write(&settings)?,
+        )?;
+        let mut original = entity(parent, vec![entity(passenger, vec![])]);
+        let Tag::Compound(fields) = &mut original else {
+            unreachable!()
+        };
+        fields.push(("marker".into(), Tag::Float(f32::from_bits(0x7fc0_1234))));
+        let sidecar =
+            native_persistence::generated_chunk::assemble_entity_chunk(home, &[original.clone()])?;
+        write_region(directory.path(), "entities", home, &sidecar)?;
+        let proto_document = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![
+                ("DataVersion".into(), Tag::Int(TARGET_DATA_VERSION)),
+                ("xPos".into(), Tag::Int(proto.x)),
+                ("zPos".into(), Tag::Int(proto.z)),
+                ("Status".into(), Tag::String("minecraft:biomes".into())),
+                (
+                    "entities".into(),
+                    Tag::List {
+                        element_type: TagType::Compound,
+                        values: vec![entity(proto_id, vec![])],
+                    },
+                ),
+            ]),
+        };
+        write_region(directory.path(), "region", proto, &proto_document)?;
+        let mut reader =
+            WorldReader::open_for_session(directory.path(), DimensionId::parse("overworld")?)?;
+        let foreign_reader = WorldReader::open_for_session(
+            foreign_directory.path(),
+            DimensionId::parse("overworld")?,
+        )?;
+        let lock = reader.session_guard().context("world lock missing")?;
+        let positions = [
+            DiskPos {
+                x: home.x,
+                z: home.z,
+            },
+            DiskPos {
+                x: proto.x,
+                z: proto.z,
+            },
+        ];
+        let context = reader.capture_generation_context(positions)?;
+        let disk = context.capture_entity_identity_sources_checked(|| Ok(()))?;
+        let fast = context.capture_entity_identities_checked(|| Ok(()))?;
+        let foreign_context = reader.capture_generation_context(positions)?;
+        session.set_player_uuid(Some(player));
+        session.set_initial_entity_chunk(
+            home,
+            SavedEntityData::from_generated(home, &[original.clone()])?,
+        )?;
+        assert!(
+            session
+                .capture_compared_generation_entity_identities(&context, &disk)
+                .is_err()
+        );
+        session.saved_world_session = foreign_reader.session_guard();
+        assert!(
+            session
+                .capture_compared_generation_entity_identities(&context, &disk)
+                .is_err()
+        );
+        session.saved_world_session = Some(lock.clone());
+        assert!(
+            session
+                .capture_compared_generation_entity_identities(&context, &fast)
+                .is_err()
+        );
+        assert!(
+            session
+                .capture_compared_generation_entity_identities(&foreign_context, &disk)
+                .is_err()
+        );
+        let compared = session.capture_compared_generation_entity_identities(&context, &disk)?;
+        assert_eq!(
+            compared.ids(),
+            &BTreeSet::from([player, parent, passenger, proto_id])
+        );
+        session.verify_compared_generation_entity_identities(&compared)?;
+
+        let original_data = session.entity_chunks[&home].clone();
+        let mut altered = original.clone();
+        let Tag::Compound(fields) = &mut altered else {
+            unreachable!()
+        };
+        fields.last_mut().unwrap().1 = Tag::Float(f32::from_bits(0x7fc0_4321));
+        session
+            .entity_chunks
+            .insert(home, SavedEntityData::from_generated(home, &[altered])?);
+        assert!(
+            session
+                .verify_compared_generation_entity_identities(&compared)
+                .is_err()
+        );
+        assert!(
+            session
+                .capture_compared_generation_entity_identities(&context, &disk)
+                .is_err()
+        );
+        session.entity_chunks.insert(home, original_data);
+        session.verify_compared_generation_entity_identities(&compared)?;
+
+        session.set_player_uuid(Some(proto_id));
+        assert!(
+            session
+                .verify_compared_generation_entity_identities(&compared)
+                .is_err()
+        );
+        assert!(
+            session
+                .capture_compared_generation_entity_identities(&context, &disk)
+                .is_err()
+        );
+        session.set_player_uuid(Some(player));
+        session.entity_chunks.insert(
+            outside,
+            SavedEntityData::from_generated(outside, &[entity(proto_id, vec![])])?,
+        );
+        assert!(
+            session
+                .capture_compared_generation_entity_identities(&context, &disk)
+                .is_err()
+        );
+        session.entity_chunks.insert(
+            outside,
+            SavedEntityData::from_generated(outside, &[entity(extra, vec![])])?,
+        );
+        assert!(
+            session
+                .verify_compared_generation_entity_identities(&compared)
+                .is_err()
+        );
+        let expanded = session.capture_compared_generation_entity_identities(&context, &disk)?;
+        assert_eq!(
+            expanded.ids(),
+            &BTreeSet::from([player, parent, passenger, proto_id, extra])
+        );
+        session.verify_compared_generation_entity_identities(&expanded)?;
+        session.queue_entity_chunk(home, SavedEntityData::Empty);
+        assert!(
+            session
+                .verify_compared_generation_entity_identities(&expanded)
+                .is_err()
+        );
+        session.incoming.clear();
+        let mut other = super::super::tests::session();
+        other.saved_world_session = Some(lock.clone());
+        assert!(
+            other
+                .verify_compared_generation_entity_identities(&expanded)
+                .is_err()
+        );
+        Arc::make_mut(&mut session.world).dimension = "minecraft:the_nether".into();
+        assert!(
+            session
+                .verify_compared_generation_entity_identities(&expanded)
+                .is_err()
+        );
+        Arc::make_mut(&mut session.world).dimension = "minecraft:overworld".into();
+        session.verify_compared_generation_entity_identities(&expanded)?;
+        drop(lock.acquire_write()?);
+        assert!(
+            session
+                .verify_compared_generation_entity_identities(&expanded)
+                .is_err()
+        );
+        assert!(
+            session
+                .capture_compared_generation_entity_identities(&context, &disk)
+                .is_err()
+        );
+        drop(expanded);
+        drop(compared);
+        drop(foreign_context);
+        drop(fast);
+        drop(disk);
+        drop(context);
+        drop(other);
+        drop(session);
+        drop(reader);
+        drop(foreign_reader);
+        drop(lock);
+        drop(foreign_directory);
+        drop(directory);
         Ok(())
     }
 }

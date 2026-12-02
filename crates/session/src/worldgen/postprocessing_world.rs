@@ -760,6 +760,21 @@ pub struct GeneratedNoLightTaskFeatureProof {
     pub(super) after: Arc<World>,
     pub(super) changed_protochunks: BTreeSet<ChunkPos>,
     pub(super) unlit_callbacks: BTreeSet<ChunkPos>,
+    minecart_uuids: BTreeSet<[i32; 4]>,
+}
+
+impl GeneratedNoLightTaskFeatureProof {
+    /// Minecart identities admitted in this private transition. The caller
+    /// must still validate live and uncaptured identities before publication.
+    pub fn minecart_uuids(&self) -> &BTreeSet<[i32; 4]> {
+        &self.minecart_uuids
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FeatureMinecartChecks<'a> {
+    allowed: &'a BTreeSet<ChunkPos>,
+    known_ids: &'a BTreeSet<[i32; 4]>,
 }
 
 /// Private structure and feature results returned after terrain and observed
@@ -1189,6 +1204,30 @@ impl CapturedPostprocessingFeatureInput {
         GeneratedPostprocessing,
         GeneratedNoLightTaskFeatureProof,
     )> {
+        self.reconcile_features_without_light_tasks_with_minecarts(
+            terrain,
+            stage,
+            light_only,
+            unlit_arrivals,
+            classify,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_features_without_light_tasks_with_minecarts(
+        &self,
+        terrain: &super::CarvedTerrainWorld,
+        stage: &GeneratedPostprocessing,
+        light_only: &BTreeSet<ChunkPos>,
+        unlit_arrivals: &BTreeSet<ChunkPos>,
+        classify: &mut impl FnMut(&BlockState) -> Option<(bool, bool)>,
+        minecarts: Option<FeatureMinecartChecks<'_>>,
+    ) -> Result<(
+        super::CarvedTerrainWorld,
+        GeneratedPostprocessing,
+        GeneratedNoLightTaskFeatureProof,
+    )> {
         ensure!(
             self.has_current_block_snapshot(terrain, stage)
                 && self.has_current_tick_snapshot(stage)
@@ -1374,10 +1413,29 @@ impl CapturedPostprocessingFeatureInput {
                 || same_shared_map(
                     &candidate.generated_pending_order,
                     &source.generated_pending_order
-                ))
-                && Arc::ptr_eq(&candidate.generated_entities, &source.generated_entities),
+                )),
             "feature entities need separate reconciliation"
         );
+        let minecart_uuids = if let Some(checks) = minecarts {
+            ensure!(
+                checks.allowed.is_disjoint(light_only),
+                "minecart destination overlaps saved-light context"
+            );
+            feature_entities::validate_minecarts(
+                terrain,
+                &self.processed,
+                candidate,
+                &self.converted,
+                checks.allowed,
+                checks.known_ids,
+            )?
+        } else {
+            ensure!(
+                Arc::ptr_eq(&candidate.generated_entities, &source.generated_entities),
+                "feature entities need separate reconciliation"
+            );
+            BTreeSet::new()
+        };
         ensure!(
             Arc::ptr_eq(
                 &candidate.generated_poi_changes,
@@ -1802,6 +1860,9 @@ impl CapturedPostprocessingFeatureInput {
             }
         }
         let mut next_terrain = terrain.clone();
+        if !minecart_uuids.is_empty() {
+            next_terrain.generated_entities = Arc::clone(&candidate.generated_entities);
+        }
         if sulfur_sidecars {
             next_terrain.generated_monster_entities =
                 Arc::clone(&candidate.generated_monster_entities);
@@ -1997,6 +2058,7 @@ impl CapturedPostprocessingFeatureInput {
             after: Arc::clone(&next_terrain.world),
             changed_protochunks,
             unlit_callbacks,
+            minecart_uuids,
         };
         Ok((next_terrain, result, proof))
     }
@@ -2344,6 +2406,7 @@ impl CapturedPostprocessingFeatureInput {
             !structures_enabled,
             engine,
             classify,
+            None,
             |input, visible| {
                 input.execute_prepared_with_visible_light(prepared, structures_enabled, visible)
             },
@@ -2407,8 +2470,80 @@ impl CapturedPostprocessingFeatureInput {
         ObservedMixedFeatureEffects<R>,
         GeneratedNoLightTaskFeatureProof,
     )> {
+        self.execute_mixed_with_observed_minecarts_using(
+            terrain, stage, prepared, structures, placement, engine, classify, None,
+        )
+    }
+
+    /// Reconcile a mixed pass including newly recorded mineshaft minecarts.
+    /// `known_ids` must cover captured, generated, spawned, dropped, and live
+    /// entity identities. Only the feature center may receive a new minecart.
+    /// Structure sources, actual ordering, uncaptured identities and save
+    /// safety remain the caller's responsibility.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_mixed_with_observed_light_and_minecarts<
+        R: super::MixedOceanRuinPlacement + Clone,
+    >(
+        self,
+        terrain: &super::CarvedTerrainWorld,
+        stage: &GeneratedPostprocessing,
+        prepared: &super::PreparedDecoration<'_, '_>,
+        structures: &[super::structure_batch::PlannedMixedStructureDecoration<'_>],
+        placement: &R,
+        engine: &super::QueuedGenerationLightEngine,
+        registry: &native_resources::block_registry::GeneratedBlockRegistry,
+        known_ids: &BTreeSet<[i32; 4]>,
+    ) -> Result<(
+        super::CarvedTerrainWorld,
+        GeneratedPostprocessing,
+        super::QueuedGenerationLightEngine,
+        ObservedMixedFeatureEffects<R>,
+        GeneratedNoLightTaskFeatureProof,
+    )> {
+        self.execute_mixed_with_observed_minecarts_using(
+            terrain,
+            stage,
+            prepared,
+            structures,
+            placement,
+            engine,
+            &mut |state| {
+                if !registry.is_canonical_state(&state.name, &state.properties) {
+                    return None;
+                }
+                Some((
+                    super::generated_state_is_air(registry, state)?,
+                    registry.has_block_entity(&state.name)?,
+                ))
+            },
+            Some(known_ids),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_mixed_with_observed_minecarts_using<R: super::MixedOceanRuinPlacement + Clone>(
+        self,
+        terrain: &super::CarvedTerrainWorld,
+        stage: &GeneratedPostprocessing,
+        prepared: &super::PreparedDecoration<'_, '_>,
+        structures: &[super::structure_batch::PlannedMixedStructureDecoration<'_>],
+        placement: &R,
+        engine: &super::QueuedGenerationLightEngine,
+        classify: &mut impl FnMut(&BlockState) -> Option<(bool, bool)>,
+        known_ids: Option<&BTreeSet<[i32; 4]>>,
+    ) -> Result<(
+        super::CarvedTerrainWorld,
+        GeneratedPostprocessing,
+        super::QueuedGenerationLightEngine,
+        ObservedMixedFeatureEffects<R>,
+        GeneratedNoLightTaskFeatureProof,
+    )> {
         // Structure reads need a separate audit before FULL chunks can be
         // hidden from this private generation view.
+        let allowed = known_ids.map(|_| BTreeSet::from([prepared.center_chunk()]));
+        let minecarts = known_ids
+            .zip(allowed.as_ref())
+            .map(|(known_ids, allowed)| FeatureMinecartChecks { allowed, known_ids });
         self.execute_with_observed_light_using(
             terrain,
             stage,
@@ -2416,6 +2551,7 @@ impl CapturedPostprocessingFeatureInput {
             false,
             engine,
             classify,
+            minecarts,
             |input, visible| {
                 let (placements, starts, placement) = input.execute_mixed_with_visible_light(
                     prepared, structures, placement, visible,
@@ -2438,6 +2574,7 @@ impl CapturedPostprocessingFeatureInput {
         isolate_full: bool,
         engine: &super::QueuedGenerationLightEngine,
         classify: &mut impl FnMut(&BlockState) -> Option<(bool, bool)>,
+        minecarts: Option<FeatureMinecartChecks<'_>>,
         execute: impl FnOnce(&mut Self, &VisibleLightSnapshot) -> Result<T>,
     ) -> Result<(
         super::CarvedTerrainWorld,
@@ -2618,12 +2755,13 @@ impl CapturedPostprocessingFeatureInput {
             .as_ref()
             .map_or(&empty_arrivals, |context| &context.unlit_arrivals);
         let (next_terrain, next_stage, proof) = self
-            .reconcile_features_without_light_tasks_proved_with(
+            .reconcile_features_without_light_tasks_with_minecarts(
                 terrain,
                 stage,
                 &light_only,
                 arrivals,
                 classify,
+                minecarts,
             )?;
         // Retain the original generation dependencies, including any biome
         // inputs supplied separately from the hidden block view.

@@ -2498,6 +2498,68 @@ fn minecart_candidate_validation_preserves_order_and_rejects_conflicts() -> Resu
             .reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)
             .is_err()
     );
+    let no_ids = BTreeSet::new();
+    let no_chunks = BTreeSet::new();
+    let checks = super::FeatureMinecartChecks {
+        allowed: &allowed,
+        known_ids: &no_ids,
+    };
+    let (reconciled, reconciled_stage, proof) = input
+        .reconcile_features_without_light_tasks_with_minecarts(
+            &terrain,
+            &stage,
+            &no_chunks,
+            &no_chunks,
+            &mut fixture_state,
+            Some(checks),
+        )?;
+    assert_eq!(
+        proof.minecart_uuids(),
+        &BTreeSet::from([first_id, second_id])
+    );
+    let saved = reconciled.recorded_generated_entities(destination)?;
+    assert_eq!(saved.len(), 3);
+    assert_eq!(saved[1], first);
+    assert_eq!(saved[2], second);
+    assert_eq!(terrain.recorded_generated_entities(destination)?.len(), 1);
+    assert!(Arc::ptr_eq(&source, &terrain.generated_entities));
+    assert_eq!(
+        reconciled_stage.ticks().game_time(),
+        stage.ticks().game_time()
+    );
+    let engine = observed_feature_light(&terrain, &[converted], converted, false)?;
+    let rebound =
+        engine.rebase_after_features_without_light_tasks(&proof, &terrain, &reconciled)?;
+    assert!(rebound.verify_terrain(&reconciled).is_ok());
+    assert!(rebound.tracker().snapshot() == engine.tracker().snapshot());
+    let conflict = BTreeSet::from([first_id]);
+    assert!(
+        input
+            .reconcile_features_without_light_tasks_with_minecarts(
+                &terrain,
+                &stage,
+                &no_chunks,
+                &no_chunks,
+                &mut fixture_state,
+                Some(super::FeatureMinecartChecks {
+                    allowed: &allowed,
+                    known_ids: &conflict,
+                }),
+            )
+            .is_err()
+    );
+    assert!(
+        input
+            .reconcile_features_without_light_tasks_with_minecarts(
+                &terrain,
+                &stage,
+                &allowed,
+                &no_chunks,
+                &mut fixture_state,
+                Some(checks),
+            )
+            .is_err()
+    );
     assert!(
         input
             .validate_mineshaft_minecarts(&terrain, &stage, &BTreeSet::new(), &BTreeSet::new())
@@ -2844,6 +2906,117 @@ fn observed_mineshaft_reconciles_only_proven_unlit_arrivals() -> Result<()> {
     assert!(engine.verify_terrain(&terrain).is_ok());
     assert!(rebound.verify_terrain(&after).is_ok());
     assert!(rebound.tracker().snapshot() == engine.tracker().snapshot());
+
+    // Exercise the same observed-light boundary with a staged minecart. The
+    // callback changes only its private clone; no-policy and duplicate-ID
+    // attempts must leave the original terrain and engine untouched.
+    #[derive(Clone)]
+    struct CartProbe<'a> {
+        calls: usize,
+        uuid: [i32; 4],
+        blocking: &'a native_resources::mineshaft::MineshaftBlockingBiomes,
+    }
+    impl MixedOceanRuinPlacement for CartProbe<'_> {
+        fn place(
+            &mut self,
+            _: &mut crate::worldgen::DecorationRegion<'_>,
+            _: &mut crate::worldgen::ocean_ruin::PreparedStart,
+            _: BoundingBox,
+            _: &mut DecorationRandom,
+        ) -> Result<()> {
+            anyhow::bail!("unexpected ocean ruin")
+        }
+        fn place_mineshaft(
+            &mut self,
+            region: &mut crate::worldgen::DecorationRegion<'_>,
+            start: &mut crate::worldgen::mineshaft::PreparedStart,
+            clip: BoundingBox,
+            random: &mut DecorationRandom,
+            biomes: &crate::worldgen::BiomeNeighborhood,
+        ) -> Result<()> {
+            self.calls += 1;
+            region.place_mineshaft_start(
+                start,
+                clip,
+                biomes,
+                self.blocking,
+                random,
+                &mut |_: [f64; 3]| Ok(None),
+            )?;
+            region.record_generated_entity(
+                [19, 2, 3],
+                crate::worldgen::GeneratedEntityRecord::Saved(
+                    crate::worldgen::draft_fresh_mineshaft_chest_minecart(
+                        self.uuid,
+                        [19.5, 2.5, 3.5],
+                        42,
+                    )?,
+                ),
+            )
+        }
+    }
+    let cart_id = [11, 12, 13, 14];
+    let probe = CartProbe {
+        calls: 0,
+        uuid: cart_id,
+        blocking: prepared.mineshaft_blocking_biomes().unwrap(),
+    };
+    assert!(
+        terrain
+            .captured_postprocessing_feature_input(&stage)?
+            .execute_mixed_with_observed_light_using(
+                &terrain,
+                &stage,
+                &prepared,
+                &structures,
+                &probe,
+                &engine,
+                &mut classify,
+            )
+            .is_err()
+    );
+    assert!(
+        terrain
+            .captured_postprocessing_feature_input(&stage)?
+            .execute_mixed_with_observed_minecarts_using(
+                &terrain,
+                &stage,
+                &prepared,
+                &structures,
+                &probe,
+                &engine,
+                &mut classify,
+                Some(&BTreeSet::from([cart_id])),
+            )
+            .is_err()
+    );
+    let (cart_terrain, _, cart_light, effects, proof) = terrain
+        .captured_postprocessing_feature_input(&stage)?
+        .execute_mixed_with_observed_minecarts_using(
+            &terrain,
+            &stage,
+            &prepared,
+            &structures,
+            &probe,
+            &engine,
+            &mut classify,
+            Some(&BTreeSet::new()),
+        )?;
+    assert_eq!(probe.calls, 0);
+    assert_eq!(effects.placement.calls, 1);
+    assert_eq!(proof.minecart_uuids(), &BTreeSet::from([cart_id]));
+    assert_eq!(cart_terrain.recorded_generated_entities(target)?.len(), 1);
+    assert_eq!(
+        cart_terrain.snapshot().block(19, 2, 3).unwrap().name,
+        "minecraft:cave_air"
+    );
+    assert_eq!(
+        terrain.snapshot().block(19, 2, 3).unwrap().name,
+        "minecraft:stone"
+    );
+    assert!(terrain.recorded_generated_entities(target)?.is_empty());
+    assert!(cart_light.verify_terrain(&cart_terrain).is_ok());
+    assert!(cart_light.tracker().snapshot() == engine.tracker().snapshot());
     Ok(())
 }
 

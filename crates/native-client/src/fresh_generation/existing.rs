@@ -9311,10 +9311,26 @@ impl PreparedExistingGenerator {
             .as_ref()
             .context("terrain registry is missing")?
             .blocks;
-        light
-            .engine
-            .snapshot(&terrain, std::iter::empty(), registry)
-            .context("expanded terrain changed the captured light inputs")?;
+        let rebound_light = match &light.engine {
+            CapturedGenerationLightEngine::Observed(engine) if !generated.is_empty() => Some(
+                engine
+                    .rebase_after_unlit_terrain_append(
+                        &proof,
+                        &batch.terrain,
+                        &terrain,
+                        &generated,
+                        &mut check,
+                    )
+                    .context("cannot attach generated terrain to observed light")?,
+            ),
+            _ => {
+                light
+                    .engine
+                    .snapshot(&terrain, std::iter::empty(), registry)
+                    .context("expanded terrain changed the captured light inputs")?;
+                None
+            }
+        };
 
         let revision = Arc::new(());
         let spawn_heightmaps = spawns
@@ -9343,6 +9359,9 @@ impl PreparedExistingGenerator {
         batch.generated_references = draft.work.generated_references.clone();
         batch.generated_starts = draft.work.generated_starts.clone();
         batch.revision = Arc::clone(&revision);
+        if let Some(engine) = rebound_light {
+            light.engine = CapturedGenerationLightEngine::Observed(engine);
+        }
         light.revision = Arc::clone(&revision);
         stage.proofs = proofs;
         stage.stage = resumed_stage;

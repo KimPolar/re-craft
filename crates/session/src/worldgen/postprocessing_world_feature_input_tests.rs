@@ -2521,6 +2521,174 @@ fn observed_feature_light(
 }
 
 #[test]
+fn appended_unlit_terrain_preserves_observed_light_and_rejects_stale_inputs() -> Result<()> {
+    let (terrain, stage, original) = fixture(true, "none");
+    let neighbor = ChunkPos { x: 1, z: 0 };
+    let retained = ChunkPos { x: 5, z: 0 };
+    let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+    append.insert(&stone_feature_neighbor(neighbor))?;
+    let (expanded, _, proof) = append.finish()?;
+    let arrivals = BTreeSet::from([neighbor]);
+
+    for has_sky in [false, true] {
+        let engine = observed_feature_light(&terrain, &[original], retained, has_sky)?;
+        let visible = engine.tracker().snapshot().clone();
+        assert!(engine.tracker().has_pending_saved_data(retained));
+        let rebound = engine.rebase_after_unlit_terrain_append(
+            &proof,
+            &terrain,
+            &expanded,
+            &arrivals,
+            || Ok(()),
+        )?;
+        assert!(rebound.verify_terrain(&expanded).is_ok());
+        assert!(engine.verify_terrain(&terrain).is_ok());
+        assert!(rebound.tracker().snapshot() == &visible);
+        assert!(rebound.tracker().has_pending_saved_data(retained));
+        assert!(rebound.is_registered(original));
+        assert!(!rebound.is_registered(neighbor));
+        assert!(
+            rebound
+                .feature_context
+                .as_ref()
+                .unwrap()
+                .unlit_arrivals
+                .contains(&neighbor)
+        );
+
+        assert!(
+            engine
+                .rebase_after_unlit_terrain_append(
+                    &proof,
+                    &terrain,
+                    &expanded,
+                    &BTreeSet::from([original]),
+                    || Ok(()),
+                )
+                .is_err()
+        );
+        assert!(
+            engine
+                .rebase_after_unlit_terrain_append(
+                    &proof,
+                    &terrain,
+                    &expanded,
+                    &BTreeSet::from([retained]),
+                    || Ok(()),
+                )
+                .is_err()
+        );
+        assert!(
+            engine
+                .rebase_after_unlit_terrain_append(
+                    &proof,
+                    &terrain,
+                    &expanded,
+                    &arrivals,
+                    || anyhow::bail!("cancelled"),
+                )
+                .is_err()
+        );
+        assert!(engine.tracker().snapshot() == &visible);
+        assert!(engine.verify_terrain(&terrain).is_ok());
+
+        let mut lit = expanded.clone();
+        Arc::make_mut(
+            Arc::make_mut(&mut lit.world)
+                .chunks
+                .get_mut(&neighbor)
+                .unwrap(),
+        )
+        .block_light_correct = true;
+        let lit_proof = super::GeneratedTerrainAppendProof {
+            before: Arc::clone(&terrain.world),
+            after: Arc::clone(&lit.world),
+        };
+        assert!(engine
+            .rebase_after_unlit_terrain_append(
+                &lit_proof,
+                &terrain,
+                &lit,
+                &arrivals,
+                || Ok(()),
+            )
+            .is_err());
+        assert!(
+            engine
+                .rebase_after_unlit_terrain_append(&proof, &terrain, &lit, &arrivals, || Ok(()))
+                .is_err()
+        );
+    }
+
+    let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+    append.insert(&stone_feature_neighbor(retained))?;
+    let (expanded, _, proof) = append.finish()?;
+    let engine = observed_feature_light(&terrain, &[original], retained, false)?;
+    assert!(engine.tracker().has_pending_saved_data(retained));
+    assert!(
+        engine
+            .rebase_after_unlit_terrain_append(
+                &proof,
+                &terrain,
+                &expanded,
+                &BTreeSet::from([retained]),
+                || Ok(()),
+            )
+            .is_err()
+    );
+    Ok(())
+}
+
+fn proto_feature_light_trace() -> Vec<String> {
+    use crate::worldgen::schedule::GenerationStage;
+
+    let state = |name: &str| BlockState {
+        name: format!("minecraft:{name}"),
+        properties: if name == "water" {
+            [("level".into(), "0".into())].into()
+        } else {
+            Default::default()
+        },
+    };
+    let transitions = [
+        ("sulfur_water", state("sulfur"), state("water"), false),
+        ("stone_water", state("stone"), state("water"), false),
+        ("sulfur_stone", state("sulfur"), state("stone"), false),
+        ("air_stone", state("air"), state("stone"), true),
+    ];
+    let mut trace = Vec::new();
+    for (name, stage) in [
+        ("terrain", GenerationStage::Terrain),
+        ("features", GenerationStage::Features),
+        ("initialize_light", GenerationStage::InitializeLight),
+    ] {
+        for (transition, before, after, was_empty) in &transitions {
+            let initialized = stage >= GenerationStage::InitializeLight;
+            let checks = initialized
+                && !native_world::block_light::same_light_behavior(before, after).unwrap();
+            let sections = initialized && *was_empty;
+            trace.push(format!(
+                "{name} {transition} {} {}",
+                u8::from(checks),
+                u8::from(sections)
+            ));
+        }
+    }
+    trace
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn proto_feature_light_callbacks_match_java_chunk_status() {
+    let java = super::tests::java_results(
+        "ProtoFeatureLightOracle",
+        include_str!("../../tests/java/ProtoFeatureLightOracle.java"),
+    );
+    assert_eq!(proto_feature_light_trace(), java);
+}
+
+#[test]
 fn reconciled_features_rebind_light_and_unchanged_spawn_heightmaps() -> Result<()> {
     let (terrain, stage, original) = fixture(true, "none");
     let neighbor = ChunkPos { x: 1, z: 0 };

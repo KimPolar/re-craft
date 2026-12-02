@@ -182,6 +182,71 @@ impl QueuedGenerationLightEngine {
         self.rebase_generation_terrain_checked(terrain, &BTreeSet::new(), || Ok(()))
     }
 
+    /// Attach newly generated, still-unlit terrain to a captured light input.
+    /// The append proof preserves the previous terrain; the caller must also
+    /// prove that every arrival was absent from the captured save and that no
+    /// light task or drain was omitted since it arrived. Saved protochunks are
+    /// not covered by this operation. Failure leaves the engine unchanged.
+    pub fn rebase_after_unlit_terrain_append(
+        &self,
+        proof: &super::GeneratedTerrainAppendProof,
+        before: &CarvedTerrainWorld,
+        after: &CarvedTerrainWorld,
+        arrivals: &BTreeSet<ChunkPos>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Self> {
+        check()?;
+        ensure!(
+            Arc::ptr_eq(&proof.before, &before.world) && Arc::ptr_eq(&proof.after, &after.world),
+            "terrain append light proof is stale"
+        );
+        self.verify_terrain(before)?;
+        for position in arrivals {
+            check()?;
+            let chunk = after
+                .world
+                .chunks
+                .get(position)
+                .context("appended unlit chunk is missing")?;
+            ensure!(
+                !before.world.chunks.contains_key(position)
+                    && !self.observed_world.chunks.contains_key(position)
+                    && !self.registered.contains_key(position)
+                    && !self.tracker.active_chunks().contains(position)
+                    && !self.tracker.has_pending_saved_data(*position)
+                    && !self.sky_sources.contains_key(position)
+                    && chunk.position == *position
+                    && chunk.status.as_deref() == Some("minecraft:terrain")
+                    && !chunk.block_light_correct
+                    && chunk.sections.values().all(|section| section.block_light.is_none()
+                        && section.sky_light.is_none()),
+                "appended chunk is loaded, lit, or has pending saved data at {position:?}"
+            );
+            if let Some(context) = &self.feature_context {
+                ensure!(
+                    !context.auxiliary.contains(position)
+                        && !context.generation_world.chunks.contains_key(position),
+                    "appended chunk conflicts with the saved light context"
+                );
+            }
+        }
+        let mut rebound = self.rebase_generation_terrain_checked(after, arrivals, &mut check)?;
+        if !arrivals.is_empty() {
+            let context =
+                rebound
+                    .feature_context
+                    .get_or_insert_with(|| super::QueuedFeatureLightContext {
+                        generation_world: Arc::clone(&before.world),
+                        auxiliary: BTreeSet::new(),
+                        unlit_arrivals: BTreeSet::new(),
+                    });
+            context.unlit_arrivals.extend(arrivals.iter().copied());
+        }
+        check()?;
+        rebound.verify_terrain(after)?;
+        Ok(rebound)
+    }
+
     /// Continue the same observed engine across a validated private feature
     /// reconciliation. Its validated writes do not alter light behavior or
     /// section occupancy and do not enqueue a Java light check, so no light

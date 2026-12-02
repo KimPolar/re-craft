@@ -4232,9 +4232,9 @@ impl PreparedMissingNeighborStarts {
         });
         anyhow::ensure!(
             checks == failure_at
-                && result.is_err_and(|error| error
-                    .to_string()
-                    .contains("injected neighbor join cancellation")),
+                && result
+                    .is_err_and(|error| format!("{error:#}")
+                        .contains("injected neighbor join cancellation")),
             "join did not reach the injected cancellation point"
         );
         Ok(())

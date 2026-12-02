@@ -35,6 +35,18 @@ fn state(name: &str) -> BlockState {
         ),
         "glass" => ("glass", vec![]),
         "torch" => ("torch", vec![]),
+        "glow_lichen" => (
+            "glow_lichen",
+            vec![
+                ("down", "false"),
+                ("up", "false"),
+                ("north", "false"),
+                ("south", "false"),
+                ("west", "false"),
+                ("east", "true"),
+                ("waterlogged", "false"),
+            ],
+        ),
         "firefly_bush" => ("firefly_bush", vec![]),
         "water" => ("water", vec![("level", "0")]),
         "lava" => ("lava", vec![("level", "0")]),
@@ -463,6 +475,12 @@ fn staged_block_sources_match_java_engine() {
 #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
 fn staged_lava_sources_match_java_engine() {
     check_staged_block_sources_match_java_engine("lava");
+}
+
+#[test]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn staged_lichen_sources_match_java_engine() {
+    check_staged_block_sources_match_java_engine("glow_lichen");
 }
 
 #[test]

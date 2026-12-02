@@ -1490,7 +1490,51 @@ impl CapturedPostprocessingFeatureInput {
                         super::CapturedFeatureWriteKind::ChunkSetBlock
                     )
                 );
-            let unlit_write = unlit_liquid_write || unlit_cave_air_write || unlit_air_variant_write;
+            let dry_lichen_faces = |state: &BlockState| -> Option<u8> {
+                if !super::ore::valid_lichen(state)
+                    || state.properties.get("waterlogged").map(String::as_str) != Some("false")
+                {
+                    return None;
+                }
+                Some(
+                    ["down", "up", "north", "south", "west", "east"]
+                        .into_iter()
+                        .enumerate()
+                        .fold(0, |mask, (index, face)| {
+                            mask | (u8::from(state.properties[face] == "true") << index)
+                        }),
+                )
+            };
+            let old_lichen_faces = dry_lichen_faces(old);
+            let new_lichen_faces = dry_lichen_faces(new);
+            let unlit_lichen_write = !write.converted
+                && unlit_arrivals.contains(&position)
+                && matches!(old.name.as_str(), "minecraft:air" | "minecraft:cave_air")
+                && old.properties.is_empty()
+                && new_lichen_faces.is_some_and(|faces| faces != 0)
+                && matches!(
+                    write.kind,
+                    CapturedGenerationWriteKind::Feature(
+                        super::CapturedFeatureWriteKind::ChunkSetBlock
+                    )
+                );
+            // Every dry lichen state is shape-independent for Java light
+            // checks; adding one face to an emissive state queues no check.
+            let lichen_face_write = !write.converted
+                && old_lichen_faces.zip(new_lichen_faces).is_some_and(|(before, after)| {
+                    before != 0 && before & after == before && (before ^ after).count_ones() == 1
+                })
+                && matches!(
+                    write.kind,
+                    CapturedGenerationWriteKind::Feature(
+                        super::CapturedFeatureWriteKind::ChunkSetBlock
+                    )
+                )
+                && native_world::block_light::same_light_behavior(old, new) == Some(true);
+            let unlit_write = unlit_liquid_write
+                || unlit_cave_air_write
+                || unlit_air_variant_write
+                || unlit_lichen_write;
             if unlit_write {
                 let chunk = before
                     .chunks
@@ -1508,7 +1552,11 @@ impl CapturedPostprocessingFeatureInput {
                 );
                 unlit_callbacks.insert(position);
             }
-            if unlit_cave_air_write || unlit_air_variant_write || dry_spike_write {
+            if unlit_cave_air_write
+                || unlit_air_variant_write
+                || dry_spike_write
+                || unlit_lichen_write
+            {
                 let chunk = before
                     .chunks
                     .get(&position)
@@ -1545,10 +1593,10 @@ impl CapturedPostprocessingFeatureInput {
                         "feature would empty an unlit protochunk section"
                     );
                     *count -= 1;
-                } else if dry_spike_write {
+                } else if dry_spike_write || unlit_lichen_write {
                     ensure!(
                         *count > 0 && *count < 4096,
-                        "feature writes a spike in an empty or full protochunk section"
+                        "feature writes a non-air block in an empty or full protochunk section"
                     );
                     *count += 1;
                 } else {
@@ -1563,6 +1611,7 @@ impl CapturedPostprocessingFeatureInput {
                     || solid_sulfur_write
                     || waterlogged_spike_write
                     || dry_spike_write
+                    || lichen_face_write
                     || unlit_write
                     || matches!(
                         write.kind,
@@ -1586,8 +1635,11 @@ impl CapturedPostprocessingFeatureInput {
                     !old_entity && !new_entity
                 }) && (old_air == new_air
                     || (unlit_cave_air_write && !old_air && new_air)
-                    || (dry_spike_write && old_air && !new_air))
-                    && (!unlit_write || !old_air || (unlit_air_variant_write && new_air))
+                    || ((dry_spike_write || unlit_lichen_write) && old_air && !new_air))
+                    && (!unlit_write
+                        || !old_air
+                        || (unlit_air_variant_write && new_air)
+                        || (unlit_lichen_write && !new_air))
                     && native_world::block_light::same_light_behavior(old, new)
                         == Some(!unlit_write || unlit_air_variant_write)
                     && native_world::poi::change(old, new).is_none(),

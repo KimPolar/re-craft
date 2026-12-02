@@ -3071,12 +3071,218 @@ fn interrupted_dry_spike_features_preserve_nonempty_section_history() -> Result<
                         Ok(_) => panic!("unsupported spike feature was accepted"),
                     };
                     let reason = match case {
-                        "empty" => "feature writes a spike in an empty or full protochunk section",
+                        "empty" => {
+                            "feature writes a non-air block in an empty or full protochunk section"
+                        }
                         "wet" => "feature block updates need callback reconciliation",
                         "reversed" => "feature would empty an unlit protochunk section",
                         _ => unreachable!(),
                     };
                     assert!(error.contains(reason), "{error}");
+                    assert_eq!(terrain.world.block(16, 7, 0), Some(&air_state));
+                    assert!(engine.verify_terrain(&terrain).is_ok());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_unlit_lichen_preserves_marks_and_section_history() -> Result<()> {
+    use native_resources::multiface_growth::MultifaceWorld;
+
+    struct LichenTags;
+    impl ResourceProvider for LichenTags {
+        fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+            Ok(path
+                .contains("blocks_motion_in_heightmap")
+                .then(|| br#"{"values":["minecraft:stone"]}"#.to_vec()))
+        }
+    }
+
+    fn classify(state: &BlockState) -> Option<(bool, bool)> {
+        match state.name.as_str() {
+            "minecraft:cave_air" => Some((true, false)),
+            "minecraft:glow_lichen" => Some((false, false)),
+            _ => fixture_state(state),
+        }
+    }
+
+    let registry = ["air", "cave_air", "stone", "glow_lichen"]
+        .into_iter()
+        .map(|name| format!("minecraft:{name}"))
+        .collect();
+    let motion = HeightmapTags::load(&mut LichenTags, &registry)?;
+    let tags = ore_tags();
+    for has_sky in [false, true] {
+        for air in ["air", "cave_air"] {
+            for case in [
+                "success",
+                "empty",
+                "wet",
+                "noface",
+                "remove",
+                "multiple",
+                "registered",
+                "face_registered",
+                "ordered",
+                "reversed",
+            ] {
+                let (terrain, stage, original) = fixture(true, "none");
+                let neighbor = ChunkPos { x: 1, z: 0 };
+                let retained = ChunkPos { x: 5, z: 0 };
+                let original_engine = observed_feature_light_using(
+                    &terrain,
+                    &[original],
+                    retained,
+                    has_sky,
+                    |state| classify(state).map(|(air, _)| air),
+                )?;
+                let mut added = stone_feature_neighbor(neighbor);
+                let stone = added.world.block_id(31, 7, 15).unwrap();
+                let air_state = BlockState {
+                    name: format!("minecraft:{air}"),
+                    properties: Default::default(),
+                };
+                let air_id = added.world.intern_state(air_state.clone());
+                let old_lichen = glow_lichen_state(32, false);
+                let old_lichen_id = added.world.intern_state(old_lichen.clone());
+                let blocks = Arc::make_mut(
+                    Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap())
+                        .sections
+                        .get_mut(&0)
+                        .unwrap(),
+                )
+                .blocks
+                .as_mut()
+                .unwrap();
+                blocks.fill(air_id);
+                if case != "empty" {
+                    blocks[7 * 256 + 15 * 16 + 15] = stone;
+                }
+                if case == "face_registered" {
+                    blocks[7 * 256] = old_lichen_id;
+                }
+                let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+                append.insert(&added)?;
+                let (expanded, stage, append_proof) = append.finish()?;
+                let engine = if matches!(case, "registered" | "face_registered") {
+                    observed_feature_light_using(
+                        &expanded,
+                        &[original, neighbor],
+                        retained,
+                        has_sky,
+                        |state| classify(state).map(|(air, _)| air),
+                    )?
+                } else {
+                    original_engine.rebase_after_unlit_terrain_append(
+                        &append_proof,
+                        &terrain,
+                        &expanded,
+                        &BTreeSet::from([neighbor]),
+                        || Ok(()),
+                    )?
+                };
+                let terrain = expanded;
+                let cave_air = BlockState {
+                    name: "minecraft:cave_air".into(),
+                    properties: Default::default(),
+                };
+                let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+                let mut region =
+                    input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+                if case == "reversed" {
+                    region.set_proto_block_for_test([31, 7, 15], &cave_air)?;
+                }
+                let masks: Vec<u8> = if case == "success" {
+                    (1..64).collect()
+                } else if case == "noface" {
+                    vec![0]
+                } else if case == "remove" {
+                    vec![3]
+                } else if case == "multiple" {
+                    vec![1]
+                } else if case == "face_registered" {
+                    vec![40]
+                } else {
+                    vec![32]
+                };
+                let mut writes = Vec::new();
+                let mut expected_marks = Vec::new();
+                for (index, mask) in masks.into_iter().enumerate() {
+                    let pos = [16 + index as i32 % 15, 7, index as i32 / 15];
+                    let state = glow_lichen_state(mask, case == "wet");
+                    assert!(region.set_growth(pos, &state, true)?);
+                    region.mark_postprocessing(pos)?;
+                    expected_marks.push(pos);
+                    writes.push((pos, state));
+                }
+                if matches!(case, "success" | "remove" | "multiple") {
+                    let pos = writes[0].0;
+                    let next = match case {
+                        "success" => 3,
+                        "remove" => 1,
+                        "multiple" => 7,
+                        _ => unreachable!(),
+                    };
+                    let state = glow_lichen_state(next, false);
+                    region.mark_postprocessing(pos)?;
+                    assert!(region.set_growth(pos, &state, false)?);
+                    expected_marks.push(pos);
+                    writes[0].1 = state;
+                }
+                if case == "ordered" {
+                    region.set_proto_block_for_test([31, 7, 15], &cave_air)?;
+                }
+                region.finish()?;
+                let result = input.reconcile_features_without_light_tasks_proved_with(
+                    &terrain,
+                    &stage,
+                    &BTreeSet::new(),
+                    &BTreeSet::from([neighbor]),
+                    &mut classify,
+                );
+                if matches!(
+                    case,
+                    "success" | "ordered" | "registered" | "face_registered"
+                ) {
+                    let (after, resumed, proof) = result?;
+                    for (pos, state) in &writes {
+                        assert_eq!(after.world.block(pos[0], pos[1], pos[2]), Some(state));
+                        assert_eq!(resumed.world.block(pos[0], pos[1], pos[2]), Some(state));
+                        let source = if case == "face_registered" {
+                            &old_lichen
+                        } else {
+                            &air_state
+                        };
+                        assert_eq!(terrain.world.block(pos[0], pos[1], pos[2]), Some(source));
+                    }
+                    let marks = &after.feature_postprocessing[&neighbor];
+                    let positions: Vec<_> = marks.sections()[0]
+                        .iter()
+                        .map(|offset| marks.unpack(0, *offset, neighbor.x, neighbor.z).unwrap())
+                        .collect();
+                    assert_eq!(positions, expected_marks);
+                    assert_eq!(resumed.light_checks, stage.light_checks);
+                    let rebound =
+                        engine.rebase_after_features_without_light_tasks(&proof, &terrain, &after);
+                    if case == "registered" {
+                        assert!(rebound.is_err());
+                        assert!(engine.verify_terrain(&terrain).is_ok());
+                    } else {
+                        let rebound = rebound?;
+                        assert!(rebound.verify_terrain(&after).is_ok());
+                        assert!(rebound.tracker().snapshot() == engine.tracker().snapshot());
+                        assert!(rebound.tracker().has_pending_saved_data(retained));
+                        assert_eq!(rebound.sky_sources(), engine.sky_sources());
+                    }
+                } else {
+                    assert!(result.is_err(), "unsupported {case} lichen was accepted");
                     assert_eq!(terrain.world.block(16, 7, 0), Some(&air_state));
                     assert!(engine.verify_terrain(&terrain).is_ok());
                 }
@@ -3575,6 +3781,87 @@ fn proto_feature_light_trace() -> Vec<String> {
         }
     }
     trace
+}
+
+fn glow_lichen_state(mask: u8, wet: bool) -> BlockState {
+    let mut properties: std::collections::BTreeMap<String, String> =
+        ["down", "up", "north", "south", "west", "east"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, face)| (face.into(), (mask & (1 << index) != 0).to_string()))
+            .collect();
+    properties.insert("waterlogged".into(), wet.to_string());
+    BlockState {
+        name: "minecraft:glow_lichen".into(),
+        properties,
+    }
+}
+
+fn proto_lichen_feature_trace() -> Vec<String> {
+    use crate::worldgen::schedule::GenerationStage;
+
+    let mut trace = Vec::new();
+    for (name, stage) in [
+        ("terrain", GenerationStage::Terrain),
+        ("features", GenerationStage::Features),
+        ("initialize_light", GenerationStage::InitializeLight),
+    ] {
+        for source in ["air", "cave_air"] {
+            let before = BlockState {
+                name: format!("minecraft:{source}"),
+                properties: Default::default(),
+            };
+            for anchor in [false, true] {
+                for mask in 0..64 {
+                    let lichen = glow_lichen_state(mask, false);
+                    let same = native_world::block_light::same_light_behavior(&before, &lichen)
+                        .expect("known lichen light state");
+                    assert_eq!(same, mask == 0);
+                    let initialized = stage >= GenerationStage::InitializeLight;
+                    let visible = if anchor { source } else { "air" };
+                    trace.push(format!(
+                        "{name} minecraft:{source} {anchor} {mask} minecraft:{visible} minecraft:{source} {} {} {}",
+                        if mask == 0 { 0 } else { 7 },
+                        u8::from(initialized && !same),
+                        u8::from(initialized && !anchor),
+                    ));
+                }
+            }
+        }
+        for previous in 1u8..64 {
+            for face in 0..6 {
+                if previous & (1 << face) != 0 {
+                    continue;
+                }
+                let next = previous | (1 << face);
+                assert_eq!(
+                    native_world::block_light::same_light_behavior(
+                        &glow_lichen_state(previous, false),
+                        &glow_lichen_state(next, false),
+                    ),
+                    Some(true)
+                );
+                trace.push(format!("{name} add {previous} {next} 0 0"));
+            }
+        }
+    }
+    trace
+}
+
+#[test]
+fn dry_lichen_light_states_are_consistent() {
+    assert_eq!(proto_lichen_feature_trace().len(), 1326);
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn dry_lichen_feature_callbacks_and_sources_match_java() {
+    let java = super::tests::java_results(
+        "ProtoLichenFeatureOracle",
+        include_str!("../../tests/java/ProtoLichenFeatureOracle.java"),
+    );
+    assert_eq!(proto_lichen_feature_trace(), java);
 }
 
 fn proto_spike_feature_trace() -> Vec<String> {

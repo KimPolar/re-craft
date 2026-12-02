@@ -6402,6 +6402,45 @@ fn java_generation_layer_visits_match_the_generation_plan() -> Result<()> {
 }
 
 #[test]
+fn structure_writable_clip_requires_a_complete_aligned_chunk() -> Result<()> {
+    use crate::worldgen::ore::structure_writable_clip;
+    let clip = structure_writable_clip([-32, 0, 48], -64, 384)?;
+    assert_eq!(clip.min, [-32, -63, 48]);
+    assert_eq!(clip.max, [-17, 319, 63]);
+    assert!(structure_writable_clip([-31, 0, 48], -64, 384).is_err());
+    assert!(structure_writable_clip([i32::MAX - 15, 0, 0], -64, 384).is_ok());
+    assert!(structure_writable_clip([0, 0, 0], i32::MAX, 384).is_err());
+    assert!(structure_writable_clip([0, 0, 0], 0, 1).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn java_structure_writable_clip_matches_chunk_bounds() -> Result<()> {
+    use crate::worldgen::ore::structure_writable_clip;
+    let output = tests::java_results(
+        "StructureWritableClipOracle",
+        include_str!("../../tests/java/StructureWritableClipOracle.java"),
+    );
+    let mut lines = output.into_iter();
+    for x in [-2048, -1, 0, 1, 2048] {
+        for z in [-513, -1, 0, 1, 513] {
+            for [min_y, height] in [[-64, 384], [0, 256], [-32, 64]] {
+                let clip = structure_writable_clip([x * 16, 0, z * 16], min_y, height)?;
+                let expected = format!(
+                    "C {x} {z} {min_y} {height} {} {} {} {} {} {}",
+                    clip.min[0], clip.min[1], clip.min[2], clip.max[0], clip.max[1], clip.max[2],
+                );
+                assert_eq!(lines.next().as_deref(), Some(expected.as_str()));
+            }
+        }
+    }
+    assert_eq!(lines.next().as_deref(), Some("W true"));
+    assert_eq!(lines.next(), None);
+    Ok(())
+}
+
+#[test]
 fn distant_full_chunks_are_preserved_only_when_features_do_not_read_them() -> Result<()> {
     use native_core::random::DecorationRandom;
     use native_resources::{feature_order::FeatureSchedule, packs::ResourceId};

@@ -52,6 +52,31 @@ use super::{
     },
 };
 
+/// Chunk-scoped structure placement area used by Java's biome decoration.
+/// Other features and custom structure callbacks can have different effects.
+pub(super) fn structure_writable_clip(
+    origin: [i32; 3],
+    min_y: i32,
+    height: i32,
+) -> Result<native_core::beardifier::BoundingBox> {
+    ensure!(
+        origin[0].rem_euclid(16) == 0 && origin[2].rem_euclid(16) == 0,
+        "structure origin is not chunk-aligned"
+    );
+    let lowest_y = min_y.checked_add(1).context("structure min Y overflow")?;
+    let max_y = min_y
+        .checked_add(height)
+        .and_then(|y| y.checked_sub(1))
+        .context("structure max Y overflow")?;
+    let max_x = origin[0].checked_add(15).context("structure X overflow")?;
+    let max_z = origin[2].checked_add(15).context("structure Z overflow")?;
+    native_core::beardifier::BoundingBox::new(
+        [origin[0], lowest_y, origin[2]],
+        [max_x, max_y, max_z],
+    )
+    .map_err(anyhow::Error::msg)
+}
+
 mod buried_treasure;
 #[cfg(test)]
 mod chest_edge_tests;
@@ -2864,30 +2889,11 @@ impl<'p, 's> PreparedDecoration<'p, 's> {
         });
         let mut results = Vec::with_capacity(self.plan.features.len());
         if let Some(actions) = actions {
-            let min_y = self
-                .plan
-                .biomes
-                .min_y
-                .checked_add(1)
-                .context("structure min Y overflow")?;
-            let max_y = self
-                .plan
-                .biomes
-                .min_y
-                .checked_add(self.plan.biomes.height)
-                .and_then(|y| y.checked_sub(1))
-                .context("structure max Y overflow")?;
-            let max_x = self.plan.origin[0]
-                .checked_add(15)
-                .context("structure X overflow")?;
-            let max_z = self.plan.origin[2]
-                .checked_add(15)
-                .context("structure Z overflow")?;
-            let clip = native_core::beardifier::BoundingBox::new(
-                [self.plan.origin[0], min_y, self.plan.origin[2]],
-                [max_x, max_y, max_z],
-            )
-            .map_err(anyhow::Error::msg)?;
+            let clip = structure_writable_clip(
+                self.plan.origin,
+                self.plan.biomes.min_y,
+                self.plan.biomes.height,
+            )?;
             for action in actions {
                 match action {
                     DecorationAction::Feature(index) => {

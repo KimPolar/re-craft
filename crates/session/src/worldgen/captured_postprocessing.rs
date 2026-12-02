@@ -257,12 +257,13 @@ impl CarvedTerrainWorld {
         completed: &super::PostprocessedGeneratedRegion,
     ) -> Result<GeneratedPostprocessing> {
         self.validate_captured_postprocessing(completed)?;
-        let covered = completed
+        let mut covered: BTreeSet<_> = completed
             .chunks
             .iter()
             .copied()
             .chain(completed.deferred_chunks())
             .collect();
+        covered.extend(completed.light_reads.iter().copied());
         let light = self.captured_postprocessing_light_input(
             engine,
             registry,
@@ -756,6 +757,7 @@ impl CarvedTerrainWorld {
             );
         }
         ensure!(!covered.is_empty(), "no postprocessed light chunks");
+        covered.extend(completed.light_reads.iter().copied());
         let bounds = native_world::block_light::LightBounds::new(completed.min_y, completed.max_y)
             .context("unsupported postprocessing light bounds")?;
         let checkpoint = completed.light_checkpoint.as_ref();
@@ -767,6 +769,7 @@ impl CarvedTerrainWorld {
         super::terrain_batch::extend_postprocessing_light_coverage(&mut covered, pending)?;
         let before =
             self.captured_postprocessing_light_input(engine, registry, checkpoint, covered)?;
+        completed.validate_observed_light(&before)?;
         let previous_world =
             checkpoint.map_or(completed.source.as_ref(), |saved| saved.world.as_ref());
         let previous_sources =
@@ -810,7 +813,7 @@ impl CarvedTerrainWorld {
             "postprocessing terrain revision differs"
         );
         let light = if stage.light.is_some() {
-            let mut covered: BTreeSet<_> = stage.region.tasks.keys().copied().collect();
+            let mut covered = stage.light_input_positions();
             covered.insert(position);
             Some(self.captured_postprocessing_light_input(
                 engine,
@@ -823,19 +826,7 @@ impl CarvedTerrainWorld {
         };
         match (&stage.light, &light) {
             (None, None) => {}
-            (Some(before), Some(after)) => {
-                ensure!(
-                    before.has_block_channel() == after.has_block_channel()
-                        && before.has_sky_channel() == after.has_sky_channel(),
-                    "postprocessing light channels differ"
-                );
-                for &pos in stage.region.ticks.registration_order() {
-                    ensure!(
-                        before.same_complete_column(after, pos) == Some(true),
-                        "registered postprocessing light changed"
-                    );
-                }
-            }
+            (Some(_), Some(after)) => stage.validate_light_input(after)?,
             _ => anyhow::bail!("postprocessing light coverage differs"),
         }
         let entities = self.validate_captured_postprocessing_chunk(
@@ -892,10 +883,11 @@ impl CarvedTerrainWorld {
         if pending.is_empty() {
             return Ok(false);
         }
-        let mut covered: BTreeSet<_> = stage.region.tasks.keys().copied().collect();
+        let mut covered = stage.light_input_positions();
         super::terrain_batch::extend_postprocessing_light_coverage(&mut covered, pending)?;
         let before =
             self.captured_postprocessing_light_input(engine, registry, checkpoint, covered)?;
+        stage.validate_light_input(&before)?;
         stage.drain_recorded_light(before, engine.active_chunks(), engine.sky_source_columns())
     }
 

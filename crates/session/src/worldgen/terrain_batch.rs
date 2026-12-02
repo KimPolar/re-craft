@@ -3385,9 +3385,12 @@ impl FreshTerrainBatch {
             &self.converted_full_heightmap_data(pos)?,
         )?;
         let light = if stage.light.is_some() {
-            let mut covered: BTreeSet<_> = stage.region.tasks.keys().copied().collect();
+            let mut covered = stage.light_input_positions();
             covered.insert(pos);
-            Some(self.postprocessing_light_input(stage.light_checkpoint.as_ref(), covered)?)
+            let light =
+                self.postprocessing_light_input(stage.light_checkpoint.as_ref(), covered)?;
+            stage.validate_light_input(&light)?;
+            Some(light)
         } else {
             None
         };
@@ -3415,23 +3418,22 @@ impl FreshTerrainBatch {
             .decoration
             .as_ref()
             .context("generation configuration is missing")?;
-        let light = if let Some(checkpoint) = &completed.light_checkpoint {
-            Some(checkpoint.visible.clone())
-        } else if completed.world.states().any(|(_, state)| {
-            matches!(
-                state.name.as_str(),
-                "minecraft:brown_mushroom" | "minecraft:red_mushroom"
-            )
-        }) {
-            Some(
-                self.light_snapshot(
-                    completed
-                        .chunks
-                        .iter()
-                        .copied()
-                        .chain(completed.deferred_tasks.keys().copied()),
-                )?,
-            )
+        let light = if completed.light_checkpoint.is_some()
+            || !completed.light_reads.is_empty()
+            || completed.world.states().any(|(_, state)| {
+                matches!(
+                    state.name.as_str(),
+                    "minecraft:brown_mushroom" | "minecraft:red_mushroom"
+                )
+            }) {
+            let covered = completed
+                .chunks
+                .iter()
+                .copied()
+                .chain(completed.deferred_tasks.keys().copied())
+                .chain(completed.light_reads.iter().copied())
+                .collect();
+            Some(self.postprocessing_light_input(completed.light_checkpoint.as_ref(), covered)?)
         } else {
             None
         };
@@ -3483,9 +3485,10 @@ impl FreshTerrainBatch {
         if pending.is_empty() {
             return Ok(false);
         }
-        let mut covered: BTreeSet<_> = stage.region.tasks.keys().copied().collect();
+        let mut covered = stage.light_input_positions();
         extend_postprocessing_light_coverage(&mut covered, pending)?;
         let before = self.postprocessing_light_input(checkpoint, covered)?;
+        stage.validate_light_input(&before)?;
         stage.drain_recorded_light(before, &engine.active, &engine.fresh.sky_sources)
     }
 
@@ -3641,6 +3644,7 @@ impl FreshTerrainBatch {
             .as_ref()
             .context("light propagation is not sealed")?;
         let light = self.light_snapshot(processed.light_reads.iter().copied())?;
+        processed.validate_observed_light(&light)?;
         let sky_sources = processed
             .light_reads
             .iter()
@@ -3811,6 +3815,7 @@ impl FreshTerrainBatch {
             .as_ref()
             .context("light propagation is not sealed")?;
         covered.extend(processed.chunks.iter().copied());
+        covered.extend(processed.light_reads.iter().copied());
         let checkpoint = processed.light_checkpoint.as_ref();
         let drained = checkpoint.map_or(0, |saved| saved.drained_checks);
         let pending = processed
@@ -3820,6 +3825,7 @@ impl FreshTerrainBatch {
         extend_postprocessing_light_coverage(&mut covered, pending)?;
         let checks: Vec<_> = pending.iter().map(|pos| [pos.x, pos.y, pos.z]).collect();
         let before = self.postprocessing_light_input(checkpoint, covered)?;
+        processed.validate_observed_light(&before)?;
         let previous_world =
             checkpoint.map_or(processed.source.as_ref(), |saved| saved.world.as_ref());
         let previous_sources =

@@ -2156,6 +2156,9 @@ pub struct PostprocessedGeneratedRegion {
     pub(super) sealed_read_chunks: BTreeSet<ChunkPos>,
     pub(super) light_reads: BTreeSet<ChunkPos>,
     pub(super) sealed_light_reads: BTreeSet<ChunkPos>,
+    // Retain only the visible columns that affected completed callbacks or
+    // feature placement. Layer arrays remain shared with the source snapshot.
+    pub(super) observed_light: Option<VisibleLightSnapshot>,
     /// These light checks must be processed before publishing the result.
     pub light_checks: Vec<BlockPosition>,
     /// Updated FULL maps; other chunk and world validation remains necessary.
@@ -2241,6 +2244,20 @@ pub(super) struct PostprocessingLightCheckpoint {
 }
 
 impl PostprocessedGeneratedRegion {
+    pub(super) fn validate_observed_light(&self, light: &VisibleLightSnapshot) -> Result<()> {
+        match &self.observed_light {
+            Some(observed) => ensure!(
+                light.contains_visible_snapshot(observed),
+                "previously observed postprocessing light changed"
+            ),
+            None => ensure!(
+                self.light_reads.is_empty(),
+                "postprocessing light observations are missing"
+            ),
+        }
+        Ok(())
+    }
+
     /// Prepare a scheduling-clock change without changing the completed pass.
     /// Run on a worker; this can replay every recorded scheduling operation.
     pub fn prepare_tick_rebase(
@@ -2810,6 +2827,13 @@ impl GeneratedPostprocessing {
         mushroom_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
         heightmap_tags: Arc<native_resources::heightmap_tags::HeightmapTags>,
     ) -> Result<Self> {
+        if !completed.light_reads.is_empty() {
+            completed.validate_observed_light(
+                light
+                    .as_ref()
+                    .context("previously observed light is unavailable")?,
+            )?;
+        }
         let height = completed
             .max_y
             .checked_sub(completed.min_y)
@@ -2898,6 +2922,39 @@ impl GeneratedPostprocessing {
                 && self.region.ticks.chunk(pos).is_none(),
             "postprocessing chunk is already registered"
         );
+        Ok(())
+    }
+
+    /// Existing registered columns and earlier light reads must remain
+    /// available when a resumed pass is given a larger light snapshot.
+    pub(super) fn light_input_positions(&self) -> BTreeSet<ChunkPos> {
+        self.region
+            .tasks
+            .keys()
+            .copied()
+            .chain(self.light_reads.borrow().iter().copied())
+            .collect()
+    }
+
+    pub(super) fn validate_light_input(&self, light: &VisibleLightSnapshot) -> Result<()> {
+        if let Some(previous) = &self.light {
+            ensure!(
+                previous.has_block_channel() == light.has_block_channel()
+                    && previous.has_sky_channel() == light.has_sky_channel(),
+                "postprocessing light channels differ"
+            );
+            for position in self.light_input_positions() {
+                ensure!(
+                    previous.same_complete_column(light, position) == Some(true),
+                    "previously observed postprocessing light changed at {position:?}"
+                );
+            }
+        } else {
+            ensure!(
+                self.light_reads.borrow().is_empty(),
+                "previously observed postprocessing light is unavailable"
+            );
+        }
         Ok(())
     }
 
@@ -3415,6 +3472,25 @@ impl GeneratedPostprocessing {
         );
         let read_chunks = self.read_chunks.into_inner();
         let light_reads = self.light_reads.into_inner();
+        let observed_light = if light_reads.is_empty() {
+            None
+        } else {
+            let source = self
+                .light
+                .as_ref()
+                .context("observed light is unavailable")?;
+            let mut light =
+                VisibleLightSnapshot::new(source.has_block_channel(), source.has_sky_channel());
+            for &position in &light_reads {
+                light.insert_complete_column(
+                    position,
+                    source
+                        .complete_column(position)
+                        .context("observed light column is unavailable")?,
+                );
+            }
+            Some(light)
+        };
         Ok(PostprocessedGeneratedRegion {
             identity: Arc::new(()),
             sealed_world: Arc::clone(&self.world),
@@ -3436,6 +3512,7 @@ impl GeneratedPostprocessing {
             read_chunks,
             sealed_light_reads: light_reads.clone(),
             light_reads,
+            observed_light,
             sealed_checks: self.light_checks.clone(),
             light_checks: self.light_checks,
             heightmaps: self.heightmaps,

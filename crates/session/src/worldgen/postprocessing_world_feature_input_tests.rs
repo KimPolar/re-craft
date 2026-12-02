@@ -2247,6 +2247,147 @@ fn feature_light_rebind_rejects_unobserved_retained_chunk_changes() -> Result<()
 }
 
 #[test]
+fn postprocessing_resume_preserves_light_read_outside_registered_chunks() -> Result<()> {
+    use native_world::generation_light::{VisibleLightColumn, VisibleLightSnapshot};
+
+    let (terrain, stage, original) = fixture(true, "none");
+    let neighbor = ChunkPos { x: 1, z: 0 };
+    let unused = ChunkPos { x: 2, z: 0 };
+    let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+    append.insert(&stone_feature_neighbor(neighbor))?;
+    append.insert(&stone_feature_neighbor(unused))?;
+    let (_, mut stage, _) = append.finish()?;
+    let column = |value| {
+        VisibleLightColumn::new(
+            std::collections::BTreeMap::from([(
+                0,
+                Arc::new([value; native_world::loaded::LIGHT_BYTES]),
+            )]),
+            Default::default(),
+        )
+    };
+    let mut visible = VisibleLightSnapshot::new(true, false);
+    visible.insert_complete_column(original, column(0));
+    visible.insert_complete_column(neighbor, column(0x55));
+    visible.insert_complete_column(unused, column(0x77));
+    stage.light = Some(visible.clone());
+    stage.light_reads.borrow_mut().insert(neighbor);
+    assert_eq!(
+        stage.light_input_positions(),
+        BTreeSet::from([original, neighbor])
+    );
+
+    let mut retained = VisibleLightSnapshot::new(true, false);
+    retained.insert_complete_column(original, column(0));
+    retained.insert_complete_column(neighbor, column(0x55));
+    stage.validate_light_input(&retained)?;
+    let mut missing = VisibleLightSnapshot::new(true, false);
+    missing.insert_complete_column(original, column(0));
+    assert!(stage.validate_light_input(&missing).is_err());
+    let mut changed = retained.clone();
+    changed.insert_complete_column(neighbor, column(0x66));
+    assert!(stage.validate_light_input(&changed).is_err());
+    assert!(stage.light.as_ref() == Some(&visible));
+
+    while !stage.poll(original, 32)? {}
+    let completed = stage.finish()?;
+    let recorded = completed.observed_light.as_ref().unwrap();
+    assert!(recorded.complete_column(original).is_none());
+    assert!(recorded.complete_column(neighbor).is_some());
+    assert!(recorded.complete_column(unused).is_none());
+    let tags = Arc::new(height_tags());
+    assert!(
+        GeneratedPostprocessing::from_completed(&completed, Some(missing), None, Arc::clone(&tags))
+            .is_err()
+    );
+    assert!(
+        GeneratedPostprocessing::from_completed(&completed, Some(changed), None, Arc::clone(&tags))
+            .is_err()
+    );
+    let resumed = GeneratedPostprocessing::from_completed(&completed, Some(retained), None, tags)?;
+    assert_eq!(*resumed.light_reads.borrow(), BTreeSet::from([neighbor]));
+    assert_eq!(
+        resumed.light_input_positions(),
+        BTreeSet::from([original, neighbor])
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3"]
+fn captured_resume_checks_light_read_outside_registered_chunks() -> Result<()> {
+    use native_world::generation_light::{
+        LightChannel, QueuedLightEvent, QueuedSectionLightTracker,
+    };
+
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let mut resources = native_resources::packs::ResourceStack::open(&game)?;
+    let registry = resources.vanilla_generated_block_registry()?;
+    let (terrain, stage, original) = fixture(true, "none");
+    let neighbor = ChunkPos { x: 1, z: 0 };
+    let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+    append.insert(&stone_feature_neighbor(neighbor))?;
+    let (terrain, mut stage, _) = append.finish()?;
+    let engine = observed_feature_light(&terrain, &[original], original, false)?;
+    stage.light = Some(engine.snapshot(&terrain, [original, neighbor])?);
+    stage.light_reads.borrow_mut().insert(neighbor);
+    stage.heightmap_tags = Some(Arc::new(height_tags()));
+    while !stage.poll(original, 32)? {}
+    let completed = stage.finish()?;
+
+    let resumed = terrain.resume_captured_postprocessing(&registry, &engine, &completed)?;
+    assert_eq!(*resumed.light_reads.borrow(), BTreeSet::from([neighbor]));
+    assert_eq!(
+        completed
+            .observed_light
+            .as_ref()
+            .unwrap()
+            .same_complete_column(resumed.light.as_ref().unwrap(), neighbor),
+        Some(true)
+    );
+
+    let mut tracker = QueuedSectionLightTracker::fresh(true, false, []).unwrap();
+    tracker.cover_chunk_halo(original).unwrap();
+    tracker
+        .apply_events(&[
+            QueuedLightEvent::Queue {
+                channel: LightChannel::Block,
+                position: neighbor,
+                section_y: 0,
+                bytes: Some(Arc::new([0x11; native_world::loaded::LIGHT_BYTES])),
+            },
+            QueuedLightEvent::SectionStatus {
+                position: original,
+                section_y: 0,
+                nonempty: true,
+            },
+            QueuedLightEvent::Enable {
+                position: original,
+                enabled: true,
+                highest_source_y: None,
+            },
+        ])
+        .unwrap();
+    let changed = crate::worldgen::QueuedGenerationLightEngine::new(
+        &terrain,
+        tracker,
+        [original],
+        Default::default(),
+        false,
+        |state| fixture_state(state).map(|(air, _)| air),
+    )?;
+    assert!(
+        terrain
+            .resume_captured_postprocessing(&registry, &changed, &completed)
+            .is_err()
+    );
+    assert!(terrain.validate_captured_postprocessing(&completed).is_ok());
+    Ok(())
+}
+
+#[test]
 fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Result<()> {
     use native_core::random::DecorationRandom;
     use native_resources::{feature_order::FeatureSchedule, packs::ResourceId};
@@ -2268,7 +2409,7 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
                             "type": "minecraft:simple_block",
                             "to_place": {"id": "minecraft:brown_mushroom"}
                         },
-                        "placement": [{"type": "minecraft:offset", "x": 8, "y": 8, "z": 8}]
+                        "placement": [{"type": "minecraft:offset", "x": 16, "y": 8, "z": 8}]
                     }]]
                 }))?));
             }
@@ -2334,12 +2475,30 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
     )?;
 
     let (terrain, stage, original) = fixture(true, "none");
+    let neighbor = ChunkPos { x: 1, z: 0 };
     let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
     for z in -1..=1 {
         for x in -1..=1 {
             let position = ChunkPos { x, z };
             if position != original {
-                append.insert(&stone_feature_neighbor(position))?;
+                let mut added = stone_feature_neighbor(position);
+                if position == neighbor {
+                    let air = added.world.intern_state(BlockState {
+                        name: "minecraft:air".into(),
+                        properties: Default::default(),
+                    });
+                    Arc::make_mut(
+                        Arc::make_mut(added.world.chunks.get_mut(&position).unwrap())
+                            .sections
+                            .get_mut(&0)
+                            .unwrap(),
+                    )
+                    .blocks
+                    .as_mut()
+                    .unwrap()[8 * 256..]
+                        .fill(air);
+                }
+                append.insert(&added)?;
             }
         }
     }
@@ -2352,7 +2511,7 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
         .apply_events(&[
             QueuedLightEvent::Queue {
                 channel: LightChannel::Block,
-                position: original,
+                position: neighbor,
                 section_y: 0,
                 bytes: Some(Arc::new([0xff; native_world::loaded::LIGHT_BYTES])),
             },
@@ -2378,11 +2537,11 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
     )?;
     let dark = observed_feature_light(&terrain, &[original], original, false)?;
     assert_eq!(
-        bright.tracker().snapshot().raw_brightness([8, 8, 8], 0),
+        bright.tracker().snapshot().raw_brightness([16, 8, 8], 0),
         Some(15)
     );
     assert_eq!(
-        dark.tracker().snapshot().raw_brightness([8, 8, 8], 0),
+        dark.tracker().snapshot().raw_brightness([16, 8, 8], 0),
         Some(0)
     );
 
@@ -2417,7 +2576,7 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
 
     let mut subset_stage = stage.clone();
     subset_stage.light = Some(bright.snapshot(&terrain, [original])?);
-    let (after, next, rebound, placements) = terrain
+    let (after, mut next, rebound, placements) = terrain
         .execute_postprocessing_features_with_observed_light_using(
             &subset_stage,
             &prepared,
@@ -2428,10 +2587,10 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
     assert_eq!(placements, [false]);
     assert!(after.completed_decoration.contains(&original));
     assert!(!terrain.completed_decoration.contains(&original));
-    assert_eq!(next.world.block(8, 8, 8).unwrap().name, "minecraft:air");
+    assert_eq!(next.world.block(16, 8, 8).unwrap().name, "minecraft:air");
     assert!(rebound.verify_terrain(&after).is_ok());
     assert!(bright.tracker().snapshot() == rebound.tracker().snapshot());
-    assert_eq!(*next.light_reads.borrow(), BTreeSet::from([original]));
+    assert_eq!(*next.light_reads.borrow(), BTreeSet::from([neighbor]));
     assert!(next.light.as_ref() == Some(bright.tracker().snapshot()));
 
     // A dark result would place a mushroom through a block update, which the
@@ -2446,7 +2605,7 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
         [true]
     );
     assert_eq!(
-        dark_candidate.terrain.world.block(8, 8, 8).unwrap().name,
+        dark_candidate.terrain.world.block(16, 8, 8).unwrap().name,
         "minecraft:brown_mushroom"
     );
     assert!(
@@ -2461,7 +2620,7 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
             .is_err()
     );
     assert!(!terrain.completed_decoration.contains(&original));
-    assert_eq!(stage.world.block(8, 8, 8).unwrap().name, "minecraft:air");
+    assert_eq!(stage.world.block(16, 8, 8).unwrap().name, "minecraft:air");
     assert!(dark.verify_terrain(&terrain).is_ok());
 
     let mut stale_light = stage.clone();
@@ -2478,6 +2637,24 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
             .is_err()
     );
     assert!(bright.verify_terrain(&terrain).is_ok());
+    while !next.poll(original, 32)? {}
+    let completed = next.finish()?;
+    let resumed = GeneratedPostprocessing::from_completed(
+        &completed,
+        Some(rebound.tracker().snapshot().clone()),
+        None,
+        Arc::new(height_tags()),
+    )?;
+    assert_eq!(*resumed.light_reads.borrow(), BTreeSet::from([neighbor]));
+    assert!(
+        GeneratedPostprocessing::from_completed(
+            &completed,
+            Some(dark.tracker().snapshot().clone()),
+            None,
+            Arc::new(height_tags()),
+        )
+        .is_err()
+    );
     Ok(())
 }
 

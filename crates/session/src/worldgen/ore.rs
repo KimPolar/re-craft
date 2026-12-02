@@ -15645,6 +15645,12 @@ mod tests {
         );
     }
 
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn queued_saved_sulfur_water_light_matches_java_across_25_columns() {
+        check_generation_light_modes(&["vine_active_self_lake_sulfur_water"], true);
+    }
+
     fn check_generation_light_modes(modes: &[&str], saved: bool) {
         use std::{path::PathBuf, process::Command};
         let game = std::env::var_os("MINECRAFT_DIR")

@@ -1308,6 +1308,46 @@ impl GenerationStage {
             ],
         }
     }
+
+    /// Visit order of one Java generation-pyramid layer without cancellation.
+    /// Already-started holders can return existing futures; callbacks may run
+    /// concurrently or complete in a different order. Loading-pyramid work and
+    /// other generation tasks require separate coordination. The caller must
+    /// also validate Java's chunk-coordinate bounds and the task's full cache.
+    pub fn generation_layer_positions(
+        self,
+        layer: Self,
+        center: ChunkPos,
+    ) -> Result<impl Iterator<Item = ChunkPos>> {
+        ensure!(layer <= self, "generation layer is beyond its target");
+        let radius = if layer == self {
+            0
+        } else {
+            self.accumulated()
+                .iter()
+                .rposition(|&dependency| dependency >= layer)
+                .context("generation layer has no accumulated dependency")?
+        };
+        let radius = i32::try_from(radius).context("generation radius is too large")?;
+        let min_x = center
+            .x
+            .checked_sub(radius)
+            .context("generation layer X overflow")?;
+        let max_x = center
+            .x
+            .checked_add(radius)
+            .context("generation layer X overflow")?;
+        let min_z = center
+            .z
+            .checked_sub(radius)
+            .context("generation layer Z overflow")?;
+        let max_z = center
+            .z
+            .checked_add(radius)
+            .context("generation layer Z overflow")?;
+        Ok((min_x..=max_x).flat_map(move |x| (min_z..=max_z).map(move |z| ChunkPos { x, z })))
+    }
+
     pub fn block_write_radius(self) -> Option<i32> {
         match self {
             Terrain => Some(0),
@@ -2855,6 +2895,40 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn generation_layer_positions_are_ordered_and_checked() -> Result<()> {
+        let center = ChunkPos { x: -3, z: 4 };
+        assert_eq!(
+            Full.generation_layer_positions(Features, center)?
+                .collect::<Vec<_>>(),
+            vec![
+                ChunkPos { x: -4, z: 3 },
+                ChunkPos { x: -4, z: 4 },
+                ChunkPos { x: -4, z: 5 },
+                ChunkPos { x: -3, z: 3 },
+                ChunkPos { x: -3, z: 4 },
+                ChunkPos { x: -3, z: 5 },
+                ChunkPos { x: -2, z: 3 },
+                ChunkPos { x: -2, z: 4 },
+                ChunkPos { x: -2, z: 5 },
+            ],
+        );
+        let edge = ChunkPos {
+            x: i32::MAX,
+            z: i32::MIN,
+        };
+        assert_eq!(
+            Features
+                .generation_layer_positions(Features, edge)?
+                .collect::<Vec<_>>(),
+            [edge]
+        );
+        assert!(Full.generation_layer_positions(Features, edge).is_err());
+        assert!(Features.generation_layer_positions(Light, center).is_err());
+        Ok(())
+    }
+
     #[test]
     fn overlapping_requests_are_batched_without_partial_updates() {
         let requests = [

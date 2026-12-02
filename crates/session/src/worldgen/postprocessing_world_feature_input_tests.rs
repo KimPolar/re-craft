@@ -6367,6 +6367,41 @@ fn java_features_region_requires_a_captured_chunk_for_saved_terrain() {
 }
 
 #[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn java_generation_layer_visits_match_the_generation_plan() -> Result<()> {
+    use crate::worldgen::schedule::GenerationStage;
+    use std::fmt::Write as _;
+
+    let output = tests::java_results(
+        "ChunkGenerationLayerOracle",
+        include_str!("../../tests/java/ChunkGenerationLayerOracle.java"),
+    );
+    let mut lines = output.into_iter();
+    let center = ChunkPos { x: -3, z: 4 };
+    for (target_index, target) in GenerationStage::ALL.into_iter().enumerate() {
+        for (layer_index, layer) in GenerationStage::ALL
+            .into_iter()
+            .enumerate()
+            .take(target_index + 1)
+        {
+            let positions: Vec<_> = target.generation_layer_positions(layer, center)?.collect();
+            let mut expected = format!("L {target_index} {layer_index} {}", positions.len());
+            for pos in positions {
+                write!(&mut expected, " {},{}", pos.x, pos.z)?;
+            }
+            assert_eq!(
+                lines.next().as_deref(),
+                Some(expected.as_str()),
+                "{target:?} {layer:?}"
+            );
+        }
+    }
+    assert_eq!(lines.next().as_deref(), Some("W true true true"));
+    assert_eq!(lines.next(), None);
+    Ok(())
+}
+
+#[test]
 fn distant_full_chunks_are_preserved_only_when_features_do_not_read_them() -> Result<()> {
     use native_core::random::DecorationRandom;
     use native_resources::{feature_order::FeatureSchedule, packs::ResourceId};

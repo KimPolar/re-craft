@@ -12698,6 +12698,11 @@ impl LoadedSession {
         self.experience_orbs.set_player_uuid(uuid);
     }
 
+    /// Current player identity, if it has been established for this session.
+    pub fn player_uuid(&self) -> Option<[i32; 4]> {
+        self.player_uuid
+    }
+
     pub fn set_item_damage_rules(
         &mut self,
         items: Arc<native_resources::item_registry::ItemRegistry>,

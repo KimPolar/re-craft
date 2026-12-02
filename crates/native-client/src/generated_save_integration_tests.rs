@@ -5301,6 +5301,11 @@ fn verify_live_missing_terrain(
         "bound light was stale"
     );
     let inputs = MissingGenerationSpawnInputs::capture(session)?;
+    let player_uuid = inputs.player_uuid.context("test player UUID is missing")?;
+    ensure!(
+        session.player_uuid() == Some(player_uuid),
+        "spawn input captured a different player"
+    );
     let duplicate = match MissingGenerationObservedSpawnWorker::start(
         staged,
         streamer,
@@ -5355,6 +5360,10 @@ fn verify_live_missing_terrain(
     ensure!(
         spawned.is_current(streamer, session, &inputs),
         "observed spawn was stale"
+    );
+    ensure!(
+        spawned.reserves_uuid(player_uuid),
+        "observed spawn did not reserve the player UUID"
     );
     let [spawn] = spawned.spawns() else {
         anyhow::bail!("observed spawn worker returned the wrong number of chunks")
@@ -5411,9 +5420,24 @@ fn verify_live_missing_terrain(
         error.to_string().contains("stale"),
         "unexpected transition error"
     );
-    let spawned = spawned
+    let mut spawned = spawned
         .into_postprocessing(streamer, session, &inputs)
         .map_err(|(_, error)| error)?;
+    let mut changed_player = player_uuid;
+    changed_player[0] ^= 1;
+    session.set_player_uuid(Some(changed_player));
+    let changed_player_inputs = MissingGenerationSpawnInputs::capture(session)?;
+    ensure!(
+        spawned
+            .rebase_inputs(streamer, session, &changed_player_inputs)
+            .is_err(),
+        "spawn was rebased after the player identity changed"
+    );
+    session.set_player_uuid(Some(player_uuid));
+    ensure!(
+        spawned.is_current(streamer, session, &inputs),
+        "restoring the player invalidated the spawn"
+    );
     let spawned = spawned.verify_observed_fresh_workers_rejected(streamer, session, target)?;
     let post_inputs = MissingGenerationPostprocessingInputs::capture(session)?;
     ensure!(post_inputs.spawn == inputs, "postprocessing inputs differ");

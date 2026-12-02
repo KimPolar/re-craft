@@ -2834,21 +2834,33 @@ pub(crate) struct MissingGenerationSpawnInputs {
     pub clocks: BTreeMap<native_resources::packs::ResourceId, i64>,
     pub border: native_session::respawn::RespawnBorder,
     pub last_update: i64,
+    pub player_uuid: Option<[i32; 4]>,
 }
 
 impl MissingGenerationSpawnInputs {
-    fn from_timing(timing: native_session::loaded::LiveGenerationTiming) -> Self {
+    fn from_timing(
+        timing: native_session::loaded::LiveGenerationTiming,
+        player_uuid: Option<[i32; 4]>,
+    ) -> Self {
         Self {
             spawn_mobs: timing.spawn_mobs,
             clocks: timing.clocks,
             border: timing.border,
             last_update: timing.game_time,
+            player_uuid,
         }
     }
 
     /// Sample all spawn inputs from the same running session boundary.
     pub fn capture(session: &LoadedSession) -> Result<Self> {
-        Ok(Self::from_timing(session.live_generation_timing()?))
+        Ok(Self::from_timing(
+            session.live_generation_timing()?,
+            session.player_uuid(),
+        ))
+    }
+
+    fn initial_used_uuids(&self) -> BTreeSet<[i32; 4]> {
+        self.player_uuid.into_iter().collect()
     }
 
     fn captured(&self) -> crate::fresh_generation::existing::CapturedCreatureSpawnInputs<'_> {
@@ -2877,6 +2889,7 @@ impl ObservedSpawnedMissingGeneration {
         };
         !self.spawns.is_empty()
             && self.inputs.spawn_mobs == inputs.spawn_mobs
+            && self.inputs.player_uuid == inputs.player_uuid
             && self.spawns.iter().all(|spawn| {
                 self.terrain
                     .batch
@@ -2903,6 +2916,11 @@ impl ObservedSpawnedMissingGeneration {
 
     pub fn spawns(&self) -> &[crate::fresh_generation::existing::CapturedCompletedSpawn] {
         &self.spawns
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserves_uuid(&self, uuid: [i32; 4]) -> bool {
+        self.used_uuids.contains(&uuid)
     }
 
     /// Transfer the same terrain, observed light and feature provenance to
@@ -3071,7 +3089,7 @@ impl MissingGenerationObservedSpawnWorker {
                                 .construction,
                         )
                     };
-                    let mut used_uuids = BTreeSet::new();
+                    let mut used_uuids = worker_inputs.initial_used_uuids();
                     let light = terrain
                         .sealed_light
                         .as_mut()
@@ -3171,8 +3189,8 @@ pub(crate) struct SpawnedMissingGeneration {
     initialized: InitializedMissingGenerationLight,
     inputs: MissingGenerationSpawnInputs,
     spawns: Vec<crate::fresh_generation::existing::CapturedCompletedSpawn>,
-    // Include attempted constructions as well as completed creatures so a
-    // later neighbor uses the same uniqueness set as the original batch.
+    // Include the player and attempted constructions so a later neighbor
+    // uses the same uniqueness set as the original batch.
     used_uuids: BTreeSet<[i32; 4]>,
 }
 
@@ -3226,6 +3244,7 @@ impl SpawnedMissingGeneration {
     fn dependencies_match(&self, inputs: &MissingGenerationSpawnInputs) -> bool {
         !self.spawns.is_empty()
             && self.inputs.spawn_mobs == inputs.spawn_mobs
+            && self.inputs.player_uuid == inputs.player_uuid
             && self.spawns.iter().all(|spawn| {
                 spawn.matches_state(
                     &self.initialized.state.batch,
@@ -3263,7 +3282,8 @@ impl SpawnedMissingGeneration {
     }
 
     /// Reuse a completed spawn after time advances only when every spawn's
-    /// actual rule, clock, border and terrain dependencies still match.
+    /// actual rule, clock, border, player identity and terrain dependencies
+    /// still match.
     /// Empty spawn passes do not depend on clocks or the border; planned mob
     /// spawns retain their precise proof. Later postprocessing still needs its
     /// own timing and live-effect reconciliation.
@@ -3394,7 +3414,7 @@ impl MissingGenerationSpawnWorker {
                                 .construction,
                         )
                     };
-                    let mut used_uuids = BTreeSet::new();
+                    let mut used_uuids = worker_inputs.initial_used_uuids();
                     let mut spawns = Vec::with_capacity(positions.len());
                     for position in positions {
                         spawns.push(initialized.state.generator.complete_captured_spawn(
@@ -3511,7 +3531,7 @@ impl MissingGenerationPostprocessingInputs {
         let next_sub_tick = timing.next_sub_tick;
         let water_source_conversion = timing.water_source_conversion;
         Ok(Self {
-            spawn: MissingGenerationSpawnInputs::from_timing(timing),
+            spawn: MissingGenerationSpawnInputs::from_timing(timing, session.player_uuid()),
             game_time,
             next_sub_tick,
             water_source_conversion,

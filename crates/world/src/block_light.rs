@@ -930,6 +930,8 @@ pub fn skips_light_check_for_edit(a: &BlockState, b: &BlockState) -> Option<bool
             "minecraft:air"
                 | "minecraft:cave_air"
                 | "minecraft:void_air"
+                | "minecraft:water"
+                | "minecraft:sulfur_spike"
                 | "minecraft:cauldron"
                 | "minecraft:potted_red_mushroom"
                 | "minecraft:cave_vines"

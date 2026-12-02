@@ -2757,6 +2757,167 @@ fn interrupted_solid_sulfur_updates_preserve_registered_light() -> Result<()> {
 }
 
 #[test]
+fn interrupted_waterlogged_spike_features_preserve_light_and_reject_other_writes() -> Result<()> {
+    struct SpikeTags;
+    impl ResourceProvider for SpikeTags {
+        fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+            Ok(path
+                .contains("blocks_motion_in_heightmap")
+                .then(|| br#"{"values":["minecraft:stone","minecraft:sulfur_spike"]}"#.to_vec()))
+        }
+    }
+
+    fn classify(state: &BlockState) -> Option<(bool, bool)> {
+        match state.name.as_str() {
+            "minecraft:water" | "minecraft:sulfur_spike" => Some((false, false)),
+            _ => fixture_state(state),
+        }
+    }
+
+    fn spike(direction: &str, thickness: &str, waterlogged: bool) -> BlockState {
+        BlockState {
+            name: "minecraft:sulfur_spike".into(),
+            properties: [
+                ("vertical_direction".into(), direction.into()),
+                ("thickness".into(), thickness.into()),
+                ("waterlogged".into(), waterlogged.to_string()),
+            ]
+            .into(),
+        }
+    }
+
+    let blocks = ["air", "stone", "water", "sulfur_spike"]
+        .into_iter()
+        .map(|name| format!("minecraft:{name}"))
+        .collect();
+    let motion = HeightmapTags::load(&mut SpikeTags, &blocks)?;
+    let tags = ore_tags();
+    for has_sky in [false, true] {
+        for registered in [false, true] {
+            let (terrain, stage, original) = fixture(true, "none");
+            let neighbor = ChunkPos { x: 1, z: 0 };
+            let retained = ChunkPos { x: 5, z: 0 };
+            let mut added = stone_feature_neighbor(neighbor);
+            let source_water = BlockState {
+                name: "minecraft:water".into(),
+                properties: [("level".into(), "0".into())].into(),
+            };
+            let source = added.world.intern_state(source_water.clone());
+            Arc::make_mut(
+                Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap())
+                    .sections
+                    .get_mut(&0)
+                    .unwrap(),
+            )
+            .blocks
+            .as_mut()
+            .unwrap()
+            .fill(source);
+            let flowing = added.world.intern_state(BlockState {
+                name: "minecraft:water".into(),
+                properties: [("level".into(), "1".into())].into(),
+            });
+            added.world.set_block_id(31, 7, 0, flowing)?;
+            let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+            append.insert(&added)?;
+            let (terrain, stage, _) = append.finish()?;
+            let registrations = if registered {
+                vec![original, neighbor]
+            } else {
+                vec![original]
+            };
+            let engine = observed_feature_light_using(
+                &terrain,
+                &registrations,
+                retained,
+                has_sky,
+                |state| classify(state).map(|(air, _)| air),
+            )?;
+
+            let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+            let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+            let mut writes = Vec::new();
+            for direction in ["up", "down"] {
+                for thickness in ["tip_merge", "tip", "frustum", "middle", "base"] {
+                    let pos = [16 + writes.len() as i32, 7, 0];
+                    let state = spike(direction, thickness, true);
+                    region.set_proto_block_for_test(pos, &state)?;
+                    writes.push((pos, state));
+                }
+            }
+            region.finish()?;
+            let (after, resumed, proof) = input.reconcile_light_invariant_features_proved_with(
+                &terrain,
+                &stage,
+                &BTreeSet::new(),
+                &mut classify,
+            )?;
+            for (pos, state) in &writes {
+                assert_eq!(after.world.block(pos[0], pos[1], pos[2]), Some(state));
+                assert_eq!(resumed.world.block(pos[0], pos[1], pos[2]), Some(state));
+                assert_eq!(
+                    terrain.world.block(pos[0], pos[1], pos[2]),
+                    Some(&source_water)
+                );
+            }
+            assert_eq!(resumed.light_checks, stage.light_checks);
+            let rebound = engine.rebase_after_light_invariant_features(&proof, &terrain, &after)?;
+            assert!(rebound.verify_terrain(&after).is_ok());
+            assert_eq!(rebound.is_registered(neighbor), registered);
+            assert!(rebound.tracker().snapshot() == engine.tracker().snapshot());
+            assert!(rebound.tracker().has_pending_saved_data(retained));
+            assert_eq!(rebound.sky_sources(), engine.sky_sources());
+
+            for (position, state) in [
+                ([17, 7, 0], spike("up", "tip", false)),
+                ([31, 7, 0], spike("up", "tip", true)),
+            ] {
+                let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+                let mut region =
+                    input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+                region.set_proto_block_for_test([16, 7, 0], &spike("up", "tip", true))?;
+                region.set_proto_block_for_test(position, &state)?;
+                region.finish()?;
+                assert!(
+                    input
+                        .reconcile_light_invariant_features_proved_with(
+                            &terrain,
+                            &stage,
+                            &BTreeSet::new(),
+                            &mut classify,
+                        )
+                        .is_err()
+                );
+                assert_eq!(terrain.world.block(16, 7, 0), Some(&source_water));
+                assert!(engine.verify_terrain(&terrain).is_ok());
+            }
+        }
+    }
+
+    let (terrain, stage, converted) = fixture(true, "water");
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([converted]))?;
+    region.set_proto_block_for_test([0, 10, 0], &spike("up", "tip", true))?;
+    region.finish()?;
+    let error = match input.reconcile_light_invariant_features_proved_with(
+        &terrain,
+        &stage,
+        &BTreeSet::new(),
+        &mut classify,
+    ) {
+        Ok(_) => panic!("converted spike write must be rejected"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("converted: true"));
+    assert_eq!(stage.world.block(0, 10, 0).unwrap().name, "minecraft:water");
+    Ok(())
+}
+
+#[test]
 fn interrupted_unlit_water_features_preserve_observed_light() -> Result<()> {
     use native_resources::lake_feature::LakeWorld;
 
@@ -3226,6 +3387,112 @@ fn proto_feature_light_trace() -> Vec<String> {
         }
     }
     trace
+}
+
+fn proto_spike_feature_trace() -> Vec<String> {
+    use crate::worldgen::schedule::GenerationStage;
+    use native_world::fluid::{FluidKind, FluidState};
+
+    let mut trace = Vec::new();
+    for (name, stage) in [
+        ("terrain", GenerationStage::Terrain),
+        ("features", GenerationStage::Features),
+        ("initialize_light", GenerationStage::InitializeLight),
+    ] {
+        for level in 0..16 {
+            let water = BlockState {
+                name: "minecraft:water".into(),
+                properties: [("level".into(), level.to_string())].into(),
+            };
+            for direction in ["up", "down"] {
+                for thickness in ["tip_merge", "tip", "frustum", "middle", "base"] {
+                    for wet in [false, true] {
+                        let spike = BlockState {
+                            name: "minecraft:sulfur_spike".into(),
+                            properties: [
+                                ("vertical_direction".into(), direction.into()),
+                                ("thickness".into(), thickness.into()),
+                                ("waterlogged".into(), wet.to_string()),
+                            ]
+                            .into(),
+                        };
+                        let skip =
+                            native_world::block_light::skips_light_check_for_edit(&water, &spike)
+                                .unwrap();
+                        assert_eq!(skip, wet);
+                        assert_eq!(
+                            native_world::block_light::skips_light_check_for_edit(&spike, &water),
+                            Some(wet)
+                        );
+                        assert_eq!(
+                            native_world::block_light::same_light_behavior(&water, &spike),
+                            Some(wet)
+                        );
+                        let (fluid, source, amount) = match FluidState::from_block(&spike).unwrap()
+                        {
+                            Some(fluid) => {
+                                assert_eq!(fluid.kind, FluidKind::Water);
+                                assert!(!fluid.falling);
+                                ("minecraft:water", fluid.source, fluid.amount)
+                            }
+                            None => ("minecraft:empty", false, 0),
+                        };
+                        let checks = stage >= GenerationStage::InitializeLight && !skip;
+                        trace.push(format!(
+                            "{name} {level} {direction} {thickness} {wet} {} 0 false true false {fluid} {source} {amount}",
+                            u8::from(checks),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    trace
+}
+
+#[test]
+fn water_and_sulfur_spike_light_and_fluid_states_are_consistent() {
+    assert_eq!(proto_spike_feature_trace().len(), 960);
+    let invalid_water = BlockState {
+        name: "minecraft:water".into(),
+        properties: [("level".into(), "16".into())].into(),
+    };
+    let spike = BlockState {
+        name: "minecraft:sulfur_spike".into(),
+        properties: [
+            ("vertical_direction".into(), "up".into()),
+            ("thickness".into(), "tip".into()),
+            ("waterlogged".into(), "true".into()),
+        ]
+        .into(),
+    };
+    assert_eq!(
+        native_world::block_light::skips_light_check_for_edit(&invalid_water, &spike),
+        None
+    );
+    let mut invalid_spike = spike.clone();
+    invalid_spike
+        .properties
+        .insert("thickness".into(), "invalid".into());
+    let water = BlockState {
+        name: "minecraft:water".into(),
+        properties: [("level".into(), "0".into())].into(),
+    };
+    assert_eq!(
+        native_world::block_light::skips_light_check_for_edit(&water, &invalid_spike),
+        None
+    );
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn water_and_sulfur_spike_light_and_fluid_states_match_java() {
+    let java = super::tests::java_results(
+        "ProtoSpikeFeatureOracle",
+        include_str!("../../tests/java/ProtoSpikeFeatureOracle.java"),
+    );
+    assert_eq!(proto_spike_feature_trace(), java);
 }
 
 #[test]

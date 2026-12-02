@@ -1430,6 +1430,19 @@ impl CapturedPostprocessingFeatureInput {
                     )
                 )
                 && native_world::block_light::skips_light_check_for_edit(old, new) == Some(true);
+            let waterlogged_spike_write = !write.converted
+                && old.name == "minecraft:water"
+                && old.properties.len() == 1
+                && old.properties.get("level").map(String::as_str) == Some("0")
+                && new.name == "minecraft:sulfur_spike"
+                && new.properties.get("waterlogged").map(String::as_str) == Some("true")
+                && matches!(
+                    write.kind,
+                    CapturedGenerationWriteKind::Feature(
+                        super::CapturedFeatureWriteKind::ChunkSetBlock
+                    )
+                )
+                && native_world::block_light::skips_light_check_for_edit(old, new) == Some(true);
             let unlit_water_write = !write.converted
                 && unlit_arrivals.contains(&position)
                 && known_solid
@@ -1527,6 +1540,7 @@ impl CapturedPostprocessingFeatureInput {
             ensure!(
                 sulfur_write
                     || solid_sulfur_write
+                    || waterlogged_spike_write
                     || unlit_write
                     || matches!(
                         write.kind,
@@ -1534,10 +1548,12 @@ impl CapturedPostprocessingFeatureInput {
                             super::CapturedFeatureWriteKind::DirectSection
                         )
                     ),
-                "feature block updates need callback reconciliation at {:?}: {} -> {} (converted: {})",
+                "feature block updates need callback reconciliation at {:?}: {}{:?} -> {}{:?} (converted: {})",
                 write.position,
                 old.name,
+                old.properties,
                 new.name,
+                new.properties,
                 write.converted
             );
             ensure!(

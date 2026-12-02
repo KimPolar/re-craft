@@ -6357,6 +6357,11 @@ fn java_features_region_requires_a_captured_chunk_for_saved_terrain() {
             "distance-four=true",
             "distance-eight=true",
             "distance-nine-unavailable=true",
+            "entity-full-proto-distance-four=true",
+            "entity-distance-eight=true",
+            "entity-distance-nine-unavailable=true",
+            "uncaptured-entity-unavailable=true",
+            "level-chunk-ignores-entity=true",
         ]
     );
 }
@@ -7201,7 +7206,10 @@ fn converted_feature_entity_records_preserve_existing_and_protochunk_entries() -
     Arc::make_mut(&mut terrain.generated_entities).insert(original, Arc::new(vec![old.clone()]));
     let neighbor = ChunkPos { x: 1, z: 0 };
     let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
-    append.insert(&tests::append_chunk(neighbor, 42))?;
+    let mut added_chunk = tests::append_chunk(neighbor, 42);
+    Arc::make_mut(added_chunk.world.chunks.get_mut(&neighbor).unwrap()).status =
+        Some("minecraft:terrain".into());
+    append.insert(&added_chunk)?;
     let (terrain, stage, _) = append.finish()?;
     let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
     let tags = ore_tags();

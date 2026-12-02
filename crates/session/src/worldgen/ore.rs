@@ -4319,13 +4319,19 @@ impl DecorationRegion<'_> {
         record: super::GeneratedEntityRecord,
     ) -> Result<()> {
         let destination = chunk(block_position);
+        if self.world.missing_chunks.contains(&destination)
+            || self
+                .world
+                .chunks
+                .get(&destination)
+                .is_none_or(|chunk| chunk.position != destination)
+        {
+            self.failed = true;
+            bail!("generated entity destination chunk is incomplete");
+        }
         if self.target.converted_feature_chunks.contains(&destination) {
             // LevelChunk.addEntity is a no-op. WorldGenRegion still returns
             // success, and does not serialize the entity into a protochunk.
-            if !self.world.chunks.contains_key(&destination) {
-                self.failed = true;
-                bail!("generated entity destination chunk is missing");
-            }
             return Ok(());
         }
         let result = super::stage_generated_entity(
@@ -12377,6 +12383,86 @@ mod tests {
                 .is_err()
         );
         assert!(invalid.finish().is_err());
+    }
+
+    #[test]
+    fn generated_entities_require_a_known_proto_or_converted_chunk() -> Result<()> {
+        use super::super::GeneratedEntityRecord;
+        use native_persistence::nbt::Tag;
+
+        let (mut terrain, tags, motion, _) = fixture();
+        let center = ChunkPos { x: 0, z: 0 };
+        Arc::make_mut(
+            Arc::make_mut(&mut terrain.world)
+                .chunks
+                .get_mut(&center)
+                .unwrap(),
+        )
+        .status = Some("minecraft:full".into());
+        let original = Arc::clone(&terrain.generated_entities);
+        let writable = BTreeSet::from([center]);
+        let mut region = terrain.decoration_region(&tags, &motion, writable.clone())?;
+        let error = region
+            .record_generated_entity([0, 5, 0], GeneratedEntityRecord::Saved(Tag::Compound(vec![])))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("LevelChunk reconciliation"));
+        assert!(region.finish().is_err());
+        assert!(Arc::ptr_eq(&original, &terrain.generated_entities));
+
+        for unknown in [None, Some("minecraft:unknown_stage".into())] {
+            Arc::make_mut(
+                Arc::make_mut(&mut terrain.world)
+                    .chunks
+                    .get_mut(&center)
+                    .unwrap(),
+            )
+            .status = unknown;
+            let mut region = terrain.decoration_region(&tags, &motion, writable.clone())?;
+            let error = region
+                .record_generated_entity([0, 5, 0], GeneratedEntityRecord::Passenger)
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("status is unknown"));
+            assert!(region.finish().is_err());
+            assert!(Arc::ptr_eq(&original, &terrain.generated_entities));
+        }
+        Arc::make_mut(
+            Arc::make_mut(&mut terrain.world)
+                .chunks
+                .get_mut(&center)
+                .unwrap(),
+        )
+        .status = Some("minecraft:full".into());
+
+        // A caller that already converted the chunk has explicit LevelChunk
+        // evidence. Java accepts addFreshEntity without serializing the entity.
+        terrain.converted_feature_chunks = Arc::new(BTreeSet::from([center]));
+        let mut region = terrain.decoration_region(&tags, &motion, writable.clone())?;
+        region.record_generated_entity([0, 5, 0], GeneratedEntityRecord::Saved(Tag::Int(9)))?;
+        region.finish()?;
+        assert!(Arc::ptr_eq(&original, &terrain.generated_entities));
+
+        Arc::make_mut(&mut terrain.world).missing_chunks.insert(center);
+        let mut region = terrain.decoration_region(&tags, &motion, writable)?;
+        assert!(
+            region
+                .record_generated_entity([0, 5, 0], GeneratedEntityRecord::Passenger)
+                .is_err()
+        );
+        assert!(region.finish().is_err());
+        assert!(Arc::ptr_eq(&original, &terrain.generated_entities));
+
+        let world = Arc::make_mut(&mut terrain.world);
+        world.missing_chunks.remove(&center);
+        Arc::make_mut(world.chunks.get_mut(&center).unwrap()).position = ChunkPos { x: 1, z: 0 };
+        let mut region = terrain.decoration_region(&tags, &motion, BTreeSet::from([center]))?;
+        assert!(
+            region
+                .record_generated_entity([0, 5, 0], GeneratedEntityRecord::Passenger)
+                .is_err()
+        );
+        assert!(region.finish().is_err());
+        assert!(Arc::ptr_eq(&original, &terrain.generated_entities));
+        Ok(())
     }
 
     #[test]

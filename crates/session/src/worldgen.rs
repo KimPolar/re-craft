@@ -202,9 +202,25 @@ fn stage_generated_entity(
         x: x.div_euclid(16),
         z: z.div_euclid(16),
     };
+    let chunk = world
+        .chunks
+        .get(&target)
+        .context("generated entity destination chunk is missing")?;
     ensure!(
-        world.chunks.contains_key(&target),
-        "generated entity destination chunk is missing"
+        chunk.position == target && !world.missing_chunks.contains(&target),
+        "generated entity destination chunk is incomplete"
+    );
+    let status = chunk
+        .status
+        .as_deref()
+        .and_then(schedule::GenerationStage::from_id)
+        .context("generated entity destination status is unknown")?;
+    // A FULL status alone does not prove whether Java supplied a ProtoChunk
+    // or a LevelChunk. The latter ignores addEntity and must be handled only
+    // by a caller holding explicit conversion evidence.
+    ensure!(
+        status < schedule::GenerationStage::Full,
+        "generated entity destination needs LevelChunk reconciliation"
     );
     if let GeneratedEntityRecord::Saved(data) = addition.record {
         ensure!(

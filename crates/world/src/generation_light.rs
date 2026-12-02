@@ -614,6 +614,17 @@ impl VisibleLightSnapshot {
         Some(same(&left.block, &right.block) && same(&left.sky, &right.sky))
     }
 
+    /// Check that every column in an earlier revision is still covered with
+    /// the same visible layers. Additional columns may have been captured.
+    pub fn contains_visible_snapshot(&self, earlier: &Self) -> bool {
+        self.has_block == earlier.has_block
+            && self.has_sky == earlier.has_sky
+            && earlier
+                .columns
+                .keys()
+                .all(|&pos| earlier.same_complete_column(self, pos) == Some(true))
+    }
+
     /// Apply empty-to-nonempty section events to updating storage. The caller
     /// supplies the actual event order and only previously empty sections;
     /// no removals, queued saved layers or concurrent updates may be pending.
@@ -2130,6 +2141,38 @@ mod tests {
         assert_eq!(before.sky_light([-2, 2, 0]), Some(7));
         assert_eq!(after.sky_light([-1, 2, 0]), Some(3));
         assert_eq!(after.sky_light([-2, 2, 0]), Some(12));
+    }
+
+    #[test]
+    fn visible_snapshot_extension_preserves_covered_layers_and_channels() {
+        let center = ChunkPos { x: 0, z: 0 };
+        let neighbor = ChunkPos { x: 1, z: 0 };
+        let mut original = VisibleLightSnapshot::new(true, true);
+        original.insert_complete_column(
+            center,
+            VisibleLightColumn::new(BTreeMap::from([(0, layer(7))]), BTreeMap::new()),
+        );
+        let mut expanded = original.clone();
+        expanded.insert_complete_column(neighbor, VisibleLightColumn::default());
+        assert!(expanded.contains_visible_snapshot(&original));
+        assert!(!original.contains_visible_snapshot(&expanded));
+
+        let mut changed = expanded.clone();
+        changed.insert_complete_column(
+            center,
+            VisibleLightColumn::new(BTreeMap::from([(0, layer(8))]), BTreeMap::new()),
+        );
+        assert!(!changed.contains_visible_snapshot(&original));
+        let mut zero_allocated = expanded.clone();
+        zero_allocated.insert_complete_column(
+            center,
+            VisibleLightColumn::new(
+                BTreeMap::from([(0, layer(7))]),
+                BTreeMap::from([(0, layer(0))]),
+            ),
+        );
+        assert!(!zero_allocated.contains_visible_snapshot(&original));
+        assert!(!VisibleLightSnapshot::new(true, false).contains_visible_snapshot(&original));
     }
     #[test]
     fn absent_layers_use_engine_defaults_but_unknown_columns_do_not() {

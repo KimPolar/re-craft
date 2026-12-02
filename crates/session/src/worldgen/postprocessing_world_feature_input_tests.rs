@@ -2247,6 +2247,241 @@ fn feature_light_rebind_rejects_unobserved_retained_chunk_changes() -> Result<()
 }
 
 #[test]
+fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Result<()> {
+    use native_core::random::DecorationRandom;
+    use native_resources::{feature_order::FeatureSchedule, packs::ResourceId};
+    use native_world::generation_light::{
+        LightChannel, QueuedLightEvent, QueuedSectionLightTracker,
+    };
+
+    struct MushroomData;
+    impl ResourceProvider for MushroomData {
+        fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+            if path == "data/minecraft/worldgen/biome/plains.json" {
+                return Ok(Some(serde_json::to_vec(&serde_json::json!({
+                    "features": [[{
+                        "feature": {
+                            "type": "minecraft:simple_block",
+                            "to_place": {"id": "minecraft:brown_mushroom"}
+                        },
+                        "placement": [{"type": "minecraft:offset", "x": 8, "y": 8, "z": 8}]
+                    }]]
+                }))?));
+            }
+            if path == "data/minecraft/tags/block/overrides_mushroom_light_requirement.json" {
+                return Ok(Some(br#"{"values":[]}"#.to_vec()));
+            }
+            Tags.read_data(path)
+        }
+    }
+
+    let plains = ResourceId::parse("minecraft:plains")?;
+    let schedule = FeatureSchedule::load(&mut MushroomData, &[plains.clone()], &BTreeSet::new())?;
+    let mut biomes = crate::worldgen::BiomeNeighborhood::new(42, 0, 16)?;
+    for z in -1..=1 {
+        for x in -1..=1 {
+            biomes.insert(Arc::new(crate::worldgen::QuartBiomeChunk::from_values(
+                [x, z],
+                42,
+                0,
+                16,
+                vec![plains.clone(); 64],
+            )?))?;
+        }
+    }
+    let mut random = DecorationRandom::new(0);
+    let plan = crate::worldgen::DecorationPlan {
+        origin: [0, 0, 0],
+        decoration_seed: random.set_decoration_seed(42, 0, 0),
+        features: schedule.select([&plains]),
+        schedule: &schedule,
+        biomes: &biomes,
+        generator_min_y: 0,
+        generator_height: 16,
+        sea_level: 8,
+    };
+    let registry = [
+        "minecraft:air",
+        "minecraft:cave_air",
+        "minecraft:void_air",
+        "minecraft:stone",
+        "minecraft:diamond_ore",
+        "minecraft:bee_nest",
+        "minecraft:beehive",
+        "minecraft:brown_mushroom",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let prepared = crate::worldgen::PreparedDecoration::load(
+        &mut MushroomData,
+        &plan,
+        &registry,
+        &mut |value| {
+            Ok(BlockState {
+                name: value
+                    .as_str()
+                    .or_else(|| value.get("id").and_then(serde_json::Value::as_str))
+                    .unwrap()
+                    .to_owned(),
+                properties: Default::default(),
+            })
+        },
+    )?;
+
+    let (terrain, stage, original) = fixture(true, "none");
+    let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+    for z in -1..=1 {
+        for x in -1..=1 {
+            let position = ChunkPos { x, z };
+            if position != original {
+                append.insert(&stone_feature_neighbor(position))?;
+            }
+        }
+    }
+    let (terrain, stage, _) = append.finish()?;
+    // A deliberately bright saved block-light layer makes the mushroom fail
+    // its light check without performing a block update.
+    let mut tracker = QueuedSectionLightTracker::fresh(true, false, []).unwrap();
+    tracker.cover_chunk_halo(original).unwrap();
+    tracker
+        .apply_events(&[
+            QueuedLightEvent::Queue {
+                channel: LightChannel::Block,
+                position: original,
+                section_y: 0,
+                bytes: Some(Arc::new([0xff; native_world::loaded::LIGHT_BYTES])),
+            },
+            QueuedLightEvent::SectionStatus {
+                position: original,
+                section_y: 0,
+                nonempty: true,
+            },
+            QueuedLightEvent::Enable {
+                position: original,
+                enabled: true,
+                highest_source_y: None,
+            },
+        ])
+        .unwrap();
+    let bright = crate::worldgen::QueuedGenerationLightEngine::new(
+        &terrain,
+        tracker,
+        [original],
+        Default::default(),
+        false,
+        |state| fixture_state(state).map(|(air, _)| air),
+    )?;
+    let dark = observed_feature_light(&terrain, &[original], original, false)?;
+    assert_eq!(
+        bright.tracker().snapshot().raw_brightness([8, 8, 8], 0),
+        Some(15)
+    );
+    assert_eq!(
+        dark.tracker().snapshot().raw_brightness([8, 8, 8], 0),
+        Some(0)
+    );
+
+    let mut without_light = terrain.captured_postprocessing_feature_input(&stage)?;
+    assert!(without_light.execute_prepared(&prepared, false).is_err());
+    assert!(Arc::ptr_eq(&without_light.terrain.world, &stage.world));
+    assert!(
+        without_light
+            .execute_prepared_with_visible_light(
+                &prepared,
+                false,
+                &native_world::generation_light::VisibleLightSnapshot::new(true, false),
+            )
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&without_light.terrain.world, &stage.world));
+
+    let mut drained_stage = stage.clone();
+    drained_stage.light_checkpoint = Some(super::PostprocessingLightCheckpoint {
+        world: Arc::clone(&stage.world),
+        visible: bright.tracker().snapshot().clone(),
+        sky_sources: Default::default(),
+        drained_checks: 0,
+    });
+    let mut drained_input = terrain.captured_postprocessing_feature_input(&drained_stage)?;
+    assert!(
+        drained_input
+            .execute_prepared_with_visible_light(&prepared, false, bright.tracker().snapshot())
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&drained_input.terrain.world, &stage.world));
+
+    let mut subset_stage = stage.clone();
+    subset_stage.light = Some(bright.snapshot(&terrain, [original])?);
+    let (after, next, rebound, placements) = terrain
+        .execute_postprocessing_features_with_observed_light_using(
+            &subset_stage,
+            &prepared,
+            false,
+            &bright,
+            &mut fixture_state,
+        )?;
+    assert_eq!(placements, [false]);
+    assert!(after.completed_decoration.contains(&original));
+    assert!(!terrain.completed_decoration.contains(&original));
+    assert_eq!(next.world.block(8, 8, 8).unwrap().name, "minecraft:air");
+    assert!(rebound.verify_terrain(&after).is_ok());
+    assert!(bright.tracker().snapshot() == rebound.tracker().snapshot());
+    assert_eq!(*next.light_reads.borrow(), BTreeSet::from([original]));
+    assert!(next.light.as_ref() == Some(bright.tracker().snapshot()));
+
+    // A dark result would place a mushroom through a block update, which the
+    // direct-write reconciliation cannot yet preserve. No input is changed.
+    let mut dark_candidate = terrain.captured_postprocessing_feature_input(&stage)?;
+    assert_eq!(
+        dark_candidate.execute_prepared_with_visible_light(
+            &prepared,
+            false,
+            dark.tracker().snapshot(),
+        )?,
+        [true]
+    );
+    assert_eq!(
+        dark_candidate.terrain.world.block(8, 8, 8).unwrap().name,
+        "minecraft:brown_mushroom"
+    );
+    assert!(
+        terrain
+            .execute_postprocessing_features_with_observed_light_using(
+                &stage,
+                &prepared,
+                false,
+                &dark,
+                &mut fixture_state,
+            )
+            .is_err()
+    );
+    assert!(!terrain.completed_decoration.contains(&original));
+    assert_eq!(stage.world.block(8, 8, 8).unwrap().name, "minecraft:air");
+    assert!(dark.verify_terrain(&terrain).is_ok());
+
+    let mut stale_light = stage.clone();
+    stale_light.light = Some(dark.tracker().snapshot().clone());
+    assert!(
+        terrain
+            .execute_postprocessing_features_with_observed_light_using(
+                &stale_light,
+                &prepared,
+                false,
+                &bright,
+                &mut fixture_state,
+            )
+            .is_err()
+    );
+    assert!(bright.verify_terrain(&terrain).is_ok());
+    Ok(())
+}
+
+#[test]
 fn mixed_direct_features_reject_unsafe_proto_writes_without_mutation() -> Result<()> {
     let (terrain, stage, original) = fixture(true, "none");
     let neighbor = ChunkPos { x: 1, z: 0 };

@@ -754,6 +754,8 @@ pub struct CapturedPostprocessingFeatureInput {
     converted: BTreeSet<ChunkPos>,
     source_ticks: Arc<super::FeatureTickContext>,
     source_entities: Arc<super::FeatureBlockEntities>,
+    feature_light: Option<VisibleLightSnapshot>,
+    feature_light_reads: BTreeSet<ChunkPos>,
     source_terrain: super::CarvedTerrainWorld,
     source_tasks: BTreeMap<ChunkPos, super::postprocessing::PostprocessingTask>,
     source_required: BTreeSet<ChunkPos>,
@@ -1378,6 +1380,24 @@ impl CapturedPostprocessingFeatureInput {
         let mut result = stage.clone();
         result.source = Arc::clone(&next_terrain.world);
         result.world = Arc::new(world);
+        if !self.feature_light_reads.is_empty() {
+            let light = self
+                .feature_light
+                .as_ref()
+                .context("feature light revision is missing")?;
+            ensure!(
+                result
+                    .light
+                    .as_ref()
+                    .is_none_or(|current| light.contains_visible_snapshot(current)),
+                "feature light revision differs from postprocessing"
+            );
+            result.light = Some(light.clone());
+            result
+                .light_reads
+                .borrow_mut()
+                .extend(self.feature_light_reads.iter().copied());
+        }
         result.region.ticks = ticks.ticks.clone();
         result.block_entities = entities
             .chunks
@@ -1614,6 +1634,70 @@ impl CapturedPostprocessingFeatureInput {
         prepared.execute(&mut self.terrain, structures_enabled)
     }
 
+    /// Run the same private schedule against a fixed visible light revision.
+    /// The caller must establish that no light drain occurs during the pass;
+    /// reconciliation still has to reject changes that would invalidate it.
+    pub fn execute_prepared_with_visible_light(
+        &mut self,
+        prepared: &super::PreparedDecoration<'_, '_>,
+        structures_enabled: bool,
+        light: &VisibleLightSnapshot,
+    ) -> Result<Vec<bool>> {
+        ensure!(
+            self.source_light_checkpoint.is_none(),
+            "postprocessing light drain needs separate reconciliation"
+        );
+        ensure!(
+            self.source_light
+                .as_ref()
+                .is_none_or(|source| light.contains_visible_snapshot(source))
+                && self
+                    .feature_light
+                    .as_ref()
+                    .is_none_or(|source| source == light),
+            "feature light revision differs from earlier work"
+        );
+        let reads = RefCell::new(BTreeSet::new());
+        let block = |position: [i32; 3]| {
+            let chunk = ChunkPos {
+                x: position[0].div_euclid(16),
+                z: position[2].div_euclid(16),
+            };
+            ensure!(
+                light.column(chunk).is_some(),
+                "block-light column not captured"
+            );
+            let value = light
+                .block_light(position)
+                .context("block-light column not captured")?;
+            reads.borrow_mut().insert(chunk);
+            Ok(value)
+        };
+        let raw = |_: &World, position: [i32; 3]| {
+            let chunk = ChunkPos {
+                x: position[0].div_euclid(16),
+                z: position[2].div_euclid(16),
+            };
+            ensure!(
+                light.column(chunk).is_some(),
+                "raw-brightness column not captured"
+            );
+            let value = light
+                .raw_brightness(position, 0)
+                .context("raw-brightness column not captured")?;
+            reads.borrow_mut().insert(chunk);
+            Ok(value)
+        };
+        let placements =
+            prepared.execute_with_lighting(&mut self.terrain, structures_enabled, &block, &raw)?;
+        let reads = reads.into_inner();
+        if !reads.is_empty() {
+            self.feature_light = Some(light.clone());
+            self.feature_light_reads.extend(reads);
+        }
+        Ok(placements)
+    }
+
     /// Prime generation maps from the blocks visible at this checkpoint.
     /// A converted chunk has no generation maps until they are requested.
     pub fn prime_worldgen_heightmaps(
@@ -1694,6 +1778,85 @@ impl super::CarvedTerrainWorld {
         let (terrain, stage, proof) =
             input.reconcile_light_invariant_features_with_proof(self, stage, registry)?;
         Ok((terrain, stage, placements, proof))
+    }
+
+    /// Execute a private feature pass against an observed, unchanged visible
+    /// light revision and rebind the engine only after every effect has passed
+    /// reconciliation. The caller must establish the actual task/drain order,
+    /// validate live inputs and retain prior spawn and scheduling evidence.
+    /// Structure-enabled passes still require a separate structure plan.
+    pub fn execute_postprocessing_features_with_observed_light(
+        &self,
+        stage: &GeneratedPostprocessing,
+        prepared: &super::PreparedDecoration<'_, '_>,
+        structures_enabled: bool,
+        engine: &super::QueuedGenerationLightEngine,
+        registry: &native_resources::block_registry::GeneratedBlockRegistry,
+    ) -> Result<(
+        super::CarvedTerrainWorld,
+        GeneratedPostprocessing,
+        super::QueuedGenerationLightEngine,
+        Vec<bool>,
+    )> {
+        self.execute_postprocessing_features_with_observed_light_using(
+            stage,
+            prepared,
+            structures_enabled,
+            engine,
+            &mut |state| {
+                if !registry.is_canonical_state(&state.name, &state.properties) {
+                    return None;
+                }
+                Some((
+                    super::generated_state_is_air(registry, state)?,
+                    registry.has_block_entity(&state.name)?,
+                ))
+            },
+        )
+    }
+
+    fn execute_postprocessing_features_with_observed_light_using(
+        &self,
+        stage: &GeneratedPostprocessing,
+        prepared: &super::PreparedDecoration<'_, '_>,
+        structures_enabled: bool,
+        engine: &super::QueuedGenerationLightEngine,
+        classify: &mut impl FnMut(&BlockState) -> Option<(bool, bool)>,
+    ) -> Result<(
+        super::CarvedTerrainWorld,
+        GeneratedPostprocessing,
+        super::QueuedGenerationLightEngine,
+        Vec<bool>,
+    )> {
+        ensure!(
+            stage.light_checkpoint.is_none(),
+            "postprocessing light drain needs separate reconciliation"
+        );
+        ensure!(
+            engine
+                .feature_context
+                .as_ref()
+                .is_none_or(|context| context.auxiliary.is_empty()),
+            "auxiliary saved-light chunks need separate feature read validation"
+        );
+        engine.verify_terrain(self)?;
+        let visible = engine.tracker().snapshot();
+        ensure!(
+            stage
+                .light
+                .as_ref()
+                .is_none_or(|light| visible.contains_visible_snapshot(light)),
+            "postprocessing and feature light revisions differ"
+        );
+        let mut input = self.captured_postprocessing_feature_input(stage)?;
+        let placements =
+            input.execute_prepared_with_visible_light(prepared, structures_enabled, visible)?;
+        let (terrain, stage, proof) =
+            input.reconcile_light_invariant_features_proved_with(self, stage, classify)?;
+        // The final rebind also validates retained and queued saved-light
+        // history before cloning or returning any updated state.
+        let rebound = engine.rebase_after_light_invariant_features(&proof, self, &terrain)?;
+        Ok((terrain, stage, rebound, placements))
     }
 
     /// Capture the blocks and heightmaps a later feature would observe after
@@ -1805,6 +1968,8 @@ impl super::CarvedTerrainWorld {
             converted: stage.region.tasks.keys().copied().collect(),
             source_ticks,
             source_entities,
+            feature_light: None,
+            feature_light_reads: BTreeSet::new(),
             source_terrain: self.clone(),
             source_tasks: stage.region.tasks.clone(),
             source_required: stage.required.clone(),

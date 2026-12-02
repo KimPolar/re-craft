@@ -171,6 +171,7 @@ pub(super) fn check_interrupted_features(
             revision: Arc::clone(&batch.revision),
             light_revision: Arc::clone(&light_revision),
             heightmap_revision: batch.terrain.mob_heightmap_revision(converted)?,
+            source: Arc::clone(source),
             source_nbt: native_persistence::nbt::write(source)?,
             document: (**source).clone(),
             entity_sidecar: None,

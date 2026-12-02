@@ -1381,6 +1381,7 @@ pub(crate) struct CapturedSavedLitDraft {
     revision: Arc<()>,
     light_revision: Arc<()>,
     heightmap_revision: native_session::worldgen::GeneratedHeightmapRevision,
+    source: Arc<NamedTag>,
     source_nbt: Vec<u8>,
     document: NamedTag,
     entity_sidecar: Option<Arc<NamedTag>>,
@@ -1393,6 +1394,10 @@ impl CapturedSavedLitDraft {
     }
 
     pub fn matches_source(&self, source: &NamedTag) -> Result<bool> {
+        // The captured Arc was successfully encoded when this draft was built.
+        if std::ptr::eq(self.source.as_ref(), source) {
+            return Ok(true);
+        }
         Ok(native_persistence::nbt::write(source)? == self.source_nbt)
     }
 
@@ -4856,6 +4861,7 @@ impl PreparedExistingGenerator {
             revision: Arc::clone(&batch.revision),
             light_revision: Arc::clone(&light.light_revision),
             heightmap_revision: batch.terrain.mob_heightmap_revision(key)?,
+            source,
             source_nbt,
             document,
             entity_sidecar,
@@ -15674,6 +15680,7 @@ mod tests {
                 revision,
                 light_revision,
                 heightmap_revision: batch.terrain.mob_heightmap_revision(position)?,
+                source: Arc::clone(&source),
                 source_nbt: native_persistence::nbt::write(&source)?,
                 document: NamedTag {
                     name: "".into(),
@@ -15703,6 +15710,25 @@ mod tests {
                 max_z: 10.0,
             },
         };
+        let CapturedCompletedSpawn::Empty(draft) = &spawn else {
+            bail!("expected an empty spawn draft")
+        };
+        assert!(draft.matches_source(Some(source.as_ref()))?);
+        let equivalent_source = source.as_ref().clone();
+        assert!(draft.matches_source(Some(&equivalent_source))?);
+        let changed_source = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![("example:changed".into(), Tag::Int(37))]),
+        };
+        assert!(!draft.matches_source(Some(&changed_source))?);
+        let malformed_source = NamedTag {
+            name: "".into(),
+            value: Tag::List {
+                element_type: TagType::End,
+                values: vec![Tag::Int(1)],
+            },
+        };
+        assert!(draft.matches_source(Some(&malformed_source)).is_err());
         assert!(spawn.matches_state(&batch, &light, inputs));
         assert!(old_conversion.matches_state(&batch, &light, false));
         let tags = HeightmapTags::load(&mut Tags, &BTreeSet::from(["minecraft:air".to_owned()]))?;

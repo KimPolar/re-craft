@@ -6173,16 +6173,25 @@ fn verify_saved_holder_missing_generation(
 #[test]
 #[ignore = "requires a private generated 26.3 test world"]
 fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<()> {
-    check_generated_world_with_waiting_saved_chunks(false)
+    check_generated_world_with_waiting_saved_chunks(false, None)
 }
 
 #[test]
 #[ignore = "requires a private generated 26.3 test world"]
 fn generated_world_tracks_light_before_features_while_saved_chunks_wait() -> Result<()> {
-    check_generated_world_with_waiting_saved_chunks(true)
+    check_generated_world_with_waiting_saved_chunks(true, None)
 }
 
-fn check_generated_world_with_waiting_saved_chunks(bind_light_early: bool) -> Result<()> {
+#[test]
+#[ignore = "requires a private generated 26.3 test world"]
+fn generated_world_tracks_light_for_geode_neighbor() -> Result<()> {
+    check_generated_world_with_waiting_saved_chunks(true, Some(ChunkPos { x: 27, z: 24 }))
+}
+
+fn check_generated_world_with_waiting_saved_chunks(
+    bind_light_early: bool,
+    selected_holder: Option<ChunkPos>,
+) -> Result<()> {
     use crate::chunk_stream::{
         ChunkStreamer, MissingGenerationAssemblyWorker, MissingGenerationBiomeWorker,
         MissingGenerationCaptureWorker, MissingGenerationPrepareWorker,
@@ -6274,6 +6283,23 @@ fn check_generated_world_with_waiting_saved_chunks(bind_light_early: bool) -> Re
         mut streamer,
         ..
     } = *prepared;
+    if let Some(position) = selected_holder {
+        let mut dependencies = session.holder_dependencies().as_ref().clone();
+        dependencies.insert(position);
+        session.set_holder_dependencies(
+            &lock.read_stamp()?,
+            &DimensionId::parse("overworld")?,
+            Arc::new(dependencies),
+        )?;
+    }
+    let select_targets =
+        |streamer: &ChunkStreamer, session: &native_session::loaded::LoadedSession| {
+            if let Some(position) = selected_holder {
+                streamer.first_missing_holder_generation_target(session, [position])
+            } else {
+                streamer.missing_generation_targets(session, 1)
+            }
+        };
     let deadline = Instant::now() + Duration::from_secs(20);
     let targets = loop {
         streamer.service(&mut session)?;
@@ -6290,15 +6316,14 @@ fn check_generated_world_with_waiting_saved_chunks(bind_light_early: bool) -> Re
         });
         if blocked
             && session.pending_stream_data_positions().is_empty()
-            && let Some(targets) = streamer.missing_generation_targets(&session, 1)
+            && let Some(targets) = select_targets(&streamer, &session)
             && !targets.targets().is_empty()
         {
             break targets;
         }
         if Instant::now() >= deadline {
-            let targets = streamer
-                .missing_generation_targets(&session, 1)
-                .map(|targets| targets.targets().to_vec());
+            let targets =
+                select_targets(&streamer, &session).map(|targets| targets.targets().to_vec());
             anyhow::bail!(
                 "saved preparation or missing target not observed: center={center:?}, \
                  tick={}, capture_error={:?}, pending_data={:?}, pending_stream={:?}, targets={targets:?}",
@@ -6365,8 +6390,7 @@ fn check_generated_world_with_waiting_saved_chunks(bind_light_early: bool) -> Re
                 stale_restarts += 1;
                 let observed = failure.prepared.targets().to_vec();
                 crate::generation_staging::discard_async(failure.prepared);
-                let targets = streamer
-                    .missing_generation_targets(&session, 1)
+                let targets = select_targets(&streamer, &session)
                     .context("no current missing generation observation")?;
                 target = *targets
                     .targets()
@@ -6377,9 +6401,8 @@ fn check_generated_world_with_waiting_saved_chunks(bind_light_early: bool) -> Re
             }
             Err(failure) => {
                 let observed = failure.prepared.targets().to_vec();
-                let current = streamer
-                    .missing_generation_targets(&session, 1)
-                    .map(|targets| targets.targets().to_vec());
+                let current =
+                    select_targets(&streamer, &session).map(|targets| targets.targets().to_vec());
                 return Err(failure.error.context(format!(
                     "biome start failed after {pending_retries} retries: observed={observed:?}, \
                      current={current:?}, pending={:?}",

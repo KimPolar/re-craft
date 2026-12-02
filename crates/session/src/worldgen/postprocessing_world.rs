@@ -1017,9 +1017,12 @@ impl CapturedPostprocessingFeatureInput {
                 })
     }
 
-    /// Reconcile direct section writes in converted chunks when they preserve
-    /// light behavior, occupancy, POIs and non-block sidecars. Chunk block
-    /// updates still require callback reconciliation. Both inputs stay intact.
+    /// Reconcile direct section writes when they preserve light behavior,
+    /// occupancy, POIs and non-block sidecars. Writes to converted chunks stay
+    /// in the callback history; writes to protochunks become part of the new
+    /// terrain baseline. Chunk block updates still need callback reconciliation.
+    /// Both inputs stay intact, and callers must validate live state, light and
+    /// earlier observations before using either returned snapshot.
     pub fn reconcile_light_invariant_features(
         &self,
         terrain: &super::CarvedTerrainWorld,
@@ -1133,10 +1136,11 @@ impl CapturedPostprocessingFeatureInput {
         );
         let combined = self.ordered_block_writes(terrain, stage)?;
         let mut feature_writes = Vec::new();
+        let mut changed_protochunks = BTreeSet::new();
         for write in combined.into_iter().skip(stage.edits.len()) {
             ensure!(
-                matches!(write.kind, CapturedGenerationWriteKind::Feature(_)) && write.converted,
-                "feature changed an unconverted chunk"
+                matches!(write.kind, CapturedGenerationWriteKind::Feature(_)),
+                "feature write kind is missing"
             );
             ensure!(
                 matches!(
@@ -1164,7 +1168,15 @@ impl CapturedPostprocessingFeatureInput {
                     && native_world::poi::change(old, new).is_none(),
                 "feature transition needs light, POI or block-entity reconciliation"
             );
-            feature_writes.push(write);
+            if write.converted {
+                feature_writes.push(write);
+            } else {
+                let [x, _, z] = write.position;
+                changed_protochunks.insert(ChunkPos {
+                    x: x.div_euclid(16),
+                    z: z.div_euclid(16),
+                });
+            }
         }
         let entities = candidate
             .feature_block_entities
@@ -1191,6 +1203,20 @@ impl CapturedPostprocessingFeatureInput {
         let mut world = (**after).clone();
         for (&pos, old_chunk) in &before.chunks {
             let new_chunk = world.chunks.get(&pos).context("feature chunk is missing")?;
+            if !self.converted.contains(&pos) {
+                let status = old_chunk
+                    .status
+                    .as_deref()
+                    .and_then(super::schedule::GenerationStage::from_id);
+                ensure!(
+                    old_chunk.position == pos
+                        && status.is_some_and(|status| {
+                            status >= super::schedule::GenerationStage::Terrain
+                                && status < super::schedule::GenerationStage::Full
+                        }),
+                    "feature chunk is not a known terrain-stage protochunk"
+                );
+            }
             ensure!(
                 old_chunk.position == new_chunk.position
                     && old_chunk.status == new_chunk.status
@@ -1233,7 +1259,80 @@ impl CapturedPostprocessingFeatureInput {
                 }
             }
         }
+        let mut next_terrain = terrain.clone();
+        if !changed_protochunks.is_empty() {
+            let baseline = Arc::make_mut(&mut next_terrain.world);
+            ensure!(
+                baseline.adopt_registries_snapshot(&world.registries_snapshot()),
+                "feature registry does not extend the terrain"
+            );
+            for position in changed_protochunks {
+                ensure!(
+                    !self.converted.contains(&position),
+                    "feature protochunk was already converted"
+                );
+                let source_chunk = terrain
+                    .world
+                    .chunks
+                    .get(&position)
+                    .context("feature protochunk source is missing")?;
+                let processed_chunk = before
+                    .chunks
+                    .get(&position)
+                    .context("feature protochunk snapshot is missing")?;
+                let proto_status = source_chunk
+                    .status
+                    .as_deref()
+                    .and_then(super::schedule::GenerationStage::from_id);
+                ensure!(
+                    source_chunk.position == position
+                        && processed_chunk.position == position
+                        && proto_status.is_some_and(|status| {
+                            status >= super::schedule::GenerationStage::Terrain
+                                && status < super::schedule::GenerationStage::Full
+                        }),
+                    "feature chunk is not a known terrain-stage protochunk"
+                );
+                ensure!(
+                    (Arc::ptr_eq(source_chunk, processed_chunk)
+                        || (source_chunk.status == processed_chunk.status
+                            && source_chunk.block_light_correct
+                                == processed_chunk.block_light_correct
+                            && source_chunk
+                                .sections
+                                .keys()
+                                .eq(processed_chunk.sections.keys())
+                            && source_chunk.sections.iter().all(|(y, section)| {
+                                let processed = &processed_chunk.sections[y];
+                                Arc::ptr_eq(section, processed)
+                                    || (section.biomes == processed.biomes
+                                        && section.block_light == processed.block_light
+                                        && section.sky_light == processed.sky_light)
+                            })))
+                        && terrain.world.missing_chunks.contains(&position)
+                            == before.missing_chunks.contains(&position)
+                        && terrain.world.saved_block_ticks.get(&position)
+                            == before.saved_block_ticks.get(&position)
+                        && terrain.world.saved_fluid_ticks.get(&position)
+                            == before.saved_fluid_ticks.get(&position)
+                        && terrain.world.saved_block_entities.get(&position)
+                            == before.saved_block_entities.get(&position)
+                        && terrain.world.live_block_entities.get(&position)
+                            == before.live_block_entities.get(&position)
+                        && terrain.world.saved_chunk_source(position)
+                            == before.saved_chunk_source(position)
+                        && terrain.world.saved_chunk_activation(position)
+                            == before.saved_chunk_activation(position),
+                    "feature protochunk sidecars differ from the terrain baseline"
+                );
+                baseline
+                    .restore_chunk_view_from(&world, position)
+                    .context("cannot restore feature protochunk into terrain")?;
+            }
+        }
+
         let mut result = stage.clone();
+        result.source = Arc::clone(&next_terrain.world);
         result.world = Arc::new(world);
         result.region.ticks = ticks.ticks.clone();
         result.block_entities = entities
@@ -1278,7 +1377,6 @@ impl CapturedPostprocessingFeatureInput {
             .borrow_mut()
             .extend(before.chunks.keys().copied());
 
-        let mut next_terrain = terrain.clone();
         next_terrain.completed_decoration = candidate.completed_decoration.clone();
         next_terrain
             .feature_world_surface_heights
@@ -1504,7 +1602,7 @@ impl CapturedPostprocessingFeatureInput {
 
 impl super::CarvedTerrainWorld {
     /// Run a complete prepared feature schedule on a detached postprocessing
-    /// snapshot and reconcile light-invariant converted-chunk effects.
+    /// snapshot and reconcile light-invariant direct-section effects.
     /// The original terrain and pass are unchanged if placement or any
     /// reconciliation check fails.
     pub fn execute_postprocessing_features_light_invariant(

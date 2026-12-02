@@ -70,11 +70,15 @@ fn ore_tags() -> OreBlockTags {
 }
 
 fn converted_maps() -> FullHeightmaps {
+    converted_maps_at(8)
+}
+
+fn converted_maps_at(height: i32) -> FullHeightmaps {
     let bounds = HeightBounds {
         min_y: 0,
         max_y: 16,
     };
-    let heights = [8; 256];
+    let heights = [height; 256];
     let source = encode_generated_heightmaps(
         bounds,
         &GeneratedHeightmaps {
@@ -1638,6 +1642,468 @@ fn captured_generation_history_combines_postprocessing_and_mixed_feature_writes(
     );
     assert_eq!(stage.world.block(0, 10, 0).unwrap().name, "minecraft:stone");
     assert_eq!(terrain.world.block(0, 10, 0).unwrap().name, "minecraft:air");
+    Ok(())
+}
+
+fn mixed_direct_features_trace() -> Result<Vec<String>> {
+    use crate::worldgen::{
+        CapturedFeatureWriteKind as Feature, CapturedGenerationWriteKind as Kind,
+        chunk_ticks::{ChunkTicks, ConvertedChunkTicks},
+        postprocessing::{ConvertedChunkPostprocessing, PostprocessingTask},
+    };
+
+    let (terrain, stage, original) = fixture(true, "stone");
+    let neighbor = ChunkPos { x: 1, z: 0 };
+    let mut added = tests::append_chunk(neighbor, 42);
+    Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap()).status =
+        Some("minecraft:terrain".into());
+    let stone = added.world.intern_state(BlockState {
+        name: "minecraft:stone".into(),
+        properties: Default::default(),
+    });
+    Arc::make_mut(
+        Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap())
+            .sections
+            .get_mut(&0)
+            .unwrap(),
+    )
+    .blocks
+    .as_mut()
+    .unwrap()
+    .fill(stone);
+    let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+    append.insert(&added)?;
+    let (terrain, stage, _) = append.finish()?;
+    let before_terrain = terrain.snapshot();
+    let before_stage = Arc::clone(&stage.world);
+    let state = |name: &str| BlockState {
+        name: format!("minecraft:{name}"),
+        properties: Default::default(),
+    };
+    let tags = ore_tags();
+    let motion = height_tags();
+
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region =
+        input.decoration_region(&tags, &motion, BTreeSet::from([original, neighbor]))?;
+    region.set_section_block([0, 10, 0], &state("diamond_ore"))?;
+    region.set_section_block([16, 7, 0], &state("diamond_ore"))?;
+    region.set_section_block([16, 7, 0], &state("ancient_debris"))?;
+    region.finish()?;
+    let writes = input.ordered_block_writes(&terrain, &stage)?;
+    assert_eq!(writes.len(), 4);
+    assert_eq!(
+        writes
+            .iter()
+            .map(|write| write.converted)
+            .collect::<Vec<_>>(),
+        [true, true, false, false]
+    );
+    let world = input.terrain().snapshot();
+    let history = writes
+        .iter()
+        .map(|write| {
+            let operation = match write.kind {
+                Kind::Postprocessing => "postprocessing",
+                Kind::Feature(_) if write.converted => "full",
+                Kind::Feature(_) => "proto",
+            };
+            format!(
+                "{operation}:{}>{}",
+                world.state(write.before).unwrap().name,
+                world.state(write.after).unwrap().name
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    let mut trace = vec![format!("mixed_history {history}")];
+
+    let (terrain, stage) =
+        input.reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)?;
+    assert_eq!(
+        before_terrain.block(16, 7, 0).unwrap().name,
+        "minecraft:stone"
+    );
+    assert_eq!(
+        before_stage.block(0, 10, 0).unwrap().name,
+        "minecraft:stone"
+    );
+    assert_eq!(terrain.world.block(0, 10, 0).unwrap().name, "minecraft:air");
+    assert_eq!(
+        stage.world.block(0, 10, 0).unwrap().name,
+        "minecraft:diamond_ore"
+    );
+    assert_eq!(
+        terrain.world.block(16, 7, 0).unwrap().name,
+        "minecraft:ancient_debris"
+    );
+    assert_eq!(stage.world.block(16, 7, 0), terrain.world.block(16, 7, 0));
+    assert!(Arc::ptr_eq(&terrain.world, &stage.source));
+    assert_eq!(stage.edits.len(), 2);
+    trace.push(format!(
+        "mixed_first {} {}",
+        stage.world.block(0, 10, 0).unwrap().name,
+        stage.world.block(16, 7, 0).unwrap().name
+    ));
+
+    let later_neighbor = ChunkPos { x: 2, z: 0 };
+    let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+    let mut added = tests::append_chunk(later_neighbor, 42);
+    Arc::make_mut(added.world.chunks.get_mut(&later_neighbor).unwrap()).status =
+        Some("minecraft:terrain".into());
+    append.insert(&added)?;
+    let (terrain, stage, _) = append.finish()?;
+    assert!(terrain.world.chunks.contains_key(&later_neighbor));
+    assert!(stage.world.chunks.contains_key(&later_neighbor));
+
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let history = input.ordered_block_writes(&terrain, &stage)?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].kind, Kind::Postprocessing);
+    assert_eq!(history[1].kind, Kind::Feature(Feature::DirectSection));
+    let mut region =
+        input.decoration_region(&tags, &motion, BTreeSet::from([original, neighbor]))?;
+    region.set_section_block([0, 10, 0], &state("stone"))?;
+    region.set_section_block([16, 7, 0], &state("diamond_ore"))?;
+    region.finish()?;
+    let (terrain, mut stage) =
+        input.reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)?;
+    assert_eq!(
+        terrain.world.block(16, 7, 0).unwrap().name,
+        "minecraft:diamond_ore"
+    );
+    assert_eq!(stage.edits.len(), 3);
+    trace.push(format!(
+        "mixed_second {} {}",
+        stage.world.block(0, 10, 0).unwrap().name,
+        stage.world.block(16, 7, 0).unwrap().name
+    ));
+
+    stage.register_retry_neighbor(
+        neighbor,
+        ConvertedChunkPostprocessing {
+            task: PostprocessingTask::new(
+                Arc::new(native_core::postprocessing::PostProcessing::new(0, 16).unwrap()),
+                neighbor,
+            ),
+            ticks: ConvertedChunkTicks {
+                blocks: ChunkTicks::from_saved(neighbor, vec![])?,
+                fluids: ChunkTicks::from_saved(neighbor, vec![])?,
+            },
+        },
+        super::ConvertedBlockEntities::default(),
+        converted_maps_at(16),
+        None,
+    )?;
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+    region.set_section_block([16, 7, 0], &state("stone"))?;
+    region.finish()?;
+    let (terrain, mut stage) =
+        input.reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)?;
+    let next = terrain.captured_postprocessing_feature_input(&stage)?;
+    let history = next.ordered_block_writes(&terrain, &stage)?;
+    assert_eq!(history.len(), 4);
+    assert!(history.iter().all(|write| write.converted));
+    assert_eq!(
+        stage.source.block(16, 7, 0).unwrap().name,
+        "minecraft:diamond_ore"
+    );
+    assert_eq!(stage.world.block(16, 7, 0).unwrap().name, "minecraft:stone");
+    trace.push(format!(
+        "mixed_converted {}>{} {} {}",
+        stage.source.block(16, 7, 0).unwrap().name,
+        stage.world.block(16, 7, 0).unwrap().name,
+        stage.world.block(0, 10, 0).unwrap().name,
+        stage.world.block(16, 7, 0).unwrap().name
+    ));
+    let heights = |chunk| {
+        stage.heightmaps[&chunk]
+            .first_available_heights(0, 0)
+            .iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    trace.push(format!(
+        "mixed_heights {} {}",
+        heights(original),
+        heights(neighbor)
+    ));
+    while !stage.poll(original, 10)? {}
+    let completed = stage.finish()?;
+    let neighbor_changes = completed.block_changes_for_chunk(neighbor)?;
+    assert_eq!(neighbor_changes.len(), 1);
+    assert_eq!(neighbor_changes[0].expected.name, "minecraft:diamond_ore");
+    assert_eq!(neighbor_changes[0].replacement.name, "minecraft:stone");
+    Ok(trace)
+}
+
+#[test]
+fn mixed_direct_features_preserve_proto_baseline_and_converted_history() -> Result<()> {
+    mixed_direct_features_trace().map(|_| ())
+}
+
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn mixed_direct_features_match_java_conversion_and_heightmaps() -> Result<()> {
+    let java = tests::java_results(
+        "MixedFeatureReconciliationOracle",
+        include_str!("../../tests/java/MixedFeatureReconciliationOracle.java"),
+    );
+    let mut rust = mixed_direct_features_trace()?;
+    rust.extend(mixed_ore_feature_trace()?);
+    assert_eq!(java, rust);
+    Ok(())
+}
+
+fn mixed_ore_feature_trace() -> Result<Vec<String>> {
+    let (terrain, stage, original) = fixture(true, "none");
+    let neighbor = ChunkPos { x: 1, z: 0 };
+    let mut added = tests::append_chunk(neighbor, 42);
+    Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap()).status =
+        Some("minecraft:terrain".into());
+    let stone = added.world.intern_state(BlockState {
+        name: "minecraft:stone".into(),
+        properties: Default::default(),
+    });
+    let air = added.world.intern_state(BlockState {
+        name: "minecraft:air".into(),
+        properties: Default::default(),
+    });
+    let chunk = Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap());
+    let section = Arc::make_mut(chunk.sections.get_mut(&0).unwrap());
+    let blocks = section.blocks.as_mut().unwrap();
+    blocks.fill(air);
+    blocks[..8 * 256].fill(stone);
+    let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+    append.insert(&added)?;
+    let (terrain, stage, _) = append.finish()?;
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let tags = ore_tags();
+    let motion = height_tags();
+    let feature = OreVein::decode(
+        &serde_json::json!({
+            "type": "minecraft:ore",
+            "size": 33,
+            "discard_chance_on_air_exposure": 0.0,
+            "targets": [{
+                "target": { "predicate_type": "minecraft:block_match", "block": "minecraft:stone" },
+                "state": "minecraft:diamond_ore"
+            }]
+        }),
+        &mut |value| {
+            Ok(BlockState {
+                name: value.as_str().unwrap().to_owned(),
+                properties: Default::default(),
+            })
+        },
+    )?;
+    let mut random = native_core::random::DecorationRandom::new(123);
+    let mut region =
+        input.decoration_region(&tags, &motion, BTreeSet::from([original, neighbor]))?;
+    let placed = region.place(&feature, &mut random, [15, 4, 8])?;
+    region.finish()?;
+    let writes = input.block_writes()?;
+    assert!(writes.iter().any(|write| write.converted));
+    assert!(writes.iter().any(|write| !write.converted));
+    assert!(
+        writes
+            .iter()
+            .all(|write| write.kind == crate::worldgen::CapturedFeatureWriteKind::DirectSection)
+    );
+    let order = writes
+        .iter()
+        .map(|write| {
+            let [x, y, z] = write.position;
+            format!("{x},{y},{z}")
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    let (after_terrain, after_stage) =
+        input.reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)?;
+    let next = after_terrain.captured_postprocessing_feature_input(&after_stage)?;
+    assert_eq!(
+        next.ordered_block_writes(&after_terrain, &after_stage)?
+            .len(),
+        writes.iter().filter(|write| write.converted).count()
+    );
+    for write in &writes {
+        let [x, y, z] = write.position;
+        assert_eq!(
+            after_stage.world.block(x, y, z).unwrap().name,
+            "minecraft:diamond_ore"
+        );
+        assert_eq!(
+            after_terrain.world.block(x, y, z).unwrap().name,
+            if write.converted {
+                "minecraft:stone"
+            } else {
+                "minecraft:diamond_ore"
+            }
+        );
+        assert_eq!(
+            terrain.world.block(x, y, z).unwrap().name,
+            "minecraft:stone"
+        );
+    }
+    let mut positions = Vec::new();
+    for x in 0..32 {
+        for y in 0..8 {
+            for z in 0..16 {
+                if after_stage.world.block(x, y, z).unwrap().name == "minecraft:diamond_ore" {
+                    positions.push(format!("{x},{y},{z}"));
+                }
+            }
+        }
+    }
+    Ok(vec![
+        format!(
+            "mixed_ore {placed} {} {}",
+            random.next_long(),
+            positions.join(";")
+        ),
+        format!("mixed_ore_order {order}"),
+    ])
+}
+
+#[test]
+fn mixed_ore_feature_reconciles_across_chunk_conversion() -> Result<()> {
+    mixed_ore_feature_trace().map(|_| ())
+}
+
+#[test]
+fn mixed_direct_features_reject_unsafe_proto_writes_without_mutation() -> Result<()> {
+    let (terrain, stage, original) = fixture(true, "none");
+    let neighbor = ChunkPos { x: 1, z: 0 };
+    let mut added = tests::append_chunk(neighbor, 42);
+    Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap()).status =
+        Some("minecraft:terrain".into());
+    let stone = added.world.intern_state(BlockState {
+        name: "minecraft:stone".into(),
+        properties: Default::default(),
+    });
+    Arc::make_mut(
+        Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap())
+            .sections
+            .get_mut(&0)
+            .unwrap(),
+    )
+    .blocks
+    .as_mut()
+    .unwrap()
+    .fill(stone);
+    let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+    append.insert(&added)?;
+    let (terrain, stage, _) = append.finish()?;
+    let before_terrain = terrain.snapshot();
+    let before_stage = Arc::clone(&stage.world);
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let tags = ore_tags();
+    let motion = height_tags();
+    let mut region =
+        input.decoration_region(&tags, &motion, BTreeSet::from([original, neighbor]))?;
+    region.set_section_block(
+        [0, 7, 0],
+        &BlockState {
+            name: "minecraft:diamond_ore".into(),
+            properties: Default::default(),
+        },
+    )?;
+    region.set_section_block(
+        [16, 7, 0],
+        &BlockState {
+            name: "minecraft:air".into(),
+            properties: Default::default(),
+        },
+    )?;
+    region.finish()?;
+    assert!(
+        input
+            .reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&before_terrain, &terrain.world));
+    assert!(Arc::ptr_eq(&before_stage, &stage.world));
+    assert_eq!(
+        terrain.world.block(16, 7, 0).unwrap().name,
+        "minecraft:stone"
+    );
+    assert_eq!(stage.world.block(0, 7, 0).unwrap().name, "minecraft:stone");
+
+    for sidecar in ["ticks", "light"] {
+        let mut stale = stage.clone();
+        let world = Arc::make_mut(&mut stale.world);
+        if sidecar == "ticks" {
+            world.saved_block_ticks.insert(neighbor, Vec::new());
+        } else {
+            let chunk = Arc::make_mut(world.chunks.get_mut(&neighbor).unwrap());
+            Arc::make_mut(chunk.sections.get_mut(&0).unwrap()).block_light =
+                Some(Box::new([1; native_world::loaded::LIGHT_BYTES]));
+        }
+        let mut input = terrain.captured_postprocessing_feature_input(&stale)?;
+        let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+        region.set_section_block(
+            [16, 7, 0],
+            &BlockState {
+                name: "minecraft:diamond_ore".into(),
+                properties: Default::default(),
+            },
+        )?;
+        region.finish()?;
+        let error = input
+            .reconcile_light_invariant_features_with(&terrain, &stale, &mut fixture_state)
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("sidecars differ"),
+            "{sidecar}: {error:#}"
+        );
+        assert!(Arc::ptr_eq(&before_terrain, &terrain.world));
+        assert!(Arc::ptr_eq(&before_stage, &stage.world));
+    }
+    for status in [Some("minecraft:full"), Some("minecraft:carvers"), None] {
+        let mut other_terrain = terrain.clone();
+        let world = Arc::make_mut(&mut other_terrain.world);
+        Arc::make_mut(world.chunks.get_mut(&neighbor).unwrap()).status = status.map(str::to_owned);
+        let mut other_stage = stage.clone();
+        other_stage.source = other_terrain.snapshot();
+        other_stage.world = other_terrain.snapshot();
+        let source_snapshot = other_terrain.snapshot();
+        for write_neighbor in [true, false] {
+            let mut input = other_terrain.captured_postprocessing_feature_input(&other_stage)?;
+            let (write_chunk, position) = if write_neighbor {
+                (neighbor, [16, 7, 0])
+            } else {
+                (original, [0, 7, 0])
+            };
+            let mut region =
+                input.decoration_region(&tags, &motion, BTreeSet::from([write_chunk]))?;
+            region.set_section_block(
+                position,
+                &BlockState {
+                    name: "minecraft:diamond_ore".into(),
+                    properties: Default::default(),
+                },
+            )?;
+            region.finish()?;
+            let error = input
+                .reconcile_light_invariant_features_with(
+                    &other_terrain,
+                    &other_stage,
+                    &mut fixture_state,
+                )
+                .err()
+                .unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("not a known terrain-stage protochunk"),
+                "{status:?}, {write_neighbor}: {error:#}"
+            );
+            assert!(Arc::ptr_eq(&source_snapshot, &other_terrain.world));
+        }
+    }
     Ok(())
 }
 

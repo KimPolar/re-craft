@@ -94,6 +94,8 @@ public class ProtoFeatureLightOracle {
             lines.add(probe(name, status, "deepslate_water", deepslate, water));
             lines.add(probe(name, status, "deepslate_cave_air", deepslate, caveAir));
             lines.add(probe(name, status, "deepslate_cave_air_nonempty", deepslate, caveAir, true));
+            lines.add(probe(name, status, "air_cave_air", air, caveAir));
+            lines.add(probe(name, status, "air_cave_air_nonempty", air, caveAir, true));
         }
         out.println("BEGIN_RESULT");
         lines.forEach(out::println);

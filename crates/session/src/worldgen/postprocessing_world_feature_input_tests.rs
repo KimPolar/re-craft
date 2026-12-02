@@ -2887,6 +2887,114 @@ fn interrupted_unlit_cave_air_keeps_sections_nonempty() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn interrupted_unlit_air_variants_require_a_nonempty_section() -> Result<()> {
+    use native_resources::lake_feature::LakeWorld;
+
+    struct AirTags;
+    impl ResourceProvider for AirTags {
+        fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+            Ok(path
+                .contains("blocks_motion_in_heightmap")
+                .then(|| br#"{"values":["minecraft:stone"]}"#.to_vec()))
+        }
+    }
+
+    for has_sky in [false, true] {
+        for solids in 0..=2 {
+            let (terrain, stage, original) = fixture(true, "none");
+            let neighbor = ChunkPos { x: 1, z: 0 };
+            let retained = ChunkPos { x: 5, z: 0 };
+            let engine = observed_feature_light(&terrain, &[original], retained, has_sky)?;
+            let mut added = stone_feature_neighbor(neighbor);
+            let stone = added.world.block_id(16, 7, 0).unwrap();
+            let air = added.world.intern_state(BlockState {
+                name: "minecraft:air".into(),
+                properties: Default::default(),
+            });
+            let blocks = Arc::make_mut(
+                Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap())
+                    .sections
+                    .get_mut(&0)
+                    .unwrap(),
+            )
+            .blocks
+            .as_mut()
+            .unwrap();
+            blocks.fill(air);
+            for x in 1..=solids {
+                blocks[7 * 256 + x] = stone;
+            }
+            let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+            append.insert(&added)?;
+            let (expanded, stage, append_proof) = append.finish()?;
+            let engine = engine.rebase_after_unlit_terrain_append(
+                &append_proof,
+                &terrain,
+                &expanded,
+                &BTreeSet::from([neighbor]),
+                || Ok(()),
+            )?;
+            let terrain = expanded;
+            let cave_air = BlockState {
+                name: "minecraft:cave_air".into(),
+                properties: Default::default(),
+            };
+            let registry = ["air", "cave_air", "stone"]
+                .into_iter()
+                .map(|name| format!("minecraft:{name}"))
+                .collect();
+            let motion = HeightmapTags::load(&mut AirTags, &registry)?;
+            let tags = ore_tags();
+            let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+            let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+            if solids == 2 {
+                assert!(region.set_lake_block([17, 7, 0], &cave_air)?);
+            }
+            assert!(region.set_lake_block([16, 7, 0], &cave_air)?);
+            region.finish()?;
+            let mut classify = |state: &BlockState| match state.name.as_str() {
+                "minecraft:cave_air" => Some((true, false)),
+                _ => fixture_state(state),
+            };
+            let result = input.reconcile_features_without_light_tasks_proved_with(
+                &terrain,
+                &stage,
+                &BTreeSet::new(),
+                &BTreeSet::from([neighbor]),
+                &mut classify,
+            );
+            if solids == 0 {
+                match result {
+                    Err(error) => assert!(
+                        error
+                            .to_string()
+                            .contains("feature writes air in an empty protochunk section")
+                    ),
+                    Ok(_) => panic!("feature incorrectly changed an empty section"),
+                }
+                assert_eq!(terrain.world.block(16, 7, 0).unwrap().name, "minecraft:air");
+                assert!(engine.verify_terrain(&terrain).is_ok());
+            } else {
+                let (after, resumed, proof) = result?;
+                assert_eq!(after.world.block(16, 7, 0), Some(&cave_air));
+                assert_eq!(resumed.world.block(16, 7, 0), Some(&cave_air));
+                assert_eq!(resumed.light_checks, stage.light_checks);
+                let rebound =
+                    engine.rebase_after_features_without_light_tasks(&proof, &terrain, &after)?;
+                assert!(rebound.verify_terrain(&after).is_ok());
+                assert!(rebound.tracker().snapshot() == engine.tracker().snapshot());
+                assert!(rebound.tracker().has_pending_saved_data(retained));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn proto_feature_light_trace() -> Vec<String> {
     use crate::worldgen::schedule::GenerationStage;
 
@@ -2932,6 +3040,13 @@ fn proto_feature_light_trace() -> Vec<String> {
             state("cave_air"),
             false,
         ),
+        ("air_cave_air", state("air"), state("cave_air"), false),
+        (
+            "air_cave_air_nonempty",
+            state("air"),
+            state("cave_air"),
+            false,
+        ),
     ];
     let mut trace = Vec::new();
     for (name, stage) in [
@@ -2950,7 +3065,7 @@ fn proto_feature_light_trace() -> Vec<String> {
                 u8::from(sections)
             );
             if after.name == "minecraft:cave_air" {
-                line.push_str(if *section_changes {
+                line.push_str(if *section_changes || *transition == "air_cave_air" {
                     " minecraft:air minecraft:cave_air"
                 } else {
                     " minecraft:cave_air minecraft:cave_air"

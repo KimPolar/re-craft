@@ -1441,7 +1441,19 @@ impl CapturedPostprocessingFeatureInput {
                         super::CapturedFeatureWriteKind::ChunkSetBlock
                     )
                 );
-            let unlit_write = unlit_water_write || unlit_cave_air_write;
+            let unlit_air_variant_write = !write.converted
+                && unlit_arrivals.contains(&position)
+                && old.name == "minecraft:air"
+                && old.properties.is_empty()
+                && new.name == "minecraft:cave_air"
+                && new.properties.is_empty()
+                && matches!(
+                    write.kind,
+                    CapturedGenerationWriteKind::Feature(
+                        super::CapturedFeatureWriteKind::ChunkSetBlock
+                    )
+                );
+            let unlit_write = unlit_water_write || unlit_cave_air_write || unlit_air_variant_write;
             if unlit_write {
                 let chunk = before
                     .chunks
@@ -1457,7 +1469,7 @@ impl CapturedPostprocessingFeatureInput {
                                 && section.sky_light.is_none()),
                     "feature source is not an unlit terrain protochunk"
                 );
-                if unlit_cave_air_write {
+                if unlit_cave_air_write || unlit_air_variant_write {
                     let section_y = i8::try_from(write.position[1].div_euclid(16))
                         .context("feature section is out of range")?;
                     let key = (position, section_y);
@@ -1485,11 +1497,18 @@ impl CapturedPostprocessingFeatureInput {
                         unlit_section_counts.insert(key, non_air);
                     }
                     let count = unlit_section_counts.get_mut(&key).expect("checked section");
-                    ensure!(
-                        *count > 1,
-                        "feature would empty an unlit protochunk section"
-                    );
-                    *count -= 1;
+                    if unlit_cave_air_write {
+                        ensure!(
+                            *count > 1,
+                            "feature would empty an unlit protochunk section"
+                        );
+                        *count -= 1;
+                    } else {
+                        ensure!(
+                            *count > 0,
+                            "feature writes air in an empty protochunk section"
+                        );
+                    }
                 }
                 unlit_callbacks.insert(position);
             }
@@ -1515,9 +1534,9 @@ impl CapturedPostprocessingFeatureInput {
                 } else {
                     !old_entity && !new_entity
                 }) && (old_air == new_air || (unlit_cave_air_write && !old_air && new_air))
-                    && (!unlit_write || !old_air)
+                    && (!unlit_write || !old_air || (unlit_air_variant_write && new_air))
                     && native_world::block_light::same_light_behavior(old, new)
-                        == Some(!unlit_write)
+                        == Some(!unlit_write || unlit_air_variant_write)
                     && native_world::poi::change(old, new).is_none(),
                 "feature transition needs light, POI or block-entity reconciliation"
             );

@@ -179,6 +179,7 @@ pub(super) fn check_interrupted_features(
         position: converted,
         spawn_mobs: false,
     })];
+    let saved_source = Arc::clone(source);
     let world = batch.terrain.snapshot();
     let block_ticks = world
         .saved_block_ticks
@@ -326,6 +327,105 @@ pub(super) fn check_interrupted_features(
     assert_eq!(stage.ticks().activated_snapshot(), previous_ticks);
     assert!(provenance.feature_order.is_empty());
 
+    // Keep a saved mineshaft whose horizontal bounds intersect this center,
+    // but whose room lies above the world. This exercises the mixed path
+    // without inventing a light transition for the fixture's loaded chunks.
+    use native_core::beardifier::{BoundingBox, TerrainAdjustment};
+    use native_resources::mineshaft::{
+        MineshaftGraphPiece, MineshaftGraphPieceKind, MineshaftVariant,
+    };
+    use native_session::worldgen::{
+        SavedMineshaftPiece, structure_references::collect_ordered_structure_references,
+    };
+    let mine = ResourceId::parse("minecraft:mineshaft")?;
+    let min_x = target.x.checked_mul(16).context("test X overflow")?;
+    let min_z = target.z.checked_mul(16).context("test Z overflow")?;
+    let y = actual.lighting.min_y + actual.lighting.height + 8;
+    let room = MineshaftGraphPiece {
+        bounds: BoundingBox::new([min_x + 2, y, min_z + 2], [min_x + 10, y + 5, min_z + 10])
+            .unwrap(),
+        direction: None,
+        depth: 0,
+        kind: MineshaftGraphPieceKind::Room { entrances: vec![] },
+    };
+    let start = native_session::worldgen::mineshaft::PreparedStart {
+        chunk: [converted.x, converted.z],
+        generation_point: room.bounds.min,
+        terrain_adjustment: TerrainAdjustment::None,
+        variant: MineshaftVariant::Normal,
+        pieces: vec![SavedMineshaftPiece::capture(
+            &room,
+            MineshaftVariant::Normal,
+            false,
+        )?],
+    };
+    let bounds = start.reference_bounds(mine.clone())?;
+    let references = collect_ordered_structure_references(target, |position| {
+        Ok(if position == converted {
+            vec![bounds.clone()]
+        } else {
+            Vec::new()
+        })
+    })?;
+    batch.generated_references.insert(
+        target,
+        CapturedGeneratedReferences {
+            original: None,
+            references,
+        },
+    );
+    let key = (mine, converted);
+    let saved_start = Tag::Compound(vec![("example:retained".into(), Tag::Int(42))]);
+    provenance.mineshaft_starts.insert(
+        key.clone(),
+        ResumedMineshaftStart {
+            source: Arc::clone(&saved_source),
+            original: saved_start.clone(),
+            references: 2,
+            placement: start.clone(),
+        },
+    );
+    let previous_structures = actual.generate_structures;
+    actual.generate_structures = true;
+    let mut checks = 0;
+    let error = actual
+        .run_captured_features_during_postprocessing(
+            &mut batch,
+            &mut light,
+            &mut stage,
+            &mut spawns,
+            &mut provenance,
+            target,
+            spawn_inputs,
+            post_inputs,
+            || {
+                checks += 1;
+                ensure!(checks < 12, "injected mixed cancellation");
+                Ok(())
+            },
+        )
+        .err()
+        .context("cancelled mixed feature pass unexpectedly succeeded")?;
+    ensure!(
+        error.to_string().contains("injected mixed cancellation"),
+        "unexpected mixed cancellation error: {error:#}"
+    );
+    assert_eq!(checks, 12);
+    assert!(Arc::ptr_eq(&before, &batch.terrain.snapshot()));
+    assert!(Arc::ptr_eq(&revision, &batch.revision));
+    assert!(provenance.feature_order.is_empty());
+    assert_eq!(
+        provenance.mineshaft_starts[&key].placement.pieces,
+        start.pieces
+    );
+    assert!(Arc::ptr_eq(
+        &provenance.mineshaft_starts[&key].source,
+        &saved_source
+    ));
+    assert!(stage.matches_state(&batch, &light, post_inputs));
+    assert!(spawns[0].matches_state(&batch, &light, spawn_inputs));
+    assert_eq!(stage.ticks().activated_snapshot(), previous_ticks);
+
     assert!(
         actual
             .run_captured_features_during_postprocessing(
@@ -346,6 +446,11 @@ pub(super) fn check_interrupted_features(
         Some(GenerationStage::Features)
     );
     assert_eq!(provenance.feature_order, [target]);
+    let saved = &provenance.mineshaft_starts[&key];
+    assert!(Arc::ptr_eq(&saved.source, &saved_source));
+    assert_eq!(saved.original, saved_start);
+    assert_eq!(saved.references, 2);
+    assert_eq!(saved.placement.pieces, start.pieces);
     assert!(stage.matches_state(&batch, &light, post_inputs));
     assert!(spawns[0].matches_state(&batch, &light, spawn_inputs));
     assert_eq!(stage.waiting_neighbor(), Some(target));
@@ -368,5 +473,6 @@ pub(super) fn check_interrupted_features(
     );
     actual.feature_schedule = previous_schedule;
     actual.feature_entity_evidence = previous_evidence;
+    actual.generate_structures = previous_structures;
     Ok(())
 }

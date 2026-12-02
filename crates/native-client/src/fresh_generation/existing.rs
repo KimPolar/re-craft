@@ -500,12 +500,10 @@ enum SavedStructureUpdates {
 }
 
 impl SavedStructurePlan {
-    /// Java mineshafts have a no-op after-place hook. If none of the current
-    /// pieces intersects this chunk, their shared random stream is unchanged.
-    /// Resolve the active type as data packs may replace a named structure.
-    fn only_disjoint_saved_mineshafts(
+    /// Verify that every referenced start is a saved mineshaft whose active
+    /// data-pack definition still names the mineshaft structure type.
+    fn only_saved_mineshafts(
         &self,
-        target: native_world::loaded::ChunkPos,
         resources: &mut impl ResourceProvider,
     ) -> Result<bool> {
         if self.mineshafts.is_empty()
@@ -544,21 +542,37 @@ impl SavedStructurePlan {
                 let Some(start) = self.mineshafts.get(key) else {
                     return Ok(false);
                 };
-                if start.placement.pieces.is_empty()
-                    || bounds_may_touch_chunk(
-                        target,
-                        start
-                            .placement
-                            .pieces
-                            .iter()
-                            .map(|piece| Ok(piece.piece.bounds)),
-                    )?
-                {
+                if start.placement.pieces.is_empty() {
                     return Ok(false);
                 }
             }
         }
         Ok(seen.len() == self.mineshafts.len())
+    }
+
+    /// Java mineshafts have a no-op after-place hook. If none of the current
+    /// pieces intersects this chunk, their shared random stream is unchanged.
+    fn only_disjoint_saved_mineshafts(
+        &self,
+        target: native_world::loaded::ChunkPos,
+        resources: &mut impl ResourceProvider,
+    ) -> Result<bool> {
+        if !self.only_saved_mineshafts(resources)? {
+            return Ok(false);
+        }
+        for start in self.mineshafts.values() {
+            if bounds_may_touch_chunk(
+                target,
+                start
+                    .placement
+                    .pieces
+                    .iter()
+                    .map(|piece| Ok(piece.piece.bounds)),
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn needs_mineshaft(&self) -> bool {
@@ -9442,8 +9456,9 @@ impl PreparedExistingGenerator {
     /// Advance a feature-ready neighbor while the earlier callbacks are
     /// paused. This preserves their spawn, tick and observed-light histories;
     /// the result is still private and does not authorize publishing or saving.
-    /// Structure placement and non-light-invariant effects must be reconciled
-    /// separately before they can be admitted here.
+    /// Saved mineshafts are accepted only when their effects pass the same
+    /// terrain, light and source checks. Other structure and entity effects
+    /// need separate reconciliation.
     #[allow(clippy::too_many_arguments)]
     pub fn run_captured_features_during_postprocessing(
         &mut self,
@@ -9492,7 +9507,7 @@ impl PreparedExistingGenerator {
             z: position.z,
         };
         let context = self.prepare_captured_decoration(batch, key)?;
-        if self.generate_structures {
+        let mut structures = if self.generate_structures {
             let references = if let Some(generated) = batch.generated_references.get(&position) {
                 generated.references.clone()
             } else {
@@ -9516,7 +9531,11 @@ impl PreparedExistingGenerator {
                 && plan.generated.is_empty();
             let no_structure_effect = no_structures
                 || plan.only_disjoint_saved_mineshafts(position, &mut self.resources)?;
-            if !no_structure_effect {
+            if no_structure_effect {
+                None
+            } else if plan.only_saved_mineshafts(&mut self.resources)? {
+                Some(plan)
+            } else {
                 #[cfg(debug_assertions)]
                 bail!(
                     "interrupted feature pass needs structure placement at {position:?}: {:?} (saved treasure {}, mineshafts {}, ocean ruins {}, portals {}, generated {})",
@@ -9530,7 +9549,9 @@ impl PreparedExistingGenerator {
                 #[cfg(not(debug_assertions))]
                 bail!("interrupted feature pass needs structure placement");
             }
-        }
+        } else {
+            None
+        };
 
         let captured = self.context.inputs().sources().chunks();
         let mut positions = Vec::with_capacity(9);
@@ -9610,23 +9631,70 @@ impl PreparedExistingGenerator {
         };
         let mut schedule = batch.schedule.clone();
         schedule.complete(position, GenerationStage::Features)?;
-        let (terrain, resumed, engine, placements, proof) = self
-            .with_saved_prepared_decoration_inner(
+        let (terrain, resumed, engine, placements, proof, updates) = if let Some(plan) = &structures
+        {
+            let region_random = self.generator.region_random(position);
+            let planned = plan.planned_mixed()?;
+            self.with_saved_prepared_decoration_inner(
+                &context,
+                true,
+                false,
+                None,
+                |prepared, registry, _, _, _| {
+                    let placement = native_session::worldgen::MixedMineshaftPlacementContext {
+                        other: UnavailableOceanPlacement { region_random },
+                        blocking_biomes: prepared
+                            .mineshaft_blocking_biomes()
+                            .context("mineshaft biome tags are missing")?,
+                        uuid_factory: |_: [f64; 3]| -> Result<Option<[i32; 4]>> {
+                            bail!("interrupted mineshaft entity needs separate reconciliation")
+                        },
+                    };
+                    let (terrain, resumed, engine, effects, proof) = input
+                        .execute_mixed_with_observed_light_and_proof(
+                            &batch.terrain,
+                            &stage.stage,
+                            prepared,
+                            &planned,
+                            &placement,
+                            engine,
+                            registry,
+                        )?;
+                    Ok((
+                        terrain,
+                        resumed,
+                        engine,
+                        effects.placements,
+                        proof,
+                        Some(effects.starts),
+                    ))
+                },
+            )?
+        } else {
+            self.with_saved_prepared_decoration_inner(
                 &context,
                 false,
                 false,
                 None,
                 |prepared, registry, _, _, _| {
-                    input.execute_prepared_with_observed_light_and_proof(
-                        &batch.terrain,
-                        &stage.stage,
-                        prepared,
-                        false,
-                        engine,
-                        registry,
-                    )
+                    let (terrain, resumed, engine, placements, proof) = input
+                        .execute_prepared_with_observed_light_and_proof(
+                            &batch.terrain,
+                            &stage.stage,
+                            prepared,
+                            false,
+                            engine,
+                            registry,
+                        )?;
+                    Ok((terrain, resumed, engine, placements, proof, None))
                 },
-            )?;
+            )?
+        };
+        if let Some(plan) = structures.as_mut() {
+            plan.apply_mixed_updates(updates.context("mineshaft updates are missing")?)?;
+        } else {
+            ensure!(updates.is_none(), "unexpected structure updates");
+        }
         let revision = Arc::new(());
         let spawn_heightmaps = spawns
             .iter()
@@ -9668,6 +9736,9 @@ impl PreparedExistingGenerator {
             spawn.lit_mut().bind_expanded_terrain(&revision, heightmaps);
         }
         features.feature_order.push(position);
+        if let Some(plan) = structures.as_mut() {
+            features.mineshaft_starts.append(&mut plan.mineshafts);
+        }
         if let Some(context) = &mut features.observed_light_context {
             context.world = world;
         }
@@ -16218,6 +16289,7 @@ mod tests {
             order: vec![(id.clone(), vec![key.clone()])],
         };
         let far = ChunkPos { x: 2, z: 2 };
+        assert!(plan.only_saved_mineshafts(&mut Data)?);
         assert!(plan.only_disjoint_saved_mineshafts(far, &mut Data)?);
         assert!(!plan.only_disjoint_saved_mineshafts(pos, &mut Data)?);
         assert!(
@@ -16238,11 +16310,15 @@ mod tests {
             far,
             &mut Override(r#"{"type":"minecraft:ocean_ruin"}"#),
         )?);
+        assert!(!plan.only_saved_mineshafts(&mut Override(
+            r#"{"type":"minecraft:ocean_ruin"}"#,
+        ))?);
         assert!(
             plan.only_disjoint_saved_mineshafts(far, &mut Override("invalid json"))
                 .is_err()
         );
         plan.order.push((id, vec![key.clone()]));
+        assert!(!plan.only_saved_mineshafts(&mut Data)?);
         assert!(!plan.only_disjoint_saved_mineshafts(far, &mut Data)?);
         plan.order.pop();
 

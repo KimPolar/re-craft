@@ -4772,13 +4772,24 @@ fn verify_expanded_neighbor_terrain(
         "joined terrain changed fluid postprocessing"
     );
     let mut prepared = prepared;
-    let ready = prepared.ready_features();
-    if let Some(position) = ready
-        .iter()
-        .copied()
-        .find(|position| *position == prepared.neighbor())
-        .or_else(|| ready.first().copied())
-    {
+    let mut attempted = std::collections::BTreeSet::new();
+    loop {
+        let ready = prepared.ready_features();
+        let Some(position) = ready
+            .iter()
+            .copied()
+            .find(|position| *position == prepared.neighbor())
+            .or_else(|| ready.first().copied())
+        else {
+            if attempted.is_empty() {
+                eprintln!("no neighbor feature is ready after joining terrain");
+            }
+            break;
+        };
+        ensure!(
+            attempted.insert(position),
+            "completed neighbor feature remained ready"
+        );
         use crate::chunk_stream::feature_worker::{
             MissingNeighborFeatureResult, MissingNeighborFeatureWorker,
         };
@@ -4793,7 +4804,7 @@ fn verify_expanded_neighbor_terrain(
         )
         .map_err(|failure| failure.error)?;
         let deadline = Instant::now() + Duration::from_secs(180);
-        let (result, needs_replay) = loop {
+        let (result, needs_replay, completed) = loop {
             runtime.update(session, streamer, Duration::ZERO)?;
             check(runtime, streamer, session)?;
             if let Some(result) = worker.try_result(streamer, session, &post_inputs)? {
@@ -4806,7 +4817,7 @@ fn verify_expanded_neighbor_terrain(
                             "neighbor {position:?} completed {} feature placements",
                             placements.len()
                         );
-                        (prepared, false)
+                        (prepared, false, true)
                     }
                     MissingNeighborFeatureResult::NeedsTickReplay {
                         prepared,
@@ -4816,7 +4827,7 @@ fn verify_expanded_neighbor_terrain(
                             "neighbor {position:?} completed {} feature placements before tick replay",
                             placements.len()
                         );
-                        (prepared, true)
+                        (prepared, true, true)
                     }
                     MissingNeighborFeatureResult::Failed {
                         prepared,
@@ -4829,7 +4840,7 @@ fn verify_expanded_neighbor_terrain(
                             "failed neighbor features changed the paused pass"
                         );
                         eprintln!("neighbor {position:?} features remain incomplete: {error:#}");
-                        (prepared, needs_tick_replay)
+                        (prepared, needs_tick_replay, false)
                     }
                 };
             }
@@ -4881,8 +4892,9 @@ fn verify_expanded_neighbor_terrain(
             prepared.is_current(streamer, session, &post_inputs),
             "neighbor feature worker lost its live inputs"
         );
-    } else {
-        eprintln!("no neighbor feature is ready after joining terrain");
+        if !completed {
+            break;
+        }
     }
     let duplicate = match MissingNeighborTerrainJoinWorker::start(
         prepared,

@@ -55,7 +55,10 @@ pub(super) fn validate_cave_spider_spawners(
                 && pos[1] >= source.min_y
                 && pos[1] < max_y
                 && source.world.chunks.contains_key(&chunk)
-                && matches!(old.name.as_str(), "minecraft:air" | "minecraft:cave_air")
+                && matches!(
+                    old.name.as_str(),
+                    "minecraft:air" | "minecraft:cave_air" | "minecraft:cobweb"
+                )
                 && old.properties.is_empty()
                 && new.properties.is_empty(),
             "spawner write needs separate reconciliation"

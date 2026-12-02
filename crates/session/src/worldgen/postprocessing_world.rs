@@ -1664,10 +1664,25 @@ impl CapturedPostprocessingFeatureInput {
                         super::CapturedFeatureWriteKind::ChunkSetBlock
                     )
                 );
+            let unlit_cobweb_write = !write.converted
+                && unlit_arrivals.contains(&position)
+                && matches!(old.name.as_str(), "minecraft:air" | "minecraft:cave_air")
+                && old.properties.is_empty()
+                && new.name == "minecraft:cobweb"
+                && new.properties.is_empty()
+                && matches!(
+                    write.kind,
+                    CapturedGenerationWriteKind::Feature(
+                        super::CapturedFeatureWriteKind::ChunkSetBlock
+                    )
+                );
             let unlit_spawner_write = spawner_sidecars
                 && !write.converted
                 && unlit_arrivals.contains(&position)
-                && matches!(old.name.as_str(), "minecraft:air" | "minecraft:cave_air")
+                && matches!(
+                    old.name.as_str(),
+                    "minecraft:air" | "minecraft:cave_air" | "minecraft:cobweb"
+                )
                 && old.properties.is_empty()
                 && new.name == "minecraft:spawner"
                 && new.properties.is_empty()
@@ -1694,6 +1709,7 @@ impl CapturedPostprocessingFeatureInput {
                 || unlit_cave_air_write
                 || unlit_air_variant_write
                 || unlit_lichen_write
+                || unlit_cobweb_write
                 || unlit_spawner_write;
             if unlit_write {
                 let chunk = before
@@ -1716,6 +1732,7 @@ impl CapturedPostprocessingFeatureInput {
                 || unlit_air_variant_write
                 || dry_spike_write
                 || unlit_lichen_write
+                || unlit_cobweb_write
                 || unlit_spawner_write
             {
                 let chunk = before
@@ -1754,7 +1771,11 @@ impl CapturedPostprocessingFeatureInput {
                         "feature would empty an unlit protochunk section"
                     );
                     *count -= 1;
-                } else if dry_spike_write || unlit_lichen_write || unlit_spawner_write {
+                } else if dry_spike_write
+                    || unlit_lichen_write
+                    || unlit_cobweb_write
+                    || (unlit_spawner_write && old_air)
+                {
                     ensure!(
                         *count > 0 && *count < 4096,
                         "feature writes a non-air block in an empty or full protochunk section"
@@ -1799,15 +1820,23 @@ impl CapturedPostprocessingFeatureInput {
                     !old_entity && !new_entity
                 }) && (old_air == new_air
                     || (unlit_cave_air_write && !old_air && new_air)
-                    || ((dry_spike_write || unlit_lichen_write || unlit_spawner_write)
+                    || ((dry_spike_write
+                        || unlit_lichen_write
+                        || unlit_cobweb_write
+                        || unlit_spawner_write)
                         && old_air
                         && !new_air))
                     && (!unlit_write
                         || !old_air
                         || (unlit_air_variant_write && new_air)
-                        || ((unlit_lichen_write || unlit_spawner_write) && !new_air))
+                        || ((unlit_lichen_write || unlit_cobweb_write || unlit_spawner_write)
+                            && !new_air))
                     && native_world::block_light::same_light_behavior(old, new)
-                        == Some(!unlit_write || unlit_air_variant_write)
+                        == Some(
+                            !unlit_write
+                                || unlit_air_variant_write
+                                || (unlit_spawner_write && !old_air)
+                        )
                     && native_world::poi::change(old, new).is_none(),
                 "feature transition needs light, POI or block-entity reconciliation"
             );

@@ -2710,6 +2710,8 @@ fn observed_mineshaft_reconciles_only_proven_unlit_arrivals() -> Result<()> {
         mineshaft::{MineshaftGraphPiece, MineshaftGraphPieceKind, MineshaftVariant},
         packs::ResourceId,
         structure_decoration::StructureDecorationEntry,
+        structure_piece::StructureFrame,
+        structure_start::HorizontalDirection,
     };
 
     struct Data;
@@ -2784,6 +2786,7 @@ fn observed_mineshaft_reconciles_only_proven_unlit_arrivals() -> Result<()> {
         "minecraft:void_air",
         "minecraft:stone",
         "minecraft:spawner",
+        "minecraft:cobweb",
         "minecraft:bee_nest",
         "minecraft:beehive",
     ]
@@ -2859,6 +2862,7 @@ fn observed_mineshaft_reconciles_only_proven_unlit_arrivals() -> Result<()> {
     let mut classify = |state: &BlockState| match state.name.as_str() {
         "minecraft:cave_air" => Some((true, false)),
         "minecraft:spawner" => Some((false, true)),
+        "minecraft:cobweb" => Some((false, false)),
         _ => fixture_state(state),
     };
 
@@ -3057,7 +3061,31 @@ fn observed_mineshaft_reconciles_only_proven_unlit_arrivals() -> Result<()> {
                 &mut |_: [f64; 3]| Ok(None),
             )?;
             region.place_mineshaft_spawner([19, 2, 3])?;
-            region.place_mineshaft_spawner([21, 2, 3])
+            region.place_mineshaft_spawner([21, 2, 3])?;
+            let frame = StructureFrame {
+                bounds: BoundingBox::new([27, 1, 11], [29, 3, 15]).unwrap(),
+                orientation: Some(HorizontalDirection::South),
+            };
+            let cave_air = BlockState {
+                name: "minecraft:cave_air".into(),
+                properties: Default::default(),
+            };
+            for local in [[2, 1, 0], [2, 1, 2]] {
+                let pos = frame.world_position(local);
+                region.set_proto_block_for_test(pos, &cave_air)?;
+                anyhow::ensure!(
+                    region.place_mineshaft_corridor_cobweb(
+                        frame,
+                        local,
+                        1.0,
+                        MineshaftVariant::Normal,
+                        clip,
+                        random,
+                    )?,
+                    "expected a cobweb placement"
+                );
+            }
+            region.place_mineshaft_spawner([29, 2, 13])
         }
     }
     let spawners = SpawnerProbe {
@@ -3088,7 +3116,7 @@ fn observed_mineshaft_reconciles_only_proven_unlit_arrivals() -> Result<()> {
             &engine,
             &mut classify,
         )?;
-    for pos in [[19, 2, 3], [21, 2, 3]] {
+    for pos in [[19, 2, 3], [21, 2, 3], [29, 2, 13]] {
         assert_eq!(
             spawner_terrain.snapshot().block(pos[0], pos[1], pos[2]).unwrap().name,
             "minecraft:spawner"
@@ -3104,9 +3132,14 @@ fn observed_mineshaft_reconciles_only_proven_unlit_arrivals() -> Result<()> {
         ));
     }
     let saved_order = spawner_terrain.generated_entity_order[&target].saving_order()?;
-    assert_eq!(saved_order.len(), 2);
+    assert_eq!(saved_order.len(), 3);
     assert!(saved_order.contains(&[19, 2, 3]));
     assert!(saved_order.contains(&[21, 2, 3]));
+    assert!(saved_order.contains(&[29, 2, 13]));
+    assert_eq!(
+        spawner_terrain.snapshot().block(29, 2, 11).unwrap().name,
+        "minecraft:cobweb"
+    );
     assert!(spawner_terrain.generated_pending_order.is_empty());
     assert!(terrain.generated_monster_entities.is_empty());
     assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
@@ -4670,6 +4703,19 @@ fn proto_feature_light_trace() -> Vec<String> {
         (
             "cave_air_spawner_nonempty",
             state("cave_air"),
+            state("spawner"),
+            false,
+        ),
+        ("air_cobweb", state("air"), state("cobweb"), true),
+        (
+            "cave_air_cobweb_nonempty",
+            state("cave_air"),
+            state("cobweb"),
+            false,
+        ),
+        (
+            "cobweb_spawner_nonempty",
+            state("cobweb"),
             state("spawner"),
             false,
         ),

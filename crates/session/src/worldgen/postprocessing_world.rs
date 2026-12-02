@@ -30,6 +30,8 @@ mod feature_ticks;
 mod feature_entities;
 #[path = "postprocessing_world_sulfur.rs"]
 mod sulfur;
+#[path = "postprocessing_world_spawner.rs"]
+mod spawner;
 
 #[cfg(test)]
 #[path = "postprocessing_world_kelp_tests.rs"]
@@ -1373,8 +1375,32 @@ impl CapturedPostprocessingFeatureInput {
         } else {
             false
         };
+        let spawner_sidecars = !sulfur_sidecars
+            && !Arc::ptr_eq(
+                &candidate.generated_monster_entities,
+                &source.generated_monster_entities,
+            )
+            && source.generated_monster_entities.is_empty()
+            && !candidate.generated_monster_entities.is_empty()
+            && candidate.generated_monster_entities.values().all(|value| {
+                matches!(
+                    value,
+                    Some(super::GeneratedMonsterRoomEntity::CaveSpiderSpawner(_))
+                )
+            });
+        if spawner_sidecars {
+            spawner::validate_cave_spider_spawners(
+                source,
+                candidate,
+                &combined[stage.edits.len()..],
+                &self.converted,
+                light_only,
+                unlit_arrivals,
+            )?;
+        }
         ensure!(
             sulfur_sidecars
+                || spawner_sidecars
                 || Arc::ptr_eq(
                     &candidate.generated_monster_entities,
                     &source.generated_monster_entities
@@ -1406,10 +1432,11 @@ impl CapturedPostprocessingFeatureInput {
                 })
         );
         ensure!(
-            same_shared_map(
-                &candidate.generated_entity_order,
-                &source.generated_entity_order
-            ) && (sulfur_sidecars
+            (spawner_sidecars
+                || same_shared_map(
+                    &candidate.generated_entity_order,
+                    &source.generated_entity_order
+                )) && (sulfur_sidecars
                 || same_shared_map(
                     &candidate.generated_pending_order,
                     &source.generated_pending_order
@@ -1637,6 +1664,19 @@ impl CapturedPostprocessingFeatureInput {
                         super::CapturedFeatureWriteKind::ChunkSetBlock
                     )
                 );
+            let unlit_spawner_write = spawner_sidecars
+                && !write.converted
+                && unlit_arrivals.contains(&position)
+                && matches!(old.name.as_str(), "minecraft:air" | "minecraft:cave_air")
+                && old.properties.is_empty()
+                && new.name == "minecraft:spawner"
+                && new.properties.is_empty()
+                && matches!(
+                    write.kind,
+                    CapturedGenerationWriteKind::Feature(
+                        super::CapturedFeatureWriteKind::ChunkSetBlock
+                    )
+                );
             // Every dry lichen state is shape-independent for Java light
             // checks; adding one face to an emissive state queues no check.
             let lichen_face_write = !write.converted
@@ -1653,7 +1693,8 @@ impl CapturedPostprocessingFeatureInput {
             let unlit_write = unlit_liquid_write
                 || unlit_cave_air_write
                 || unlit_air_variant_write
-                || unlit_lichen_write;
+                || unlit_lichen_write
+                || unlit_spawner_write;
             if unlit_write {
                 let chunk = before
                     .chunks
@@ -1675,6 +1716,7 @@ impl CapturedPostprocessingFeatureInput {
                 || unlit_air_variant_write
                 || dry_spike_write
                 || unlit_lichen_write
+                || unlit_spawner_write
             {
                 let chunk = before
                     .chunks
@@ -1712,7 +1754,7 @@ impl CapturedPostprocessingFeatureInput {
                         "feature would empty an unlit protochunk section"
                     );
                     *count -= 1;
-                } else if dry_spike_write || unlit_lichen_write {
+                } else if dry_spike_write || unlit_lichen_write || unlit_spawner_write {
                     ensure!(
                         *count > 0 && *count < 4096,
                         "feature writes a non-air block in an empty or full protochunk section"
@@ -1751,15 +1793,19 @@ impl CapturedPostprocessingFeatureInput {
                 (if sulfur_write {
                     old_entity == (old.name == "minecraft:potent_sulfur")
                         && new_entity == (new.name == "minecraft:potent_sulfur")
+                } else if unlit_spawner_write {
+                    !old_entity && new_entity
                 } else {
                     !old_entity && !new_entity
                 }) && (old_air == new_air
                     || (unlit_cave_air_write && !old_air && new_air)
-                    || ((dry_spike_write || unlit_lichen_write) && old_air && !new_air))
+                    || ((dry_spike_write || unlit_lichen_write || unlit_spawner_write)
+                        && old_air
+                        && !new_air))
                     && (!unlit_write
                         || !old_air
                         || (unlit_air_variant_write && new_air)
-                        || (unlit_lichen_write && !new_air))
+                        || ((unlit_lichen_write || unlit_spawner_write) && !new_air))
                     && native_world::block_light::same_light_behavior(old, new)
                         == Some(!unlit_write || unlit_air_variant_write)
                     && native_world::poi::change(old, new).is_none(),
@@ -1867,6 +1913,11 @@ impl CapturedPostprocessingFeatureInput {
             next_terrain.generated_monster_entities =
                 Arc::clone(&candidate.generated_monster_entities);
             next_terrain.generated_pending_order = candidate.generated_pending_order.clone();
+        }
+        if spawner_sidecars {
+            next_terrain.generated_monster_entities =
+                Arc::clone(&candidate.generated_monster_entities);
+            next_terrain.generated_entity_order = candidate.generated_entity_order.clone();
         }
         for (pos, marks) in changed_marks {
             next_terrain.feature_postprocessing.insert(pos, marks);

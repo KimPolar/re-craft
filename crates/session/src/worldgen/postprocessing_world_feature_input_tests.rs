@@ -2726,6 +2726,10 @@ fn observed_mineshaft_reconciles_only_proven_unlit_arrivals() -> Result<()> {
                 | "data/minecraft/tags/worldgen/biome/mineshaft_blocking.json" => {
                     Ok(Some(br#"{"values":[]}"#.to_vec()))
                 }
+                "data/minecraft/tags/block/blocks_motion_in_heightmap.json"
+                | "data/minecraft/tags/block/blocks_motion_in_heightmap_no_leaves.json" => {
+                    Ok(Some(br#"{"values":["minecraft:stone","minecraft:spawner"]}"#.to_vec()))
+                }
                 _ => Tags.read_data(path),
             }
         }
@@ -2779,6 +2783,7 @@ fn observed_mineshaft_reconciles_only_proven_unlit_arrivals() -> Result<()> {
         "minecraft:cave_air",
         "minecraft:void_air",
         "minecraft:stone",
+        "minecraft:spawner",
         "minecraft:bee_nest",
         "minecraft:beehive",
     ]
@@ -2853,6 +2858,7 @@ fn observed_mineshaft_reconciles_only_proven_unlit_arrivals() -> Result<()> {
     let before = terrain.snapshot();
     let mut classify = |state: &BlockState| match state.name.as_str() {
         "minecraft:cave_air" => Some((true, false)),
+        "minecraft:spawner" => Some((false, true)),
         _ => fixture_state(state),
     };
 
@@ -3017,6 +3023,212 @@ fn observed_mineshaft_reconciles_only_proven_unlit_arrivals() -> Result<()> {
     assert!(terrain.recorded_generated_entities(target)?.is_empty());
     assert!(cart_light.verify_terrain(&cart_terrain).is_ok());
     assert!(cart_light.tracker().snapshot() == engine.tracker().snapshot());
+
+    // Place real mineshaft spawners after carving the room, keeping the
+    // untouched terrain and observed light engine as the rollback boundary.
+    #[derive(Clone)]
+    struct SpawnerProbe<'a> {
+        blocking: &'a native_resources::mineshaft::MineshaftBlockingBiomes,
+    }
+    impl MixedOceanRuinPlacement for SpawnerProbe<'_> {
+        fn place(
+            &mut self,
+            _: &mut crate::worldgen::DecorationRegion<'_>,
+            _: &mut crate::worldgen::ocean_ruin::PreparedStart,
+            _: BoundingBox,
+            _: &mut DecorationRandom,
+        ) -> Result<()> {
+            anyhow::bail!("unexpected ocean ruin")
+        }
+        fn place_mineshaft(
+            &mut self,
+            region: &mut crate::worldgen::DecorationRegion<'_>,
+            start: &mut crate::worldgen::mineshaft::PreparedStart,
+            clip: BoundingBox,
+            random: &mut DecorationRandom,
+            biomes: &crate::worldgen::BiomeNeighborhood,
+        ) -> Result<()> {
+            region.place_mineshaft_start(
+                start,
+                clip,
+                biomes,
+                self.blocking,
+                random,
+                &mut |_: [f64; 3]| Ok(None),
+            )?;
+            region.place_mineshaft_spawner([19, 2, 3])?;
+            region.place_mineshaft_spawner([21, 2, 3])
+        }
+    }
+    let spawners = SpawnerProbe {
+        blocking: prepared.mineshaft_blocking_biomes().unwrap(),
+    };
+    assert!(
+        terrain
+            .captured_postprocessing_feature_input(&stage)?
+            .execute_mixed_with_observed_light_using(
+                &terrain,
+                &stage,
+                &prepared,
+                &structures,
+                &spawners,
+                &registered,
+                &mut classify,
+            )
+            .is_err()
+    );
+    let (spawner_terrain, spawner_stage, spawner_light, _, _) = terrain
+        .captured_postprocessing_feature_input(&stage)?
+        .execute_mixed_with_observed_light_using(
+            &terrain,
+            &stage,
+            &prepared,
+            &structures,
+            &spawners,
+            &engine,
+            &mut classify,
+        )?;
+    for pos in [[19, 2, 3], [21, 2, 3]] {
+        assert_eq!(
+            spawner_terrain.snapshot().block(pos[0], pos[1], pos[2]).unwrap().name,
+            "minecraft:spawner"
+        );
+        assert_eq!(
+            spawner_stage.world.block(pos[0], pos[1], pos[2]).unwrap().name,
+            "minecraft:spawner"
+        );
+        assert!(matches!(
+            spawner_terrain.generated_monster_entities.get(&pos),
+            Some(Some(crate::worldgen::GeneratedMonsterRoomEntity::CaveSpiderSpawner(spawner)))
+                if spawner.position == pos
+        ));
+    }
+    let saved_order = spawner_terrain.generated_entity_order[&target].saving_order()?;
+    assert_eq!(saved_order.len(), 2);
+    assert!(saved_order.contains(&[19, 2, 3]));
+    assert!(saved_order.contains(&[21, 2, 3]));
+    assert!(spawner_terrain.generated_pending_order.is_empty());
+    assert!(terrain.generated_monster_entities.is_empty());
+    assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+    assert!(spawner_light.verify_terrain(&spawner_terrain).is_ok());
+    assert!(spawner_light.tracker().snapshot() == engine.tracker().snapshot());
+
+    // Check the record and ordering proof independently of the placement
+    // callback, including malformed or incomplete captured sidecars.
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let tags = OreBlockTags::load(&mut Data, &registry, &BTreeSet::new())?;
+    let motion = HeightmapTags::load(&mut Data, &registry)?;
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([target]))?;
+    let cave_air = BlockState {
+        name: "minecraft:cave_air".into(),
+        properties: Default::default(),
+    };
+    for pos in [[19, 2, 3], [21, 2, 3]] {
+        region.set_proto_block_for_test(pos, &cave_air)?;
+        region.place_mineshaft_spawner(pos)?;
+    }
+    region.finish()?;
+    let writes = input.ordered_block_writes(&terrain, &stage)?;
+    let writes = &writes[stage.edits.len()..];
+    let converted = BTreeSet::from([original]);
+    let unlit = BTreeSet::from([target]);
+    let none = BTreeSet::new();
+    let check = |source: &CarvedTerrainWorld,
+                 candidate: &CarvedTerrainWorld,
+                 writes: &[super::CapturedGenerationBlockWrite],
+                 converted: &BTreeSet<ChunkPos>,
+                 light_only: &BTreeSet<ChunkPos>,
+                 unlit: &BTreeSet<ChunkPos>| {
+        super::spawner::validate_cave_spider_spawners(
+            source, candidate, writes, converted, light_only, unlit,
+        )
+    };
+    check(&terrain, &input.terrain, writes, &converted, &none, &unlit)?;
+    assert!(check(&terrain, &input.terrain, writes, &converted, &none, &none).is_err());
+    assert!(check(&terrain, &input.terrain, writes, &unlit, &none, &unlit).is_err());
+    assert!(check(&terrain, &input.terrain, writes, &converted, &unlit, &unlit).is_err());
+
+    let pos = [19, 2, 3];
+    let mut bad = input.terrain.clone();
+    Arc::make_mut(&mut bad.generated_monster_entities).insert(
+        pos,
+        Some(crate::worldgen::GeneratedMonsterRoomEntity::CaveSpiderSpawner(
+            crate::worldgen::GeneratedCaveSpiderSpawner {
+                position: [19, 3, 3],
+            },
+        )),
+    );
+    assert!(check(&terrain, &bad, writes, &converted, &none, &unlit).is_err());
+    let mut bad = input.terrain.clone();
+    Arc::make_mut(&mut bad.generated_monster_entities).remove(&pos);
+    assert!(check(&terrain, &bad, writes, &converted, &none, &unlit).is_err());
+    let mut bad = input.terrain.clone();
+    Arc::make_mut(&mut bad.generated_monster_entities).insert(
+        [22, 2, 3],
+        Some(crate::worldgen::GeneratedMonsterRoomEntity::CaveSpiderSpawner(
+            crate::worldgen::GeneratedCaveSpiderSpawner {
+                position: [22, 2, 3],
+            },
+        )),
+    );
+    assert!(check(&terrain, &bad, writes, &converted, &none, &unlit).is_err());
+    let mut bad = input.terrain.clone();
+    let world = Arc::make_mut(&mut bad.world);
+    let stone = world.block_id(17, 1, 1).unwrap();
+    world.set_block_id(pos[0], pos[1], pos[2], stone).unwrap();
+    assert!(check(&terrain, &bad, writes, &converted, &none, &unlit).is_err());
+    let mut bad = input.terrain.clone();
+    bad.generated_entity_order.remove(&target);
+    assert!(check(&terrain, &bad, writes, &converted, &none, &unlit).is_err());
+    let mut bad = input.terrain.clone();
+    Arc::make_mut(bad.generated_pending_order.entry(target).or_default()).insert(pos);
+    assert!(check(&terrain, &bad, writes, &converted, &none, &unlit).is_err());
+    let mut source = terrain.clone();
+    Arc::make_mut(&mut source.world)
+        .saved_block_entities
+        .insert(target, native_world::loaded::SavedBlockEntities::Unavailable);
+    assert!(check(&source, &input.terrain, writes, &converted, &none, &unlit).is_err());
+    let mut source = terrain.clone();
+    Arc::make_mut(&mut source.world).live_block_entities.insert(
+        target,
+        native_world::loaded::SavedBlockEntities::Encoded(Arc::from([1u8, 2, 3])),
+    );
+    assert!(check(&source, &input.terrain, writes, &converted, &none, &unlit).is_err());
+    let mut source = terrain.clone();
+    Arc::make_mut(&mut source.world).remember_saved_chunk_source(target, [4; 32]);
+    assert!(check(&source, &input.terrain, writes, &converted, &none, &unlit).is_err());
+    let mut source = terrain.clone();
+    Arc::make_mut(source.generated_pending_order.entry(target).or_default()).insert(pos);
+    assert!(check(&source, &input.terrain, writes, &converted, &none, &unlit).is_err());
+    let mut source = terrain.clone();
+    Arc::make_mut(source.generated_entity_order.entry(target).or_default()).insert(pos);
+    assert!(check(&source, &input.terrain, writes, &converted, &none, &unlit).is_err());
+    let mut reordered = writes.to_vec();
+    let spawner_write = *reordered
+        .iter()
+        .find(|write| {
+            write.position == pos
+                && input.terrain.world.state(write.after).unwrap().name == "minecraft:spawner"
+        })
+        .unwrap();
+    reordered.push(spawner_write);
+    assert!(check(&terrain, &input.terrain, &reordered, &converted, &none, &unlit).is_err());
+    let mut wrong_source = writes.to_vec();
+    let transition = wrong_source
+        .iter_mut()
+        .find(|write| **write == spawner_write)
+        .unwrap();
+    transition.before = input.terrain.world.block_id(17, 1, 1).unwrap();
+    assert!(check(&terrain, &input.terrain, &wrong_source, &converted, &none, &unlit).is_err());
+    let mut wrong_kind = writes.to_vec();
+    let transition = wrong_kind
+        .iter_mut()
+        .find(|write| **write == spawner_write)
+        .unwrap();
+    transition.kind = super::CapturedGenerationWriteKind::Feature(
+        crate::worldgen::CapturedFeatureWriteKind::DirectSection,
+    );
+    assert!(check(&terrain, &input.terrain, &wrong_kind, &converted, &none, &unlit).is_err());
     Ok(())
 }
 
@@ -4448,6 +4660,19 @@ fn proto_feature_light_trace() -> Vec<String> {
         ("stone_water", state("stone"), state("water"), false),
         ("sulfur_stone", state("sulfur"), state("stone"), false),
         ("air_stone", state("air"), state("stone"), true),
+        ("air_spawner", state("air"), state("spawner"), true),
+        (
+            "air_spawner_nonempty",
+            state("air"),
+            state("spawner"),
+            false,
+        ),
+        (
+            "cave_air_spawner_nonempty",
+            state("cave_air"),
+            state("spawner"),
+            false,
+        ),
         ("sulfur_cave_air", state("sulfur"), state("cave_air"), true),
         ("stone_cave_air", state("stone"), state("cave_air"), true),
         (

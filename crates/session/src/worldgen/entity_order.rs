@@ -55,6 +55,10 @@ impl LivePositions {
         i
     }
 
+    pub(super) fn contains(&self, pos: Pos) -> bool {
+        self.slots[self.find(pos)].is_some()
+    }
+
     pub(super) fn insert(&mut self, pos: Pos) {
         let i = self.find(pos);
         if self.slots[i].is_some() {

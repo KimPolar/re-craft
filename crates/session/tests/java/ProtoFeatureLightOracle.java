@@ -51,6 +51,10 @@ public class ProtoFeatureLightOracle {
                 || after.getPostProcessPos(chunk, position) != null)) {
             throw new AssertionError("unexpected sulfur block side effect");
         }
+        if (after.is(Blocks.SPAWNER) && (before.hasBlockEntity() || !after.hasBlockEntity()
+                || after.getPostProcessPos(chunk, position) != null)) {
+            throw new AssertionError("unexpected spawner block side effect");
+        }
         if (after.is(Blocks.LAVA)) {
             var fluid = after.getFluidState();
             var sources = new ArrayList<BlockPos>();
@@ -116,6 +120,7 @@ public class ProtoFeatureLightOracle {
         }
         var air = Blocks.AIR.defaultBlockState();
         var caveAir = Blocks.CAVE_AIR.defaultBlockState();
+        var spawner = Blocks.SPAWNER.defaultBlockState();
         var lines = new ArrayList<String>();
         var statuses = List.of(ChunkStatus.TERRAIN, ChunkStatus.FEATURES, ChunkStatus.INITIALIZE_LIGHT);
         var names = List.of("terrain", "features", "initialize_light");
@@ -126,6 +131,9 @@ public class ProtoFeatureLightOracle {
             lines.add(probe(name, status, "stone_water", stone, water));
             lines.add(probe(name, status, "sulfur_stone", sulfur, stone));
             lines.add(probe(name, status, "air_stone", air, stone));
+            lines.add(probe(name, status, "air_spawner", air, spawner));
+            lines.add(probe(name, status, "air_spawner_nonempty", air, spawner, true));
+            lines.add(probe(name, status, "cave_air_spawner_nonempty", caveAir, spawner, true));
             lines.add(probe(name, status, "sulfur_cave_air", sulfur, caveAir));
             lines.add(probe(name, status, "stone_cave_air", stone, caveAir));
             lines.add(probe(name, status, "sulfur_cave_air_nonempty", sulfur, caveAir, true));

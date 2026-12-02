@@ -54,36 +54,25 @@ pub(crate) struct PreparedExistingGenerator {
         Arc<native_resources::moon_phase::Environment>,
     )>,
     captured_entity_ids: Option<native_persistence::world::CapturedGenerationEntityIdentities>,
-    generated_entity_ids: Option<(Arc<()>, KnownEntityIds)>,
+    generated_entity_ids: Option<(Arc<()>, BTreeSet<[i32; 4]>)>,
 }
 
-/// Definite identities in observed records, not proof of global uniqueness.
-/// Unknown, absent or malformed identities remain the caller's responsibility.
-#[derive(Default)]
-struct KnownEntityIds(BTreeSet<[i32; 4]>);
-
-impl KnownEntityIds {
-    fn observe_records(&mut self, records: &[Tag]) {
-        let mut pending: Vec<&Tag> = records.iter().collect();
-        while let Some(entity) = pending.pop() {
-            let Tag::Compound(fields) = entity else {
-                continue;
-            };
-            for (name, value) in fields {
-                if name.matches("UUID") {
-                    if let Tag::IntArray(words) = value {
-                        if let Ok(uuid) = <[i32; 4]>::try_from(words.as_slice()) {
-                            self.0.insert(uuid);
-                        }
-                    }
-                } else if name.matches("Passengers") {
-                    if let Tag::List { values, .. } = value {
-                        pending.extend(values);
-                    }
-                }
-            }
-        }
+/// Validate only feature records actually captured in this terrain revision.
+/// Unrecorded sources and live entities still need independent checks.
+fn captured_generated_entity_ids<'a>(
+    records: impl IntoIterator<Item = Result<&'a [Tag]>>,
+    captured_ids: &BTreeSet<[i32; 4]>,
+) -> Result<BTreeSet<[i32; 4]>> {
+    let mut index = native_persistence::entity_identity::EntityIdentityIndex::default();
+    for group in records {
+        index.add_disjoint(group?)?;
     }
+    let ids: BTreeSet<_> = index.ids().collect();
+    ensure!(
+        ids.is_disjoint(captured_ids),
+        "generated feature entity conflicts with a captured entity"
+    );
+    Ok(ids)
 }
 
 fn validate_added_entity_ids<'a>(
@@ -94,7 +83,7 @@ fn validate_added_entity_ids<'a>(
         ),
     >,
     captured_ids: &BTreeSet<[i32; 4]>,
-    feature_ids: &KnownEntityIds,
+    feature_ids: &BTreeSet<[i32; 4]>,
     completed_uuids: &BTreeSet<[i32; 4]>,
     mut check: impl FnMut() -> Result<()>,
 ) -> Result<()> {
@@ -116,7 +105,7 @@ fn validate_added_entity_ids<'a>(
     ensure!(
         added.ids().all(|uuid| !captured_ids.contains(&uuid)
             && !completed_uuids.contains(&uuid)
-            && !feature_ids.0.contains(&uuid)),
+            && !feature_ids.contains(&uuid)),
         "neighbor source entity conflicts with an observed entity"
     );
     Ok(())
@@ -8008,7 +7997,6 @@ impl PreparedExistingGenerator {
                 .as_ref()
                 .context("generated entity identity index missing")?
                 .1
-                .0
                 .contains(&uuid),
             "generated creature UUID conflicts with a generated feature entity"
         );
@@ -8029,17 +8017,32 @@ impl PreparedExistingGenerator {
             self.captured_entity_ids =
                 Some(self.context.capture_entity_identities_checked(|| Ok(()))?);
         }
+        let captured = self
+            .captured_entity_ids
+            .as_ref()
+            .context("captured entity identity index missing")?
+            .ids();
         if !self
             .generated_entity_ids
             .as_ref()
             .is_some_and(|(cached, _)| Arc::ptr_eq(cached, revision))
         {
-            let mut ids = KnownEntityIds::default();
-            for pos in positions {
-                ids.observe_records(terrain.recorded_generated_entities(pos)?);
-            }
+            let ids = captured_generated_entity_ids(
+                positions.map(|pos| terrain.recorded_generated_entities(pos)),
+                captured,
+            )?;
             self.generated_entity_ids = Some((Arc::clone(revision), ids));
         }
+        ensure!(
+            captured.is_disjoint(
+                &self
+                    .generated_entity_ids
+                    .as_ref()
+                    .context("generated entity identity index missing")?
+                    .1
+            ),
+            "generated feature entity conflicts with a captured entity"
+        );
         Ok(())
     }
 
@@ -11715,8 +11718,7 @@ impl PreparedExistingGenerator {
                     .generated_entity_ids
                     .as_ref()
                     .context("generated entity identity index missing")?
-                    .1
-                    .0;
+                    .1;
                 Some(Arc::new(
                     captured.union(generated).copied().collect::<BTreeSet<_>>(),
                 ))
@@ -21921,7 +21923,6 @@ mod tests {
                 .as_mut()
                 .unwrap()
                 .1
-                .0
                 .insert(construction.uuid);
             assert!(
                 actual
@@ -21941,7 +21942,6 @@ mod tests {
                 .as_mut()
                 .unwrap()
                 .1
-                .0
                 .remove(&construction.uuid);
             let pose = actual.construct_captured_creature(
                 &batch,
@@ -23931,35 +23931,50 @@ mod tests {
     }
 
     #[test]
-    fn known_generated_entity_ids_include_nested_passengers() {
-        let entity = |uuid| Tag::Compound(vec![("UUID".into(), Tag::IntArray(uuid))]);
+    fn captured_generated_entity_ids_require_complete_disjoint_records() -> Result<()> {
+        let entity = |uuid: [i32; 4]| {
+            Tag::Compound(vec![("UUID".into(), Tag::IntArray(uuid.to_vec()))])
+        };
         let list = |values| Tag::List {
             element_type: TagType::Compound,
             values,
         };
-        let mut ids = KnownEntityIds::default();
-        ids.observe_records(&[
-            Tag::Compound(vec![
-                ("UUID".into(), Tag::IntArray(vec![1, 2, 3, 4])),
-                (
-                    "Passengers".into(),
-                    list(vec![entity(vec![5, 6, 7, 8]), Tag::Int(99)]),
-                ),
-            ]),
-            entity(vec![9, 10, 11, 12]),
-            entity(vec![1, 2]),
-            Tag::Compound(vec![]),
-            entity(vec![13, 14, 15, 16]),
-        ]);
+        let parent = [1, 2, 3, 4];
+        let passenger = [5, 6, 7, 8];
+        let other = [9, 10, 11, 12];
+        let first = vec![Tag::Compound(vec![
+            ("UUID".into(), Tag::IntArray(parent.to_vec())),
+            ("Passengers".into(), list(vec![entity(passenger)])),
+        ])];
+        let second = vec![entity(other)];
         assert_eq!(
-            ids.0,
-            BTreeSet::from([
-                [1, 2, 3, 4],
-                [5, 6, 7, 8],
-                [9, 10, 11, 12],
-                [13, 14, 15, 16],
-            ])
+            captured_generated_entity_ids(
+                [Ok(first.as_slice()), Ok(second.as_slice())],
+                &BTreeSet::new(),
+            )?,
+            BTreeSet::from([parent, passenger, other])
         );
+        assert!(
+            captured_generated_entity_ids([Ok(first.as_slice())], &BTreeSet::from([passenger]))
+                .is_err()
+        );
+        let duplicate = vec![entity(passenger)];
+        assert!(
+            captured_generated_entity_ids(
+                [Ok(first.as_slice()), Ok(duplicate.as_slice())],
+                &BTreeSet::new(),
+            )
+            .is_err()
+        );
+        let malformed = vec![Tag::Compound(vec![])];
+        assert!(
+            captured_generated_entity_ids([Ok(malformed.as_slice())], &BTreeSet::new()).is_err()
+        );
+        assert!(
+            captured_generated_entity_ids([Err(anyhow::anyhow!("missing chunk"))], &BTreeSet::new())
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]
@@ -24065,7 +24080,7 @@ mod tests {
             }),
             poi: None,
         };
-        let feature_ids = KnownEntityIds(BTreeSet::from([passenger]));
+        let feature_ids = BTreeSet::from([passenger]);
         assert!(
             validate_added_entity_ids(
                 [(&position, &source)],
@@ -24076,7 +24091,7 @@ mod tests {
             )
             .is_err()
         );
-        let feature_ids = KnownEntityIds::default();
+        let feature_ids = BTreeSet::new();
         assert!(
             validate_added_entity_ids(
                 [(&position, &source)],

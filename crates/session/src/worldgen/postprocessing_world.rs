@@ -1379,7 +1379,7 @@ impl CapturedPostprocessingFeatureInput {
         let mut feature_writes = Vec::new();
         let mut changed_protochunks = BTreeSet::new();
         let mut unlit_callbacks = BTreeSet::new();
-        let mut unlit_section_counts = BTreeMap::new();
+        let mut section_counts = BTreeMap::new();
         for write in combined.into_iter().skip(stage.edits.len()) {
             let [x, _, z] = write.position;
             let position = ChunkPos {
@@ -1443,6 +1443,18 @@ impl CapturedPostprocessingFeatureInput {
                     )
                 )
                 && native_world::block_light::skips_light_check_for_edit(old, new) == Some(true);
+            let dry_spike_write = !write.converted
+                && matches!(old.name.as_str(), "minecraft:air" | "minecraft:cave_air")
+                && old.properties.is_empty()
+                && new.name == "minecraft:sulfur_spike"
+                && new.properties.get("waterlogged").map(String::as_str) == Some("false")
+                && matches!(
+                    write.kind,
+                    CapturedGenerationWriteKind::Feature(
+                        super::CapturedFeatureWriteKind::ChunkSetBlock
+                    )
+                )
+                && native_world::block_light::skips_light_check_for_edit(old, new) == Some(true);
             let unlit_water_write = !write.converted
                 && unlit_arrivals.contains(&position)
                 && known_solid
@@ -1494,53 +1506,63 @@ impl CapturedPostprocessingFeatureInput {
                                 && section.sky_light.is_none()),
                     "feature source is not an unlit terrain protochunk"
                 );
-                if unlit_cave_air_write || unlit_air_variant_write {
-                    let section_y = i8::try_from(write.position[1].div_euclid(16))
-                        .context("feature section is out of range")?;
-                    let key = (position, section_y);
-                    if !unlit_section_counts.contains_key(&key) {
-                        let blocks = chunk
-                            .sections
-                            .get(&section_y)
-                            .and_then(|section| section.blocks.as_deref())
-                            .context("unlit feature section is missing")?;
-                        let mut states = BTreeMap::<BlockStateId, usize>::new();
-                        for &state in blocks.iter() {
-                            *states.entry(state).or_default() += 1;
-                        }
-                        let mut non_air = 0;
-                        for (id, count) in states {
-                            let state = before
-                                .state(id)
-                                .context("feature section state is missing")?;
-                            let (air, _) =
-                                classify(state).context("unknown feature section state")?;
-                            if !air {
-                                non_air += count;
-                            }
-                        }
-                        unlit_section_counts.insert(key, non_air);
-                    }
-                    let count = unlit_section_counts.get_mut(&key).expect("checked section");
-                    if unlit_cave_air_write {
-                        ensure!(
-                            *count > 1,
-                            "feature would empty an unlit protochunk section"
-                        );
-                        *count -= 1;
-                    } else {
-                        ensure!(
-                            *count > 0,
-                            "feature writes air in an empty protochunk section"
-                        );
-                    }
-                }
                 unlit_callbacks.insert(position);
+            }
+            if unlit_cave_air_write || unlit_air_variant_write || dry_spike_write {
+                let chunk = before
+                    .chunks
+                    .get(&position)
+                    .context("feature chunk is missing")?;
+                let section_y = i8::try_from(write.position[1].div_euclid(16))
+                    .context("feature section is out of range")?;
+                let key = (position, section_y);
+                if !section_counts.contains_key(&key) {
+                    let blocks = chunk
+                        .sections
+                        .get(&section_y)
+                        .and_then(|section| section.blocks.as_deref())
+                        .context("feature section is missing")?;
+                    let mut states = BTreeMap::<BlockStateId, usize>::new();
+                    for &state in blocks.iter() {
+                        *states.entry(state).or_default() += 1;
+                    }
+                    let mut non_air = 0;
+                    for (id, count) in states {
+                        let state = before
+                            .state(id)
+                            .context("feature section state is missing")?;
+                        let (air, _) = classify(state).context("unknown feature section state")?;
+                        if !air {
+                            non_air += count;
+                        }
+                    }
+                    section_counts.insert(key, non_air);
+                }
+                let count = section_counts.get_mut(&key).expect("checked section");
+                if unlit_cave_air_write {
+                    ensure!(
+                        *count > 1,
+                        "feature would empty an unlit protochunk section"
+                    );
+                    *count -= 1;
+                } else if dry_spike_write {
+                    ensure!(
+                        *count > 0 && *count < 4096,
+                        "feature writes a spike in an empty or full protochunk section"
+                    );
+                    *count += 1;
+                } else {
+                    ensure!(
+                        *count > 0,
+                        "feature writes air in an empty protochunk section"
+                    );
+                }
             }
             ensure!(
                 sulfur_write
                     || solid_sulfur_write
                     || waterlogged_spike_write
+                    || dry_spike_write
                     || unlit_write
                     || matches!(
                         write.kind,
@@ -1562,7 +1584,9 @@ impl CapturedPostprocessingFeatureInput {
                         && new_entity == (new.name == "minecraft:potent_sulfur")
                 } else {
                     !old_entity && !new_entity
-                }) && (old_air == new_air || (unlit_cave_air_write && !old_air && new_air))
+                }) && (old_air == new_air
+                    || (unlit_cave_air_write && !old_air && new_air)
+                    || (dry_spike_write && old_air && !new_air))
                     && (!unlit_write || !old_air || (unlit_air_variant_write && new_air))
                     && native_world::block_light::same_light_behavior(old, new)
                         == Some(!unlit_write || unlit_air_variant_write)

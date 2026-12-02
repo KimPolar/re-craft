@@ -2918,6 +2918,175 @@ fn interrupted_waterlogged_spike_features_preserve_light_and_reject_other_writes
 }
 
 #[test]
+fn interrupted_dry_spike_features_preserve_nonempty_section_history() -> Result<()> {
+    struct SpikeTags;
+    impl ResourceProvider for SpikeTags {
+        fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+            Ok(path
+                .contains("blocks_motion_in_heightmap")
+                .then(|| br#"{"values":["minecraft:stone","minecraft:sulfur_spike"]}"#.to_vec()))
+        }
+    }
+
+    fn classify(state: &BlockState) -> Option<(bool, bool)> {
+        match state.name.as_str() {
+            "minecraft:cave_air" => Some((true, false)),
+            "minecraft:sulfur_spike" => Some((false, false)),
+            _ => fixture_state(state),
+        }
+    }
+
+    fn spike(direction: &str, thickness: &str, wet: bool) -> BlockState {
+        BlockState {
+            name: "minecraft:sulfur_spike".into(),
+            properties: [
+                ("vertical_direction".into(), direction.into()),
+                ("thickness".into(), thickness.into()),
+                ("waterlogged".into(), wet.to_string()),
+            ]
+            .into(),
+        }
+    }
+
+    let registry = ["air", "cave_air", "stone", "sulfur_spike"]
+        .into_iter()
+        .map(|name| format!("minecraft:{name}"))
+        .collect();
+    let motion = HeightmapTags::load(&mut SpikeTags, &registry)?;
+    let tags = ore_tags();
+    for has_sky in [false, true] {
+        for air in ["air", "cave_air"] {
+            for case in ["registered", "empty", "wet", "ordered", "reversed"] {
+                let (terrain, stage, original) = fixture(true, "none");
+                let neighbor = ChunkPos { x: 1, z: 0 };
+                let retained = ChunkPos { x: 5, z: 0 };
+                let original_engine = observed_feature_light_using(
+                    &terrain,
+                    &[original],
+                    retained,
+                    has_sky,
+                    |state| classify(state).map(|(air, _)| air),
+                )?;
+                let mut added = stone_feature_neighbor(neighbor);
+                let stone = added.world.block_id(31, 7, 0).unwrap();
+                let air_state = BlockState {
+                    name: format!("minecraft:{air}"),
+                    properties: Default::default(),
+                };
+                let air_id = added.world.intern_state(air_state.clone());
+                let blocks = Arc::make_mut(
+                    Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap())
+                        .sections
+                        .get_mut(&0)
+                        .unwrap(),
+                )
+                .blocks
+                .as_mut()
+                .unwrap();
+                blocks.fill(air_id);
+                if case != "empty" {
+                    blocks[7 * 256 + 15] = stone;
+                }
+                let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+                append.insert(&added)?;
+                let (expanded, stage, append_proof) = append.finish()?;
+                let unlit = matches!(case, "ordered" | "reversed");
+                let engine = if unlit {
+                    original_engine.rebase_after_unlit_terrain_append(
+                        &append_proof,
+                        &terrain,
+                        &expanded,
+                        &BTreeSet::from([neighbor]),
+                        || Ok(()),
+                    )?
+                } else {
+                    observed_feature_light_using(
+                        &expanded,
+                        &[original, neighbor],
+                        retained,
+                        has_sky,
+                        |state| classify(state).map(|(air, _)| air),
+                    )?
+                };
+                let terrain = expanded;
+                let cave_air = BlockState {
+                    name: "minecraft:cave_air".into(),
+                    properties: Default::default(),
+                };
+                let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+                let mut region =
+                    input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+                if case == "reversed" {
+                    region.set_proto_block_for_test([31, 7, 0], &cave_air)?;
+                }
+                let mut writes = Vec::new();
+                for direction in ["up", "down"] {
+                    for thickness in ["tip_merge", "tip", "frustum", "middle", "base"] {
+                        let pos = [16 + writes.len() as i32, 7, 0];
+                        let state = spike(direction, thickness, case == "wet");
+                        region.set_proto_block_for_test(pos, &state)?;
+                        writes.push((pos, state));
+                    }
+                }
+                if case == "ordered" {
+                    region.set_proto_block_for_test([31, 7, 0], &cave_air)?;
+                }
+                region.finish()?;
+                let arrivals = if unlit {
+                    BTreeSet::from([neighbor])
+                } else {
+                    BTreeSet::new()
+                };
+                let result = input.reconcile_features_without_light_tasks_proved_with(
+                    &terrain,
+                    &stage,
+                    &BTreeSet::new(),
+                    &arrivals,
+                    &mut classify,
+                );
+                if matches!(case, "registered" | "ordered") {
+                    let (after, resumed, proof) = result?;
+                    for (pos, state) in &writes {
+                        assert_eq!(after.world.block(pos[0], pos[1], pos[2]), Some(state));
+                        assert_eq!(resumed.world.block(pos[0], pos[1], pos[2]), Some(state));
+                        assert_eq!(
+                            terrain.world.block(pos[0], pos[1], pos[2]),
+                            Some(&air_state)
+                        );
+                    }
+                    assert_eq!(resumed.light_checks, stage.light_checks);
+                    let rebound = engine
+                        .rebase_after_features_without_light_tasks(&proof, &terrain, &after)?;
+                    assert!(rebound.verify_terrain(&after).is_ok());
+                    assert!(rebound.tracker().snapshot() == engine.tracker().snapshot());
+                    assert!(rebound.tracker().has_pending_saved_data(retained));
+                    assert_eq!(rebound.sky_sources(), engine.sky_sources());
+                } else {
+                    let error = match result {
+                        Err(error) => error.to_string(),
+                        Ok(_) => panic!("unsupported spike feature was accepted"),
+                    };
+                    let reason = match case {
+                        "empty" => "feature writes a spike in an empty or full protochunk section",
+                        "wet" => "feature block updates need callback reconciliation",
+                        "reversed" => "feature would empty an unlit protochunk section",
+                        _ => unreachable!(),
+                    };
+                    assert!(error.contains(reason), "{error}");
+                    assert_eq!(terrain.world.block(16, 7, 0), Some(&air_state));
+                    assert!(engine.verify_terrain(&terrain).is_ok());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn interrupted_unlit_water_features_preserve_observed_light() -> Result<()> {
     use native_resources::lake_feature::LakeWorld;
 
@@ -3448,6 +3617,74 @@ fn proto_spike_feature_trace() -> Vec<String> {
         }
     }
     trace
+}
+
+fn air_and_sulfur_spike_feature_trace() -> Vec<String> {
+    use crate::worldgen::schedule::GenerationStage;
+
+    let mut trace = Vec::new();
+    for (name, stage) in [
+        ("terrain", GenerationStage::Terrain),
+        ("features", GenerationStage::Features),
+        ("initialize_light", GenerationStage::InitializeLight),
+    ] {
+        for source in ["air", "cave_air"] {
+            let before = BlockState {
+                name: format!("minecraft:{source}"),
+                properties: Default::default(),
+            };
+            for anchor in [false, true] {
+                for direction in ["up", "down"] {
+                    for thickness in ["tip_merge", "tip", "frustum", "middle", "base"] {
+                        for wet in [false, true] {
+                            let spike = BlockState {
+                                name: "minecraft:sulfur_spike".into(),
+                                properties: [
+                                    ("vertical_direction".into(), direction.into()),
+                                    ("thickness".into(), thickness.into()),
+                                    ("waterlogged".into(), wet.to_string()),
+                                ]
+                                .into(),
+                            };
+                            let skip = native_world::block_light::skips_light_check_for_edit(
+                                &before, &spike,
+                            )
+                            .unwrap();
+                            assert_eq!(skip, !wet);
+                            assert_eq!(
+                                native_world::block_light::same_light_behavior(&before, &spike),
+                                Some(!wet)
+                            );
+                            let initialized = stage >= GenerationStage::InitializeLight;
+                            let visible = if anchor { source } else { "air" };
+                            trace.push(format!(
+                                "{name} minecraft:{source} {anchor} {direction} {thickness} {wet} minecraft:{visible} minecraft:{source} {} {}",
+                                u8::from(initialized && !skip),
+                                u8::from(initialized && !anchor),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    trace
+}
+
+#[test]
+fn air_and_sulfur_spike_light_states_are_consistent() {
+    assert_eq!(air_and_sulfur_spike_feature_trace().len(), 240);
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn air_and_sulfur_spike_section_callbacks_match_java() {
+    let java = super::tests::java_results(
+        "ProtoAirSpikeFeatureOracle",
+        include_str!("../../tests/java/ProtoAirSpikeFeatureOracle.java"),
+    );
+    assert_eq!(air_and_sulfur_spike_feature_trace(), java);
 }
 
 #[test]

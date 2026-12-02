@@ -171,7 +171,7 @@ public class StagedGenerationLightEngineOracle implements LightChunkGetter, Bloc
         boolean roomReadd=roomActive && args[1].endsWith("_air_then");
         boolean geodeActive=vineActive && args[1].contains("_geode_");
         boolean mineshaftActive=vineActive && args[1].contains("_mineshaft_");
-        w.isolated=vineActive && (args[1].contains("_empty_room_") || args[1].contains("_empty_mineshaft_"));
+        w.isolated=vineActive && (args[1].contains("_empty_room_") || args[1].contains("_empty_mineshaft_") || args[1].contains("_empty_geode_"));
         boolean kelpColumn=vineActive && args[1].contains("_kelp_");
         if(kelpColumn) for(var kelp:List.of(Blocks.KELP,Blocks.KELP_PLANT))
             for(var s:kelp.getStateDefinition().getPossibleStates()) {
@@ -369,6 +369,7 @@ public class StagedGenerationLightEngineOracle implements LightChunkGetter, Bloc
                 name=(geodeActive || mineshaftActive) ? name.split("_to_",2)[0] : name.substring(0,name.length()-4);
                 boolean geodeLichen=geodeActive && (name.equals("glow_lichen_dry") || name.equals("glow_lichen_wet"));
                 boolean geodeLichenWet=geodeLichen && name.endsWith("_wet");
+                boolean geodeCrystal=geodeActive && (name.endsWith("_amethyst_bud") || name.equals("amethyst_cluster"));
                 if(geodeLichen)name="glow_lichen";
                 var axis=name.startsWith("deepslate_") ? name.substring("deepslate_".length()) : "";
                 var block=net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(net.minecraft.resources.Identifier.parse("minecraft:"+(axis.isEmpty()?name:"deepslate")));
@@ -377,7 +378,11 @@ public class StagedGenerationLightEngineOracle implements LightChunkGetter, Bloc
                 if(name.equals("redstone_ore"))source=source.setValue(net.minecraft.world.level.block.RedStoneOreBlock.LIT,true);
                 if(name.equals("oak_fence"))source=source.setValue(net.minecraft.world.level.block.FenceBlock.NORTH,true);
                 if(geodeLichen)source=source.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.NORTH,true).setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED,geodeLichenWet);
+                if(geodeCrystal)source=source.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.FACING,Direction.UP).setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED,false);
                 var target=geodeActive ? net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(net.minecraft.resources.Identifier.parse("minecraft:"+args[1].split("_to_",2)[1])).defaultBlockState() : Blocks.CAVE_AIR.defaultBlockState();
+                if(geodeCrystal)
+                    for(var crystal:block.getStateDefinition().getPossibleStates())
+                        if(!crystal.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED) && (crystal.hasBlockEntity() || net.minecraft.world.entity.ai.village.poi.PoiTypes.hasPoi(crystal) || crystal.getPostProcessPos(null,BlockPos.ZERO)!=null || !crystal.getFluidState().isEmpty() || !LightEngine.hasDifferentLightProperties(crystal,target)))throw new AssertionError("unsupported geode crystal source "+crystal+" -> "+target);
                 if(geodeLichen)
                     for(var lichen:block.getStateDefinition().getPossibleStates()) {
                         var fluid=lichen.getFluidState();
@@ -387,7 +392,7 @@ public class StagedGenerationLightEngineOracle implements LightChunkGetter, Bloc
                 if(geodeActive && (name.equals("water") || name.equals("lava")))
                     for(var fluid:block.getStateDefinition().getPossibleStates())
                         if(fluid.hasBlockEntity() || net.minecraft.world.entity.ai.village.poi.PoiTypes.hasPoi(fluid) || fluid.getPostProcessPos(null,BlockPos.ZERO)!=null || !LightEngine.hasDifferentLightProperties(fluid,target))throw new AssertionError("unsupported geode fluid source "+fluid+" -> "+target);
-                if(source.hasBlockEntity() || net.minecraft.world.entity.ai.village.poi.PoiTypes.hasPoi(source) || source.getPostProcessPos(null,BlockPos.ZERO)!=null || (mineshaftActive && !source.getFluidState().isEmpty()) || (!source.isSolid() && !source.isAir() && !(geodeActive && (name.equals("oak_fence") || name.equals("water") || name.equals("lava") || geodeLichen)) && !mineshaftActive) || !LightEngine.hasDifferentLightProperties(source,target))throw new AssertionError("invalid room source "+source);
+                if(source.hasBlockEntity() || net.minecraft.world.entity.ai.village.poi.PoiTypes.hasPoi(source) || source.getPostProcessPos(null,BlockPos.ZERO)!=null || (mineshaftActive && !source.getFluidState().isEmpty()) || (!source.isSolid() && !source.isAir() && !(geodeActive && (name.equals("oak_fence") || name.equals("water") || name.equals("lava") || geodeLichen || geodeCrystal)) && !mineshaftActive) || !LightEngine.hasDifferentLightProperties(source,target))throw new AssertionError("invalid room source "+source);
                 fake.section.setBlockState(0,10,8,source);w.edits.put(new BlockPos(16,10,8),source);
             }
             if(x==1 && z==0 && (jigsawWet || jigsawWater)) {
@@ -624,7 +629,7 @@ public class StagedGenerationLightEngineOracle implements LightChunkGetter, Bloc
         if(vineActive){
             engine.propagateLightSources(new ChunkPos(vineSelf?1:0,0)); drain(engine); stages.add(captureWide(engine));
             var allocation=new JsonArray();
-            if(args.length>2 && (args[1].contains("_empty_room_") || args[1].contains("_empty_mineshaft_")))allocation.add(captureWideAllocation(engine));
+            if(args.length>2 && (args[1].contains("_empty_room_") || args[1].contains("_empty_mineshaft_") || args[1].contains("_empty_geode_")))allocation.add(captureWideAllocation(engine));
             int[][] positions=magmaActive ? new int[][]{{16,7,8}} : lakeMixed ? new int[][]{{16,10,8},{16,10,9},{16,9,8}} : vineActiveTransition ? new int[][]{{16,10,8},{16,10,8}} : vineActiveMany ? new int[][]{{16,10,8},{16,9,8},{16,8,8}} : new int[][]{{16,10,8}};
             for(int i=0;i<positions.length;i++){
                 var p=positions[i]; var pos=new BlockPos(p[0],p[1],p[2]);
@@ -681,7 +686,7 @@ public class StagedGenerationLightEngineOracle implements LightChunkGetter, Bloc
                 }
             }
             stages.add(captureWide(engine)); drain(engine); stages.add(captureWide(engine));
-            if(args.length>2 && (args[1].contains("_empty_room_") || args[1].contains("_empty_mineshaft_"))){
+            if(args.length>2 && (args[1].contains("_empty_room_") || args[1].contains("_empty_mineshaft_") || args[1].contains("_empty_geode_"))){
                 allocation.add(captureWideAllocation(engine));
                 Files.writeString(Path.of(args[2]),allocation.toString());
             }

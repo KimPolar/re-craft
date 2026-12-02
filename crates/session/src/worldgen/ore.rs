@@ -5364,6 +5364,13 @@ fn geode_crystal(state: &BlockState) -> Result<bool> {
     Ok(false)
 }
 
+fn geode_dry_crystal_to_air(old: &BlockState, new: &BlockState) -> Result<bool> {
+    Ok(geode_crystal(old)?
+        && old.properties.get("waterlogged").map(String::as_str) == Some("false")
+        && new.name == "minecraft:air"
+        && new.properties.is_empty())
+}
+
 pub(super) fn generation_rail_state(state: &BlockState) -> bool {
     let name = state.name.as_str();
     if !matches!(
@@ -9503,6 +9510,7 @@ impl OreVeinWorld for DecorationRegion<'_> {
                                     == Some(false)))
                             && state.name == "minecraft:air"
                             && state.properties.is_empty())
+                            || geode_dry_crystal_to_air(&old, state)?
                             || (matches!(old.name.as_str(), "minecraft:water" | "minecraft:lava")
                                 && ((state.name == "minecraft:calcite"
                                     && state.properties.is_empty())
@@ -14985,6 +14993,63 @@ mod tests {
     }
 
     #[test]
+    fn geode_crystal_light_replacement_requires_valid_dry_state() {
+        let air = state("air");
+        for name in [
+            "small_amethyst_bud",
+            "medium_amethyst_bud",
+            "large_amethyst_bud",
+            "amethyst_cluster",
+        ] {
+            for facing in ["down", "up", "north", "south", "west", "east"] {
+                let mut crystal = state(name);
+                crystal.properties.insert("facing".into(), facing.into());
+                crystal
+                    .properties
+                    .insert("waterlogged".into(), "false".into());
+                assert!(geode_dry_crystal_to_air(&crystal, &air).unwrap());
+                assert!(!geode_dry_crystal_to_air(&crystal, &state("cave_air")).unwrap());
+                crystal
+                    .properties
+                    .insert("waterlogged".into(), "true".into());
+                assert!(!geode_dry_crystal_to_air(&crystal, &air).unwrap());
+                crystal
+                    .properties
+                    .insert("unexpected".into(), "true".into());
+                assert!(geode_dry_crystal_to_air(&crystal, &air).is_err());
+            }
+        }
+        assert!(!geode_dry_crystal_to_air(&state("stone"), &air).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn staged_geode_dry_crystal_replacement_matches_java_light() {
+        check_staged_light_modes(&[
+            "vine_active_geode_small_amethyst_bud_to_air",
+            "vine_active_self_geode_medium_amethyst_bud_to_air",
+            "vine_active_geode_large_amethyst_bud_to_air",
+            "vine_active_self_geode_amethyst_cluster_to_air",
+            "vine_active_empty_geode_small_amethyst_bud_to_air",
+            "vine_active_self_empty_geode_amethyst_cluster_to_air",
+        ]);
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn queued_geode_dry_crystal_replacement_matches_java_light() {
+        check_generation_light_modes(
+            &[
+                "vine_active_geode_small_amethyst_bud_to_air",
+                "vine_active_self_geode_amethyst_cluster_to_air",
+                "vine_active_empty_geode_small_amethyst_bud_to_air",
+                "vine_active_self_empty_geode_amethyst_cluster_to_air",
+            ],
+            true,
+        );
+    }
+
+    #[test]
     #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
     fn staged_geode_carving_matches_java_light() {
         check_staged_light_modes(&[
@@ -15599,8 +15664,9 @@ mod tests {
         for &mode in modes {
             let path = temp.path().join("vine-wide.json");
             let allocation_path = temp.path().join("vine-allocation.json");
-            let inspect_allocations =
-                mode.contains("_empty_room_") || mode.contains("_empty_mineshaft_");
+            let inspect_allocations = mode.contains("_empty_room_")
+                || mode.contains("_empty_mineshaft_")
+                || mode.contains("_empty_geode_");
             let mut command = Command::new(java.join("java.exe"));
             if saved {
                 command.arg("-Dtest.savedLight=true");

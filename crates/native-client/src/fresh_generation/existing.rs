@@ -7286,28 +7286,7 @@ impl PreparedExistingGenerator {
         ensure!(inputs.border.is_valid(), "invalid mob spawn border");
         if !used_uuids.is_empty() {
             self.validate_captured_spawn(batch, light, position)?;
-            self.refresh_terrain_entity_ids(
-                &batch.terrain,
-                &batch.revision,
-                batch
-                    .sources
-                    .keys()
-                    .map(|pos| native_world::loaded::ChunkPos { x: pos.x, z: pos.z }),
-            )?;
-            let captured = self
-                .captured_entity_ids
-                .as_ref()
-                .context("captured entity identity index missing")?
-                .ids();
-            let generated = &self
-                .generated_entity_ids
-                .as_ref()
-                .context("generated entity identity index missing")?
-                .1;
-            ensure!(
-                used_uuids.is_disjoint(captured) && used_uuids.is_disjoint(generated),
-                "reserved entity UUID conflicts with a captured or generated entity"
-            );
+            self.validate_captured_entity_reservations(batch, used_uuids)?;
             check()?;
         }
         let disabled = self
@@ -8072,6 +8051,45 @@ impl PreparedExistingGenerator {
         Ok(())
     }
 
+    /// Compare independent reserved identities with the currently observed
+    /// disk and feature records. Live and uncaptured entities remain separate.
+    pub(crate) fn validate_captured_entity_reservations(
+        &mut self,
+        batch: &CapturedTerrainBatch,
+        reserved: &BTreeSet<[i32; 4]>,
+    ) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&self.identity, &batch.identity),
+            "entity reservations belong to another generation capture"
+        );
+        if reserved.is_empty() {
+            return Ok(());
+        }
+        self.refresh_terrain_entity_ids(
+            &batch.terrain,
+            &batch.revision,
+            batch
+                .sources
+                .keys()
+                .map(|pos| native_world::loaded::ChunkPos { x: pos.x, z: pos.z }),
+        )?;
+        let captured = self
+            .captured_entity_ids
+            .as_ref()
+            .context("captured entity identity index missing")?
+            .ids();
+        let generated = &self
+            .generated_entity_ids
+            .as_ref()
+            .context("generated entity identity index missing")?
+            .1;
+        ensure!(
+            reserved.is_disjoint(captured) && reserved.is_disjoint(generated),
+            "reserved entity UUID conflicts with a captured or generated entity"
+        );
+        Ok(())
+    }
+
     /// Check the constructed entity's own spawn rule and obstruction in order.
     #[allow(clippy::too_many_arguments)]
     pub fn check_resumed_creature_instance(
@@ -8795,6 +8813,7 @@ impl PreparedExistingGenerator {
                     z: position.z,
                 }),
         )?;
+        self.validate_captured_entity_reservations(batch, completed_uuids)?;
         validate_added_entity_ids(
             extension.additions().iter(),
             self.captured_entity_ids

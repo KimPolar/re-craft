@@ -2826,6 +2826,20 @@ impl Drop for MissingGenerationPropagationWorker {
     }
 }
 
+fn merge_generation_reservations(
+    existing: &BTreeSet<[i32; 4]>,
+    additional: impl IntoIterator<Item = [i32; 4]>,
+) -> Result<BTreeSet<[i32; 4]>> {
+    let mut combined = existing.clone();
+    for uuid in additional {
+        anyhow::ensure!(
+            combined.insert(uuid),
+            "postprocessing drop conflicts with a reserved entity UUID"
+        );
+    }
+    Ok(combined)
+}
+
 /// Spawn inputs captured at a simulation boundary. The caller must supply
 /// the current values again before accepting or publishing a worker result.
 #[derive(Clone, Debug, PartialEq)]
@@ -4591,8 +4605,10 @@ impl MissingNeighborStartPreparationWorker {
                             source.terrain.is_some().then_some(position)
                         })
                         .collect();
-                    let mut used_uuids = paused.spawned.used_uuids.clone();
-                    used_uuids.extend(paused.stage.generated_drop_uuids());
+                    let used_uuids = merge_generation_reservations(
+                        &paused.spawned.used_uuids,
+                        paused.stage.generated_drop_uuids(),
+                    )?;
                     let state = &mut paused.spawned.initialized.state;
                     let starts = state.generator.prepare_captured_neighbor_starts(
                         &mut state.batch,
@@ -5408,7 +5424,7 @@ impl MissingGenerationPostprocessingWorker {
             .iter()
             .any(|uuid| paused.spawned.used_uuids.contains(uuid))
         {
-            Some("postprocessing drop conflicts with a generated creature UUID")
+            Some("postprocessing drop conflicts with a reserved entity UUID")
         } else if neighbor.is_none() {
             Some("postprocessing is not waiting for a neighbor")
         } else if neighbor.is_some_and(|pos| {
@@ -5480,6 +5496,11 @@ impl MissingGenerationPostprocessingWorker {
                     };
                     let initialized = &mut spawned.initialized;
                     let state = &mut initialized.state;
+                    check()?;
+                    state
+                        .generator
+                        .validate_captured_entity_reservations(&state.batch, &drop_uuids)?;
+                    check()?;
                     state
                         .generator
                         .set_creature_terrain_guard(Some(terrain_guard));
@@ -8187,6 +8208,22 @@ mod tests {
         sync::mpsc,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn generation_reservations_reject_duplicate_drops_without_changing_existing() -> Result<()> {
+        let player = [1, 2, 3, 4];
+        let creature = [5, 6, 7, 8];
+        let drop = [9, 10, 11, 12];
+        let existing = BTreeSet::from([player, creature]);
+        assert_eq!(
+            merge_generation_reservations(&existing, [drop])?,
+            BTreeSet::from([player, creature, drop])
+        );
+        assert!(merge_generation_reservations(&existing, [player]).is_err());
+        assert!(merge_generation_reservations(&existing, [drop, drop]).is_err());
+        assert_eq!(existing, BTreeSet::from([player, creature]));
+        Ok(())
+    }
 
     #[cfg(windows)]
     fn locked_world_fixture() -> (tempfile::TempDir, WorldReader) {

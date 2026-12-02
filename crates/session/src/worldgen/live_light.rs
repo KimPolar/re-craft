@@ -183,8 +183,9 @@ impl QueuedGenerationLightEngine {
     }
 
     /// Continue the same observed engine across a validated private feature
-    /// reconciliation. Direct section writes in the proof do not alter light
-    /// behavior or section occupancy, so no light task is synthesized here.
+    /// reconciliation. Its validated writes do not alter light behavior or
+    /// section occupancy and do not enqueue a Java light check, so no light
+    /// task is synthesized here.
     /// The caller must still prove the real feature and drain ordering.
     pub fn rebase_after_light_invariant_features(
         &self,

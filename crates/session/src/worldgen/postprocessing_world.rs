@@ -24,6 +24,9 @@ use super::{
     },
 };
 
+#[path = "postprocessing_world_sulfur.rs"]
+mod sulfur;
+
 #[cfg(test)]
 #[path = "postprocessing_world_kelp_tests.rs"]
 mod kelp_shape_tests;
@@ -734,8 +737,9 @@ pub struct GeneratedTerrainAppendProof {
 }
 
 /// Evidence for the exact terrain snapshots returned by a successful private
-/// feature reconciliation. Every changed protochunk write was direct and
-/// preserved light behavior, air occupancy, POIs and block-entity sidecars.
+/// feature reconciliation. Writes preserve light behavior and air occupancy;
+/// supported protochunk sulfur writes also preserve their pending entities
+/// and do not enqueue a Java light check.
 /// The caller must still prove feature scheduling, live inputs and spawn order.
 pub struct GeneratedLightInvariantFeatureProof {
     pub(super) before: Arc<World>,
@@ -1029,10 +1033,10 @@ impl CapturedPostprocessingFeatureInput {
                 })
     }
 
-    /// Reconcile direct section writes when they preserve light behavior,
-    /// occupancy, POIs and non-block sidecars. Writes to converted chunks stay
-    /// in the callback history; writes to protochunks become part of the new
-    /// terrain baseline. Chunk block updates still need callback reconciliation.
+    /// Reconcile light-invariant direct writes and verified protochunk sulfur
+    /// writes. Converted writes stay in the callback history; protochunk
+    /// writes become part of the new terrain baseline. Other chunk block
+    /// updates still need callback reconciliation.
     /// Both inputs stay intact, and callers must validate live state, light and
     /// earlier observations before using either returned snapshot.
     pub fn reconcile_light_invariant_features(
@@ -1216,11 +1220,43 @@ impl CapturedPostprocessingFeatureInput {
             Arc::ptr_eq(&candidate.generated_bee_nests, &source.generated_bee_nests),
             "feature bee nests need separate reconciliation"
         );
+        let combined = self.ordered_block_writes(terrain, stage)?;
+        let sulfur_sidecars = if !Arc::ptr_eq(
+            &candidate.generated_monster_entities,
+            &source.generated_monster_entities,
+        ) || !same_shared_map(
+            &candidate.generated_pending_order,
+            &source.generated_pending_order,
+        ) {
+            let sulfur_only = source
+                .generated_monster_entities
+                .values()
+                .chain(candidate.generated_monster_entities.values())
+                .all(|value| {
+                    matches!(
+                        value,
+                        Some(super::GeneratedMonsterRoomEntity::PendingPotentSulfur { .. })
+                    )
+                });
+            if sulfur_only {
+                sulfur::validate_pending_sulfur(
+                    source,
+                    candidate,
+                    &combined[stage.edits.len()..],
+                    &self.converted,
+                    light_only,
+                )?;
+            }
+            sulfur_only
+        } else {
+            false
+        };
         ensure!(
-            Arc::ptr_eq(
-                &candidate.generated_monster_entities,
-                &source.generated_monster_entities
-            ),
+            sulfur_sidecars
+                || Arc::ptr_eq(
+                    &candidate.generated_monster_entities,
+                    &source.generated_monster_entities
+                ),
             "feature generated block entities need separate reconciliation ({} before, {} after; new: {})",
             source.generated_monster_entities.len(),
             candidate.generated_monster_entities.len(),
@@ -1251,10 +1287,12 @@ impl CapturedPostprocessingFeatureInput {
             same_shared_map(
                 &candidate.generated_entity_order,
                 &source.generated_entity_order
-            ) && same_shared_map(
-                &candidate.generated_pending_order,
-                &source.generated_pending_order
-            ) && Arc::ptr_eq(&candidate.generated_entities, &source.generated_entities),
+            ) && (sulfur_sidecars
+                || same_shared_map(
+                    &candidate.generated_pending_order,
+                    &source.generated_pending_order
+                ))
+                && Arc::ptr_eq(&candidate.generated_entities, &source.generated_entities),
             "feature entities need separate reconciliation"
         );
         ensure!(
@@ -1272,18 +1310,29 @@ impl CapturedPostprocessingFeatureInput {
                 && before.inline_dimension_type == after.inline_dimension_type
                 && before.biome_zoom_seed() == after.biome_zoom_seed()
                 && before.biome_count() == after.biome_count()
-                && before.missing_chunks == after.missing_chunks
-                && before.saved_block_ticks == after.saved_block_ticks
-                && before.saved_fluid_ticks == after.saved_fluid_ticks
-                && before.saved_block_entities == after.saved_block_entities
-                && before.live_block_entities == after.live_block_entities
-                && Arc::ptr_eq(
-                    &before.block_edits_snapshot(),
-                    &after.block_edits_snapshot()
-                ),
-            "feature world sidecars need separate reconciliation"
+                && before.missing_chunks == after.missing_chunks,
+            "feature world metadata needs separate reconciliation"
         );
-        let combined = self.ordered_block_writes(terrain, stage)?;
+        ensure!(
+            before.saved_block_ticks == after.saved_block_ticks,
+            "feature protochunk block ticks need separate reconciliation"
+        );
+        ensure!(
+            before.saved_fluid_ticks == after.saved_fluid_ticks,
+            "feature protochunk fluid ticks need separate reconciliation"
+        );
+        ensure!(
+            before.saved_block_entities == after.saved_block_entities
+                && before.live_block_entities == after.live_block_entities,
+            "feature saved block entities need separate reconciliation"
+        );
+        ensure!(
+            Arc::ptr_eq(
+                &before.block_edits_snapshot(),
+                &after.block_edits_snapshot()
+            ),
+            "feature live block edits need separate reconciliation"
+        );
         let mut feature_writes = Vec::new();
         let mut changed_protochunks = BTreeSet::new();
         for write in combined.into_iter().skip(stage.edits.len()) {
@@ -1299,15 +1348,6 @@ impl CapturedPostprocessingFeatureInput {
                 matches!(write.kind, CapturedGenerationWriteKind::Feature(_)),
                 "feature write kind is missing"
             );
-            ensure!(
-                matches!(
-                    write.kind,
-                    CapturedGenerationWriteKind::Feature(
-                        super::CapturedFeatureWriteKind::DirectSection
-                    )
-                ),
-                "feature block updates need callback reconciliation"
-            );
             let old = after
                 .state(write.before)
                 .context("feature source state is missing")?;
@@ -1317,10 +1357,32 @@ impl CapturedPostprocessingFeatureInput {
             let (old_air, old_entity) = classify(old).context("unknown feature source state")?;
             let (new_air, new_entity) =
                 classify(new).context("unknown feature replacement state")?;
+            let sulfur_write = sulfur_sidecars
+                && !write.converted
+                && (old.name == "minecraft:potent_sulfur" || new.name == "minecraft:potent_sulfur")
+                && matches!(
+                    write.kind,
+                    CapturedGenerationWriteKind::Feature(
+                        super::CapturedFeatureWriteKind::ChunkSetBlock
+                    )
+                );
             ensure!(
-                !old_entity
-                    && !new_entity
-                    && old_air == new_air
+                sulfur_write
+                    || matches!(
+                        write.kind,
+                        CapturedGenerationWriteKind::Feature(
+                            super::CapturedFeatureWriteKind::DirectSection
+                        )
+                    ),
+                "feature block updates need callback reconciliation"
+            );
+            ensure!(
+                (if sulfur_write {
+                    old_entity == (old.name == "minecraft:potent_sulfur")
+                        && new_entity == (new.name == "minecraft:potent_sulfur")
+                } else {
+                    !old_entity && !new_entity
+                }) && old_air == new_air
                     && native_world::block_light::same_light_behavior(old, new) == Some(true)
                     && native_world::poi::change(old, new).is_none(),
                 "feature transition needs light, POI or block-entity reconciliation"
@@ -1421,6 +1483,11 @@ impl CapturedPostprocessingFeatureInput {
             }
         }
         let mut next_terrain = terrain.clone();
+        if sulfur_sidecars {
+            next_terrain.generated_monster_entities =
+                Arc::clone(&candidate.generated_monster_entities);
+            next_terrain.generated_pending_order = candidate.generated_pending_order.clone();
+        }
         for (pos, marks) in changed_marks {
             next_terrain.feature_postprocessing.insert(pos, marks);
         }
@@ -1983,7 +2050,7 @@ impl CapturedPostprocessingFeatureInput {
 
 impl super::CarvedTerrainWorld {
     /// Run a complete prepared feature schedule on a detached postprocessing
-    /// snapshot and reconcile light-invariant direct-section effects.
+    /// snapshot and reconcile the supported light-invariant effects.
     /// The original terrain and pass are unchanged if placement or any
     /// reconciliation check fails.
     pub fn execute_postprocessing_features_light_invariant(

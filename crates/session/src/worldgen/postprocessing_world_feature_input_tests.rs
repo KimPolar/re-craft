@@ -411,6 +411,7 @@ fn fixture_state(state: &BlockState) -> Option<(bool, bool)> {
             Some((false, false))
         }
         "minecraft:chest" => Some((false, true)),
+        "minecraft:potent_sulfur" => Some((false, true)),
         _ => None,
     }
 }
@@ -1526,6 +1527,298 @@ fn resumed_feature_marks_reject_unverifiable_changes() -> Result<()> {
             )
             .is_err()
     );
+    Ok(())
+}
+
+fn sulfur_resume_fixture() -> Result<(
+    CarvedTerrainWorld,
+    GeneratedPostprocessing,
+    ChunkPos,
+    ChunkPos,
+)> {
+    let (mut terrain, mut stage, converted, neighbor) = resumed_mark_fixture()?;
+    let world = Arc::make_mut(&mut terrain.world);
+    let stone = world.block_id(0, 0, 0).unwrap();
+    let chunk = Arc::make_mut(world.chunks.get_mut(&neighbor).unwrap());
+    let section = Arc::make_mut(chunk.sections.get_mut(&0).unwrap());
+    section.blocks.as_mut().unwrap().fill(stone);
+    stage.source = terrain.snapshot();
+    stage.world = terrain.snapshot();
+    Ok((terrain, stage, converted, neighbor))
+}
+
+fn sulfur_motion_tags() -> HeightmapTags {
+    struct SulfurTags;
+    impl ResourceProvider for SulfurTags {
+        fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+            Ok(path.contains("blocks_motion_in_heightmap").then(|| {
+                br#"{"values":["minecraft:stone","minecraft:diamond_block","minecraft:potent_sulfur"]}"#.to_vec()
+            }))
+        }
+    }
+    let names = ["air", "stone", "diamond_block", "potent_sulfur"]
+        .into_iter()
+        .map(|name| format!("minecraft:{name}"))
+        .collect();
+    HeightmapTags::load(&mut SulfurTags, &names).unwrap()
+}
+
+fn sulfur_state(value: &str) -> BlockState {
+    BlockState {
+        name: "minecraft:potent_sulfur".into(),
+        properties: [("potent_sulfur_state".into(), value.into())].into(),
+    }
+}
+
+fn interrupted_sulfur_feature_trace() -> Result<Vec<String>> {
+    use native_persistence::nbt::Tag;
+    use native_resources::simple_block_feature::SimpleBlockWorld;
+
+    let (terrain, stage, converted, neighbor) = sulfur_resume_fixture()?;
+    let before = terrain.snapshot();
+    let ticks = stage.ticks().activated_snapshot();
+    let tags = ore_tags();
+    let motion = sulfur_motion_tags();
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region =
+        input.decoration_region(&tags, &motion, BTreeSet::from([converted, neighbor]))?;
+    assert!(region.place_simple_state([16, 7, 0], &sulfur_state("dry"))?);
+    assert!(region.place_simple_state([16, 7, 0], &sulfur_state("dry"))?);
+    assert!(region.place_simple_state([17, 7, 0], &sulfur_state("wet"))?);
+    region.finish()?;
+    let (after, stage) =
+        input.reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)?;
+    assert_eq!(before.block(16, 7, 0).unwrap().name, "minecraft:stone");
+    assert_eq!(after.snapshot().block(16, 7, 0), Some(&sulfur_state("dry")));
+    assert_eq!(stage.ticks().activated_snapshot(), ticks);
+
+    let mut second = after.captured_postprocessing_feature_input(&stage)?;
+    let mut region = second.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+    assert!(region.place_simple_state([16, 7, 0], &sulfur_state("dormant"))?);
+    assert!(region.place_simple_state([18, 7, 0], &sulfur_state("continuous"))?);
+    region.finish()?;
+    let (after, stage) =
+        second.reconcile_light_invariant_features_with(&after, &stage, &mut fixture_state)?;
+    let data = after.generated_block_entity_data_with(neighbor, |state| {
+        Some(state.name == "minecraft:potent_sulfur")
+    })?;
+    let Tag::List { values, .. } = &data else {
+        anyhow::bail!("generated entities missing")
+    };
+    assert_eq!(values.len(), 3);
+    assert!(
+        values
+            .iter()
+            .all(|value| value.get("id") == Some(&Tag::String("DUMMY".into())))
+    );
+    let states = [16, 17, 18]
+        .into_iter()
+        .map(|x| after.snapshot().block(x, 7, 0).unwrap().properties["potent_sulfur_state"].clone())
+        .collect::<Vec<_>>()
+        .join(",");
+    let proto_order = values
+        .iter()
+        .map(|value| match value.get("x") {
+            Some(Tag::Int(x)) => Ok(x.to_string()),
+            _ => anyhow::bail!("missing pending entity coordinate"),
+        })
+        .collect::<Result<Vec<_>>>()?
+        .join(",");
+    let mut entities = super::ConvertedBlockEntities::from_proto(
+        data,
+        after.generated_entity_order.get(&neighbor).map(Arc::as_ref),
+        after
+            .generated_pending_order
+            .get(&neighbor)
+            .map(Arc::as_ref),
+    )?;
+    let converted_pending = entities
+        .pending
+        .positions()?
+        .iter()
+        .map(|pos| pos[0].to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut promoted = Vec::new();
+    for x in [16, 17, 18] {
+        let pos = [x, 7, 0];
+        assert!(entities.pending.members().contains(&pos));
+        let state = after
+            .snapshot()
+            .block(pos[0], pos[1], pos[2])
+            .unwrap()
+            .clone();
+        entities.promote(pos, state)?;
+        assert_eq!(
+            entities.live_records[&pos].get("id"),
+            Some(&Tag::String("minecraft:potent_sulfur".into()))
+        );
+        let Some(Tag::String(id)) = entities.live_records[&pos].get("id") else {
+            anyhow::bail!("promoted entity id is missing")
+        };
+        promoted.push(id.to_string_lossy());
+    }
+    assert!(entities.pending.members().is_empty());
+    assert!(Arc::ptr_eq(&after.world, &stage.source));
+    Ok(vec![
+        format!("states {states}"),
+        format!("proto_order {proto_order}"),
+        format!("converted_pending {converted_pending}"),
+        format!("promoted {}", promoted.join(",")),
+        format!("remaining {}", entities.pending.members().len()),
+    ])
+}
+
+#[test]
+fn interrupted_sulfur_features_preserve_pending_entities_across_passes() -> Result<()> {
+    assert_eq!(
+        interrupted_sulfur_feature_trace()?,
+        [
+            "states dormant,wet,continuous",
+            "proto_order 16,17,18",
+            "converted_pending 16,17,18",
+            "promoted minecraft:potent_sulfur,minecraft:potent_sulfur,minecraft:potent_sulfur",
+            "remaining 0",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn interrupted_sulfur_features_match_java_chunk_conversion() -> Result<()> {
+    let java = super::tests::java_results(
+        "InterruptedSulfurOracle",
+        include_str!("../../tests/java/InterruptedSulfurOracle.java"),
+    );
+    assert_eq!(interrupted_sulfur_feature_trace()?, java);
+    Ok(())
+}
+
+#[test]
+fn interrupted_sulfur_features_rebind_observed_light_without_new_tasks() -> Result<()> {
+    use native_resources::simple_block_feature::SimpleBlockWorld;
+
+    let (terrain, stage, converted, neighbor) = sulfur_resume_fixture()?;
+    let tags = ore_tags();
+    let motion = sulfur_motion_tags();
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+    assert!(region.place_simple_state([16, 7, 0], &sulfur_state("dry"))?);
+    region.finish()?;
+    let (after, _, proof) = input.reconcile_light_invariant_features_proved_with(
+        &terrain,
+        &stage,
+        &BTreeSet::new(),
+        &mut fixture_state,
+    )?;
+    for has_sky in [false, true] {
+        let engine = observed_feature_light(&terrain, &[converted, neighbor], neighbor, has_sky)?;
+        let rebound = engine.rebase_after_light_invariant_features(&proof, &terrain, &after)?;
+        assert!(rebound.verify_terrain(&after).is_ok());
+        assert_eq!(
+            rebound.tracker().data_sections(),
+            engine.tracker().data_sections()
+        );
+        assert_eq!(
+            rebound.tracker().active_chunks(),
+            engine.tracker().active_chunks()
+        );
+        assert_eq!(rebound.sky_sources(), engine.sky_sources());
+        assert!(rebound.tracker().snapshot() == engine.tracker().snapshot());
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_sulfur_features_reject_incomplete_history_and_light_changes() -> Result<()> {
+    use native_resources::simple_block_feature::SimpleBlockWorld;
+
+    let (terrain, stage, converted, neighbor) = sulfur_resume_fixture()?;
+    let before = terrain.snapshot();
+    let tags = ore_tags();
+    let motion = sulfur_motion_tags();
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+    assert!(region.place_simple_state([16, 7, 0], &sulfur_state("dry"))?);
+    region.finish()?;
+    Arc::make_mut(
+        input
+            .terrain
+            .generated_pending_order
+            .get_mut(&neighbor)
+            .unwrap(),
+    )
+    .remove([16, 7, 0]);
+    assert!(
+        input
+            .reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([converted]))?;
+    assert!(region.place_simple_state([0, 7, 0], &sulfur_state("dry"))?);
+    region.finish()?;
+    assert!(
+        input
+            .reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+    region.set_section_block([16, 7, 0], &sulfur_state("dry"))?;
+    region.finish()?;
+    assert!(
+        input
+            .reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+    assert!(region.place_simple_state([16, 7, 0], &sulfur_state("dry"))?);
+    region.finish()?;
+    assert!(
+        input
+            .reconcile_light_invariant_features_proved_with(
+                &terrain,
+                &stage,
+                &BTreeSet::from([neighbor]),
+                &mut fixture_state,
+            )
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+
+    let (mut air_terrain, mut air_stage, _, _) = sulfur_resume_fixture()?;
+    let world = Arc::make_mut(&mut air_terrain.world);
+    let air = world.intern_state(BlockState {
+        name: "minecraft:air".into(),
+        properties: Default::default(),
+    });
+    world.set_block_id(16, 7, 0, air)?;
+    air_stage.source = air_terrain.snapshot();
+    air_stage.world = air_terrain.snapshot();
+    let air_before = air_terrain.snapshot();
+    let mut input = air_terrain.captured_postprocessing_feature_input(&air_stage)?;
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+    assert!(region.place_simple_state([16, 7, 0], &sulfur_state("dry"))?);
+    region.finish()?;
+    assert!(
+        input
+            .reconcile_light_invariant_features_with(&air_terrain, &air_stage, &mut fixture_state)
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&air_before, &air_terrain.snapshot()));
     Ok(())
 }
 

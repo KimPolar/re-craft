@@ -5364,9 +5364,8 @@ fn geode_crystal(state: &BlockState) -> Result<bool> {
     Ok(false)
 }
 
-fn geode_dry_crystal_to_air(old: &BlockState, new: &BlockState) -> Result<bool> {
+fn geode_crystal_to_air(old: &BlockState, new: &BlockState) -> Result<bool> {
     Ok(geode_crystal(old)?
-        && old.properties.get("waterlogged").map(String::as_str) == Some("false")
         && new.name == "minecraft:air"
         && new.properties.is_empty())
 }
@@ -9510,7 +9509,7 @@ impl OreVeinWorld for DecorationRegion<'_> {
                                     == Some(false)))
                             && state.name == "minecraft:air"
                             && state.properties.is_empty())
-                            || geode_dry_crystal_to_air(&old, state)?
+                            || geode_crystal_to_air(&old, state)?
                             || (matches!(old.name.as_str(), "minecraft:water" | "minecraft:lava")
                                 && ((state.name == "minecraft:calcite"
                                     && state.properties.is_empty())
@@ -14993,7 +14992,7 @@ mod tests {
     }
 
     #[test]
-    fn geode_crystal_light_replacement_requires_valid_dry_state() {
+    fn geode_crystal_light_replacement_requires_valid_state() {
         let air = state("air");
         for name in [
             "small_amethyst_bud",
@@ -15002,24 +15001,22 @@ mod tests {
             "amethyst_cluster",
         ] {
             for facing in ["down", "up", "north", "south", "west", "east"] {
-                let mut crystal = state(name);
-                crystal.properties.insert("facing".into(), facing.into());
-                crystal
-                    .properties
-                    .insert("waterlogged".into(), "false".into());
-                assert!(geode_dry_crystal_to_air(&crystal, &air).unwrap());
-                assert!(!geode_dry_crystal_to_air(&crystal, &state("cave_air")).unwrap());
-                crystal
-                    .properties
-                    .insert("waterlogged".into(), "true".into());
-                assert!(!geode_dry_crystal_to_air(&crystal, &air).unwrap());
-                crystal
-                    .properties
-                    .insert("unexpected".into(), "true".into());
-                assert!(geode_dry_crystal_to_air(&crystal, &air).is_err());
+                for waterlogged in [false, true] {
+                    let mut crystal = state(name);
+                    crystal.properties.insert("facing".into(), facing.into());
+                    crystal
+                        .properties
+                        .insert("waterlogged".into(), waterlogged.to_string());
+                    assert!(geode_crystal_to_air(&crystal, &air).unwrap());
+                    assert!(!geode_crystal_to_air(&crystal, &state("cave_air")).unwrap());
+                    crystal
+                        .properties
+                        .insert("unexpected".into(), "true".into());
+                    assert!(geode_crystal_to_air(&crystal, &air).is_err());
+                }
             }
         }
-        assert!(!geode_dry_crystal_to_air(&state("stone"), &air).unwrap());
+        assert!(!geode_crystal_to_air(&state("stone"), &air).unwrap());
     }
 
     #[test]
@@ -15044,6 +15041,33 @@ mod tests {
                 "vine_active_self_geode_amethyst_cluster_to_air",
                 "vine_active_empty_geode_small_amethyst_bud_to_air",
                 "vine_active_self_empty_geode_amethyst_cluster_to_air",
+            ],
+            true,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn staged_geode_wet_crystal_replacement_matches_java_light() {
+        check_staged_light_modes(&[
+            "vine_active_geode_wet_small_amethyst_bud_to_air",
+            "vine_active_self_geode_wet_medium_amethyst_bud_to_air",
+            "vine_active_geode_wet_large_amethyst_bud_to_air",
+            "vine_active_self_geode_wet_amethyst_cluster_to_air",
+            "vine_active_empty_geode_wet_small_amethyst_bud_to_air",
+            "vine_active_self_empty_geode_wet_amethyst_cluster_to_air",
+        ]);
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn queued_geode_wet_crystal_replacement_matches_java_light() {
+        check_generation_light_modes(
+            &[
+                "vine_active_geode_wet_small_amethyst_bud_to_air",
+                "vine_active_self_geode_wet_amethyst_cluster_to_air",
+                "vine_active_empty_geode_wet_small_amethyst_bud_to_air",
+                "vine_active_self_empty_geode_wet_amethyst_cluster_to_air",
             ],
             true,
         );
@@ -15868,6 +15892,12 @@ mod tests {
                     .or_else(|| name.strip_suffix("_air_then"))
                     .or_else(|| name.strip_suffix("_air"))
                     .unwrap();
+                let wet_crystal = mode.contains("_geode_wet_");
+                let name = if wet_crystal {
+                    name.strip_prefix("wet_").unwrap()
+                } else {
+                    name
+                };
                 let lichen = matches!(name, "glow_lichen_dry" | "glow_lichen_wet");
                 let mut source = if lichen {
                     let mut source = state("glow_lichen");
@@ -15913,7 +15943,7 @@ mod tests {
                     source.properties.insert("facing".into(), "up".into());
                     source
                         .properties
-                        .insert("waterlogged".into(), "false".into());
+                        .insert("waterlogged".into(), wet_crystal.to_string());
                 }
                 let id = world.intern_state(source);
                 world.set_block_id(16, 10, 8, id).unwrap();
@@ -24159,6 +24189,16 @@ mod tests {
     #[test]
     #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
     fn installed_geode_matches_java_in_generated_chunks() {
+        check_installed_geode_against_java(false);
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn installed_geode_replaces_wet_crystals_like_java() {
+        check_installed_geode_against_java(true);
+    }
+
+    fn check_installed_geode_against_java(wet_crystals: bool) {
         use std::{path::PathBuf, process::Command};
         let game = std::env::var_os("MINECRAFT_DIR")
             .map(PathBuf::from)
@@ -24198,10 +24238,12 @@ mod tests {
             .arg("-classpath")
             .arg(&cp)
             .arg(&source));
-        let oracle = run(Command::new(java.join("java.exe"))
-            .arg("-classpath")
-            .arg(&cp)
-            .arg("GeodeOracle"));
+        let mut oracle_command = Command::new(java.join("java.exe"));
+        oracle_command.arg("-classpath").arg(&cp).arg("GeodeOracle");
+        if wet_crystals {
+            oracle_command.arg("wet");
+        }
+        let oracle = run(&mut oracle_command);
         let mut resources = native_resources::packs::ResourceStack::open(&game).unwrap();
         let generated = resources.vanilla_generated_block_registry().unwrap();
         let registry = resources.vanilla_block_ids().unwrap();
@@ -24216,8 +24258,9 @@ mod tests {
         let motion = HeightmapTags::load(&mut resources, &registry).unwrap();
         let mut wrote_crystal = false;
         let mut saw_tick = false;
+        let mut replaced_wet_crystal_with_air = false;
         for seed in [0, 1, -1, 987654321] {
-            for mode in 0..3 {
+            for mode in if wet_crystals { 3..4 } else { 0..3 } {
                 let (mut terrain, _, _, _) = fixture();
                 terrain.seed = seed + 123;
                 terrain.height = 48;
@@ -24228,6 +24271,18 @@ mod tests {
                 let mut water_state = state("water");
                 water_state.properties.insert("level".into(), "0".into());
                 let water = world.intern_state(water_state);
+                let wet = [
+                    "small_amethyst_bud",
+                    "medium_amethyst_bud",
+                    "large_amethyst_bud",
+                    "amethyst_cluster",
+                ]
+                .map(|name| {
+                    let mut crystal = state(name);
+                    crystal.properties.insert("facing".into(), "up".into());
+                    crystal.properties.insert("waterlogged".into(), "true".into());
+                    world.intern_state(crystal)
+                });
                 for (pos, chunk) in &mut world.chunks {
                     let chunk = Arc::make_mut(chunk);
                     chunk.sections.clear();
@@ -24240,6 +24295,10 @@ mod tests {
                                         (pos.x * 16 + x, sy * 16 + y, pos.z * 16 + z);
                                     blocks[(x + z * 16 + y * 256) as usize] = if mode == 2 {
                                         air
+                                    } else if mode == 3
+                                        && (ax * 3 + ay + az).rem_euclid(7) < 4
+                                    {
+                                        wet[(ax * 3 + ay + az).rem_euclid(7) as usize]
                                     } else if mode == 1 && (ax + ay + az).rem_euclid(17) == 0 {
                                         bedrock
                                     } else if mode == 1 && (ax * 3 + ay + az).rem_euclid(23) == 0 {
@@ -24311,6 +24370,17 @@ mod tests {
                     for y in 4..=36 {
                         for x in -16..=16 {
                             let p = [x, y, z];
+                            if wet_crystals {
+                                replaced_wet_crystal_with_air |= before
+                                    .block(x, y, z)
+                                    .is_some_and(|block| {
+                                        block.properties.get("waterlogged").map(String::as_str)
+                                            == Some("true")
+                                    })
+                                    && after
+                                        .block(x, y, z)
+                                        .is_some_and(|block| block.name == "minecraft:air");
+                            }
                             assert_eq!(
                                 after.block(x, y, z),
                                 expected.get(&p).or_else(|| before.block(x, y, z)),
@@ -24339,6 +24409,11 @@ mod tests {
                     .flatten()
                     .map(|v| v.position)
                     .collect();
+                if wet_crystals {
+                    assert!(after.saved_fluid_ticks.values().flatten().all(|tick| {
+                        tick.fluid == "minecraft:water" && tick.delay == 0 && tick.priority == 0
+                    }));
+                }
                 saw_tick |= !actual_ticks.is_empty();
                 assert_eq!(actual_ticks, expected_ticks, "seed {seed} mode {mode}");
             }
@@ -24347,6 +24422,9 @@ mod tests {
             wrote_crystal && saw_tick,
             "oracle must cover crystal and fluid effects"
         );
+        if wet_crystals {
+            assert!(replaced_wet_crystal_with_air, "oracle missed wet crystal carving");
+        }
     }
 
     #[test]

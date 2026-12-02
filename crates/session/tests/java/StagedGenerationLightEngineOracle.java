@@ -369,7 +369,10 @@ public class StagedGenerationLightEngineOracle implements LightChunkGetter, Bloc
                 name=(geodeActive || mineshaftActive) ? name.split("_to_",2)[0] : name.substring(0,name.length()-4);
                 boolean geodeLichen=geodeActive && (name.equals("glow_lichen_dry") || name.equals("glow_lichen_wet"));
                 boolean geodeLichenWet=geodeLichen && name.endsWith("_wet");
+                boolean geodeCrystalWet=geodeActive && name.startsWith("wet_");
+                if(geodeCrystalWet)name=name.substring("wet_".length());
                 boolean geodeCrystal=geodeActive && (name.endsWith("_amethyst_bud") || name.equals("amethyst_cluster"));
+                if(geodeCrystalWet && !geodeCrystal)throw new AssertionError("invalid wet crystal mode");
                 if(geodeLichen)name="glow_lichen";
                 var axis=name.startsWith("deepslate_") ? name.substring("deepslate_".length()) : "";
                 var block=net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(net.minecraft.resources.Identifier.parse("minecraft:"+(axis.isEmpty()?name:"deepslate")));
@@ -378,11 +381,14 @@ public class StagedGenerationLightEngineOracle implements LightChunkGetter, Bloc
                 if(name.equals("redstone_ore"))source=source.setValue(net.minecraft.world.level.block.RedStoneOreBlock.LIT,true);
                 if(name.equals("oak_fence"))source=source.setValue(net.minecraft.world.level.block.FenceBlock.NORTH,true);
                 if(geodeLichen)source=source.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.NORTH,true).setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED,geodeLichenWet);
-                if(geodeCrystal)source=source.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.FACING,Direction.UP).setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED,false);
+                if(geodeCrystal)source=source.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.FACING,Direction.UP).setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED,geodeCrystalWet);
                 var target=geodeActive ? net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(net.minecraft.resources.Identifier.parse("minecraft:"+args[1].split("_to_",2)[1])).defaultBlockState() : Blocks.CAVE_AIR.defaultBlockState();
                 if(geodeCrystal)
-                    for(var crystal:block.getStateDefinition().getPossibleStates())
-                        if(!crystal.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED) && (crystal.hasBlockEntity() || net.minecraft.world.entity.ai.village.poi.PoiTypes.hasPoi(crystal) || crystal.getPostProcessPos(null,BlockPos.ZERO)!=null || !crystal.getFluidState().isEmpty() || !LightEngine.hasDifferentLightProperties(crystal,target)))throw new AssertionError("unsupported geode crystal source "+crystal+" -> "+target);
+                    for(var crystal:block.getStateDefinition().getPossibleStates()) {
+                        var wet=crystal.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED);
+                        var fluid=crystal.getFluidState();
+                        if(wet==geodeCrystalWet && (crystal.hasBlockEntity() || net.minecraft.world.entity.ai.village.poi.PoiTypes.hasPoi(crystal) || crystal.getPostProcessPos(null,BlockPos.ZERO)!=null || (wet ? !fluid.isSource() || fluid.getType()!=net.minecraft.world.level.material.Fluids.WATER : !fluid.isEmpty()) || !LightEngine.hasDifferentLightProperties(crystal,target)))throw new AssertionError("unsupported geode crystal source "+crystal+" -> "+target);
+                    }
                 if(geodeLichen)
                     for(var lichen:block.getStateDefinition().getPossibleStates()) {
                         var fluid=lichen.getFluidState();

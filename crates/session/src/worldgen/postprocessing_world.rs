@@ -1455,10 +1455,10 @@ impl CapturedPostprocessingFeatureInput {
                     )
                 )
                 && native_world::block_light::skips_light_check_for_edit(old, new) == Some(true);
-            let unlit_water_write = !write.converted
+            let unlit_liquid_write = !write.converted
                 && unlit_arrivals.contains(&position)
                 && known_solid
-                && new.name == "minecraft:water"
+                && matches!(new.name.as_str(), "minecraft:water" | "minecraft:lava")
                 && new.properties.len() == 1
                 && new.properties.get("level").map(String::as_str) == Some("0")
                 && matches!(
@@ -1490,7 +1490,7 @@ impl CapturedPostprocessingFeatureInput {
                         super::CapturedFeatureWriteKind::ChunkSetBlock
                     )
                 );
-            let unlit_write = unlit_water_write || unlit_cave_air_write || unlit_air_variant_write;
+            let unlit_write = unlit_liquid_write || unlit_cave_air_write || unlit_air_variant_write;
             if unlit_write {
                 let chunk = before
                     .chunks

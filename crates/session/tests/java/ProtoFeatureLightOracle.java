@@ -12,6 +12,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.*;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.lighting.LevelLightEngine;
+import net.minecraft.world.level.material.Fluids;
 
 /** Observe ProtoChunk's light callbacks around the INITIALIZE_LIGHT boundary. */
 public class ProtoFeatureLightOracle {
@@ -50,6 +51,19 @@ public class ProtoFeatureLightOracle {
                 || after.getPostProcessPos(chunk, position) != null)) {
             throw new AssertionError("unexpected sulfur block side effect");
         }
+        if (after.is(Blocks.LAVA)) {
+            var fluid = after.getFluidState();
+            var sources = new ArrayList<BlockPos>();
+            chunk.findBlockLightSources((p, state) -> {
+                if (state == after) sources.add(p.immutable());
+            });
+            if (before.hasBlockEntity() || after.hasBlockEntity()
+                    || after.getPostProcessPos(chunk, position) != null
+                    || fluid.getType() != Fluids.LAVA || !fluid.isSource()
+                    || after.getLightEmission() != 15 || !sources.equals(List.of(position))) {
+                throw new AssertionError("unexpected lava block side effect or source");
+            }
+        }
         var result = stage + " " + name + " " + light.checks + " " + light.sections;
         if (after.is(Blocks.CAVE_AIR)) {
             var stored = chunk.getSection(0).getBlockState(1, 7, 1);
@@ -85,6 +99,12 @@ public class ProtoFeatureLightOracle {
             throw new AssertionError("sulfur has a non-default postprocess rule");
         }
         var water = Blocks.WATER.defaultBlockState();
+        var lava = Blocks.LAVA.defaultBlockState();
+        var lavaRule = statePostProcess.get(lava);
+        if (lavaRule.getClass() != defaultRule.getClass()
+                || lavaRule.getClass().getDeclaredFields().length != 0) {
+            throw new AssertionError("lava has a non-default postprocess rule");
+        }
         var stone = Blocks.STONE.defaultBlockState();
         var deepslate = Blocks.DEEPSLATE.defaultBlockState();
         if (deepslate.getValue(RotatedPillarBlock.AXIS) != Direction.Axis.Y) {
@@ -121,6 +141,10 @@ public class ProtoFeatureLightOracle {
             lines.add(probe(name, status, "deepslate_sulfur", deepslate, sulfur));
             lines.add(probe(name, status, "stone_sulfur", stone, sulfur));
             lines.add(probe(name, status, "cinnabar_sulfur", cinnabar, sulfur));
+            lines.add(probe(name, status, "sulfur_lava", sulfur, lava));
+            lines.add(probe(name, status, "stone_lava", stone, lava));
+            lines.add(probe(name, status, "deepslate_lava", deepslate, lava));
+            lines.add(probe(name, status, "cinnabar_lava", cinnabar, lava));
         }
         out.println("BEGIN_RESULT");
         lines.forEach(out::println);

@@ -1,7 +1,8 @@
 use native_world::{
     block_light::LightBounds,
     generation_block_light::{
-        generated_block_light_from_active_chunks, initialize_generated_block_light,
+        activate_generated_block_light, generated_block_light_from_active_chunks,
+        initialize_generated_block_light,
     },
     generation_light::{VisibleLayers, VisibleLightSnapshot},
     generation_sky_light::{
@@ -36,6 +37,7 @@ fn state(name: &str) -> BlockState {
         "torch" => ("torch", vec![]),
         "firefly_bush" => ("firefly_bush", vec![]),
         "water" => ("water", vec![("level", "0")]),
+        "lava" => ("lava", vec![("level", "0")]),
         "slab_bottom" => (
             "stone_slab",
             vec![("type", "bottom"), ("waterlogged", "false")],
@@ -335,9 +337,7 @@ fn run(c: &mut Command) {
     );
 }
 
-#[test]
-#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
-fn staged_block_sources_match_java_engine() {
+fn check_staged_block_sources_match_java_engine(source_name: &str) {
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
@@ -372,15 +372,16 @@ fn staged_block_sources_match_java_engine() {
         .arg("-classpath")
         .arg(&cp)
         .arg("InitialBlockLightStagesOracle")
-        .arg(&output));
+        .arg(&output)
+        .arg(source_name));
     let expected: Vec<Vec<u8>> = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
     assert_eq!(expected.len(), 4);
     let mut world = fixture();
     for (x, y, z, name) in [
-        (3, 8, 8, "torch"),
-        (16, 8, 8, "torch"),
-        (-1, 8, 5, "torch"),
-        (14, 30, 14, "torch"),
+        (3, 8, 8, source_name),
+        (16, 8, 8, source_name),
+        (-1, 8, 5, source_name),
+        (14, 30, 14, source_name),
         (4, 8, 8, "stone"),
         (0, 8, 6, "stone"),
         (15, 8, 7, "stone"),
@@ -404,12 +405,16 @@ fn staged_block_sources_match_java_engine() {
     let bounds = LightBounds::new(0, 32).unwrap();
     let center = ChunkPos { x: 0, z: 0 };
     let mut active = BTreeSet::new();
+    let mut incremental = storage.clone();
     for stage in 0..4 {
         if stage > 0 {
-            active.insert(ChunkPos {
+            let added = ChunkPos {
                 x: [0, 1, -1][stage - 1],
                 z: 0,
-            });
+            };
+            active.insert(added);
+            incremental = activate_generated_block_light(&world, bounds, &incremental, added)
+                .expect("complete incremental light inputs");
         }
         let actual =
             generated_block_light_from_active_chunks(&world, bounds, center, &active, &storage)
@@ -422,7 +427,17 @@ fn staged_block_sources_match_java_engine() {
                     assert_eq!(
                         value(&actual, x as usize, y, z as usize),
                         expected[stage][i],
-                        "stage {stage} at {x},{y},{z}"
+                        "{source_name} stage {stage} at {x},{y},{z}"
+                    );
+                    assert_eq!(
+                        value(
+                            incremental.column(center).unwrap().block_layers(),
+                            x as usize,
+                            y,
+                            z as usize,
+                        ),
+                        expected[stage][i],
+                        "incremental {source_name} stage {stage} at {x},{y},{z}"
                     );
                 }
             }
@@ -436,6 +451,18 @@ fn staged_block_sources_match_java_engine() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn staged_block_sources_match_java_engine() {
+    check_staged_block_sources_match_java_engine("torch");
+}
+
+#[test]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn staged_lava_sources_match_java_engine() {
+    check_staged_block_sources_match_java_engine("lava");
 }
 
 #[test]

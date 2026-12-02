@@ -42,7 +42,8 @@ public class InitialBlockLightStagesOracle implements LightChunkGetter, BlockGet
     public static void main(String[] args)throws Exception {
         SharedConstants.tryDetectVersion();Bootstrap.bootStrap();var w=new InitialBlockLightStagesOracle();
         for(int z=-1;z<=1;z++)for(int x=-1;x<=1;x++)w.chunks.put(new ChunkPos(x,z),w.new TestChunk(x,z));
-        for(int[] p:new int[][]{{3,8,8},{16,8,8},{-1,8,5},{14,30,14}})w.blocks.put(new BlockPos(p[0],p[1],p[2]),Blocks.TORCH.defaultBlockState());
+        var source=args.length>1 && args[1].equals("lava") ? Blocks.LAVA.defaultBlockState() : Blocks.TORCH.defaultBlockState();
+        for(int[] p:new int[][]{{3,8,8},{16,8,8},{-1,8,5},{14,30,14}})w.blocks.put(new BlockPos(p[0],p[1],p[2]),source);
         for(int[] p:new int[][]{{4,8,8},{0,8,6},{15,8,7}})w.blocks.put(new BlockPos(p[0],p[1],p[2]),Blocks.STONE.defaultBlockState());
         var engine=new LevelLightEngine(w,true,false);
         for(int z=-1;z<=1;z++)for(int x=-1;x<=1;x++)for(int sy=0;sy<2;sy++)engine.updateSectionStatus(SectionPos.of(x,sy,z),false);

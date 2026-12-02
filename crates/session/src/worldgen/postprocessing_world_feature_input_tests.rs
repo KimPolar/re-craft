@@ -3087,10 +3087,10 @@ fn interrupted_dry_spike_features_preserve_nonempty_section_history() -> Result<
 }
 
 #[test]
-fn interrupted_unlit_water_features_preserve_observed_light() -> Result<()> {
+fn interrupted_unlit_liquid_features_preserve_observed_light() -> Result<()> {
     use native_resources::lake_feature::LakeWorld;
 
-    fn check(source: &str, has_sky: bool) -> Result<()> {
+    fn check(source: &str, fluid: &str, level: &str, has_sky: bool) -> Result<()> {
         struct WaterTags;
         impl ResourceProvider for WaterTags {
             fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
@@ -3137,9 +3137,9 @@ fn interrupted_unlit_water_features_preserve_observed_light() -> Result<()> {
             || Ok(()),
         )?;
         let terrain = expanded;
-        let water = BlockState {
-            name: "minecraft:water".into(),
-            properties: [("level".into(), "0".into())].into(),
+        let liquid = BlockState {
+            name: format!("minecraft:{fluid}"),
+            properties: [("level".into(), level.into())].into(),
         };
         let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
         let tags = ore_tags();
@@ -3147,6 +3147,7 @@ fn interrupted_unlit_water_features_preserve_observed_light() -> Result<()> {
             "air",
             "stone",
             "water",
+            "lava",
             "sulfur",
             "deepslate",
             "cinnabar",
@@ -3159,10 +3160,11 @@ fn interrupted_unlit_water_features_preserve_observed_light() -> Result<()> {
         .collect();
         let motion = HeightmapTags::load(&mut WaterTags, &blocks)?;
         let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
-        assert!(region.set_lake_block([16, 7, 0], &water)?);
+        assert!(region.set_lake_block([16, 7, 0], &liquid)?);
         region.finish()?;
         let mut classify = |state: &BlockState| match state.name.as_str() {
             "minecraft:water"
+            | "minecraft:lava"
             | "minecraft:sulfur"
             | "minecraft:deepslate"
             | "minecraft:cinnabar" => Some((false, false)),
@@ -3178,15 +3180,25 @@ fn interrupted_unlit_water_features_preserve_observed_light() -> Result<()> {
                 )
                 .is_err()
         );
-        let (after, resumed, proof) = input.reconcile_features_without_light_tasks_proved_with(
+        let result = input.reconcile_features_without_light_tasks_proved_with(
             &terrain,
             &stage,
             &BTreeSet::new(),
             &BTreeSet::from([neighbor]),
             &mut classify,
-        )?;
-        assert_eq!(after.world.block(16, 7, 0), Some(&water));
-        assert_eq!(resumed.world.block(16, 7, 0), Some(&water));
+        );
+        if level != "0" {
+            assert!(result.is_err());
+            assert_eq!(
+                terrain.world.block(16, 7, 0).unwrap().name,
+                format!("minecraft:{source}")
+            );
+            assert!(engine.verify_terrain(&terrain).is_ok());
+            return Ok(());
+        }
+        let (after, resumed, proof) = result?;
+        assert_eq!(after.world.block(16, 7, 0), Some(&liquid));
+        assert_eq!(resumed.world.block(16, 7, 0), Some(&liquid));
         assert_eq!(
             terrain.world.block(16, 7, 0).unwrap().name,
             format!("minecraft:{source}")
@@ -3212,9 +3224,12 @@ fn interrupted_unlit_water_features_preserve_observed_light() -> Result<()> {
 
     for source in ["sulfur", "stone", "deepslate", "cinnabar"] {
         for has_sky in [false, true] {
-            check(source, has_sky)?;
+            for fluid in ["water", "lava"] {
+                check(source, fluid, "0", has_sky)?;
+            }
         }
     }
+    check("deepslate", "lava", "1", true)?;
     Ok(())
 }
 
@@ -3460,7 +3475,7 @@ fn proto_feature_light_trace() -> Vec<String> {
 
     let state = |name: &str| BlockState {
         name: format!("minecraft:{name}"),
-        properties: if name == "water" {
+        properties: if matches!(name, "water" | "lava") {
             [("level".into(), "0".into())].into()
         } else if name == "deepslate" {
             [("axis".into(), "y".into())].into()
@@ -3528,6 +3543,10 @@ fn proto_feature_light_trace() -> Vec<String> {
         ),
         ("stone_sulfur", state("stone"), state("sulfur"), false),
         ("cinnabar_sulfur", state("cinnabar"), state("sulfur"), false),
+        ("sulfur_lava", state("sulfur"), state("lava"), false),
+        ("stone_lava", state("stone"), state("lava"), false),
+        ("deepslate_lava", state("deepslate"), state("lava"), false),
+        ("cinnabar_lava", state("cinnabar"), state("lava"), false),
     ];
     let mut trace = Vec::new();
     for (name, stage) in [

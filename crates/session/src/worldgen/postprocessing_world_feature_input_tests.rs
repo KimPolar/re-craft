@@ -2457,6 +2457,182 @@ fn stone_feature_neighbor(position: ChunkPos) -> crate::worldgen::MaterializedTe
 }
 
 #[test]
+fn minecart_candidate_validation_preserves_order_and_rejects_conflicts() -> Result<()> {
+    use crate::worldgen::{GeneratedEntityRecord, draft_fresh_mineshaft_chest_minecart};
+    use native_persistence::nbt::Tag;
+
+    let (terrain, stage, converted) = fixture(true, "none");
+    let destination = ChunkPos { x: -1, z: 0 };
+    let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+    append.insert(&stone_feature_neighbor(destination))?;
+    let (mut terrain, stage, _) = append.finish()?;
+    let old = Tag::Compound(vec![(
+        "unknown".into(),
+        Tag::Double(f64::from_bits(0x7ff8_0000_0000_0042)),
+    )]);
+    terrain.generated_entities = Arc::new(std::collections::BTreeMap::from([(
+        destination,
+        Arc::new(vec![old]),
+    )]));
+    let source = Arc::clone(&terrain.generated_entities);
+    let first_id = [1, 2, 3, 4];
+    let second_id = [5, 6, 7, 8];
+    let first = draft_fresh_mineshaft_chest_minecart(first_id, [-0.5, 2.5, 0.5], 17)?;
+    let second = draft_fresh_mineshaft_chest_minecart(second_id, [-15.5, 3.5, 0.5], 0)?;
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let tags = ore_tags();
+    let motion = height_tags();
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([destination]))?;
+    region.record_generated_entity([-1, 2, 0], GeneratedEntityRecord::Saved(first.clone()))?;
+    region.record_generated_entity([-16, 3, 0], GeneratedEntityRecord::Saved(second.clone()))?;
+    region.finish()?;
+    let allowed = BTreeSet::from([destination]);
+    assert_eq!(
+        input.validate_mineshaft_minecarts(&terrain, &stage, &allowed, &BTreeSet::new())?,
+        BTreeSet::from([first_id, second_id])
+    );
+    assert!(Arc::ptr_eq(&source, &terrain.generated_entities));
+    assert_eq!(terrain.recorded_generated_entities(destination)?.len(), 1);
+    assert!(
+        input
+            .reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)
+            .is_err()
+    );
+    assert!(
+        input
+            .validate_mineshaft_minecarts(&terrain, &stage, &BTreeSet::new(), &BTreeSet::new())
+            .is_err()
+    );
+    assert!(
+        input
+            .validate_mineshaft_minecarts(&terrain, &stage, &allowed, &BTreeSet::from([first_id]))
+            .is_err()
+    );
+
+    let make_candidate = || -> Result<super::CapturedPostprocessingFeatureInput> {
+        let mut changed = terrain.captured_postprocessing_feature_input(&stage)?;
+        changed.terrain.generated_entities = Arc::clone(&input.terrain.generated_entities);
+        Ok(changed)
+    };
+    let mut changed = make_candidate()?;
+    let list = Arc::make_mut(
+        Arc::make_mut(&mut changed.terrain.generated_entities)
+            .get_mut(&destination)
+            .unwrap(),
+    );
+    list[0] = Tag::Compound(vec![("unknown".into(), Tag::Double(f64::NAN))]);
+    assert!(
+        changed
+            .validate_mineshaft_minecarts(&terrain, &stage, &allowed, &BTreeSet::new())
+            .is_err()
+    );
+
+    let mut removed = make_candidate()?;
+    Arc::make_mut(
+        Arc::make_mut(&mut removed.terrain.generated_entities)
+            .get_mut(&destination)
+            .unwrap(),
+    )
+    .remove(0);
+    assert!(
+        removed
+            .validate_mineshaft_minecarts(&terrain, &stage, &allowed, &BTreeSet::new())
+            .is_err()
+    );
+    let mut reordered = make_candidate()?;
+    Arc::make_mut(
+        Arc::make_mut(&mut reordered.terrain.generated_entities)
+            .get_mut(&destination)
+            .unwrap(),
+    )
+    .swap(0, 1);
+    assert!(
+        reordered
+            .validate_mineshaft_minecarts(&terrain, &stage, &allowed, &BTreeSet::new())
+            .is_err()
+    );
+
+    let mut duplicate = make_candidate()?;
+    Arc::make_mut(
+        Arc::make_mut(&mut duplicate.terrain.generated_entities)
+            .get_mut(&destination)
+            .unwrap(),
+    )
+    .push(first.clone());
+    assert!(
+        duplicate
+            .validate_mineshaft_minecarts(&terrain, &stage, &allowed, &BTreeSet::new())
+            .is_err()
+    );
+
+    let mut misplaced = make_candidate()?;
+    Arc::make_mut(
+        Arc::make_mut(&mut misplaced.terrain.generated_entities)
+            .get_mut(&destination)
+            .unwrap(),
+    )[1] = draft_fresh_mineshaft_chest_minecart(first_id, [0.5, 2.5, 0.5], 17)?;
+    assert!(
+        misplaced
+            .validate_mineshaft_minecarts(&terrain, &stage, &allowed, &BTreeSet::new())
+            .is_err()
+    );
+
+    let mut unsupported = make_candidate()?;
+    let records = Arc::make_mut(
+        Arc::make_mut(&mut unsupported.terrain.generated_entities)
+            .get_mut(&destination)
+            .unwrap(),
+    );
+    let Tag::Compound(fields) = &mut records[1] else {
+        unreachable!()
+    };
+    fields.push(("unexpected".into(), Tag::Int(1)));
+    assert!(
+        unsupported
+            .validate_mineshaft_minecarts(&terrain, &stage, &allowed, &BTreeSet::new())
+            .is_err()
+    );
+
+    let mut converted_input = terrain.captured_postprocessing_feature_input(&stage)?;
+    Arc::make_mut(&mut converted_input.terrain.generated_entities).insert(
+        converted,
+        Arc::new(vec![draft_fresh_mineshaft_chest_minecart(
+            [9, 10, 11, 12],
+            [0.5, 2.5, 0.5],
+            0,
+        )?]),
+    );
+    assert!(
+        converted_input
+            .validate_mineshaft_minecarts(
+                &terrain,
+                &stage,
+                &BTreeSet::from([converted]),
+                &BTreeSet::new()
+            )
+            .is_err()
+    );
+
+    let mut stale = terrain.clone();
+    Arc::make_mut(&mut stale.generated_entities).clear();
+    assert!(
+        input
+            .validate_mineshaft_minecarts(&stale, &stage, &allowed, &BTreeSet::new())
+            .is_err()
+    );
+    let mut stale_stage = stage.clone();
+    stale_stage
+        .entity_candidates
+        .insert(destination, Some(Arc::new(vec![first])));
+    assert!(
+        input
+            .validate_mineshaft_minecarts(&terrain, &stale_stage, &allowed, &BTreeSet::new())
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn observed_mineshaft_reconciles_only_proven_unlit_arrivals() -> Result<()> {
     use crate::worldgen::{
         MixedMineshaftPlacementContext, MixedOceanRuinPlacement, PreparedDecoration,

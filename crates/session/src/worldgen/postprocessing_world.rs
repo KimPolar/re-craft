@@ -26,6 +26,8 @@ use super::{
 
 #[path = "postprocessing_world_ticks.rs"]
 mod feature_ticks;
+#[path = "postprocessing_world_entities.rs"]
+mod feature_entities;
 #[path = "postprocessing_world_sulfur.rs"]
 mod sulfur;
 
@@ -977,6 +979,34 @@ impl CapturedPostprocessingFeatureInput {
     /// unchanged unconverted terrain. The snapshot shares immutable chunks.
     pub fn terrain(&self) -> &super::CarvedTerrainWorld {
         &self.terrain
+    }
+
+    /// Validate appended fresh mineshaft minecarts on this detached candidate.
+    /// `known_ids` must include every identity observed by the caller, and
+    /// `allowed` must be the feature pass's proven writable destinations.
+    /// This check does not reconcile or publish entities, prove global UUID
+    /// uniqueness, or establish the feature and light execution order.
+    pub fn validate_mineshaft_minecarts(
+        &self,
+        terrain: &super::CarvedTerrainWorld,
+        stage: &GeneratedPostprocessing,
+        allowed: &BTreeSet<ChunkPos>,
+        known_ids: &BTreeSet<[i32; 4]>,
+    ) -> Result<BTreeSet<[i32; 4]>> {
+        ensure!(
+            self.has_current_block_snapshot(terrain, stage)
+                && same_feature_source(&self.source_terrain, terrain)
+                && same_candidate_records(&self.source_entity_candidates, &stage.entity_candidates),
+            "minecart feature source is stale"
+        );
+        feature_entities::validate_minecarts(
+            terrain,
+            &self.processed,
+            &self.terrain,
+            &self.converted,
+            allowed,
+            known_ids,
+        )
     }
 
     /// Converted queues after feature schedules. Protochunk ticks remain in

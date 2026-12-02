@@ -485,11 +485,39 @@ pub struct CapturedGenerationEntityIdentities {
     stamp: crate::save::WorldReadStamp,
     positions: BTreeSet<ChunkPos>,
     ids: BTreeSet<[i32; 4]>,
+    sources: Option<BTreeMap<ChunkPos, CapturedGenerationEntitySource>>,
+}
+
+/// Identities and sidecar document observed at one captured chunk. They do
+/// not prove that an equivalent live entity is present or unchanged.
+pub struct CapturedGenerationEntitySource {
+    proto: BTreeSet<[i32; 4]>,
+    sidecar: BTreeSet<[i32; 4]>,
+    sidecar_document: Option<Arc<NamedTag>>,
+}
+
+impl CapturedGenerationEntitySource {
+    pub fn proto_ids(&self) -> &BTreeSet<[i32; 4]> {
+        &self.proto
+    }
+
+    pub fn sidecar_ids(&self) -> &BTreeSet<[i32; 4]> {
+        &self.sidecar
+    }
+
+    pub fn sidecar_document(&self) -> Option<&Arc<NamedTag>> {
+        self.sidecar_document.as_ref()
+    }
 }
 
 impl CapturedGenerationEntityIdentities {
     pub fn ids(&self) -> &BTreeSet<[i32; 4]> {
         &self.ids
+    }
+
+    /// Source details are retained only by the explicit source capture.
+    pub fn sources(&self) -> Option<&BTreeMap<ChunkPos, CapturedGenerationEntitySource>> {
+        self.sources.as_ref()
     }
 
     pub fn covers(&self, positions: impl IntoIterator<Item = ChunkPos>) -> bool {
@@ -589,14 +617,35 @@ impl GenerationContextSnapshot {
     /// duplicate IDs or a concurrent world write leave the capture unchanged.
     pub fn capture_entity_identities_checked(
         &self,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<CapturedGenerationEntityIdentities> {
+        self.capture_entity_identities_inner(check, false)
+    }
+
+    /// Retain per-chunk proto and sidecar identities plus the immutable
+    /// sidecar source, for later comparison with a live session. The caller
+    /// must still validate the world revision and live entity state.
+    pub fn capture_entity_identity_sources_checked(
+        &self,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<CapturedGenerationEntityIdentities> {
+        self.capture_entity_identities_inner(check, true)
+    }
+
+    fn capture_entity_identities_inner(
+        &self,
         mut check: impl FnMut() -> Result<()>,
+        retain_sources: bool,
     ) -> Result<CapturedGenerationEntityIdentities> {
         check()?;
         ensure!(self.stamp.is_current(), "entity capture is stale");
         let mut index = crate::entity_identity::EntityIdentityIndex::default();
         let mut positions = BTreeSet::new();
+        let mut sources = retain_sources.then(BTreeMap::new);
         for (&position, source) in &self.inputs.sources.chunks {
             check()?;
+            let mut proto = BTreeSet::new();
+            let mut sidecar = BTreeSet::new();
             if let Some(terrain) = &source.terrain {
                 ensure!(terrain.position == position, "entity terrain source differs");
                 // FULL chunks store entities in their sidecar. An unrelated
@@ -606,12 +655,33 @@ impl GenerationContextSnapshot {
                     .as_ref()
                     .is_some_and(|status| status.matches("minecraft:full"))
                 {
-                    index.add_disjoint_document(&terrain.document, "entities")?;
+                    if retain_sources {
+                        proto = index.add_disjoint_document_ids(&terrain.document, "entities")?;
+                    } else {
+                        index.add_disjoint_document(&terrain.document, "entities")?;
+                    }
                 }
             }
             if let Some(entities) = &source.entities {
                 ensure!(entities.position == position, "entity sidecar source differs");
-                index.add_disjoint_document(&entities.document, "Entities")?;
+                if retain_sources {
+                    sidecar = index.add_disjoint_document_ids(&entities.document, "Entities")?;
+                } else {
+                    index.add_disjoint_document(&entities.document, "Entities")?;
+                }
+            }
+            if let Some(sources) = &mut sources {
+                sources.insert(
+                    position,
+                    CapturedGenerationEntitySource {
+                        proto,
+                        sidecar,
+                        sidecar_document: source
+                            .entities
+                            .as_ref()
+                            .map(|entities| Arc::clone(&entities.document)),
+                    },
+                );
             }
             positions.insert(position);
         }
@@ -624,6 +694,7 @@ impl GenerationContextSnapshot {
             stamp: self.stamp.clone(),
             positions,
             ids,
+            sources,
         })
     }
 }

@@ -12935,6 +12935,32 @@ mod tests {
         assert!(identities.is_current_for(&context));
         assert!(identities.covers([original, absent]));
         assert!(!identities.covers([first]));
+        assert!(identities.sources().is_none());
+        let source_identities = context.capture_entity_identity_sources_checked(|| Ok(()))?;
+        assert!(source_identities.is_current_for(&context));
+        let sources = source_identities
+            .sources()
+            .context("identity sources missing")?;
+        assert!(sources[&original].proto_ids().is_empty());
+        assert!(sources[&original].sidecar_ids().is_empty());
+        assert!(Arc::ptr_eq(
+            sources[&original]
+                .sidecar_document()
+                .context("sidecar missing")?,
+            &context.inputs().sources().chunks()[&original]
+                .entities
+                .as_ref()
+                .context("original sidecar missing")?
+                .document,
+        ));
+        assert!(sources[&absent].sidecar_document().is_none());
+        assert!(
+            context
+                .capture_entity_identity_sources_checked(|| {
+                    anyhow::bail!("injected source identity cancellation")
+                })
+                .is_err()
+        );
         let mut checks = 0;
         assert!(
             context
@@ -12984,6 +13010,7 @@ mod tests {
         assert!(pending.is_current_for(&context));
         let mut other = reader.capture_generation_context([original])?;
         assert!(!identities.is_current_for(&other));
+        assert!(!source_identities.is_current_for(&other));
         let wrong = reader.capture_generation_context_extension_checked(
             &context,
             &stamp,
@@ -12995,7 +13022,9 @@ mod tests {
 
         assert_eq!(extension.attach(&mut context)?, vec![first, second]);
         assert!(!identities.is_current_for(&context));
+        assert!(!source_identities.is_current_for(&context));
         let expanded_identities = context.capture_entity_identities_checked(|| Ok(()))?;
+        let expanded_sources = context.capture_entity_identity_sources_checked(|| Ok(()))?;
         assert!(expanded_identities.is_current_for(&context));
         assert!(expanded_identities.covers([original, absent, first, second]));
         assert!(!pending.is_current_for(&context));
@@ -13029,7 +13058,13 @@ mod tests {
         )?;
         drop(session.acquire_write()?);
         assert!(!expanded_identities.is_current_for(&context));
+        assert!(!expanded_sources.is_current_for(&context));
         assert!(context.capture_entity_identities_checked(|| Ok(())).is_err());
+        assert!(
+            context
+                .capture_entity_identity_sources_checked(|| Ok(()))
+                .is_err()
+        );
         assert!(!pending.is_current_for(&context));
         assert!(pending.attach(&mut context).is_err());
         assert_eq!(context.inputs().sources().chunks().len(), 5);
@@ -13037,15 +13072,21 @@ mod tests {
     }
 
     #[test]
-    fn captured_entity_identities_reject_duplicate_and_missing_uuids() -> Result<()> {
+    fn captured_entity_identities_retain_sources_and_reject_invalid_uuids() -> Result<()> {
         use crate::world::WorldReader;
 
-        for case in ["duplicate", "missing"] {
+        for case in ["disjoint", "full", "duplicate", "missing"] {
             let (world, region_path, mut region) = generation_extension_fixture();
             let id = Tag::Compound(vec![("UUID".into(), Tag::IntArray(vec![1, 2, 3, 4]))]);
             let mut proto = editable_chunk(0);
-            *unique_treasure_field_mut(&mut proto.value, "Status")? =
-                Tag::String("minecraft:biomes".into());
+            *unique_treasure_field_mut(&mut proto.value, "Status")? = Tag::String(
+                if case == "full" {
+                    "minecraft:full"
+                } else {
+                    "minecraft:biomes"
+                }
+                .into(),
+            );
             let Tag::Compound(fields) = &mut proto.value else {
                 unreachable!()
             };
@@ -13058,10 +13099,22 @@ mod tests {
             ));
             store_record(&mut region, 0, 2, &proto, 1);
             fs::write(region_path, region)?;
-            let record = if case == "duplicate" {
-                id
-            } else {
-                Tag::Compound(vec![])
+            let record = match case {
+                "full" | "duplicate" => id,
+                "disjoint" => Tag::Compound(vec![
+                    ("UUID".into(), Tag::IntArray(vec![5, 6, 7, 8])),
+                    (
+                        "Passengers".into(),
+                        Tag::List {
+                            element_type: TagType::Compound,
+                            values: vec![Tag::Compound(vec![(
+                                "UUID".into(),
+                                Tag::IntArray(vec![9, 10, 11, 12]),
+                            )])],
+                        },
+                    ),
+                ]),
+                _ => Tag::Compound(vec![]),
             };
             let document = entity_chunk(0, vec![record]);
             let mut sidecar = vec![0u8; 3 * SECTOR_SIZE as usize];
@@ -13076,10 +13129,43 @@ mod tests {
             )?;
             let position = ChunkPos { x: 0, z: 0 };
             let context = reader.capture_generation_context([position])?;
-            assert!(
-                context.capture_entity_identities_checked(|| Ok(())).is_err(),
-                "{case} entity identity was accepted"
-            );
+            let aggregate = context.capture_entity_identities_checked(|| Ok(()));
+            let separated = context.capture_entity_identity_sources_checked(|| Ok(()));
+            if case == "disjoint" {
+                let aggregate = aggregate?;
+                let separated = separated?;
+                assert_eq!(aggregate.ids(), separated.ids());
+                assert_eq!(
+                    separated.ids(),
+                    &[[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]]
+                        .into_iter()
+                        .collect(),
+                );
+                let source = &separated.sources().context("identity sources missing")?[&position];
+                assert_eq!(source.proto_ids(), &[[1, 2, 3, 4]].into_iter().collect());
+                assert_eq!(
+                    source.sidecar_ids(),
+                    &[[5, 6, 7, 8], [9, 10, 11, 12]].into_iter().collect(),
+                );
+                assert!(Arc::ptr_eq(
+                    source.sidecar_document().context("sidecar missing")?,
+                    &context.inputs().sources().chunks()[&position]
+                        .entities
+                        .as_ref()
+                        .context("sidecar source missing")?
+                        .document,
+                ));
+            } else if case == "full" {
+                let aggregate = aggregate?;
+                let separated = separated?;
+                assert_eq!(aggregate.ids(), separated.ids());
+                let source = &separated.sources().context("identity sources missing")?[&position];
+                assert!(source.proto_ids().is_empty());
+                assert_eq!(source.sidecar_ids(), &[[1, 2, 3, 4]].into_iter().collect());
+            } else {
+                assert!(aggregate.is_err(), "{case} aggregate identity was accepted");
+                assert!(separated.is_err(), "{case} source identity was accepted");
+            }
             assert_eq!(context.inputs().sources().chunks().len(), 1);
         }
         Ok(())

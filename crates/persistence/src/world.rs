@@ -476,6 +476,38 @@ pub struct GenerationContextSnapshot {
     revision: Arc<()>,
 }
 
+/// Strict identities observed in the captured disk chunks of one generation
+/// revision. Uncaptured chunks, generated entities and live session changes
+/// need independent checks before these identities can be used for a save.
+pub struct CapturedGenerationEntityIdentities {
+    identity: Arc<()>,
+    revision: Arc<()>,
+    stamp: crate::save::WorldReadStamp,
+    positions: BTreeSet<ChunkPos>,
+    ids: BTreeSet<[i32; 4]>,
+}
+
+impl CapturedGenerationEntityIdentities {
+    pub fn ids(&self) -> &BTreeSet<[i32; 4]> {
+        &self.ids
+    }
+
+    pub fn covers(&self, positions: impl IntoIterator<Item = ChunkPos>) -> bool {
+        positions
+            .into_iter()
+            .all(|position| self.positions.contains(&position))
+    }
+
+    /// A current result still needs a read lease before it is attached to
+    /// work that relies on the disk revision remaining unchanged.
+    pub fn is_current_for(&self, context: &GenerationContextSnapshot) -> bool {
+        Arc::ptr_eq(&self.identity, &context.identity)
+            && Arc::ptr_eq(&self.revision, &context.revision)
+            && self.stamp.same_revision(&context.stamp)
+            && self.stamp.is_current()
+    }
+}
+
 /// Extra disk inputs validated against one unchanged generation capture.
 /// Unsaved simulation changes and generation order still need their own proof.
 pub struct GenerationContextExtension {
@@ -551,6 +583,48 @@ impl GenerationContextSnapshot {
 
     pub fn stamp(&self) -> &crate::save::WorldReadStamp {
         &self.stamp
+    }
+
+    /// Inspect only these immutable disk inputs. Cancellation, malformed NBT,
+    /// duplicate IDs or a concurrent world write leave the capture unchanged.
+    pub fn capture_entity_identities_checked(
+        &self,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<CapturedGenerationEntityIdentities> {
+        check()?;
+        ensure!(self.stamp.is_current(), "entity capture is stale");
+        let mut index = crate::entity_identity::EntityIdentityIndex::default();
+        let mut positions = BTreeSet::new();
+        for (&position, source) in &self.inputs.sources.chunks {
+            check()?;
+            if let Some(terrain) = &source.terrain {
+                ensure!(terrain.position == position, "entity terrain source differs");
+                // FULL chunks store entities in their sidecar. An unrelated
+                // field named `entities` in their terrain is not an entity list.
+                if !terrain
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.matches("minecraft:full"))
+                {
+                    index.add_disjoint_document(&terrain.document, "entities")?;
+                }
+            }
+            if let Some(entities) = &source.entities {
+                ensure!(entities.position == position, "entity sidecar source differs");
+                index.add_disjoint_document(&entities.document, "Entities")?;
+            }
+            positions.insert(position);
+        }
+        let ids = index.ids().collect();
+        check()?;
+        ensure!(self.stamp.is_current(), "entity capture is stale");
+        Ok(CapturedGenerationEntityIdentities {
+            identity: Arc::clone(&self.identity),
+            revision: Arc::clone(&self.revision),
+            stamp: self.stamp.clone(),
+            positions,
+            ids,
+        })
     }
 }
 

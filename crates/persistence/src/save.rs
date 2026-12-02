@@ -11710,6 +11710,14 @@ mod tests {
                 .into_iter()
                 .chain([proto_pos, ChunkPos { x: 0, z: 0 }]),
         )?;
+        let identities = capture.capture_entity_identities_checked(|| Ok(()))?;
+        assert_eq!(
+            identities.ids(),
+            &BTreeSet::from([[0, 0, 0, 1], [0, 0, 0, 4], [0, 0, 0, 5]])
+        );
+        assert!(identities.is_current_for(&capture));
+        assert!(identities.covers([proto_pos, positions[0]]));
+        assert!(!identities.covers([ChunkPos { x: 99, z: 0 }]));
         let terrain_a = editable_chunk(32);
         let terrain_b = editable_chunk(33);
         let terrain_c = editable_chunk(34);
@@ -12923,6 +12931,21 @@ mod tests {
         let external = ChunkPos { x: 2, z: 0 };
         let mut context = reader.capture_generation_context([original, absent])?;
         assert!(context.stamp().same_revision(&stamp));
+        let identities = context.capture_entity_identities_checked(|| Ok(()))?;
+        assert!(identities.is_current_for(&context));
+        assert!(identities.covers([original, absent]));
+        assert!(!identities.covers([first]));
+        let mut checks = 0;
+        assert!(
+            context
+                .capture_entity_identities_checked(|| {
+                    checks += 1;
+                    ensure!(checks < 2, "injected identity cancellation");
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(identities.is_current_for(&context));
         let original_document = Arc::clone(
             &context.inputs().sources().chunks()[&original]
                 .terrain
@@ -12960,6 +12983,7 @@ mod tests {
         assert!(noop.attach(&mut context)?.is_empty());
         assert!(pending.is_current_for(&context));
         let mut other = reader.capture_generation_context([original])?;
+        assert!(!identities.is_current_for(&other));
         let wrong = reader.capture_generation_context_extension_checked(
             &context,
             &stamp,
@@ -12970,6 +12994,10 @@ mod tests {
         assert_eq!(other.inputs().sources().chunks().len(), 1);
 
         assert_eq!(extension.attach(&mut context)?, vec![first, second]);
+        assert!(!identities.is_current_for(&context));
+        let expanded_identities = context.capture_entity_identities_checked(|| Ok(()))?;
+        assert!(expanded_identities.is_current_for(&context));
+        assert!(expanded_identities.covers([original, absent, first, second]));
         assert!(!pending.is_current_for(&context));
         assert!(pending.attach(&mut context).is_err());
         assert_eq!(context.inputs().sources().chunks().len(), 4);
@@ -13000,9 +13028,60 @@ mod tests {
             || Ok(()),
         )?;
         drop(session.acquire_write()?);
+        assert!(!expanded_identities.is_current_for(&context));
+        assert!(context.capture_entity_identities_checked(|| Ok(())).is_err());
         assert!(!pending.is_current_for(&context));
         assert!(pending.attach(&mut context).is_err());
         assert_eq!(context.inputs().sources().chunks().len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn captured_entity_identities_reject_duplicate_and_missing_uuids() -> Result<()> {
+        use crate::world::WorldReader;
+
+        for case in ["duplicate", "missing"] {
+            let (world, region_path, mut region) = generation_extension_fixture();
+            let id = Tag::Compound(vec![("UUID".into(), Tag::IntArray(vec![1, 2, 3, 4]))]);
+            let mut proto = editable_chunk(0);
+            *unique_treasure_field_mut(&mut proto.value, "Status")? =
+                Tag::String("minecraft:biomes".into());
+            let Tag::Compound(fields) = &mut proto.value else {
+                unreachable!()
+            };
+            fields.push((
+                "entities".into(),
+                Tag::List {
+                    element_type: TagType::Compound,
+                    values: vec![id.clone()],
+                },
+            ));
+            store_record(&mut region, 0, 2, &proto, 1);
+            fs::write(region_path, region)?;
+            let record = if case == "duplicate" {
+                id
+            } else {
+                Tag::Compound(vec![])
+            };
+            let document = entity_chunk(0, vec![record]);
+            let mut sidecar = vec![0u8; 3 * SECTOR_SIZE as usize];
+            store_record(&mut sidecar, 0, 2, &document, 1);
+            fs::write(
+                world.path().join("dimensions/minecraft/overworld/entities/r.0.0.mca"),
+                sidecar,
+            )?;
+            let mut reader = WorldReader::open_for_session(
+                world.path(),
+                DimensionId::parse("overworld")?,
+            )?;
+            let position = ChunkPos { x: 0, z: 0 };
+            let context = reader.capture_generation_context([position])?;
+            assert!(
+                context.capture_entity_identities_checked(|| Ok(())).is_err(),
+                "{case} entity identity was accepted"
+            );
+            assert_eq!(context.inputs().sources().chunks().len(), 1);
+        }
         Ok(())
     }
 

@@ -1059,15 +1059,20 @@ impl CapturedPostprocessingFeatureInput {
         GeneratedPostprocessing,
         GeneratedLightInvariantFeatureProof,
     )> {
-        self.reconcile_light_invariant_features_proved_with(terrain, stage, &mut |state| {
-            if !registry.is_canonical_state(&state.name, &state.properties) {
-                return None;
-            }
-            Some((
-                super::generated_state_is_air(registry, state)?,
-                registry.has_block_entity(&state.name)?,
-            ))
-        })
+        self.reconcile_light_invariant_features_proved_with(
+            terrain,
+            stage,
+            &BTreeSet::new(),
+            &mut |state| {
+                if !registry.is_canonical_state(&state.name, &state.properties) {
+                    return None;
+                }
+                Some((
+                    super::generated_state_is_air(registry, state)?,
+                    registry.has_block_entity(&state.name)?,
+                ))
+            },
+        )
     }
 
     #[cfg(test)]
@@ -1077,8 +1082,12 @@ impl CapturedPostprocessingFeatureInput {
         stage: &GeneratedPostprocessing,
         classify: &mut impl FnMut(&BlockState) -> Option<(bool, bool)>,
     ) -> Result<(super::CarvedTerrainWorld, GeneratedPostprocessing)> {
-        let (terrain, stage, _) =
-            self.reconcile_light_invariant_features_proved_with(terrain, stage, classify)?;
+        let (terrain, stage, _) = self.reconcile_light_invariant_features_proved_with(
+            terrain,
+            stage,
+            &BTreeSet::new(),
+            classify,
+        )?;
         Ok((terrain, stage))
     }
 
@@ -1086,6 +1095,7 @@ impl CapturedPostprocessingFeatureInput {
         &self,
         terrain: &super::CarvedTerrainWorld,
         stage: &GeneratedPostprocessing,
+        light_only: &BTreeSet<ChunkPos>,
         classify: &mut impl FnMut(&BlockState) -> Option<(bool, bool)>,
     ) -> Result<(
         super::CarvedTerrainWorld,
@@ -1184,6 +1194,14 @@ impl CapturedPostprocessingFeatureInput {
         let mut feature_writes = Vec::new();
         let mut changed_protochunks = BTreeSet::new();
         for write in combined.into_iter().skip(stage.edits.len()) {
+            let [x, _, z] = write.position;
+            ensure!(
+                !light_only.contains(&ChunkPos {
+                    x: x.div_euclid(16),
+                    z: z.div_euclid(16),
+                }),
+                "feature wrote to an auxiliary saved-light chunk"
+            );
             ensure!(
                 matches!(write.kind, CapturedGenerationWriteKind::Feature(_)),
                 "feature write kind is missing"
@@ -1217,7 +1235,6 @@ impl CapturedPostprocessingFeatureInput {
             if write.converted {
                 feature_writes.push(write);
             } else {
-                let [x, _, z] = write.position;
                 changed_protochunks.insert(ChunkPos {
                     x: x.div_euclid(16),
                     z: z.div_euclid(16),
@@ -1246,10 +1263,15 @@ impl CapturedPostprocessingFeatureInput {
             "feature lava rule changed"
         );
 
+        ensure!(
+            light_only.is_disjoint(&self.converted)
+                && light_only.iter().all(|pos| before.chunks.contains_key(pos)),
+            "invalid light-only feature context"
+        );
         let mut world = (**after).clone();
         for (&pos, old_chunk) in &before.chunks {
             let new_chunk = world.chunks.get(&pos).context("feature chunk is missing")?;
-            if !self.converted.contains(&pos) {
+            if !self.converted.contains(&pos) && !light_only.contains(&pos) {
                 let status = old_chunk
                     .status
                     .as_deref()
@@ -1436,10 +1458,13 @@ impl CapturedPostprocessingFeatureInput {
             result.edits.push(BlockPosition { x, y, z });
             result.edit_states.push((write.before, write.after));
         }
-        result
-            .read_chunks
-            .borrow_mut()
-            .extend(before.chunks.keys().copied());
+        result.read_chunks.borrow_mut().extend(
+            before
+                .chunks
+                .keys()
+                .filter(|pos| !light_only.contains(pos))
+                .copied(),
+        );
 
         next_terrain.completed_decoration = candidate.completed_decoration.clone();
         next_terrain
@@ -1731,6 +1756,133 @@ impl CapturedPostprocessingFeatureInput {
             && Arc::ptr_eq(&self.processed, &stage.world)
             && self.converted.iter().eq(stage.region.tasks.keys())
     }
+
+    /// Execute one prepared pass on this captured input after any required
+    /// heightmap priming. The returned proof lets the caller validate earlier
+    /// spawn and heightmap revisions against the new terrain. Scheduling,
+    /// structure placement and the real light-event order remain the caller's
+    /// responsibility; failures leave the source terrain and pass untouched.
+    pub fn execute_prepared_with_observed_light_and_proof(
+        self,
+        terrain: &super::CarvedTerrainWorld,
+        stage: &GeneratedPostprocessing,
+        prepared: &super::PreparedDecoration<'_, '_>,
+        structures_enabled: bool,
+        engine: &super::QueuedGenerationLightEngine,
+        registry: &native_resources::block_registry::GeneratedBlockRegistry,
+    ) -> Result<(
+        super::CarvedTerrainWorld,
+        GeneratedPostprocessing,
+        super::QueuedGenerationLightEngine,
+        Vec<bool>,
+        GeneratedLightInvariantFeatureProof,
+    )> {
+        self.execute_prepared_with_observed_light_using(
+            terrain,
+            stage,
+            prepared,
+            structures_enabled,
+            engine,
+            &mut |state| {
+                if !registry.is_canonical_state(&state.name, &state.properties) {
+                    return None;
+                }
+                Some((
+                    super::generated_state_is_air(registry, state)?,
+                    registry.has_block_entity(&state.name)?,
+                ))
+            },
+        )
+    }
+
+    fn execute_prepared_with_observed_light_using(
+        mut self,
+        terrain: &super::CarvedTerrainWorld,
+        stage: &GeneratedPostprocessing,
+        prepared: &super::PreparedDecoration<'_, '_>,
+        structures_enabled: bool,
+        engine: &super::QueuedGenerationLightEngine,
+        classify: &mut impl FnMut(&BlockState) -> Option<(bool, bool)>,
+    ) -> Result<(
+        super::CarvedTerrainWorld,
+        GeneratedPostprocessing,
+        super::QueuedGenerationLightEngine,
+        Vec<bool>,
+        GeneratedLightInvariantFeatureProof,
+    )> {
+        ensure!(
+            self.has_current_block_snapshot(terrain, stage)
+                && Arc::ptr_eq(&self.terrain.world, &stage.world)
+                && self.terrain.completed_decoration == self.source_terrain.completed_decoration
+                && self.feature_light.is_none()
+                && self.feature_light_reads.is_empty()
+                && self
+                    .terrain
+                    .feature_write_journal
+                    .as_ref()
+                    .is_some_and(|journal| journal.len == 0),
+            "feature input is stale or already executed"
+        );
+        ensure!(
+            stage.light_checkpoint.is_none(),
+            "postprocessing light drain needs separate reconciliation"
+        );
+        engine.verify_terrain(terrain)?;
+        let visible = engine.tracker().snapshot();
+        ensure!(
+            stage
+                .light
+                .as_ref()
+                .is_none_or(|light| visible.contains_visible_snapshot(light)),
+            "postprocessing and feature light revisions differ"
+        );
+        let mut light_only = BTreeSet::new();
+        if let Some(context) = &engine.feature_context {
+            let center = prepared.center_chunk();
+            for &pos in &context.auxiliary {
+                ensure!(
+                    (pos.x.abs_diff(center.x) > 1 || pos.z.abs_diff(center.z) > 1)
+                        && !stage.region.tasks.contains_key(&pos)
+                        && !context.generation_world.chunks.contains_key(&pos)
+                        && stage.world.chunks.contains_key(&pos)
+                        && !self.terrain.final_heightmaps.contains_key(&pos)
+                        && !self
+                            .terrain
+                            .feature_world_surface_heights
+                            .contains_key(&pos)
+                        && !self.terrain.ore_ocean_floor_heights.contains_key(&pos),
+                    "feature needs an auxiliary saved-light chunk"
+                );
+                Arc::make_mut(&mut self.terrain.world)
+                    .restore_chunk_view_from(&context.generation_world, pos)
+                    .context("cannot isolate auxiliary saved-light chunk")?;
+                light_only.insert(pos);
+            }
+        }
+        let placements =
+            self.execute_prepared_with_visible_light(prepared, structures_enabled, visible)?;
+        ensure!(
+            self.feature_light_reads.is_disjoint(&light_only),
+            "feature queried an auxiliary saved-light chunk"
+        );
+        for &pos in &light_only {
+            Arc::make_mut(&mut self.terrain.world)
+                .restore_chunk_view_from(&stage.world, pos)
+                .context("cannot restore auxiliary saved-light chunk")?;
+        }
+        let (next_terrain, next_stage, proof) = self
+            .reconcile_light_invariant_features_proved_with(
+                terrain,
+                stage,
+                &light_only,
+                classify,
+            )?;
+        // This also validates retained and queued saved-light history before
+        // cloning or returning any updated engine state.
+        let rebound =
+            engine.rebase_after_light_invariant_features(&proof, terrain, &next_terrain)?;
+        Ok((next_terrain, next_stage, rebound, placements, proof))
+    }
 }
 
 impl super::CarvedTerrainWorld {
@@ -1798,23 +1950,20 @@ impl super::CarvedTerrainWorld {
         super::QueuedGenerationLightEngine,
         Vec<bool>,
     )> {
-        self.execute_postprocessing_features_with_observed_light_using(
-            stage,
-            prepared,
-            structures_enabled,
-            engine,
-            &mut |state| {
-                if !registry.is_canonical_state(&state.name, &state.properties) {
-                    return None;
-                }
-                Some((
-                    super::generated_state_is_air(registry, state)?,
-                    registry.has_block_entity(&state.name)?,
-                ))
-            },
-        )
+        let (terrain, stage, engine, placements, _) = self
+            .captured_postprocessing_feature_input(stage)?
+            .execute_prepared_with_observed_light_and_proof(
+                self,
+                stage,
+                prepared,
+                structures_enabled,
+                engine,
+                registry,
+            )?;
+        Ok((terrain, stage, engine, placements))
     }
 
+    #[cfg(test)]
     fn execute_postprocessing_features_with_observed_light_using(
         &self,
         stage: &GeneratedPostprocessing,
@@ -1828,34 +1977,16 @@ impl super::CarvedTerrainWorld {
         super::QueuedGenerationLightEngine,
         Vec<bool>,
     )> {
-        ensure!(
-            stage.light_checkpoint.is_none(),
-            "postprocessing light drain needs separate reconciliation"
-        );
-        ensure!(
-            engine
-                .feature_context
-                .as_ref()
-                .is_none_or(|context| context.auxiliary.is_empty()),
-            "auxiliary saved-light chunks need separate feature read validation"
-        );
-        engine.verify_terrain(self)?;
-        let visible = engine.tracker().snapshot();
-        ensure!(
-            stage
-                .light
-                .as_ref()
-                .is_none_or(|light| visible.contains_visible_snapshot(light)),
-            "postprocessing and feature light revisions differ"
-        );
-        let mut input = self.captured_postprocessing_feature_input(stage)?;
-        let placements =
-            input.execute_prepared_with_visible_light(prepared, structures_enabled, visible)?;
-        let (terrain, stage, proof) =
-            input.reconcile_light_invariant_features_proved_with(self, stage, classify)?;
-        // The final rebind also validates retained and queued saved-light
-        // history before cloning or returning any updated state.
-        let rebound = engine.rebase_after_light_invariant_features(&proof, self, &terrain)?;
+        let (terrain, stage, rebound, placements, _) = self
+            .captured_postprocessing_feature_input(stage)?
+            .execute_prepared_with_observed_light_using(
+                self,
+                stage,
+                prepared,
+                structures_enabled,
+                engine,
+                classify,
+            )?;
         Ok((terrain, stage, rebound, placements))
     }
 

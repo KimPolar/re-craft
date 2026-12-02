@@ -1922,7 +1922,12 @@ fn mixed_ore_feature_trace() -> Result<Vec<String>> {
         .collect::<Vec<_>>()
         .join(";");
     let (after_terrain, after_stage, proof) = input
-        .reconcile_light_invariant_features_proved_with(&terrain, &stage, &mut fixture_state)?;
+        .reconcile_light_invariant_features_proved_with(
+            &terrain,
+            &stage,
+            &BTreeSet::new(),
+            &mut fixture_state,
+        )?;
     let rebound = engine.rebase_after_light_invariant_features(&proof, &terrain, &after_terrain)?;
     let light_changed = [original, neighbor].into_iter().any(|position| {
         engine
@@ -2099,6 +2104,7 @@ fn reconciled_features_rebind_light_and_unchanged_spawn_heightmaps() -> Result<(
     let (after, after_stage, proof) = input.reconcile_light_invariant_features_proved_with(
         &terrain,
         &stage,
+        &BTreeSet::new(),
         &mut fixture_state,
     )?;
     assert_eq!(
@@ -2234,6 +2240,7 @@ fn feature_light_rebind_rejects_unobserved_retained_chunk_changes() -> Result<()
     let (after, _, proof) = input.reconcile_light_invariant_features_proved_with(
         &stale,
         &stale_stage,
+        &BTreeSet::new(),
         &mut fixture_state,
     )?;
     assert!(
@@ -2395,7 +2402,9 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
         LightChannel, QueuedLightEvent, QueuedSectionLightTracker,
     };
 
-    struct MushroomData;
+    struct MushroomData {
+        read_auxiliary: bool,
+    }
     impl ResourceProvider for MushroomData {
         fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
             Ok(None)
@@ -2403,13 +2412,21 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
 
         fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
             if path == "data/minecraft/worldgen/biome/plains.json" {
+                let placement = if self.read_auxiliary {
+                    serde_json::json!([
+                        {"type": "minecraft:offset", "x": 16, "y": 8, "z": 8},
+                        {"type": "minecraft:offset", "x": 16, "y": 0, "z": 0}
+                    ])
+                } else {
+                    serde_json::json!([{"type": "minecraft:offset", "x": 16, "y": 8, "z": 8}])
+                };
                 return Ok(Some(serde_json::to_vec(&serde_json::json!({
                     "features": [[{
                         "feature": {
                             "type": "minecraft:simple_block",
                             "to_place": {"id": "minecraft:brown_mushroom"}
                         },
-                        "placement": [{"type": "minecraft:offset", "x": 16, "y": 8, "z": 8}]
+                        "placement": placement
                     }]]
                 }))?));
             }
@@ -2421,7 +2438,13 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
     }
 
     let plains = ResourceId::parse("minecraft:plains")?;
-    let schedule = FeatureSchedule::load(&mut MushroomData, &[plains.clone()], &BTreeSet::new())?;
+    let schedule = FeatureSchedule::load(
+        &mut MushroomData {
+            read_auxiliary: false,
+        },
+        &[plains.clone()],
+        &BTreeSet::new(),
+    )?;
     let mut biomes = crate::worldgen::BiomeNeighborhood::new(42, 0, 16)?;
     for z in -1..=1 {
         for x in -1..=1 {
@@ -2459,7 +2482,9 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
     .map(str::to_owned)
     .collect();
     let prepared = crate::worldgen::PreparedDecoration::load(
-        &mut MushroomData,
+        &mut MushroomData {
+            read_auxiliary: false,
+        },
         &plan,
         &registry,
         &mut |value| {
@@ -2655,7 +2680,303 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
         )
         .is_err()
     );
+
+    // The saved light engine also contains a FULL chunk beyond the feature
+    // write radius. It is not a terrain dependency and must not be read as
+    // generation terrain merely because lighting loaded it.
+    let auxiliary = ChunkPos { x: 2, z: 0 };
+    let mut generation = terrain.clone();
+    let original_chunk = Arc::make_mut(
+        Arc::make_mut(&mut generation.world)
+            .chunks
+            .get_mut(&original)
+            .unwrap(),
+    );
+    original_chunk.status = Some("minecraft:full".into());
+    original_chunk.block_light_correct = true;
+    let mut saved = generation.clone();
+    Arc::make_mut(&mut saved.world)
+        .chunks
+        .retain(|&position, _| position == original);
+    let mut saved_auxiliary = stone_feature_neighbor(auxiliary);
+    let air = saved_auxiliary.world.intern_state(BlockState {
+        name: "minecraft:air".into(),
+        properties: Default::default(),
+    });
+    let chunk = Arc::make_mut(saved_auxiliary.world.chunks.get_mut(&auxiliary).unwrap());
+    chunk.status = Some("minecraft:full".into());
+    chunk.block_light_correct = true;
+    Arc::make_mut(chunk.sections.get_mut(&0).unwrap())
+        .blocks
+        .as_mut()
+        .unwrap()[8 * 256..]
+        .fill(air);
+    assert!(Arc::make_mut(&mut saved.world).import_chunk(&saved_auxiliary.world, auxiliary)?);
+    let mut tracker = QueuedSectionLightTracker::fresh(true, false, []).unwrap();
+    for position in [original, auxiliary] {
+        tracker.cover_chunk_halo(position).unwrap();
+    }
+    for position in [neighbor, auxiliary] {
+        tracker
+            .apply_events(&[QueuedLightEvent::Queue {
+                channel: LightChannel::Block,
+                position,
+                section_y: 0,
+                bytes: Some(Arc::new([0xff; native_world::loaded::LIGHT_BYTES])),
+            }])
+            .unwrap();
+    }
+    let bounds = native_world::block_light::LightBounds::new(0, 16).unwrap();
+    for position in [original, auxiliary] {
+        let events = QueuedSectionLightTracker::initialization_events(
+            &saved.world,
+            position,
+            bounds,
+            |state| fixture_state(state).map(|(air, _)| air),
+        )
+        .unwrap();
+        tracker.apply_events(&events).unwrap();
+        tracker
+            .apply_events(&[QueuedLightEvent::Enable {
+                position,
+                enabled: true,
+                highest_source_y: None,
+            }])
+            .unwrap();
+    }
+    let saved_engine = crate::worldgen::QueuedGenerationLightEngine::new(
+        &saved,
+        tracker,
+        [original, auxiliary],
+        Default::default(),
+        false,
+        |state| fixture_state(state).map(|(air, _)| air),
+    )?;
+    let arrivals: BTreeSet<_> = generation
+        .world
+        .chunks
+        .keys()
+        .copied()
+        .filter(|&position| position != original)
+        .collect();
+    let (combined, engine, context) =
+        saved_engine.rebase_with_saved_light_context(&generation, &arrivals, || Ok(()))?;
+    assert_eq!(context, BTreeSet::from([auxiliary]));
+    assert_eq!(
+        engine.tracker().snapshot().raw_brightness([32, 8, 8], 0),
+        Some(15)
+    );
+    let mut combined_stage = stage.clone();
+    combined_stage.source = combined.snapshot();
+    combined_stage.world = combined.snapshot();
+    let before = combined.snapshot();
+    let (after, resumed, rebound, placements) = combined
+        .execute_postprocessing_features_with_observed_light_using(
+            &combined_stage,
+            &prepared,
+            false,
+            &engine,
+            &mut fixture_state,
+        )?;
+    assert_eq!(placements, [false]);
+    assert!(Arc::ptr_eq(
+        &before.chunks[&auxiliary],
+        &after.world.chunks[&auxiliary]
+    ));
+    assert!(Arc::ptr_eq(
+        &before.chunks[&auxiliary],
+        &resumed.world.chunks[&auxiliary]
+    ));
+    assert!(rebound.has_feature_light_context([auxiliary]));
+    rebound.verify_terrain(&after)?;
+    assert!(!resumed.read_chunks.borrow().contains(&auxiliary));
+
+    let earlier_read = combined_stage.clone();
+    earlier_read.read_chunks.borrow_mut().insert(auxiliary);
+    let (_, with_earlier_read, _, _) = combined
+        .execute_postprocessing_features_with_observed_light_using(
+            &earlier_read,
+            &prepared,
+            false,
+            &engine,
+            &mut fixture_state,
+        )?;
+    assert!(with_earlier_read.read_chunks.borrow().contains(&auxiliary));
+
+    let original_heightmaps = combined.mob_heightmap_revision(original)?;
+    let mut primed = combined.captured_postprocessing_feature_input(&combined_stage)?;
+    primed.prime_worldgen_heightmaps(original, &height_tags())?;
+    let (primed_terrain, _, primed_light, primed_placements, proof) = primed
+        .execute_prepared_with_observed_light_using(
+            &combined,
+            &combined_stage,
+            &prepared,
+            false,
+            &engine,
+            &mut fixture_state,
+        )?;
+    assert_eq!(primed_placements, placements);
+    original_heightmaps.rebase_after_light_invariant_features(
+        &proof,
+        &combined,
+        &primed_terrain,
+    )?;
+    primed_light.verify_terrain(&primed_terrain)?;
+
+    let mut already_run = combined.captured_postprocessing_feature_input(&combined_stage)?;
+    already_run.execute_prepared_with_visible_light(
+        &prepared,
+        false,
+        engine.tracker().snapshot(),
+    )?;
+    let duplicate = already_run
+        .execute_prepared_with_observed_light_using(
+            &combined,
+            &combined_stage,
+            &prepared,
+            false,
+            &engine,
+            &mut fixture_state,
+        )
+        .err()
+        .unwrap();
+    assert!(duplicate.to_string().contains("stale or already executed"));
+
+    let near_plan = crate::worldgen::DecorationPlan {
+        origin: [16, 0, 0],
+        decoration_seed: plan.decoration_seed,
+        features: schedule.select([&plains]),
+        schedule: &schedule,
+        biomes: &biomes,
+        generator_min_y: 0,
+        generator_height: 16,
+        sea_level: 8,
+    };
+    let near_prepared = crate::worldgen::PreparedDecoration::load(
+        &mut MushroomData {
+            read_auxiliary: false,
+        },
+        &near_plan,
+        &registry,
+        &mut |value| {
+            Ok(BlockState {
+                name: value
+                    .as_str()
+                    .or_else(|| value.get("id").and_then(serde_json::Value::as_str))
+                    .unwrap()
+                    .to_owned(),
+                properties: Default::default(),
+            })
+        },
+    )?;
+    let overlap = combined
+        .execute_postprocessing_features_with_observed_light_using(
+            &combined_stage,
+            &near_prepared,
+            false,
+            &engine,
+            &mut fixture_state,
+        )
+        .err()
+        .unwrap();
+    assert!(overlap.to_string().contains("auxiliary saved-light chunk"));
+
+    let mut cached = combined.clone();
+    cached.final_heightmaps.insert(
+        auxiliary,
+        Arc::new(FinalHeightmaps {
+            values: Box::new([[8; 256]; 4]),
+            primed: 0b1111,
+        }),
+    );
+    let cached_error = cached
+        .execute_postprocessing_features_with_observed_light_using(
+            &combined_stage,
+            &prepared,
+            false,
+            &engine,
+            &mut fixture_state,
+        )
+        .err()
+        .unwrap();
+    assert!(
+        cached_error
+            .to_string()
+            .contains("auxiliary saved-light chunk")
+    );
+
+    let far_schedule = FeatureSchedule::load(
+        &mut MushroomData {
+            read_auxiliary: true,
+        },
+        &[plains.clone()],
+        &BTreeSet::new(),
+    )?;
+    let far_plan = crate::worldgen::DecorationPlan {
+        features: far_schedule.select([&plains]),
+        schedule: &far_schedule,
+        ..plan
+    };
+    let far_prepared = crate::worldgen::PreparedDecoration::load(
+        &mut MushroomData {
+            read_auxiliary: true,
+        },
+        &far_plan,
+        &registry,
+        &mut |value| {
+            Ok(BlockState {
+                name: value
+                    .as_str()
+                    .or_else(|| value.get("id").and_then(serde_json::Value::as_str))
+                    .unwrap()
+                    .to_owned(),
+                properties: Default::default(),
+            })
+        },
+    )?;
+    let mut unisolated = combined.captured_postprocessing_feature_input(&combined_stage)?;
+    assert_eq!(
+        unisolated.execute_prepared_with_visible_light(
+            &far_prepared,
+            false,
+            engine.tracker().snapshot(),
+        )?,
+        [false]
+    );
+    assert_eq!(unisolated.feature_light_reads, BTreeSet::from([auxiliary]));
+    assert!(
+        combined
+            .execute_postprocessing_features_with_observed_light_using(
+                &combined_stage,
+                &far_prepared,
+                false,
+                &engine,
+                &mut fixture_state,
+            )
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&before, &combined.world));
+    assert!(Arc::ptr_eq(&before, &combined_stage.world));
+    engine.verify_terrain(&combined)?;
     Ok(())
+}
+
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn java_features_region_requires_a_captured_chunk_for_saved_terrain() {
+    let result = tests::java_results(
+        "AuxiliaryLightRegionOracle",
+        include_str!("../../tests/java/AuxiliaryLightRegionOracle.java"),
+    );
+    assert_eq!(
+        result,
+        [
+            "center=true",
+            "neighbor=true",
+            "uncaptured-unavailable=true",
+            "captured-saved=true",
+        ]
+    );
 }
 
 #[test]

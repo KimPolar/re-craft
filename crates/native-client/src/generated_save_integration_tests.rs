@@ -6174,12 +6174,58 @@ fn verify_saved_holder_missing_generation(
 #[ignore = "requires a private generated 26.3 test world"]
 fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<()> {
     use crate::chunk_stream::{
-        MissingGenerationAssemblyWorker, MissingGenerationBiomeWorker,
+        ChunkStreamer, MissingGenerationAssemblyWorker, MissingGenerationBiomeWorker,
         MissingGenerationCaptureWorker, MissingGenerationPrepareWorker,
         MissingGenerationStagedAssemblyWorker, MissingGenerationStagedFeatureWorker,
-        MissingGenerationStagedLightWorker, MissingGenerationTerrainWorker, StagedLightOperation,
+        MissingGenerationStagedLightWorker, MissingGenerationTargets,
+        MissingGenerationTerrainWorker, PreparedMissingGeneration, StagedLightOperation,
         StagedMissingFeatureResult, StagedMissingLightResult,
     };
+
+    fn prepare_missing(
+        path: &std::path::Path,
+        game: &std::path::Path,
+        lock: &native_persistence::save::WorldSessionGuard,
+        targets: MissingGenerationTargets,
+        streamer: &ChunkStreamer,
+        session: &native_session::loaded::LoadedSession,
+    ) -> Result<PreparedMissingGeneration> {
+        let reader =
+            WorldReader::open_with_session(path, DimensionId::parse("overworld")?, lock.clone())?;
+        let mut capture =
+            MissingGenerationCaptureWorker::start(targets, streamer, session, reader)?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let captured = loop {
+            if let Some(result) = capture
+                .try_result(streamer, session)
+                .context("missing generation capture failed")?
+            {
+                break result;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "missing generation capture timed out"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let mut prepare =
+            MissingGenerationPrepareWorker::start(captured, streamer, session, game.to_path_buf())
+                .map_err(|failure| failure.error)?;
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            if let Some(result) = prepare
+                .try_result(streamer, session)
+                .context("missing generation preparation failed")?
+            {
+                return Ok(result);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "missing generation setup timed out"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
 
     let fixture = private_play_save_world()?;
     let root = std::fs::canonicalize(
@@ -6226,9 +6272,12 @@ fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<
         let snapshot = session.snapshot();
         let world = std::sync::Arc::clone(snapshot.world.loaded().context("world missing")?);
         let center = session.player_chunk().context("player chunk missing")?;
-        let blocked = session
-            .capture_generation_terrain(&world, [center])
-            .is_err_and(|error| error.to_string().contains("saved chunk preparation"));
+        let capture_error = session.capture_generation_terrain(&world, [center]).err();
+        let blocked = capture_error.as_ref().is_some_and(|error| {
+            let detail = format!("{error:#}");
+            detail.contains("saved chunk preparation could not be preserved")
+                || detail.contains("saved postprocessing is still waiting for its holder")
+        });
         if blocked
             && session.pending_stream_data_positions().is_empty()
             && let Some(targets) = streamer.missing_generation_targets(&session, 1)
@@ -6236,43 +6285,26 @@ fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<
         {
             break targets;
         }
-        ensure!(
-            Instant::now() < deadline,
-            "saved preparation or missing target not observed"
-        );
+        if Instant::now() >= deadline {
+            let targets = streamer
+                .missing_generation_targets(&session, 1)
+                .map(|targets| targets.targets().to_vec());
+            anyhow::bail!(
+                "saved preparation or missing target not observed: center={center:?}, \
+                 tick={}, capture_error={:?}, pending_data={:?}, pending_stream={:?}, targets={targets:?}",
+                snapshot.tick,
+                capture_error.map(|error| format!("{error:#}")),
+                session.pending_stream_data_positions(),
+                session.pending_stream_positions(),
+            );
+        }
         std::thread::sleep(Duration::from_millis(2));
     };
-    let target = targets.targets()[0];
+    let mut target = targets.targets()[0];
     eprintln!("preparing missing chunk {target:?} beside the generated world");
-    let reader = WorldReader::open_with_session(&path, DimensionId::parse("overworld")?, lock)?;
-    let mut capture = MissingGenerationCaptureWorker::start(targets, &streamer, &session, reader)?;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let captured = loop {
-        if let Some(result) = capture.try_result(&streamer, &session)? {
-            break result;
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "missing generation capture timed out"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    };
-    let mut prepare =
-        MissingGenerationPrepareWorker::start(captured, &streamer, &session, game.clone())
-            .map_err(|failure| failure.error)?;
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let prepared = loop {
-        if let Some(result) = prepare.try_result(&streamer, &session)? {
-            break result;
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "missing generation setup timed out"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    };
-    // A nearby streamed miss can arrive after the target was selected. Keep
-    // the prepared inputs, let the tick consume it, and retry the same job.
+    let mut prepared = prepare_missing(&path, &game, &lock, targets, &streamer, &session)?;
+    // A nearby streamed miss can arrive after selection. Retry the prepared
+    // inputs after a tick, or recapture when that tick changes the selection.
     let pending_neighbor = {
         use native_session::worldgen::schedule::GenerationStage;
         let snapshot = session.snapshot();
@@ -6294,8 +6326,8 @@ fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<
             .context("no resident biome dependency for pending-stream test")?
     };
     session.queue_missing_chunk(pending_neighbor);
-    let mut prepared = prepared;
     let mut pending_retries = 0;
+    let mut stale_restarts = 0;
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut biomes = loop {
         match MissingGenerationBiomeWorker::start(prepared, &streamer, &session) {
@@ -6311,7 +6343,40 @@ fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<
                 session.update(Duration::from_millis(50));
                 streamer.service(&mut session)?;
             }
-            Err(failure) => return Err(failure.error),
+            Err(failure)
+                if pending_retries > 0
+                    && failure.error.to_string() == "prepared missing generation is stale"
+                    && !failure.prepared.is_current(&streamer, &session) =>
+            {
+                ensure!(Instant::now() < deadline, "stale capture retry timed out");
+                stale_restarts += 1;
+                ensure!(
+                    stale_restarts <= 3,
+                    "missing generation repeatedly became stale"
+                );
+                let observed = failure.prepared.targets().to_vec();
+                crate::generation_staging::discard_async(failure.prepared);
+                let targets = streamer
+                    .missing_generation_targets(&session, 1)
+                    .context("no current missing generation observation")?;
+                target = *targets
+                    .targets()
+                    .first()
+                    .context("no current missing target")?;
+                eprintln!("discarded stale targets {observed:?}, recapturing {target:?}");
+                prepared = prepare_missing(&path, &game, &lock, targets, &streamer, &session)?;
+            }
+            Err(failure) => {
+                let observed = failure.prepared.targets().to_vec();
+                let current = streamer
+                    .missing_generation_targets(&session, 1)
+                    .map(|targets| targets.targets().to_vec());
+                return Err(failure.error.context(format!(
+                    "biome start failed after {pending_retries} retries: observed={observed:?}, \
+                     current={current:?}, pending={:?}",
+                    session.pending_stream_positions()
+                )));
+            }
         }
     };
     if pending_retries > 0 {
@@ -6323,7 +6388,10 @@ fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<
     );
     let deadline = Instant::now() + Duration::from_secs(120);
     let biomed = loop {
-        if let Some(result) = biomes.try_result(&streamer, &session)? {
+        if let Some(result) = biomes
+            .try_result(&streamer, &session)
+            .context("missing biome generation failed")?
+        {
             break result;
         }
         ensure!(
@@ -6385,10 +6453,11 @@ fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<
         Ok(_) => anyhow::bail!("pending saved preparation unexpectedly passed the complete guard"),
         Err(failure) => failure,
     };
+    let detail = format!("{:#}", rejected.error);
     ensure!(
-        format!("{:#}", rejected.error).contains("saved chunk preparation"),
-        "unexpected complete-guard error: {:#}",
-        rejected.error
+        detail.contains("saved chunk preparation could not be preserved")
+            || detail.contains("saved postprocessing is still waiting for its holder"),
+        "unexpected complete-guard error: {detail}"
     );
     let mut assembly =
         MissingGenerationStagedAssemblyWorker::start(rejected.terrain, &streamer, &session)

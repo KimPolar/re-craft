@@ -935,6 +935,9 @@ pub fn skips_light_check_for_edit(a: &BlockState, b: &BlockState) -> Option<bool
                 | "minecraft:cave_vines"
                 | "minecraft:cave_vines_plant"
                 | "minecraft:stone"
+                | "minecraft:sulfur"
+                | "minecraft:cinnabar"
+                | "minecraft:potent_sulfur"
                 | "minecraft:deepslate"
                 | "minecraft:dirt"
                 | "minecraft:sand"
@@ -1514,6 +1517,40 @@ mod tests {
         let mut invalid = lit;
         invalid.properties.insert("extra".into(), "true".into());
         assert_eq!(skips_light_check_for_edit(&unlit, &invalid), None);
+    }
+
+    #[test]
+    fn potent_sulfur_solid_replacements_skip_light_checks() {
+        for variant in ["dry", "wet", "dormant", "erupting", "continuous"] {
+            let sulfur = BlockState {
+                name: "minecraft:potent_sulfur".into(),
+                properties: BTreeMap::from([("potent_sulfur_state".into(), variant.into())]),
+            };
+            for name in ["stone", "sulfur", "cinnabar"] {
+                let base = state(name, None);
+                for (old, new) in [(&base, &sulfur), (&sulfur, &base)] {
+                    assert_eq!(same_light_behavior(old, new), Some(true));
+                    assert_eq!(skips_light_check_for_edit(old, new), Some(true));
+                }
+            }
+            assert_eq!(
+                skips_light_check_for_edit(&state("air", None), &sulfur),
+                Some(false)
+            );
+        }
+        let mut invalid = BlockState {
+            name: "minecraft:potent_sulfur".into(),
+            properties: BTreeMap::from([("potent_sulfur_state".into(), "invalid".into())]),
+        };
+        assert_eq!(
+            skips_light_check_for_edit(&state("stone", None), &invalid),
+            None
+        );
+        invalid.properties.insert("extra".into(), "true".into());
+        assert_eq!(
+            skips_light_check_for_edit(&state("stone", None), &invalid),
+            None
+        );
     }
 
     #[test]

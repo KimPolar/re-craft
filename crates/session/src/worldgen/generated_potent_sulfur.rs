@@ -127,8 +127,31 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         let mut seen = BTreeSet::new();
+        let mut light_cases = 0;
         for line in String::from_utf8(output.stdout)?.lines() {
             let words: Vec<_> = line.split_whitespace().collect();
+            if let ["L", block, variant, old_shape, new_shape, forward, reverse] = words.as_slice()
+            {
+                assert_eq!((*old_shape, *new_shape), ("false", "false"), "{line}");
+                let old = BlockState {
+                    name: (*block).to_owned(),
+                    properties: Default::default(),
+                };
+                let new = state(variant);
+                for (a, b, changed) in [(&old, &new, *forward), (&new, &old, *reverse)] {
+                    assert_eq!(
+                        native_world::block_light::skips_light_check_for_edit(a, b),
+                        Some(!changed.parse::<bool>()?),
+                        "{line}"
+                    );
+                    assert_eq!(
+                        native_world::block_light::same_light_behavior(a, b),
+                        Some(true),
+                        "{line}"
+                    );
+                }
+                light_cases += 1;
+            }
             if let [
                 "P",
                 index,
@@ -184,6 +207,7 @@ mod tests {
                 .map(str::to_owned)
                 .collect()
         );
+        assert_eq!(light_cases, 15);
         Ok(())
     }
 }

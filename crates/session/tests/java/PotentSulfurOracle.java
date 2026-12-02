@@ -14,6 +14,7 @@ import net.minecraft.world.level.levelgen.WorldgenRandom;
 import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
 import net.minecraft.world.level.levelgen.feature.SimpleBlockFeature;
 import net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider;
+import net.minecraft.world.level.lighting.LightEngine;
 
 public class PotentSulfurOracle {
     public static void main(String[] args) throws Exception {
@@ -45,6 +46,15 @@ public class PotentSulfurOracle {
             chunk.setBlockEntity(entity);
             NbtIo.write(chunk.getBlockEntityNbtForSaving(pos,registries),Path.of(args[0]).resolve(index+".nbt"));
             out.printf("P %d %s %s %s %s %s %s %s%n",index,state.getValue(PotentSulfurBlock.STATE).getSerializedName(),state.canSurvive(empty,pos),state.isSolid(),state.liquid(),state.hasBlockEntity(),PoiTypes.hasPoi(state),state.getPostProcessPos(null,pos));
+            for(var base:new Block[]{Blocks.STONE,Blocks.SULFUR,Blocks.CINNABAR}) {
+                var old=base.defaultBlockState();
+                out.printf("L %s %s %s %s %s %s%n",
+                    net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(base),
+                    state.getValue(PotentSulfurBlock.STATE).getSerializedName(),
+                    old.useShapeForLightOcclusion(),state.useShapeForLightOcclusion(),
+                    LightEngine.hasDifferentLightProperties(old,state),
+                    LightEngine.hasDifferentLightProperties(state,old));
+            }
             // WorldGenRegion removes the old protochunk entity when a block
             // with an entity is replaced by one without an entity.
             var replacement=new BlockPos(index,7,1);

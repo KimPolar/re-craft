@@ -5253,8 +5253,291 @@ fn java_features_region_requires_a_captured_chunk_for_saved_terrain() {
             "neighbor=true",
             "uncaptured-unavailable=true",
             "captured-saved=true",
+            "direct-radius=8",
+            "write-radius=1",
+            "distance-four=true",
+            "distance-eight=true",
+            "distance-nine-unavailable=true",
         ]
     );
+}
+
+#[test]
+fn distant_full_chunks_are_preserved_only_when_features_do_not_read_them() -> Result<()> {
+    use native_core::random::DecorationRandom;
+    use native_resources::{feature_order::FeatureSchedule, packs::ResourceId};
+    use native_world::loaded::{
+        SavedBlockEntities, SavedBlockTick, SavedChunkActivation, SavedFluidTick,
+    };
+
+    struct Data(&'static str);
+    impl ResourceProvider for Data {
+        fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+            if path == "data/minecraft/worldgen/biome/plains.json" {
+                let x = if self.0 == "unread" { 8 } else { 16 };
+                let mut placement = vec![serde_json::json!({
+                    "type": "minecraft:offset", "x": x, "y": 8, "z": 8
+                })];
+                if self.0 != "unread" {
+                    for _ in 0..3 {
+                        placement.push(serde_json::json!({
+                            "type": "minecraft:offset", "x": 16, "y": 0, "z": 0
+                        }));
+                    }
+                }
+                if self.0 == "height" {
+                    placement.push(serde_json::json!({
+                        "type": "minecraft:heightmap", "heightmap": "WORLD_SURFACE_WG"
+                    }));
+                } else {
+                    placement.push(serde_json::json!({
+                        "type": "minecraft:block_predicate_filter",
+                        "predicate": {"type": "minecraft:matching_blocks", "blocks": "minecraft:diamond_ore"}
+                    }));
+                }
+                return Ok(Some(serde_json::to_vec(&serde_json::json!({
+                    "features": [[{
+                        "feature": {"type": "minecraft:simple_block", "to_place": {"id": "minecraft:stone"}},
+                        "placement": placement
+                    }]]
+                }))?));
+            }
+            Tags.read_data(path)
+        }
+    }
+
+    let plains = ResourceId::parse("minecraft:plains")?;
+    let mut biomes = crate::worldgen::BiomeNeighborhood::new(42, 0, 16)?;
+    for z in -1..=1 {
+        for x in -1..=1 {
+            biomes.insert(Arc::new(crate::worldgen::QuartBiomeChunk::from_values(
+                [x, z],
+                42,
+                0,
+                16,
+                vec![plains.clone(); 64],
+            )?))?;
+        }
+    }
+    let registry = [
+        "minecraft:air",
+        "minecraft:cave_air",
+        "minecraft:void_air",
+        "minecraft:stone",
+        "minecraft:diamond_ore",
+        "minecraft:bee_nest",
+        "minecraft:beehive",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+
+    for far_x in [2, 4] {
+        let (terrain, stage, original) = fixture(true, "none");
+        let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+        for z in -1..=1 {
+            for x in -1..=1 {
+                let position = ChunkPos { x, z };
+                if position != original {
+                    append.insert(&stone_feature_neighbor(position))?;
+                }
+            }
+        }
+        let (mut terrain, mut stage, _) = append.finish()?;
+        let far = ChunkPos { x: far_x, z: 0 };
+        let mut saved = stone_feature_neighbor(far);
+        let chunk = Arc::make_mut(saved.world.chunks.get_mut(&far).unwrap());
+        chunk.status = Some("minecraft:full".into());
+        chunk.block_light_correct = true;
+        let world = Arc::make_mut(&mut terrain.world);
+        assert!(world.import_chunk(&saved.world, far)?);
+        world.saved_block_ticks.insert(
+            far,
+            vec![SavedBlockTick {
+                block: "minecraft:stone".into(),
+                position: [far_x * 16, 1, 0],
+                delay: 7,
+                priority: 0,
+            }],
+        );
+        world.saved_fluid_ticks.insert(
+            far,
+            vec![SavedFluidTick {
+                fluid: "minecraft:water".into(),
+                position: [far_x * 16, 2, 0],
+                delay: 3,
+                priority: 0,
+            }],
+        );
+        world
+            .saved_block_entities
+            .insert(far, SavedBlockEntities::Empty);
+        world
+            .live_block_entities
+            .insert(far, SavedBlockEntities::Unavailable);
+        world.remember_saved_chunk_source_with_activation(
+            far,
+            [42; 32],
+            SavedChunkActivation::Unavailable,
+        );
+        stage.source = terrain.snapshot();
+        stage.world = terrain.snapshot();
+        let engine = observed_feature_light(&terrain, &[original, far], far, false)?;
+        let before = terrain.snapshot();
+
+        for mode in ["unread", "block", "height"] {
+            if far_x == 2 && mode != "unread" {
+                continue;
+            }
+            let schedule =
+                FeatureSchedule::load(&mut Data(mode), &[plains.clone()], &BTreeSet::new())?;
+            let mut random = DecorationRandom::new(0);
+            let plan = crate::worldgen::DecorationPlan {
+                origin: [0, 0, 0],
+                decoration_seed: random.set_decoration_seed(42, 0, 0),
+                features: schedule.select([&plains]),
+                schedule: &schedule,
+                biomes: &biomes,
+                generator_min_y: 0,
+                generator_height: 16,
+                sea_level: 8,
+            };
+            let prepared = crate::worldgen::PreparedDecoration::load(
+                &mut Data(mode),
+                &plan,
+                &registry,
+                &mut |value| {
+                    Ok(BlockState {
+                        name: value
+                            .as_str()
+                            .or_else(|| value.get("id").and_then(serde_json::Value::as_str))
+                            .unwrap()
+                            .to_owned(),
+                        properties: Default::default(),
+                    })
+                },
+            )?;
+            let result = terrain.execute_postprocessing_features_with_observed_light_using(
+                &stage,
+                &prepared,
+                false,
+                &engine,
+                &mut fixture_state,
+            );
+            if far_x == 4 && mode == "unread" {
+                let (after, resumed, rebound, placements) = result?;
+                assert_eq!(placements, [false]);
+                assert!(after.completed_decoration.contains(&original));
+                assert!(Arc::ptr_eq(&before.chunks[&far], &after.world.chunks[&far]));
+                assert!(Arc::ptr_eq(
+                    &before.chunks[&far],
+                    &resumed.world.chunks[&far]
+                ));
+                assert_eq!(
+                    before.saved_block_ticks.get(&far),
+                    after.world.saved_block_ticks.get(&far)
+                );
+                assert_eq!(
+                    before.saved_fluid_ticks.get(&far),
+                    after.world.saved_fluid_ticks.get(&far)
+                );
+                assert_eq!(
+                    before.saved_block_entities.get(&far),
+                    after.world.saved_block_entities.get(&far)
+                );
+                assert_eq!(
+                    before.saved_chunk_source(far),
+                    after.world.saved_chunk_source(far)
+                );
+                assert_eq!(
+                    before.saved_chunk_activation(far),
+                    after.world.saved_chunk_activation(far)
+                );
+                assert_eq!(
+                    before.live_block_entities.get(&far),
+                    after.world.live_block_entities.get(&far)
+                );
+                assert!(resumed.read_chunks.borrow().contains(&far));
+                assert!(engine.tracker().snapshot() == rebound.tracker().snapshot());
+                rebound.verify_terrain(&after)?;
+
+                let mut cached = terrain.clone();
+                cached.final_heightmaps.insert(
+                    far,
+                    Arc::new(FinalHeightmaps {
+                        values: Box::new([[8; 256]; 4]),
+                        primed: 0b1111,
+                    }),
+                );
+                assert!(
+                    cached
+                        .execute_postprocessing_features_with_observed_light_using(
+                            &stage,
+                            &prepared,
+                            false,
+                            &engine,
+                            &mut fixture_state,
+                        )
+                        .is_err()
+                );
+
+                let mut changed_chunk = stage.clone();
+                let staged_world = Arc::make_mut(&mut changed_chunk.world);
+                Arc::make_mut(staged_world.chunks.get_mut(&far).unwrap()).block_light_correct =
+                    false;
+                let error = terrain
+                    .execute_postprocessing_features_with_observed_light_using(
+                        &changed_chunk,
+                        &prepared,
+                        false,
+                        &engine,
+                        &mut fixture_state,
+                    )
+                    .err()
+                    .expect("changed FULL chunk must fail");
+                assert!(format!("{error:#}").contains("not a known terrain-stage protochunk"));
+
+                let mut changed_ticks = stage.clone();
+                Arc::make_mut(&mut changed_ticks.world)
+                    .saved_block_ticks
+                    .get_mut(&far)
+                    .unwrap()
+                    .clear();
+                let error = terrain
+                    .execute_postprocessing_features_with_observed_light_using(
+                        &changed_ticks,
+                        &prepared,
+                        false,
+                        &engine,
+                        &mut fixture_state,
+                    )
+                    .err()
+                    .expect("changed FULL chunk ticks must fail");
+                assert!(format!("{error:#}").contains("not a known terrain-stage protochunk"));
+            } else {
+                let error = format!("{:#}", result.err().expect("unsafe FULL chunk must fail"));
+                let expected = if far_x == 2 {
+                    "not a known terrain-stage protochunk"
+                } else if mode == "block" {
+                    "generation block or section is missing"
+                } else {
+                    "generation heightmap chunk is missing"
+                };
+                assert!(
+                    error.contains(expected),
+                    "far_x={far_x} mode={mode}: {error}"
+                );
+            }
+            assert!(Arc::ptr_eq(&before, &terrain.world));
+            assert!(Arc::ptr_eq(&before, &stage.world));
+            engine.verify_terrain(&terrain)?;
+        }
+    }
+    Ok(())
 }
 
 #[test]

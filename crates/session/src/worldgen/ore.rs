@@ -3473,7 +3473,11 @@ fn feature_sky_sources(
     Ok(sources)
 }
 
-fn unchanged_auxiliary_generation_view(world: &World, baseline: &World, pos: ChunkPos) -> bool {
+pub(super) fn unchanged_auxiliary_generation_view(
+    world: &World,
+    baseline: &World,
+    pos: ChunkPos,
+) -> bool {
     let edits = world.block_edits_snapshot();
     let original_edits = baseline.block_edits_snapshot();
     !world.chunks.contains_key(&pos)

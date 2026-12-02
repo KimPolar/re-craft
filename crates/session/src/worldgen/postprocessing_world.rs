@@ -2316,16 +2316,101 @@ impl CapturedPostprocessingFeatureInput {
                 light_only.insert(pos);
             }
         }
+        // FULL chunks can be present in the generation snapshot as well as
+        // the saved-light context. A feature may read them even beyond its
+        // write radius, so remove only distant, otherwise unreferenced chunks
+        // from this private view. A successful pass must not read their blocks,
+        // heightmaps or light, and must leave their absent views intact.
+        let center = prepared.center_chunk();
+        let mut isolated_full: BTreeSet<_> = stage
+            .world
+            .chunks
+            .iter()
+            .filter_map(|(&pos, chunk)| {
+                (!structures_enabled
+                    && chunk.position == pos
+                    && chunk.status.as_deref() == Some("minecraft:full")
+                    // This also avoids the light-invalidation halo around a
+                    // writable chunk; distance alone does not prove no read.
+                    && (pos.x.abs_diff(center.x) > 2 || pos.z.abs_diff(center.z) > 2)
+                    && !light_only.contains(&pos)
+                    && !stage.world.missing_chunks.contains(&pos)
+                    && !stage.region.tasks.contains_key(&pos)
+                    && stage.region.ticks.chunk(pos).is_none()
+                    && !stage.heightmaps.contains_key(&pos)
+                    && !stage.worldgen_surface.contains_key(&pos)
+                    && !stage.worldgen_ocean.contains_key(&pos)
+                    && !stage.block_entities.contains_key(&pos)
+                    && !stage.entity_candidates.contains_key(&pos)
+                    && (Arc::ptr_eq(&terrain.world, &stage.world)
+                        || same_isolated_full_source(&terrain.world, &stage.world, pos))
+                    && !self.terrain.final_heightmaps.contains_key(&pos)
+                    && !self.terrain.feature_world_surface_heights.contains_key(&pos)
+                    && !self.terrain.ore_ocean_floor_heights.contains_key(&pos)
+                    && !self.terrain.feature_postprocessing.contains_key(&pos))
+                .then_some(pos)
+            })
+            .collect();
+        if !isolated_full.is_empty() {
+            let mut generated_sidecars = BTreeSet::new();
+            generated_sidecars.extend(
+                self.terrain
+                    .generated_bee_nests
+                    .keys()
+                    .chain(self.terrain.generated_monster_entities.keys())
+                    .map(|p| ChunkPos {
+                        x: p[0].div_euclid(16),
+                        z: p[2].div_euclid(16),
+                    }),
+            );
+            generated_sidecars.extend(self.terrain.generated_entity_order.keys().copied());
+            generated_sidecars.extend(self.terrain.generated_pending_order.keys().copied());
+            generated_sidecars.extend(self.terrain.generated_entities.keys().copied());
+            generated_sidecars.extend(self.terrain.generated_poi_changes.keys().copied());
+            isolated_full.retain(|pos| !generated_sidecars.contains(pos));
+        }
+        if !isolated_full.is_empty() {
+            let world = Arc::make_mut(&mut self.terrain.world);
+            for &pos in &isolated_full {
+                world.chunks.remove(&pos);
+                world.saved_block_ticks.remove(&pos);
+                world.saved_fluid_ticks.remove(&pos);
+                world.saved_block_entities.remove(&pos);
+                world.live_block_entities.remove(&pos);
+                world.forget_saved_chunk_source(pos);
+                light_only.insert(pos);
+            }
+        }
         let placements =
             self.execute_prepared_with_visible_light(prepared, structures_enabled, visible)?;
         ensure!(
             self.feature_light_reads.is_disjoint(&light_only),
-            "feature queried an auxiliary saved-light chunk"
+            "feature queried an isolated saved-light chunk"
         );
         for &pos in &light_only {
+            let unchanged = match &engine.feature_context {
+                Some(context) if context.auxiliary.contains(&pos) => {
+                    super::ore::unchanged_auxiliary_generation_view(
+                        &self.terrain.world,
+                        &context.generation_world,
+                        pos,
+                    )
+                }
+                _ => {
+                    isolated_full.contains(&pos)
+                        && unchanged_isolated_full_view(&self.terrain.world, &stage.world, pos)
+                }
+            };
+            ensure!(
+                unchanged
+                    && !self.terrain.final_heightmaps.contains_key(&pos)
+                    && !self.terrain.feature_world_surface_heights.contains_key(&pos)
+                    && !self.terrain.ore_ocean_floor_heights.contains_key(&pos),
+                "feature modified an isolated chunk view"
+            );
             Arc::make_mut(&mut self.terrain.world)
                 .restore_chunk_view_from(&stage.world, pos)
-                .context("cannot restore auxiliary saved-light chunk")?;
+                .context("cannot restore isolated saved-light chunk")?;
         }
         let empty_arrivals = BTreeSet::new();
         let arrivals = engine
@@ -2340,12 +2425,56 @@ impl CapturedPostprocessingFeatureInput {
                 arrivals,
                 classify,
             )?;
+        // Retain the original generation dependencies, including any biome
+        // inputs supplied separately from the hidden block view.
+        next_stage
+            .read_chunks
+            .borrow_mut()
+            .extend(isolated_full.iter().copied());
         // This also validates retained and queued saved-light history before
         // cloning or returning any updated engine state.
         let rebound =
             engine.rebase_after_features_without_light_tasks(&proof, terrain, &next_terrain)?;
         Ok((next_terrain, next_stage, rebound, placements, proof))
     }
+}
+
+fn same_isolated_full_source(source: &World, processed: &World, pos: ChunkPos) -> bool {
+    let Some(source_chunk) = source.chunks.get(&pos) else {
+        return false;
+    };
+    let Some(processed_chunk) = processed.chunks.get(&pos) else {
+        return false;
+    };
+    let source_edits = source.block_edits_snapshot();
+    let processed_edits = processed.block_edits_snapshot();
+    Arc::ptr_eq(source_chunk, processed_chunk)
+        && source.missing_chunks.contains(&pos) == processed.missing_chunks.contains(&pos)
+        && source.saved_block_ticks.get(&pos) == processed.saved_block_ticks.get(&pos)
+        && source.saved_fluid_ticks.get(&pos) == processed.saved_fluid_ticks.get(&pos)
+        && source.saved_block_entities.get(&pos) == processed.saved_block_entities.get(&pos)
+        && source.live_block_entities.get(&pos) == processed.live_block_entities.get(&pos)
+        && source.saved_chunk_source(pos) == processed.saved_chunk_source(pos)
+        && source.saved_chunk_activation(pos) == processed.saved_chunk_activation(pos)
+        && (Arc::ptr_eq(&source_edits, &processed_edits)
+            || source
+                .block_edits_in_chunk(pos)
+                .eq(processed.block_edits_in_chunk(pos)))
+}
+
+fn unchanged_isolated_full_view(world: &World, source: &World, pos: ChunkPos) -> bool {
+    let edits = world.block_edits_snapshot();
+    let source_edits = source.block_edits_snapshot();
+    !world.chunks.contains_key(&pos)
+        && world.missing_chunks.contains(&pos) == source.missing_chunks.contains(&pos)
+        && !world.saved_block_ticks.contains_key(&pos)
+        && !world.saved_fluid_ticks.contains_key(&pos)
+        && !world.saved_block_entities.contains_key(&pos)
+        && !world.live_block_entities.contains_key(&pos)
+        && world.saved_chunk_source(pos).is_none()
+        && world.saved_chunk_activation(pos).is_none()
+        && (Arc::ptr_eq(&edits, &source_edits)
+            || world.block_edits_in_chunk(pos).eq(source.block_edits_in_chunk(pos)))
 }
 
 impl super::CarvedTerrainWorld {

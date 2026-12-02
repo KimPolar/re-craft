@@ -5388,6 +5388,22 @@ fn distant_full_chunks_are_preserved_only_when_features_do_not_read_them() -> Re
         stage.world = terrain.snapshot();
         let engine = observed_feature_light(&terrain, &[original, far], far, false)?;
         let before = terrain.snapshot();
+        let mut cached = terrain.clone();
+        if far_x == 4 {
+            cached.final_heightmaps.insert(
+                far,
+                Arc::new(FinalHeightmaps {
+                    values: Box::new([[8; 256]; 4]),
+                    primed: 0b1111,
+                }),
+            );
+            cached
+                .feature_world_surface_heights
+                .insert(far, Arc::new([9; 256]));
+            cached
+                .ore_ocean_floor_heights
+                .insert(far, Arc::new([7; 256]));
+        }
 
         for mode in ["unread", "block", "height"] {
             if far_x == 2 && mode != "unread" {
@@ -5421,7 +5437,8 @@ fn distant_full_chunks_are_preserved_only_when_features_do_not_read_them() -> Re
                     })
                 },
             )?;
-            let result = terrain.execute_postprocessing_features_with_observed_light_using(
+            let feature_terrain = if far_x == 4 { &cached } else { &terrain };
+            let result = feature_terrain.execute_postprocessing_features_with_observed_light_using(
                 &stage,
                 &prepared,
                 false,
@@ -5464,26 +5481,33 @@ fn distant_full_chunks_are_preserved_only_when_features_do_not_read_them() -> Re
                 assert!(resumed.read_chunks.borrow().contains(&far));
                 assert!(engine.tracker().snapshot() == rebound.tracker().snapshot());
                 rebound.verify_terrain(&after)?;
+                assert!(Arc::ptr_eq(
+                    &cached.final_heightmaps[&far],
+                    &after.final_heightmaps[&far]
+                ));
+                assert!(Arc::ptr_eq(
+                    &cached.feature_world_surface_heights[&far],
+                    &after.feature_world_surface_heights[&far]
+                ));
+                assert!(Arc::ptr_eq(
+                    &cached.ore_ocean_floor_heights[&far],
+                    &after.ore_ocean_floor_heights[&far]
+                ));
 
-                let mut cached = terrain.clone();
-                cached.final_heightmaps.insert(
-                    far,
-                    Arc::new(FinalHeightmaps {
-                        values: Box::new([[8; 256]; 4]),
-                        primed: 0b1111,
-                    }),
-                );
-                assert!(
-                    cached
-                        .execute_postprocessing_features_with_observed_light_using(
-                            &stage,
-                            &prepared,
-                            false,
-                            &engine,
-                            &mut fixture_state,
-                        )
-                        .is_err()
-                );
+                let mut equivalent_stage = stage.clone();
+                equivalent_stage.world = Arc::new((*stage.world).clone());
+                let (equivalent, _, _, _) = cached
+                    .execute_postprocessing_features_with_observed_light_using(
+                        &equivalent_stage,
+                        &prepared,
+                        false,
+                        &engine,
+                        &mut fixture_state,
+                    )?;
+                assert!(Arc::ptr_eq(
+                    &cached.final_heightmaps[&far],
+                    &equivalent.final_heightmaps[&far]
+                ));
 
                 let mut changed_chunk = stage.clone();
                 let staged_world = Arc::make_mut(&mut changed_chunk.world);

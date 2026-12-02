@@ -2344,9 +2344,6 @@ impl CapturedPostprocessingFeatureInput {
                     && !stage.entity_candidates.contains_key(&pos)
                     && (Arc::ptr_eq(&terrain.world, &stage.world)
                         || same_isolated_full_source(&terrain.world, &stage.world, pos))
-                    && !self.terrain.final_heightmaps.contains_key(&pos)
-                    && !self.terrain.feature_world_surface_heights.contains_key(&pos)
-                    && !self.terrain.ore_ocean_floor_heights.contains_key(&pos)
                     && !self.terrain.feature_postprocessing.contains_key(&pos))
                 .then_some(pos)
             })
@@ -2368,6 +2365,17 @@ impl CapturedPostprocessingFeatureInput {
             generated_sidecars.extend(self.terrain.generated_entities.keys().copied());
             generated_sidecars.extend(self.terrain.generated_poi_changes.keys().copied());
             isolated_full.retain(|pos| !generated_sidecars.contains(pos));
+        }
+        let mut isolated_heightmaps = BTreeMap::new();
+        for &pos in &isolated_full {
+            isolated_heightmaps.insert(
+                pos,
+                (
+                    self.terrain.final_heightmaps.remove(&pos),
+                    self.terrain.feature_world_surface_heights.remove(&pos),
+                    self.terrain.ore_ocean_floor_heights.remove(&pos),
+                ),
+            );
         }
         if !isolated_full.is_empty() {
             let world = Arc::make_mut(&mut self.terrain.world);
@@ -2411,6 +2419,20 @@ impl CapturedPostprocessingFeatureInput {
             Arc::make_mut(&mut self.terrain.world)
                 .restore_chunk_view_from(&stage.world, pos)
                 .context("cannot restore isolated saved-light chunk")?;
+            if isolated_full.contains(&pos) {
+                let (final_maps, surface, ocean) = isolated_heightmaps
+                    .remove(&pos)
+                    .context("isolated FULL chunk heightmaps are missing")?;
+                if let Some(maps) = final_maps {
+                    self.terrain.final_heightmaps.insert(pos, maps);
+                }
+                if let Some(heights) = surface {
+                    self.terrain.feature_world_surface_heights.insert(pos, heights);
+                }
+                if let Some(heights) = ocean {
+                    self.terrain.ore_ocean_floor_heights.insert(pos, heights);
+                }
+            }
         }
         let empty_arrivals = BTreeSet::new();
         let arrivals = engine

@@ -1221,9 +1221,31 @@ impl CapturedPostprocessingFeatureInput {
                 &candidate.generated_monster_entities,
                 &source.generated_monster_entities
             ),
-            "feature generated block entities need separate reconciliation ({} before, {} after)",
+            "feature generated block entities need separate reconciliation ({} before, {} after; new: {})",
             source.generated_monster_entities.len(),
-            candidate.generated_monster_entities.len()
+            candidate.generated_monster_entities.len(),
+            candidate
+                .generated_monster_entities
+                .iter()
+                .find(|(pos, _)| !source.generated_monster_entities.contains_key(*pos))
+                .map_or("none", |(_, entity)| match entity {
+                    None => "unfinished",
+                    Some(super::GeneratedMonsterRoomEntity::Chest(_)) => "chest",
+                    Some(super::GeneratedMonsterRoomEntity::EmptyChest(_)) => "empty chest",
+                    Some(super::GeneratedMonsterRoomEntity::Spawner(_)) => "spawner",
+                    Some(super::GeneratedMonsterRoomEntity::CaveSpiderSpawner(_)) =>
+                        "cave spider spawner",
+                    Some(super::GeneratedMonsterRoomEntity::Brushable(_)) => "brushable",
+                    Some(super::GeneratedMonsterRoomEntity::Vault(_)) => "vault",
+                    Some(super::GeneratedMonsterRoomEntity::DecoratedPot(_)) => "decorated pot",
+                    Some(super::GeneratedMonsterRoomEntity::Barrel(_)) => "barrel",
+                    Some(super::GeneratedMonsterRoomEntity::Hopper(_)) => "hopper",
+                    Some(super::GeneratedMonsterRoomEntity::Dispenser(_)) => "dispenser",
+                    Some(super::GeneratedMonsterRoomEntity::TrialSpawner(_)) => "trial spawner",
+                    Some(super::GeneratedMonsterRoomEntity::PendingChest { .. }) => "pending chest",
+                    Some(super::GeneratedMonsterRoomEntity::PendingPotentSulfur { .. }) =>
+                        "pending potent sulfur",
+                })
         );
         ensure!(
             same_shared_map(

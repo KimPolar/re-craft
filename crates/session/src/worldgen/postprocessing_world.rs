@@ -1443,6 +1443,28 @@ impl CapturedPostprocessingFeatureInput {
                     )
                 )
                 && native_world::block_light::skips_light_check_for_edit(old, new) == Some(true);
+            let water_aquatic_write = !write.converted
+                && old.name == "minecraft:water"
+                && old.properties.len() == 1
+                && old.properties.get("level").map(String::as_str) == Some("0")
+                && ((matches!(new.name.as_str(), "minecraft:seagrass" | "minecraft:kelp_plant")
+                    && new.properties.is_empty())
+                    || (new.name == "minecraft:tall_seagrass"
+                        && new.properties.len() == 1
+                        && matches!(
+                            new.properties.get("half").map(String::as_str),
+                            Some("lower" | "upper")
+                        ))
+                    || (new.name == "minecraft:kelp"
+                        && new.properties.len() == 1
+                        && new.properties.contains_key("age")))
+                && matches!(
+                    write.kind,
+                    CapturedGenerationWriteKind::Feature(
+                        super::CapturedFeatureWriteKind::ChunkSetBlock
+                    )
+                )
+                && native_world::block_light::skips_light_check_for_edit(old, new) == Some(true);
             let dry_spike_write = !write.converted
                 && matches!(old.name.as_str(), "minecraft:air" | "minecraft:cave_air")
                 && old.properties.is_empty()
@@ -1610,6 +1632,7 @@ impl CapturedPostprocessingFeatureInput {
                 sulfur_write
                     || solid_sulfur_write
                     || waterlogged_spike_write
+                    || water_aquatic_write
                     || dry_spike_write
                     || lichen_face_write
                     || unlit_write
@@ -1692,7 +1715,9 @@ impl CapturedPostprocessingFeatureInput {
                             status >= super::schedule::GenerationStage::Terrain
                                 && status < super::schedule::GenerationStage::Full
                         }),
-                    "feature chunk is not a known terrain-stage protochunk"
+                    "feature chunk {pos:?} is not a known terrain-stage protochunk (position: {:?}, status: {:?})",
+                    old_chunk.position,
+                    old_chunk.status
                 );
             }
             ensure!(
@@ -1777,7 +1802,10 @@ impl CapturedPostprocessingFeatureInput {
                             status >= super::schedule::GenerationStage::Terrain
                                 && status < super::schedule::GenerationStage::Full
                         }),
-                    "feature chunk is not a known terrain-stage protochunk"
+                    "feature chunk {position:?} is not a known terrain-stage protochunk (source position: {:?}, snapshot position: {:?}, source status: {:?})",
+                    source_chunk.position,
+                    processed_chunk.position,
+                    source_chunk.status
                 );
                 ensure!(
                     (Arc::ptr_eq(source_chunk, processed_chunk)

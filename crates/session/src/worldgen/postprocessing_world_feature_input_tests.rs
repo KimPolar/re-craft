@@ -2918,6 +2918,196 @@ fn interrupted_waterlogged_spike_features_preserve_light_and_reject_other_writes
 }
 
 #[test]
+fn interrupted_aquatic_features_preserve_water_and_light_history() -> Result<()> {
+    struct SeagrassTags;
+    impl ResourceProvider for SeagrassTags {
+        fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+            Ok(path
+                .contains("blocks_motion_in_heightmap")
+                .then(|| br#"{"values":["minecraft:stone"]}"#.to_vec()))
+        }
+    }
+
+    fn classify(state: &BlockState) -> Option<(bool, bool)> {
+        match state.name.as_str() {
+            "minecraft:water"
+            | "minecraft:seagrass"
+            | "minecraft:tall_seagrass"
+            | "minecraft:kelp"
+            | "minecraft:kelp_plant" => Some((false, false)),
+            _ => fixture_state(state),
+        }
+    }
+
+    let blocks = [
+        "air",
+        "stone",
+        "water",
+        "seagrass",
+        "tall_seagrass",
+        "kelp",
+        "kelp_plant",
+    ]
+    .into_iter()
+    .map(|name| format!("minecraft:{name}"))
+    .collect();
+    let motion = HeightmapTags::load(&mut SeagrassTags, &blocks)?;
+    let tags = ore_tags();
+    let lower = BlockState {
+        name: "minecraft:tall_seagrass".into(),
+        properties: [("half".into(), "lower".into())].into(),
+    };
+    let upper = BlockState {
+        name: "minecraft:tall_seagrass".into(),
+        properties: [("half".into(), "upper".into())].into(),
+    };
+    let short = BlockState {
+        name: "minecraft:seagrass".into(),
+        properties: Default::default(),
+    };
+    let kelp_body = BlockState {
+        name: "minecraft:kelp_plant".into(),
+        properties: Default::default(),
+    };
+    let kelp_head = BlockState {
+        name: "minecraft:kelp".into(),
+        properties: [("age".into(), "25".into())].into(),
+    };
+    let kelp_young = BlockState {
+        name: "minecraft:kelp".into(),
+        properties: [("age".into(), "0".into())].into(),
+    };
+    let writes = [
+        ([16, 7, 0], &lower),
+        ([16, 8, 0], &upper),
+        ([17, 7, 0], &short),
+        ([18, 7, 0], &kelp_body),
+        ([18, 8, 0], &kelp_head),
+        ([19, 7, 0], &kelp_young),
+    ];
+    for has_sky in [false, true] {
+        for registered in [false, true] {
+            let (terrain, stage, original) = fixture(true, "none");
+            let neighbor = ChunkPos { x: 1, z: 0 };
+            let retained = ChunkPos { x: 5, z: 0 };
+            let mut added = stone_feature_neighbor(neighbor);
+            let source_water = BlockState {
+                name: "minecraft:water".into(),
+                properties: [("level".into(), "0".into())].into(),
+            };
+            let source = added.world.intern_state(source_water.clone());
+            Arc::make_mut(
+                Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap())
+                    .sections
+                    .get_mut(&0)
+                    .unwrap(),
+            )
+            .blocks
+            .as_mut()
+            .unwrap()
+            .fill(source);
+            let flowing = added.world.intern_state(BlockState {
+                name: "minecraft:water".into(),
+                properties: [("level".into(), "1".into())].into(),
+            });
+            added.world.set_block_id(31, 7, 0, flowing)?;
+            let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+            append.insert(&added)?;
+            let (terrain, stage, _) = append.finish()?;
+            let registrations = if registered {
+                vec![original, neighbor]
+            } else {
+                vec![original]
+            };
+            let engine = observed_feature_light_using(
+                &terrain,
+                &registrations,
+                retained,
+                has_sky,
+                |state| classify(state).map(|(air, _)| air),
+            )?;
+            let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+            let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+            for (pos, state) in writes {
+                region.set_proto_block_for_test(pos, state)?;
+            }
+            region.finish()?;
+            assert_eq!(
+                input
+                    .block_writes()?
+                    .iter()
+                    .map(|write| write.position)
+                    .collect::<Vec<_>>(),
+                writes.iter().map(|(pos, _)| *pos).collect::<Vec<_>>()
+            );
+            let (after, resumed, proof) = input.reconcile_light_invariant_features_proved_with(
+                &terrain,
+                &stage,
+                &BTreeSet::new(),
+                &mut classify,
+            )?;
+            for (pos, state) in writes {
+                assert_eq!(after.world.block(pos[0], pos[1], pos[2]), Some(state));
+                assert_eq!(resumed.world.block(pos[0], pos[1], pos[2]), Some(state));
+                assert_eq!(
+                    terrain.world.block(pos[0], pos[1], pos[2]),
+                    Some(&source_water)
+                );
+            }
+            assert_eq!(resumed.light_checks, stage.light_checks);
+            let rebound = engine.rebase_after_light_invariant_features(&proof, &terrain, &after)?;
+            assert!(rebound.verify_terrain(&after).is_ok());
+            assert_eq!(rebound.is_registered(neighbor), registered);
+            assert!(rebound.tracker().snapshot() == engine.tracker().snapshot());
+            assert!(rebound.tracker().has_pending_saved_data(retained));
+            assert_eq!(rebound.sky_sources(), engine.sky_sources());
+
+            let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+            let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+            region.set_proto_block_for_test([16, 7, 0], &lower)?;
+            region.set_proto_block_for_test([31, 7, 0], &short)?;
+            region.finish()?;
+            assert!(
+                input
+                    .reconcile_light_invariant_features_proved_with(
+                        &terrain,
+                        &stage,
+                        &BTreeSet::new(),
+                        &mut classify,
+                    )
+                    .is_err()
+            );
+            assert_eq!(terrain.world.block(16, 7, 0), Some(&source_water));
+            assert!(engine.verify_terrain(&terrain).is_ok());
+        }
+    }
+
+    for plant in [&lower, &kelp_body, &kelp_head] {
+        let (terrain, stage, converted) = fixture(true, "water");
+        let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+        let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([converted]))?;
+        region.set_proto_block_for_test([0, 10, 0], plant)?;
+        region.finish()?;
+        let error = match input.reconcile_light_invariant_features_proved_with(
+            &terrain,
+            &stage,
+            &BTreeSet::new(),
+            &mut classify,
+        ) {
+            Ok(_) => panic!("converted aquatic plant write must be rejected"),
+            Err(error) => error,
+        };
+        assert!(format!("{error:#}").contains("converted: true"));
+        assert_eq!(stage.world.block(0, 10, 0).unwrap().name, "minecraft:water");
+    }
+    Ok(())
+}
+
+#[test]
 fn interrupted_dry_spike_features_preserve_nonempty_section_history() -> Result<()> {
     struct SpikeTags;
     impl ResourceProvider for SpikeTags {
@@ -3862,6 +4052,117 @@ fn dry_lichen_feature_callbacks_and_sources_match_java() {
         include_str!("../../tests/java/ProtoLichenFeatureOracle.java"),
     );
     assert_eq!(proto_lichen_feature_trace(), java);
+}
+
+fn proto_aquatic_feature_trace() -> Vec<String> {
+    use native_world::fluid::{FluidKind, FluidState};
+
+    let mut plants = vec![
+        (
+            "seagrass".to_owned(),
+            BlockState {
+                name: "minecraft:seagrass".into(),
+                properties: Default::default(),
+            },
+        ),
+        (
+            "lower".to_owned(),
+            BlockState {
+                name: "minecraft:tall_seagrass".into(),
+                properties: [("half".into(), "lower".into())].into(),
+            },
+        ),
+        (
+            "upper".to_owned(),
+            BlockState {
+                name: "minecraft:tall_seagrass".into(),
+                properties: [("half".into(), "upper".into())].into(),
+            },
+        ),
+        (
+            "kelp_plant".to_owned(),
+            BlockState {
+                name: "minecraft:kelp_plant".into(),
+                properties: Default::default(),
+            },
+        ),
+    ];
+    for age in 0..=25 {
+        plants.push((
+            format!("kelp_{age}"),
+            BlockState {
+                name: "minecraft:kelp".into(),
+                properties: [("age".into(), age.to_string())].into(),
+            },
+        ));
+    }
+    let mut trace = Vec::new();
+    for stage in ["terrain", "features", "initialize_light"] {
+        for level in 0..16 {
+            let water = BlockState {
+                name: "minecraft:water".into(),
+                properties: [("level".into(), level.to_string())].into(),
+            };
+            for (variant, plant) in &plants {
+                assert_eq!(
+                    native_world::block_light::same_light_behavior(&water, plant),
+                    Some(true)
+                );
+                assert_eq!(
+                    native_world::block_light::skips_light_check_for_edit(&water, plant),
+                    Some(true)
+                );
+                assert_eq!(
+                    native_world::block_light::skips_light_check_for_edit(plant, &water),
+                    Some(true)
+                );
+                let fluid = FluidState::from_block(plant).unwrap().unwrap();
+                assert_eq!(fluid.kind, FluidKind::Water);
+                assert!(fluid.source && !fluid.falling);
+                trace.push(format!(
+                    "{stage} {level} {variant} 0 0 minecraft:water {} {}",
+                    fluid.source, fluid.amount
+                ));
+            }
+        }
+    }
+    trace
+}
+
+#[test]
+fn aquatic_plant_light_and_fluid_states_are_consistent() {
+    assert_eq!(proto_aquatic_feature_trace().len(), 1440);
+    let water = BlockState {
+        name: "minecraft:water".into(),
+        properties: [("level".into(), "0".into())].into(),
+    };
+    let invalid = BlockState {
+        name: "minecraft:tall_seagrass".into(),
+        properties: [("half".into(), "invalid".into())].into(),
+    };
+    assert_eq!(
+        native_world::block_light::skips_light_check_for_edit(&water, &invalid),
+        None
+    );
+    let invalid_kelp = BlockState {
+        name: "minecraft:kelp".into(),
+        properties: [("age".into(), "26".into())].into(),
+    };
+    assert_eq!(
+        native_world::block_light::skips_light_check_for_edit(&water, &invalid_kelp),
+        None
+    );
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn aquatic_feature_light_and_fluid_states_match_java() {
+    let java = super::tests::java_results(
+        "ProtoAquaticFeatureOracle",
+        include_str!("../../tests/java/ProtoAquaticFeatureOracle.java"),
+    );
+    assert_eq!(proto_aquatic_feature_trace(), java);
 }
 
 fn proto_spike_feature_trace() -> Vec<String> {

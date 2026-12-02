@@ -733,6 +733,16 @@ pub struct GeneratedTerrainAppendProof {
     pub(super) after: Arc<World>,
 }
 
+/// Evidence for the exact terrain snapshots returned by a successful private
+/// feature reconciliation. Every changed protochunk write was direct and
+/// preserved light behavior, air occupancy, POIs and block-entity sidecars.
+/// The caller must still prove feature scheduling, live inputs and spawn order.
+pub struct GeneratedLightInvariantFeatureProof {
+    pub(super) before: Arc<World>,
+    pub(super) after: Arc<World>,
+    pub(super) changed_protochunks: BTreeSet<ChunkPos>,
+}
+
 /// A detached view of terrain after the captured LevelChunk conversions.
 /// Only the explicitly supported light-invariant feature effects can be
 /// reconciled into a new postprocessing draft; publishing requires further
@@ -1029,7 +1039,25 @@ impl CapturedPostprocessingFeatureInput {
         stage: &GeneratedPostprocessing,
         registry: &native_resources::block_registry::GeneratedBlockRegistry,
     ) -> Result<(super::CarvedTerrainWorld, GeneratedPostprocessing)> {
-        self.reconcile_light_invariant_features_with(terrain, stage, &mut |state| {
+        let (terrain, stage, _) =
+            self.reconcile_light_invariant_features_with_proof(terrain, stage, registry)?;
+        Ok((terrain, stage))
+    }
+
+    /// Reconcile the same supported effects and retain a proof tied to the
+    /// returned terrain. The proof does not establish feature order or safety
+    /// of publishing the result to a live session.
+    pub fn reconcile_light_invariant_features_with_proof(
+        &self,
+        terrain: &super::CarvedTerrainWorld,
+        stage: &GeneratedPostprocessing,
+        registry: &native_resources::block_registry::GeneratedBlockRegistry,
+    ) -> Result<(
+        super::CarvedTerrainWorld,
+        GeneratedPostprocessing,
+        GeneratedLightInvariantFeatureProof,
+    )> {
+        self.reconcile_light_invariant_features_proved_with(terrain, stage, &mut |state| {
             if !registry.is_canonical_state(&state.name, &state.properties) {
                 return None;
             }
@@ -1040,12 +1068,28 @@ impl CapturedPostprocessingFeatureInput {
         })
     }
 
+    #[cfg(test)]
     fn reconcile_light_invariant_features_with(
         &self,
         terrain: &super::CarvedTerrainWorld,
         stage: &GeneratedPostprocessing,
         classify: &mut impl FnMut(&BlockState) -> Option<(bool, bool)>,
     ) -> Result<(super::CarvedTerrainWorld, GeneratedPostprocessing)> {
+        let (terrain, stage, _) =
+            self.reconcile_light_invariant_features_proved_with(terrain, stage, classify)?;
+        Ok((terrain, stage))
+    }
+
+    fn reconcile_light_invariant_features_proved_with(
+        &self,
+        terrain: &super::CarvedTerrainWorld,
+        stage: &GeneratedPostprocessing,
+        classify: &mut impl FnMut(&BlockState) -> Option<(bool, bool)>,
+    ) -> Result<(
+        super::CarvedTerrainWorld,
+        GeneratedPostprocessing,
+        GeneratedLightInvariantFeatureProof,
+    )> {
         ensure!(
             self.has_current_block_snapshot(terrain, stage)
                 && self.has_current_tick_snapshot(stage)
@@ -1266,7 +1310,7 @@ impl CapturedPostprocessingFeatureInput {
                 baseline.adopt_registries_snapshot(&world.registries_snapshot()),
                 "feature registry does not extend the terrain"
             );
-            for position in changed_protochunks {
+            for &position in &changed_protochunks {
                 ensure!(
                     !self.converted.contains(&position),
                     "feature protochunk was already converted"
@@ -1408,7 +1452,12 @@ impl CapturedPostprocessingFeatureInput {
                 .filter(|(pos, _)| !self.converted.contains(pos))
                 .map(|(&pos, heights)| (pos, Arc::clone(heights))),
         );
-        Ok((next_terrain, result))
+        let proof = GeneratedLightInvariantFeatureProof {
+            before: Arc::clone(&terrain.world),
+            after: Arc::clone(&next_terrain.world),
+            changed_protochunks,
+        };
+        Ok((next_terrain, result, proof))
     }
 
     /// Validate block transitions against the captured and resulting worlds,
@@ -1616,10 +1665,35 @@ impl super::CarvedTerrainWorld {
         GeneratedPostprocessing,
         Vec<bool>,
     )> {
+        let (terrain, stage, placements, _) = self
+            .execute_postprocessing_features_light_invariant_with_proof(
+                stage,
+                prepared,
+                structures_enabled,
+                registry,
+            )?;
+        Ok((terrain, stage, placements))
+    }
+
+    /// Execute and reconcile while retaining the terrain-transition proof.
+    /// The caller still validates scheduling, live inputs and light provenance.
+    pub fn execute_postprocessing_features_light_invariant_with_proof(
+        &self,
+        stage: &GeneratedPostprocessing,
+        prepared: &super::PreparedDecoration<'_, '_>,
+        structures_enabled: bool,
+        registry: &native_resources::block_registry::GeneratedBlockRegistry,
+    ) -> Result<(
+        super::CarvedTerrainWorld,
+        GeneratedPostprocessing,
+        Vec<bool>,
+        GeneratedLightInvariantFeatureProof,
+    )> {
         let mut input = self.captured_postprocessing_feature_input(stage)?;
         let placements = input.execute_prepared(prepared, structures_enabled)?;
-        let (terrain, stage) = input.reconcile_light_invariant_features(self, stage, registry)?;
-        Ok((terrain, stage, placements))
+        let (terrain, stage, proof) =
+            input.reconcile_light_invariant_features_with_proof(self, stage, registry)?;
+        Ok((terrain, stage, placements, proof))
     }
 
     /// Capture the blocks and heightmaps a later feature would observe after

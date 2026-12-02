@@ -182,6 +182,45 @@ impl QueuedGenerationLightEngine {
         self.rebase_generation_terrain_checked(terrain, &BTreeSet::new(), || Ok(()))
     }
 
+    /// Continue the same observed engine across a validated private feature
+    /// reconciliation. Direct section writes in the proof do not alter light
+    /// behavior or section occupancy, so no light task is synthesized here.
+    /// The caller must still prove the real feature and drain ordering.
+    pub fn rebase_after_light_invariant_features(
+        &self,
+        proof: &super::GeneratedLightInvariantFeatureProof,
+        before: &CarvedTerrainWorld,
+        after: &CarvedTerrainWorld,
+    ) -> Result<Self> {
+        ensure!(
+            Arc::ptr_eq(&proof.before, &before.world) && Arc::ptr_eq(&proof.after, &after.world),
+            "feature light proof is stale"
+        );
+        self.verify_terrain(before)?;
+        if let Some(context) = &self.feature_context {
+            ensure!(
+                context.auxiliary.is_disjoint(&proof.changed_protochunks),
+                "feature changed an auxiliary saved-light chunk"
+            );
+        }
+        // This also checks retained and queued saved-light history, which is
+        // broader than the active-neighborhood check in verify_terrain.
+        let mut rebound =
+            self.rebase_generation_terrain_checked(before, &BTreeSet::new(), || Ok(()))?;
+        rebound.observed_world = Arc::clone(&after.world);
+        for (position, chunk) in &mut rebound.registered {
+            *chunk = Arc::clone(
+                after
+                    .world
+                    .chunks
+                    .get(position)
+                    .context("registered feature chunk is missing")?,
+            );
+        }
+        rebound.verify_terrain(after)?;
+        Ok(rebound)
+    }
+
     /// Add the saved-world chunks needed by an observed light engine to a
     /// private generation snapshot. `unlit_arrivals` must contain only chunks
     /// proven absent from both the captured save and the observed world. The

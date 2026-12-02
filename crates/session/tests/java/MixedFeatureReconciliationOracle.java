@@ -27,9 +27,11 @@ public class MixedFeatureReconciliationOracle {
     };
 
     static class FakeLight extends ThreadedLevelLightEngine {
+        int checks;
+        int sectionUpdates;
         FakeLight() { super(null, null, false, null, null); }
-        @Override public void checkBlock(BlockPos pos) { }
-        @Override public void updateSectionStatus(SectionPos pos, boolean empty) { }
+        @Override public void checkBlock(BlockPos pos) { checks++; }
+        @Override public void updateSectionStatus(SectionPos pos, boolean empty) { sectionUpdates++; }
     }
     static class FakeCache extends ServerChunkCache {
         FakeLight light;
@@ -159,6 +161,8 @@ public class MixedFeatureReconciliationOracle {
             });
         var random = new WorldgenRandom(new XoroshiroRandomSource(123));
         var targets = List.of(new BlockReplacement(new BlockMatchTest(Blocks.STONE), diamond));
+        level.cache.light.checks = 0;
+        level.cache.light.sectionUpdates = 0;
         boolean placed = new OreFeature(targets, 33, 0.0f)
             .place(generationLevel, null, random, new BlockPos(15, 4, 8));
         var positions = new ArrayList<String>();
@@ -169,6 +173,7 @@ public class MixedFeatureReconciliationOracle {
         }
         lines.add("mixed_ore " + placed + " " + random.nextLong() + " " + String.join(";", positions));
         lines.add("mixed_ore_order " + String.join(";", oreWrites));
+        lines.add("mixed_ore_light " + (level.cache.light.checks != 0 || level.cache.light.sectionUpdates != 0));
         out.println("BEGIN_RESULT");
         lines.forEach(out::println);
         out.println("END_RESULT");

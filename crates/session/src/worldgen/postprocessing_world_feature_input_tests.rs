@@ -1879,6 +1879,7 @@ fn mixed_ore_feature_trace() -> Result<Vec<String>> {
     let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
     append.insert(&added)?;
     let (terrain, stage, _) = append.finish()?;
+    let engine = observed_feature_light(&terrain, &[original, neighbor], neighbor, true)?;
     let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
     let tags = ore_tags();
     let motion = height_tags();
@@ -1920,8 +1921,21 @@ fn mixed_ore_feature_trace() -> Result<Vec<String>> {
         })
         .collect::<Vec<_>>()
         .join(";");
-    let (after_terrain, after_stage) =
-        input.reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)?;
+    let (after_terrain, after_stage, proof) = input
+        .reconcile_light_invariant_features_proved_with(&terrain, &stage, &mut fixture_state)?;
+    let rebound = engine.rebase_after_light_invariant_features(&proof, &terrain, &after_terrain)?;
+    let light_changed = [original, neighbor].into_iter().any(|position| {
+        engine
+            .tracker()
+            .snapshot()
+            .same_complete_column(rebound.tracker().snapshot(), position)
+            != Some(true)
+    }) || engine.tracker().data_sections() != rebound.tracker().data_sections()
+        || engine.tracker().active_chunks() != rebound.tracker().active_chunks()
+        || engine.tracker().has_pending_saved_data(neighbor)
+            != rebound.tracker().has_pending_saved_data(neighbor)
+        || engine.sky_sources() != rebound.sky_sources();
+    assert!(!light_changed);
     let next = after_terrain.captured_postprocessing_feature_input(&after_stage)?;
     assert_eq!(
         next.ordered_block_writes(&after_terrain, &after_stage)?
@@ -1964,12 +1978,272 @@ fn mixed_ore_feature_trace() -> Result<Vec<String>> {
             positions.join(";")
         ),
         format!("mixed_ore_order {order}"),
+        format!("mixed_ore_light {light_changed}"),
     ])
 }
 
 #[test]
 fn mixed_ore_feature_reconciles_across_chunk_conversion() -> Result<()> {
     mixed_ore_feature_trace().map(|_| ())
+}
+
+fn stone_feature_neighbor(position: ChunkPos) -> crate::worldgen::MaterializedTerrain {
+    let mut added = tests::append_chunk(position, 42);
+    let stone = added.world.intern_state(BlockState {
+        name: "minecraft:stone".into(),
+        properties: Default::default(),
+    });
+    let chunk = Arc::make_mut(added.world.chunks.get_mut(&position).unwrap());
+    chunk.status = Some("minecraft:terrain".into());
+    Arc::make_mut(chunk.sections.get_mut(&0).unwrap())
+        .blocks
+        .as_mut()
+        .unwrap()
+        .fill(stone);
+    added
+}
+
+fn observed_feature_light(
+    terrain: &CarvedTerrainWorld,
+    registered: &[ChunkPos],
+    retained: ChunkPos,
+    has_sky: bool,
+) -> Result<crate::worldgen::QueuedGenerationLightEngine> {
+    use native_world::{
+        block_light::LightBounds,
+        generation_light::{QueuedLightEvent, QueuedSectionLightTracker},
+    };
+    let bounds = LightBounds::new(0, 16).unwrap();
+    let is_air = |state: &BlockState| fixture_state(state).map(|(air, _)| air);
+    let mut tracker = QueuedSectionLightTracker::fresh(true, has_sky, []).unwrap();
+    let mut sources = std::collections::BTreeMap::new();
+    for &position in registered {
+        tracker.cover_chunk_halo(position).unwrap();
+        let events = QueuedSectionLightTracker::initialization_events(
+            &terrain.world,
+            position,
+            bounds,
+            is_air,
+        )
+        .unwrap();
+        tracker.apply_events(&events).unwrap();
+        let highest = if has_sky {
+            let heights: Arc<[i32; 256]> = Arc::from(
+                native_world::sky_light::generated_chunk_sky_sources(
+                    &terrain.world,
+                    bounds,
+                    position,
+                )
+                .unwrap(),
+            );
+            let highest = *heights.iter().max().unwrap();
+            sources.insert(position, heights);
+            Some(highest)
+        } else {
+            None
+        };
+        tracker
+            .apply_events(&[QueuedLightEvent::Enable {
+                position,
+                enabled: true,
+                highest_source_y: highest,
+            }])
+            .unwrap();
+    }
+    tracker.cover_chunk_halo(retained).unwrap();
+    tracker
+        .apply_events(&[QueuedLightEvent::Retain {
+            position: retained,
+            retain: true,
+        }])
+        .unwrap();
+    crate::worldgen::QueuedGenerationLightEngine::new(
+        terrain,
+        tracker,
+        registered.iter().copied(),
+        sources,
+        has_sky,
+        is_air,
+    )
+}
+
+#[test]
+fn reconciled_features_rebind_light_and_unchanged_spawn_heightmaps() -> Result<()> {
+    let (terrain, stage, original) = fixture(true, "none");
+    let neighbor = ChunkPos { x: 1, z: 0 };
+    let next = ChunkPos { x: 2, z: 0 };
+    let retained = ChunkPos { x: 5, z: 0 };
+    let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+    for position in [neighbor, next, retained] {
+        append.insert(&stone_feature_neighbor(position))?;
+    }
+    let (mut terrain, stage, _) = append.finish()?;
+    terrain.completed_decoration.insert(next);
+    let original_revision = terrain.mob_heightmap_revision(original)?;
+    let changed_revision = terrain.mob_heightmap_revision(neighbor)?;
+    let tags = ore_tags();
+    let motion = height_tags();
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region =
+        input.decoration_region(&tags, &motion, BTreeSet::from([original, neighbor]))?;
+    for position in [[0, 7, 0], [16, 7, 0]] {
+        region.set_section_block(
+            position,
+            &BlockState {
+                name: "minecraft:diamond_ore".into(),
+                properties: Default::default(),
+            },
+        )?;
+    }
+    region.finish()?;
+    let (after, after_stage, proof) = input.reconcile_light_invariant_features_proved_with(
+        &terrain,
+        &stage,
+        &mut fixture_state,
+    )?;
+    assert_eq!(
+        after_stage.world.block(0, 7, 0).unwrap().name,
+        "minecraft:diamond_ore"
+    );
+    assert_eq!(
+        after.world.block(16, 7, 0).unwrap().name,
+        "minecraft:diamond_ore"
+    );
+    assert_eq!(
+        terrain.world.block(16, 7, 0).unwrap().name,
+        "minecraft:stone"
+    );
+    let rebased_height =
+        original_revision.rebase_after_light_invariant_features(&proof, &terrain, &after)?;
+    assert!(rebased_height.is_current(&after));
+    assert!(original_revision.is_current(&terrain));
+    assert!(
+        changed_revision
+            .rebase_after_light_invariant_features(&proof, &terrain, &after)
+            .is_err()
+    );
+    let mut stale_maps = after.clone();
+    Arc::make_mut(stale_maps.final_heightmaps.get_mut(&original).unwrap()).primed = 0;
+    assert!(
+        original_revision
+            .rebase_after_light_invariant_features(&proof, &terrain, &stale_maps)
+            .is_err()
+    );
+
+    let is_air = |state: &BlockState| fixture_state(state).map(|(air, _)| air);
+    for has_sky in [false, true] {
+        let engine = observed_feature_light(&terrain, &[original, neighbor], retained, has_sky)?;
+        let before_light = engine.tracker().snapshot().clone();
+        assert!(engine.tracker().has_pending_saved_data(retained));
+        assert!(engine.verify_terrain(&after).is_err());
+        let mut rebound = engine.rebase_after_light_invariant_features(&proof, &terrain, &after)?;
+        assert!(engine.verify_terrain(&terrain).is_ok());
+        assert!(engine.verify_terrain(&after).is_err());
+        assert!(rebound.verify_terrain(&after).is_ok());
+        assert!(
+            rebound
+                .rebase_after_light_invariant_features(&proof, &terrain, &after)
+                .is_err()
+        );
+        assert_eq!(
+            rebound.tracker().data_sections(),
+            engine.tracker().data_sections()
+        );
+        assert_eq!(
+            rebound.tracker().active_chunks(),
+            engine.tracker().active_chunks()
+        );
+        assert_eq!(rebound.sky_sources(), engine.sky_sources());
+        assert!(rebound.tracker().has_pending_saved_data(retained));
+        for position in [original, neighbor, next, retained] {
+            assert_eq!(
+                before_light.same_complete_column(rebound.tracker().snapshot(), position),
+                Some(true)
+            );
+        }
+
+        let mut expected = engine.clone();
+        expected.initialize_chunk(&terrain, next, is_air)?;
+        rebound.initialize_chunk(&after, next, is_air)?;
+        assert!(rebound.is_registered(next));
+        assert_eq!(
+            rebound.tracker().data_sections(),
+            expected.tracker().data_sections()
+        );
+        assert_eq!(
+            rebound.tracker().active_chunks(),
+            expected.tracker().active_chunks()
+        );
+        assert_eq!(rebound.sky_sources(), expected.sky_sources());
+        assert!(rebound.tracker().has_pending_saved_data(retained));
+        for position in [original, neighbor, next, retained] {
+            assert_eq!(
+                expected
+                    .tracker()
+                    .snapshot()
+                    .same_complete_column(rebound.tracker().snapshot(), position),
+                Some(true)
+            );
+        }
+        let mut stale = after.clone();
+        Arc::make_mut(&mut stale.world).missing_chunks.insert(next);
+        assert!(
+            engine
+                .rebase_after_light_invariant_features(&proof, &terrain, &stale)
+                .is_err()
+        );
+        assert!(engine.verify_terrain(&terrain).is_ok());
+    }
+    Ok(())
+}
+
+#[test]
+fn feature_light_rebind_rejects_unobserved_retained_chunk_changes() -> Result<()> {
+    let (terrain, stage, original) = fixture(true, "none");
+    let neighbor = ChunkPos { x: 1, z: 0 };
+    let retained = ChunkPos { x: 5, z: 0 };
+    let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+    for position in [neighbor, retained] {
+        append.insert(&stone_feature_neighbor(position))?;
+    }
+    let (terrain, stage, _) = append.finish()?;
+    let engine = observed_feature_light(&terrain, &[original, neighbor], retained, true)?;
+    let mut stale = terrain.clone();
+    let world = Arc::make_mut(&mut stale.world);
+    let ore = world.intern_state(BlockState {
+        name: "minecraft:diamond_ore".into(),
+        properties: Default::default(),
+    });
+    assert!(world.set_block_id(80, 7, 0, ore)?);
+    assert!(engine.verify_terrain(&stale).is_ok());
+    let mut stale_stage = stage.clone();
+    stale_stage.source = stale.snapshot();
+    stale_stage.world = stale.snapshot();
+    let tags = ore_tags();
+    let motion = height_tags();
+    let mut input = stale.captured_postprocessing_feature_input(&stale_stage)?;
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+    region.set_section_block(
+        [16, 7, 0],
+        &BlockState {
+            name: "minecraft:diamond_ore".into(),
+            properties: Default::default(),
+        },
+    )?;
+    region.finish()?;
+    let (after, _, proof) = input.reconcile_light_invariant_features_proved_with(
+        &stale,
+        &stale_stage,
+        &mut fixture_state,
+    )?;
+    assert!(
+        engine
+            .rebase_after_light_invariant_features(&proof, &stale, &after)
+            .is_err()
+    );
+    assert!(engine.tracker().has_pending_saved_data(retained));
+    assert!(engine.verify_terrain(&terrain).is_ok());
+    Ok(())
 }
 
 #[test]

@@ -857,6 +857,32 @@ impl GeneratedHeightmapRevision {
                 && self.is_current(before),
             "heightmap append proof is stale"
         );
+        self.rebase_unchanged_chunk(before, after)
+    }
+
+    /// Retain the map revision only if this chunk was not changed by the
+    /// reconciled feature pass. Historical spawn and light inputs still need
+    /// independent validation by the caller.
+    pub fn rebase_after_light_invariant_features(
+        &self,
+        proof: &super::GeneratedLightInvariantFeatureProof,
+        before: &super::CarvedTerrainWorld,
+        after: &super::CarvedTerrainWorld,
+    ) -> Result<Self> {
+        ensure!(
+            Arc::ptr_eq(&proof.before, &before.world)
+                && Arc::ptr_eq(&proof.after, &after.world)
+                && self.is_current(before),
+            "feature heightmap proof is stale"
+        );
+        self.rebase_unchanged_chunk(before, after)
+    }
+
+    fn rebase_unchanged_chunk(
+        &self,
+        before: &super::CarvedTerrainWorld,
+        after: &super::CarvedTerrainWorld,
+    ) -> Result<Self> {
         ensure!(
             before
                 .world
@@ -874,7 +900,7 @@ impl GeneratedHeightmapRevision {
                     (Some(before), Some(after)) => Arc::ptr_eq(before, after),
                     _ => false,
                 },
-            "heightmap or chunk changed during terrain expansion"
+            "heightmap or chunk changed during terrain transition"
         );
         Ok(Self {
             source: Arc::clone(&after.world),

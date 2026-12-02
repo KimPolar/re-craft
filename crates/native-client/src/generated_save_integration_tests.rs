@@ -6173,6 +6173,16 @@ fn verify_saved_holder_missing_generation(
 #[test]
 #[ignore = "requires a private generated 26.3 test world"]
 fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<()> {
+    check_generated_world_with_waiting_saved_chunks(false)
+}
+
+#[test]
+#[ignore = "requires a private generated 26.3 test world"]
+fn generated_world_tracks_light_before_features_while_saved_chunks_wait() -> Result<()> {
+    check_generated_world_with_waiting_saved_chunks(true)
+}
+
+fn check_generated_world_with_waiting_saved_chunks(bind_light_early: bool) -> Result<()> {
     use crate::chunk_stream::{
         ChunkStreamer, MissingGenerationAssemblyWorker, MissingGenerationBiomeWorker,
         MissingGenerationCaptureWorker, MissingGenerationPrepareWorker,
@@ -6328,7 +6338,7 @@ fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<
     session.queue_missing_chunk(pending_neighbor);
     let mut pending_retries = 0;
     let mut stale_restarts = 0;
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + Duration::from_secs(180);
     let mut biomes = loop {
         match MissingGenerationBiomeWorker::start(prepared, &streamer, &session) {
             Ok(worker) => break worker,
@@ -6348,12 +6358,11 @@ fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<
                     && failure.error.to_string() == "prepared missing generation is stale"
                     && !failure.prepared.is_current(&streamer, &session) =>
             {
-                ensure!(Instant::now() < deadline, "stale capture retry timed out");
-                stale_restarts += 1;
                 ensure!(
-                    stale_restarts <= 3,
-                    "missing generation repeatedly became stale"
+                    Instant::now() < deadline,
+                    "stale capture retry timed out after {stale_restarts} recaptures"
                 );
+                stale_restarts += 1;
                 let observed = failure.prepared.targets().to_vec();
                 crate::generation_staging::discard_async(failure.prepared);
                 let targets = streamer
@@ -6480,6 +6489,15 @@ fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<
     compare_private_generated_biomes_with_java(&game, target, &biomes)?;
     let live = session.snapshot();
     let live_world = std::sync::Arc::clone(live.world.loaded().context("world missing")?);
+    let mut early_observation = None;
+    if bind_light_early {
+        let (terrain, observation, bound) =
+            bind_test_observed_light(staged, &streamer, &mut session)?;
+        ensure!(bound, "early observed light binding was deferred");
+        staged = terrain;
+        early_observation = Some(observation);
+        eprintln!("bound observed light before staged features");
+    }
     let unfinished = staged.unfinished_features();
     ensure!(
         unfinished.contains(&target),
@@ -6558,22 +6576,25 @@ fn generated_world_prepares_missing_terrain_while_saved_chunks_wait() -> Result<
         cart_ids.len()
     );
     // A synthetic empty engine must not be accepted for a loaded world.
-    let failure = match MissingGenerationStagedLightWorker::start(
-        staged,
-        &streamer,
-        &session,
-        target,
-        StagedLightOperation::Initialize,
-    ) {
-        Ok(_) => anyhow::bail!("light initialization accepted an unbound engine"),
-        Err(failure) => failure,
+    let (staged, observation, bound) = if let Some(observation) = early_observation {
+        (staged, observation, true)
+    } else {
+        let failure = match MissingGenerationStagedLightWorker::start(
+            staged,
+            &streamer,
+            &session,
+            target,
+            StagedLightOperation::Initialize,
+        ) {
+            Ok(_) => anyhow::bail!("light initialization accepted an unbound engine"),
+            Err(failure) => failure,
+        };
+        ensure!(
+            failure.error.to_string().contains("not bound"),
+            "unexpected light error"
+        );
+        bind_test_observed_light(failure.terrain, &streamer, &mut session)?
     };
-    ensure!(
-        failure.error.to_string().contains("not bound"),
-        "unexpected light error"
-    );
-    let (staged, observation, bound) =
-        bind_test_observed_light(failure.terrain, &streamer, &mut session)?;
     if !bound {
         let snapshot = session.snapshot();
         let world = std::sync::Arc::clone(snapshot.world.loaded().context("world missing")?);

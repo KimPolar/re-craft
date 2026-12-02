@@ -1412,12 +1412,13 @@ impl CapturedPostprocessingFeatureInput {
                         super::CapturedFeatureWriteKind::ChunkSetBlock
                     )
                 );
-            let known_unlit_solid =
-                (matches!(old.name.as_str(), "minecraft:sulfur" | "minecraft:stone")
-                    && old.properties.is_empty())
-                    || (old.name == "minecraft:deepslate"
-                        && old.properties.len() == 1
-                        && old.properties.get("axis").map(String::as_str) == Some("y"));
+            let known_unlit_solid = (matches!(
+                old.name.as_str(),
+                "minecraft:sulfur" | "minecraft:stone" | "minecraft:cinnabar"
+            ) && old.properties.is_empty())
+                || (old.name == "minecraft:deepslate"
+                    && old.properties.len() == 1
+                    && old.properties.get("axis").map(String::as_str) == Some("y"));
             let unlit_water_write = !write.converted
                 && unlit_arrivals.contains(&position)
                 && known_unlit_solid

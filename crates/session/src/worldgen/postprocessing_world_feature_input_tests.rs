@@ -2652,7 +2652,7 @@ fn interrupted_unlit_water_features_preserve_observed_light() -> Result<()> {
 
             fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
                 Ok(path.contains("blocks_motion_in_heightmap").then(|| {
-                br#"{"values":["minecraft:stone","minecraft:sulfur","minecraft:deepslate","minecraft:bee_nest","minecraft:beehive"]}"#.to_vec()
+                br#"{"values":["minecraft:stone","minecraft:sulfur","minecraft:deepslate","minecraft:cinnabar","minecraft:bee_nest","minecraft:beehive"]}"#.to_vec()
             }))
             }
         }
@@ -2702,6 +2702,7 @@ fn interrupted_unlit_water_features_preserve_observed_light() -> Result<()> {
             "water",
             "sulfur",
             "deepslate",
+            "cinnabar",
             "diamond_block",
             "bee_nest",
             "beehive",
@@ -2714,7 +2715,10 @@ fn interrupted_unlit_water_features_preserve_observed_light() -> Result<()> {
         assert!(region.set_lake_block([16, 7, 0], &water)?);
         region.finish()?;
         let mut classify = |state: &BlockState| match state.name.as_str() {
-            "minecraft:water" | "minecraft:sulfur" | "minecraft:deepslate" => Some((false, false)),
+            "minecraft:water"
+            | "minecraft:sulfur"
+            | "minecraft:deepslate"
+            | "minecraft:cinnabar" => Some((false, false)),
             _ => fixture_state(state),
         };
         assert!(
@@ -2759,7 +2763,7 @@ fn interrupted_unlit_water_features_preserve_observed_light() -> Result<()> {
         Ok(())
     }
 
-    for source in ["sulfur", "stone", "deepslate"] {
+    for source in ["sulfur", "stone", "deepslate", "cinnabar"] {
         for has_sky in [false, true] {
             check(source, has_sky)?;
         }
@@ -2779,14 +2783,14 @@ fn interrupted_unlit_cave_air_keeps_sections_nonempty() -> Result<()> {
 
         fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
             Ok(path.contains("blocks_motion_in_heightmap").then(|| {
-                br#"{"values":["minecraft:stone","minecraft:sulfur","minecraft:deepslate"]}"#
+                br#"{"values":["minecraft:stone","minecraft:sulfur","minecraft:deepslate","minecraft:cinnabar"]}"#
                     .to_vec()
             }))
         }
     }
 
     for has_sky in [false, true] {
-        for source in ["sulfur", "stone", "deepslate"] {
+        for source in ["sulfur", "stone", "deepslate", "cinnabar"] {
             for writes in [1, 2] {
                 let (terrain, stage, original) = fixture(true, "none");
                 let neighbor = ChunkPos { x: 1, z: 0 };
@@ -2833,10 +2837,17 @@ fn interrupted_unlit_cave_air_keeps_sections_nonempty() -> Result<()> {
                     properties: Default::default(),
                 };
                 let tags = ore_tags();
-                let registry = ["air", "cave_air", "stone", "sulfur", "deepslate"]
-                    .into_iter()
-                    .map(|name| format!("minecraft:{name}"))
-                    .collect();
+                let registry = [
+                    "air",
+                    "cave_air",
+                    "stone",
+                    "sulfur",
+                    "deepslate",
+                    "cinnabar",
+                ]
+                .into_iter()
+                .map(|name| format!("minecraft:{name}"))
+                .collect();
                 let motion = HeightmapTags::load(&mut CaveTags, &registry)?;
                 let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
                 let mut region =
@@ -2847,7 +2858,9 @@ fn interrupted_unlit_cave_air_keeps_sections_nonempty() -> Result<()> {
                 region.finish()?;
                 let mut classify = |state: &BlockState| match state.name.as_str() {
                     "minecraft:cave_air" => Some((true, false)),
-                    "minecraft:sulfur" | "minecraft:deepslate" => Some((false, false)),
+                    "minecraft:sulfur" | "minecraft:deepslate" | "minecraft:cinnabar" => {
+                        Some((false, false))
+                    }
                     _ => fixture_state(state),
                 };
                 let result = input.reconcile_features_without_light_tasks_proved_with(
@@ -3044,6 +3057,19 @@ fn proto_feature_light_trace() -> Vec<String> {
         (
             "air_cave_air_nonempty",
             state("air"),
+            state("cave_air"),
+            false,
+        ),
+        ("cinnabar_water", state("cinnabar"), state("water"), false),
+        (
+            "cinnabar_cave_air",
+            state("cinnabar"),
+            state("cave_air"),
+            true,
+        ),
+        (
+            "cinnabar_cave_air_nonempty",
+            state("cinnabar"),
             state("cave_air"),
             false,
         ),

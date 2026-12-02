@@ -75,6 +75,10 @@ public class ProtoFeatureLightOracle {
         if (deepslate.getValue(RotatedPillarBlock.AXIS) != Direction.Axis.Y) {
             throw new AssertionError("unexpected default deepslate axis");
         }
+        var cinnabar = Blocks.CINNABAR.defaultBlockState();
+        if (!cinnabar.getProperties().isEmpty()) {
+            throw new AssertionError("unexpected cinnabar properties");
+        }
         var air = Blocks.AIR.defaultBlockState();
         var caveAir = Blocks.CAVE_AIR.defaultBlockState();
         var lines = new ArrayList<String>();
@@ -96,6 +100,9 @@ public class ProtoFeatureLightOracle {
             lines.add(probe(name, status, "deepslate_cave_air_nonempty", deepslate, caveAir, true));
             lines.add(probe(name, status, "air_cave_air", air, caveAir));
             lines.add(probe(name, status, "air_cave_air_nonempty", air, caveAir, true));
+            lines.add(probe(name, status, "cinnabar_water", cinnabar, water));
+            lines.add(probe(name, status, "cinnabar_cave_air", cinnabar, caveAir));
+            lines.add(probe(name, status, "cinnabar_cave_air_nonempty", cinnabar, caveAir, true));
         }
         out.println("BEGIN_RESULT");
         lines.forEach(out::println);

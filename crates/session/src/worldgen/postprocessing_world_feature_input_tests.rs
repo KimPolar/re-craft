@@ -3611,7 +3611,10 @@ fn converted_feature_tick_trace() -> Result<Vec<String>> {
     let (terrain, stage, original) = fixture(true, "none");
     let neighbor = ChunkPos { x: 1, z: 0 };
     let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
-    append.insert(&tests::append_chunk(neighbor, 42))?;
+    let mut added = tests::append_chunk(neighbor, 42);
+    Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap()).status =
+        Some("minecraft:terrain".into());
+    append.insert(&added)?;
     let (terrain, mut stage, _) = append.finish()?;
     stage.region.ticks.begin_generated_replay()?;
     let original_ticks = stage.ticks().activated_snapshot();
@@ -3721,7 +3724,13 @@ fn converted_feature_tick_trace() -> Result<Vec<String>> {
             .join(";")
     };
     let chunk = &snapshot.chunks[&original];
-    let world = input.terrain().snapshot();
+    let (reconciled, resumed) =
+        input.reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)?;
+    assert_eq!(resumed.ticks().activated_snapshot(), snapshot);
+    assert!(!terrain.snapshot().saved_block_ticks.contains_key(&neighbor));
+    assert!(!terrain.snapshot().saved_fluid_ticks.contains_key(&neighbor));
+    assert!(Arc::ptr_eq(&reconciled.world, &resumed.source));
+    let world = reconciled.snapshot();
     let proto_blocks = world.saved_block_ticks[&neighbor]
         .iter()
         .map(|tick| {
@@ -3799,6 +3808,138 @@ fn converted_feature_tick_schedules_preserve_both_counters_and_rollback() -> Res
             "lava true 110 0",
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn proto_feature_tick_reconciliation_rejects_corrupt_or_unobserved_ticks() -> Result<()> {
+    use native_resources::simple_block_feature::SimpleBlockWorld;
+    use native_world::loaded::SavedBlockTick;
+
+    let (terrain, stage, original) = fixture(true, "none");
+    let neighbor = ChunkPos { x: 1, z: 0 };
+    let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+    let mut added = tests::append_chunk(neighbor, 42);
+    Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap()).status =
+        Some("minecraft:terrain".into());
+    append.insert(&added)?;
+    let (mut terrain, mut stage, _) = append.finish()?;
+    Arc::make_mut(&mut terrain.world).saved_block_ticks.insert(
+        neighbor,
+        vec![SavedBlockTick {
+            block: "minecraft:diamond_block".into(),
+            position: [16, 4, 0],
+            delay: 7,
+            priority: 1,
+        }],
+    );
+    stage.source = terrain.snapshot();
+    stage.world = terrain.snapshot();
+    let before = terrain.snapshot();
+    let ticks_before = stage.ticks().activated_snapshot();
+    let tags = ore_tags();
+    let motion = height_tags();
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+    SimpleBlockWorld::schedule_simple_tick(&mut region, [16, 4, 0])?;
+    SimpleBlockWorld::schedule_simple_tick(&mut region, [17, 4, 0])?;
+    SimpleBlockWorld::schedule_simple_tick(&mut region, [17, 4, 0])?;
+    region.finish()?;
+    let (updated, resumed) =
+        input.reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)?;
+    let updated_world = updated.snapshot();
+    let saved = &updated_world.saved_block_ticks[&neighbor];
+    assert_eq!(saved.len(), 2);
+    assert_eq!(
+        (saved[0].position, saved[0].delay, saved[0].priority),
+        ([16, 4, 0], 7, 1)
+    );
+    assert_eq!(
+        (saved[1].position, saved[1].delay, saved[1].priority),
+        ([17, 4, 0], 0, 0)
+    );
+    assert_eq!(resumed.ticks().activated_snapshot(), ticks_before);
+    assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+    for case in 0..5 {
+        let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+        let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+        SimpleBlockWorld::schedule_simple_tick(&mut region, [17, 4, 0])?;
+        region.finish()?;
+        let world = Arc::make_mut(&mut input.terrain.world);
+        match case {
+            0 => {
+                world.saved_block_ticks.remove(&neighbor);
+            }
+            1 => {
+                world.saved_block_ticks.get_mut(&neighbor).unwrap()[0].delay = 0;
+            }
+            2 => {
+                let list = world.saved_block_ticks.get_mut(&neighbor).unwrap();
+                list.push(list.last().unwrap().clone());
+            }
+            3 => {
+                world.saved_block_ticks.get_mut(&neighbor).unwrap()[1].position[0] = 32;
+            }
+            _ => {
+                world.saved_block_ticks.get_mut(&neighbor).unwrap()[1].priority = 1;
+            }
+        }
+        assert!(
+            input
+                .reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)
+                .is_err(),
+            "corrupt tick case {case} was accepted"
+        );
+        assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+        assert_eq!(stage.ticks().activated_snapshot(), ticks_before);
+    }
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+    SimpleBlockWorld::schedule_simple_tick(&mut region, [17, 4, 0])?;
+    region.finish()?;
+    assert!(
+        input
+            .reconcile_light_invariant_features_proved_with(
+                &terrain,
+                &stage,
+                &BTreeSet::from([neighbor]),
+                &mut fixture_state,
+            )
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+
+    let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+    Arc::make_mut(&mut input.terrain.world)
+        .saved_block_ticks
+        .entry(original)
+        .or_default()
+        .push(SavedBlockTick {
+            block: "minecraft:stone".into(),
+            position: [0, 4, 0],
+            delay: 0,
+            priority: 0,
+        });
+    assert!(
+        input
+            .reconcile_light_invariant_features_with(&terrain, &stage, &mut fixture_state)
+            .is_err()
+    );
+    let mut stale = stage.clone();
+    Arc::make_mut(&mut stale.world).saved_block_entities.insert(
+        neighbor,
+        native_world::loaded::SavedBlockEntities::Unavailable,
+    );
+    let mut input = terrain.captured_postprocessing_feature_input(&stale)?;
+    let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+    SimpleBlockWorld::schedule_simple_tick(&mut region, [17, 4, 0])?;
+    region.finish()?;
+    assert!(
+        input
+            .reconcile_light_invariant_features_with(&terrain, &stale, &mut fixture_state)
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
     Ok(())
 }
 

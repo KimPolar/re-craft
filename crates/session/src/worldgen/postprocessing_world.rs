@@ -24,6 +24,8 @@ use super::{
     },
 };
 
+#[path = "postprocessing_world_ticks.rs"]
+mod feature_ticks;
 #[path = "postprocessing_world_sulfur.rs"]
 mod sulfur;
 
@@ -1313,14 +1315,13 @@ impl CapturedPostprocessingFeatureInput {
                 && before.missing_chunks == after.missing_chunks,
             "feature world metadata needs separate reconciliation"
         );
-        ensure!(
-            before.saved_block_ticks == after.saved_block_ticks,
-            "feature protochunk block ticks need separate reconciliation"
-        );
-        ensure!(
-            before.saved_fluid_ticks == after.saved_fluid_ticks,
-            "feature protochunk fluid ticks need separate reconciliation"
-        );
+        let (block_ticks, fluid_ticks) = feature_ticks::validate_proto_ticks(
+            &terrain.world,
+            before,
+            after,
+            &self.converted,
+            light_only,
+        )?;
         ensure!(
             before.saved_block_entities == after.saved_block_entities
                 && before.live_block_entities == after.live_block_entities,
@@ -1374,7 +1375,11 @@ impl CapturedPostprocessingFeatureInput {
                             super::CapturedFeatureWriteKind::DirectSection
                         )
                     ),
-                "feature block updates need callback reconciliation"
+                "feature block updates need callback reconciliation at {:?}: {} -> {} (converted: {})",
+                write.position,
+                old.name,
+                new.name,
+                write.converted
             );
             ensure!(
                 (if sulfur_write {
@@ -1491,7 +1496,7 @@ impl CapturedPostprocessingFeatureInput {
         for (pos, marks) in changed_marks {
             next_terrain.feature_postprocessing.insert(pos, marks);
         }
-        if !changed_protochunks.is_empty() {
+        if !changed_protochunks.is_empty() || !block_ticks.is_empty() || !fluid_ticks.is_empty() {
             let baseline = Arc::make_mut(&mut next_terrain.world);
             ensure!(
                 baseline.adopt_registries_snapshot(&world.registries_snapshot()),
@@ -1559,6 +1564,16 @@ impl CapturedPostprocessingFeatureInput {
                 baseline
                     .restore_chunk_view_from(&world, position)
                     .context("cannot restore feature protochunk into terrain")?;
+            }
+            for position in block_ticks {
+                baseline
+                    .saved_block_ticks
+                    .insert(position, after.saved_block_ticks[&position].clone());
+            }
+            for position in fluid_ticks {
+                baseline
+                    .saved_fluid_ticks
+                    .insert(position, after.saved_fluid_ticks[&position].clone());
             }
         }
 

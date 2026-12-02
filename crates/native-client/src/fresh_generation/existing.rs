@@ -315,6 +315,13 @@ fn saved_pieces_may_touch_chunk(
         &native_session::worldgen::saved_structure_starts::RestoredStructurePiece,
     ) -> Result<native_core::beardifier::BoundingBox>,
 ) -> Result<bool> {
+    bounds_may_touch_chunk(target, pieces.iter().map(&mut bounds))
+}
+
+fn bounds_may_touch_chunk(
+    target: native_world::loaded::ChunkPos,
+    bounds: impl IntoIterator<Item = Result<native_core::beardifier::BoundingBox>>,
+) -> Result<bool> {
     let min_x = target
         .x
         .checked_mul(16)
@@ -330,8 +337,8 @@ fn saved_pieces_may_touch_chunk(
         .checked_add(15)
         .context("structure chunk Z overflow")?;
     let mut touches = false;
-    for piece in pieces {
-        let bounds = bounds(piece)?;
+    for bounds in bounds {
+        let bounds = bounds?;
         touches |= bounds.min[0] <= max_x
             && bounds.max[0] >= min_x
             && bounds.min[2] <= max_z
@@ -493,6 +500,67 @@ enum SavedStructureUpdates {
 }
 
 impl SavedStructurePlan {
+    /// Java mineshafts have a no-op after-place hook. If none of the current
+    /// pieces intersects this chunk, their shared random stream is unchanged.
+    /// Resolve the active type as data packs may replace a named structure.
+    fn only_disjoint_saved_mineshafts(
+        &self,
+        target: native_world::loaded::ChunkPos,
+        resources: &mut impl ResourceProvider,
+    ) -> Result<bool> {
+        if self.mineshafts.is_empty()
+            || !self.starts.is_empty()
+            || !self.ocean_ruins.is_empty()
+            || !self.portals.is_empty()
+            || !self.generated.is_empty()
+            || self.schedule.is_none()
+        {
+            return Ok(false);
+        }
+        let mut seen = BTreeSet::new();
+        let mut seen_ids = BTreeSet::new();
+        for (id, keys) in &self.order {
+            if keys.is_empty() || !seen_ids.insert(id) {
+                return Ok(false);
+            }
+            let path = format!("data/{}/worldgen/structure/{}.json", id.namespace, id.path);
+            let Some(data) = resources.read_data(&path)? else {
+                return Ok(false);
+            };
+            let definition: Value = serde_json::from_slice(&data)
+                .with_context(|| format!("invalid structure {path}"))?;
+            let is_mineshaft = definition
+                .get("type")
+                .and_then(Value::as_str)
+                .and_then(|value| ResourceId::parse(value).ok())
+                .is_some_and(|kind| kind.namespace == "minecraft" && kind.path == "mineshaft");
+            if !is_mineshaft {
+                return Ok(false);
+            }
+            for key in keys {
+                if &key.0 != id || !seen.insert(key) {
+                    return Ok(false);
+                }
+                let Some(start) = self.mineshafts.get(key) else {
+                    return Ok(false);
+                };
+                if start.placement.pieces.is_empty()
+                    || bounds_may_touch_chunk(
+                        target,
+                        start
+                            .placement
+                            .pieces
+                            .iter()
+                            .map(|piece| Ok(piece.piece.bounds)),
+                    )?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(seen.len() == self.mineshafts.len())
+    }
+
     fn needs_mineshaft(&self) -> bool {
         !self.mineshafts.is_empty()
             || self.generated.values().any(|start| {
@@ -9440,15 +9508,28 @@ impl PreparedExistingGenerator {
                 key,
                 Some(&batch.generated_starts),
             )?;
-            ensure!(
-                plan.order.is_empty()
-                    && plan.starts.is_empty()
-                    && plan.mineshafts.is_empty()
-                    && plan.ocean_ruins.is_empty()
-                    && plan.portals.is_empty()
-                    && plan.generated.is_empty(),
-                "interrupted feature pass needs structure placement"
-            );
+            let no_structures = plan.order.is_empty()
+                && plan.starts.is_empty()
+                && plan.mineshafts.is_empty()
+                && plan.ocean_ruins.is_empty()
+                && plan.portals.is_empty()
+                && plan.generated.is_empty();
+            let no_structure_effect = no_structures
+                || plan.only_disjoint_saved_mineshafts(position, &mut self.resources)?;
+            if !no_structure_effect {
+                #[cfg(debug_assertions)]
+                bail!(
+                    "interrupted feature pass needs structure placement at {position:?}: {:?} (saved treasure {}, mineshafts {}, ocean ruins {}, portals {}, generated {})",
+                    plan.order,
+                    plan.starts.len(),
+                    plan.mineshafts.len(),
+                    plan.ocean_ruins.len(),
+                    plan.portals.len(),
+                    plan.generated.len()
+                );
+                #[cfg(not(debug_assertions))]
+                bail!("interrupted feature pass needs structure placement");
+            }
         }
 
         let captured = self.context.inputs().sources().chunks();
@@ -16069,7 +16150,9 @@ mod tests {
                 Ok(None)
             }
             fn read_data(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
-                Ok(Some(br#"{"step":"underground_structures"}"#.to_vec()))
+                Ok(Some(
+                    br#"{"step":"underground_structures","type":"minecraft:mineshaft"}"#.to_vec(),
+                ))
             }
             fn list_data(&mut self, _: &str) -> Result<Vec<ResourceId>> {
                 Ok(vec![ResourceId::parse("example:mine")?])
@@ -16132,8 +16215,49 @@ mod tests {
             ocean_ruins: BTreeMap::new(),
             portals: BTreeMap::new(),
             generated: BTreeMap::new(),
-            order: vec![(id, vec![key.clone()])],
+            order: vec![(id.clone(), vec![key.clone()])],
         };
+        let far = ChunkPos { x: 2, z: 2 };
+        assert!(plan.only_disjoint_saved_mineshafts(far, &mut Data)?);
+        assert!(!plan.only_disjoint_saved_mineshafts(pos, &mut Data)?);
+        assert!(
+            plan.only_disjoint_saved_mineshafts(ChunkPos { x: i32::MAX, z: 0 }, &mut Data)
+                .is_err()
+        );
+
+        struct Override(&'static str);
+        impl ResourceProvider for Override {
+            fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn read_data(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+                Ok(Some(self.0.as_bytes().to_vec()))
+            }
+        }
+        assert!(!plan.only_disjoint_saved_mineshafts(
+            far,
+            &mut Override(r#"{"type":"minecraft:ocean_ruin"}"#),
+        )?);
+        assert!(
+            plan.only_disjoint_saved_mineshafts(far, &mut Override("invalid json"))
+                .is_err()
+        );
+        plan.order.push((id, vec![key.clone()]));
+        assert!(!plan.only_disjoint_saved_mineshafts(far, &mut Data)?);
+        plan.order.pop();
+
+        let original_bounds = plan.mineshafts[&key].placement.pieces[0].piece.bounds;
+        plan.mineshafts.get_mut(&key).unwrap().placement.pieces[0]
+            .piece
+            .bounds = BoundingBox::new([32, 1000, 32], [33, 1001, 33]).unwrap();
+        assert!(!plan.only_disjoint_saved_mineshafts(far, &mut Data)?);
+        plan.mineshafts.get_mut(&key).unwrap().placement.pieces[0]
+            .piece
+            .bounds = original_bounds;
+        let pieces = std::mem::take(&mut plan.mineshafts.get_mut(&key).unwrap().placement.pieces);
+        assert!(!plan.only_disjoint_saved_mineshafts(far, &mut Data)?);
+        plan.mineshafts.get_mut(&key).unwrap().placement.pieces = pieces;
+
         let mixed = plan.planned_mixed()?;
         assert!(matches!(
             mixed[0].starts[0],
@@ -16229,6 +16353,7 @@ mod tests {
         );
         for structure in [
             "minecraft:mineshaft",
+            "minecraft:mineshaft_mesa",
             "minecraft:ocean_ruin_cold",
             "minecraft:ocean_ruin_warm",
         ] {
@@ -16263,7 +16388,10 @@ mod tests {
             assert_eq!(results.len(), cases.len());
             for (index, (min, max)) in cases.into_iter().enumerate() {
                 let target = ChunkPos { x: -1, z: 2 };
-                let may_touch = if structure == "minecraft:mineshaft" {
+                let may_touch = if matches!(
+                    structure,
+                    "minecraft:mineshaft" | "minecraft:mineshaft_mesa"
+                ) {
                     let piece = RestoredStructurePiece::Mineshaft(SavedMineshaftPiece {
                         piece: MineshaftGraphPiece {
                             bounds: BoundingBox::new(min, max).map_err(anyhow::Error::msg)?,

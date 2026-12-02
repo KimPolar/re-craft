@@ -700,6 +700,11 @@ pub struct SavedPoiRecord {
 }
 
 impl SavedEntityChunk {
+    /// Validate the original entity-region document without cloning its NBT.
+    pub fn validate_document(document: &NamedTag, position: ChunkPos) -> Result<()> {
+        validate_entity_chunk_document(document, position)
+    }
+
     /// Decode and validate an entity document for its containing chunk.
     pub fn from_document(document: NamedTag, position: ChunkPos) -> Result<Self> {
         decode_entity_chunk(document, position)
@@ -3137,10 +3142,10 @@ pub(crate) fn decode_poi_chunk(document: NamedTag, expected: ChunkPos) -> Result
     })
 }
 
-pub(crate) fn decode_entity_chunk(
-    document: NamedTag,
+fn validate_entity_chunk_document(
+    document: &NamedTag,
     expected: ChunkPos,
-) -> Result<SavedEntityChunk> {
+) -> Result<()> {
     use crate::nbt::TagType;
     let Tag::Compound(fields) = &document.value else {
         bail!("entity chunk must be a compound");
@@ -3192,6 +3197,14 @@ pub(crate) fn decode_entity_chunk(
         }) if values.is_empty() => {}
         _ => bail!("entity chunk Entities must be a list of compounds"),
     }
+    Ok(())
+}
+
+pub(crate) fn decode_entity_chunk(
+    document: NamedTag,
+    expected: ChunkPos,
+) -> Result<SavedEntityChunk> {
+    validate_entity_chunk_document(&document, expected)?;
     Ok(SavedEntityChunk {
         position: expected,
         document: Arc::new(document),

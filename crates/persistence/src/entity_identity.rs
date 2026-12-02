@@ -1,6 +1,6 @@
 //! Validate UUIDs in observed entity records without authorizing a save.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -18,13 +18,13 @@ impl<'a> EntityIdentityIndex<'a> {
     /// Add independent records, rejecting any existing UUID. Failure leaves
     /// the index unchanged, including when a nested passenger is invalid.
     pub fn add_disjoint(&mut self, records: &'a [Tag]) -> Result<()> {
-        self.add_records(records, false)
+        self.add_records(records, false, |_| {})
     }
 
     /// Merge another view of the same records. Repeated UUIDs must have the
     /// exact same NBT representation; duplicates inside this view are rejected.
     pub fn merge_equivalent_snapshot(&mut self, records: &'a [Tag]) -> Result<()> {
-        self.add_records(records, true)
+        self.add_records(records, true, |_| {})
     }
 
     /// Read one independent entity-list field from a captured NBT document.
@@ -32,6 +32,20 @@ impl<'a> EntityIdentityIndex<'a> {
     /// that the document format and capture make its absence meaningful.
     pub fn add_disjoint_document(&mut self, document: &'a NamedTag, field: &str) -> Result<()> {
         self.add_disjoint(document_records(document, field)?)
+    }
+
+    /// Add one independent document and return its UUIDs, including passengers.
+    /// A validation failure leaves the index unchanged.
+    pub fn add_disjoint_document_ids(
+        &mut self,
+        document: &'a NamedTag,
+        field: &str,
+    ) -> Result<BTreeSet<[i32; 4]>> {
+        let mut ids = BTreeSet::new();
+        self.add_records(document_records(document, field)?, false, |uuid| {
+            ids.insert(uuid);
+        })?;
+        Ok(ids)
     }
 
     /// Merge a second view only after its source identity has been established
@@ -54,7 +68,12 @@ impl<'a> EntityIdentityIndex<'a> {
         self.records.keys().copied()
     }
 
-    fn add_records(&mut self, records: &'a [Tag], equivalent: bool) -> Result<()> {
+    fn add_records(
+        &mut self,
+        records: &'a [Tag],
+        equivalent: bool,
+        mut accepted: impl FnMut([i32; 4]),
+    ) -> Result<()> {
         let mut pending: Vec<_> = records.iter().collect();
         let mut added = BTreeMap::new();
         while let Some(record) = pending.pop() {
@@ -104,6 +123,7 @@ impl<'a> EntityIdentityIndex<'a> {
             );
         }
         for (uuid, record) in added {
+            accepted(uuid);
             self.records.entry(uuid).or_insert(Some(record));
         }
         Ok(())
@@ -284,11 +304,15 @@ mod tests {
             value: Tag::Compound(vec![]),
         };
         let mut ids = EntityIdentityIndex::default();
-        ids.add_disjoint_document(&source, "entities")?;
+        assert_eq!(
+            ids.add_disjoint_document_ids(&source, "entities")?,
+            BTreeSet::from([id])
+        );
         assert!(
-            ids.add_disjoint_document(&sidecar_view, "Entities")
+            ids.add_disjoint_document_ids(&sidecar_view, "Entities")
                 .is_err()
         );
+        assert_eq!(ids.ids().collect::<BTreeSet<_>>(), BTreeSet::from([id]));
         ids.merge_equivalent_document(&sidecar_view, "Entities")?;
         assert!(ids.add_disjoint_document(&duplicate, "entities").is_err());
         assert!(ids.add_disjoint_document(&malformed, "entities").is_err());

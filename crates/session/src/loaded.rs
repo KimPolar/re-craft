@@ -77,6 +77,10 @@ mod sugar_cane;
 #[path = "loaded_cactus.rs"]
 mod cactus;
 
+#[path = "loaded_generation_entity_ids.rs"]
+mod generation_entity_ids;
+pub use generation_entity_ids::TrackedGenerationEntityIdentities;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{

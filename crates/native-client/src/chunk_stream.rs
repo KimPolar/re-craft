@@ -24,6 +24,9 @@ use native_session::{
 };
 use native_world::loaded::{ChunkPos, World};
 
+#[path = "chunk_stream_feature_worker.rs"]
+pub(crate) mod feature_worker;
+
 type Defaults = BTreeMap<String, BTreeMap<String, String>>;
 type Window = (ChunkPos, u32);
 

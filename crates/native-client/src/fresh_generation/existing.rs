@@ -9,6 +9,10 @@ use native_session::worldgen::{
     CapturedGenerationLightEngine, CapturedGenerationLightView, schedule::GenerationSchedule,
 };
 
+#[cfg(all(test, target_os = "windows"))]
+#[path = "existing_feature_resume_tests.rs"]
+mod feature_resume_tests;
+
 /// A generator bound to the exact captured inputs from which it was prepared.
 /// Bind the captured inputs with `add_save_dependencies` when saving.
 /// Live state and generation completeness still need independent checks.
@@ -1881,6 +1885,24 @@ impl CapturedPostprocessingProof {
         converted.heightmap_revision = converted
             .heightmap_revision
             .rebase_after_append(proof, before, after)?;
+        converted.revision = Arc::clone(revision);
+        Ok(())
+    }
+
+    fn rebase_after_features(
+        &mut self,
+        proof: &native_session::worldgen::GeneratedLightInvariantFeatureProof,
+        before: &native_session::worldgen::CarvedTerrainWorld,
+        after: &native_session::worldgen::CarvedTerrainWorld,
+        revision: &Arc<()>,
+    ) -> Result<()> {
+        let converted = match self {
+            Self::Empty(converted) => converted,
+            Self::Planned(converted) => &mut converted.proof,
+        };
+        converted.heightmap_revision = converted
+            .heightmap_revision
+            .rebase_after_light_invariant_features(proof, before, after)?;
         converted.revision = Arc::clone(revision);
         Ok(())
     }
@@ -9328,6 +9350,228 @@ impl PreparedExistingGenerator {
             spawn.lit_mut().bind_expanded_terrain(&revision, heightmaps);
         }
         Ok(())
+    }
+
+    /// Advance a feature-ready neighbor while the earlier callbacks are
+    /// paused. This preserves their spawn, tick and observed-light histories;
+    /// the result is still private and does not authorize publishing or saving.
+    /// Structure placement and non-light-invariant effects must be reconciled
+    /// separately before they can be admitted here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_captured_features_during_postprocessing(
+        &mut self,
+        batch: &mut CapturedTerrainBatch,
+        light: &mut CapturedStagedLight,
+        stage: &mut CapturedMixedPostprocessingStage,
+        spawns: &mut [CapturedCompletedSpawn],
+        features: &mut CapturedObservedFeatureProvenance,
+        position: native_world::loaded::ChunkPos,
+        spawn_inputs: CapturedCreatureSpawnInputs<'_>,
+        post_inputs: CapturedPostprocessingInputs<'_>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<bool>> {
+        use native_session::worldgen::schedule::GenerationStage;
+
+        check()?;
+        ensure!(
+            Arc::ptr_eq(&self.identity, &batch.identity)
+                && light.matches_batch(batch)
+                && stage.waiting_neighbor.is_some()
+                && stage.retry_target.is_some()
+                && stage.matches_state(batch, light, post_inputs)
+                && features.matches_batch(batch)
+                && features.matches_light(batch, light)
+                && !features.feature_order.contains(&position)
+                && !spawns.is_empty()
+                && spawns
+                    .iter()
+                    .all(|spawn| spawn.matches_state(batch, light, spawn_inputs))
+                && spawn_inputs.spawn_mobs == post_inputs.spawn_mobs
+                && spawn_inputs.clocks == post_inputs.clocks
+                && post_inputs
+                    .border
+                    .is_none_or(|border| border == spawn_inputs.border),
+            "interrupted feature inputs are stale or incomplete"
+        );
+        batch.require_unfinished_features(position)?;
+        ensure!(
+            batch.schedule.ready(position, GenerationStage::Features)
+                && !batch.feature_entity_sources.completed.contains(&position),
+            "feature dependencies are incomplete or already finished"
+        );
+        self.context.packs().verify()?;
+        let key = native_persistence::world::ChunkPos {
+            x: position.x,
+            z: position.z,
+        };
+        let context = self.prepare_captured_decoration(batch, key)?;
+        if self.generate_structures {
+            let references = if let Some(generated) = batch.generated_references.get(&position) {
+                generated.references.clone()
+            } else {
+                let saved = self.restore_saved_structure_references(key)?;
+                validate_saved_decoration_references(&saved)?;
+                saved.references
+            };
+            let plan = self.prepare_captured_structure_plan_with_generated(
+                &batch.treasure_starts,
+                Some(&features.mineshaft_starts),
+                Some(&features.ocean_starts),
+                &references,
+                key,
+                Some(&batch.generated_starts),
+            )?;
+            ensure!(
+                plan.order.is_empty()
+                    && plan.starts.is_empty()
+                    && plan.mineshafts.is_empty()
+                    && plan.ocean_ruins.is_empty()
+                    && plan.portals.is_empty()
+                    && plan.generated.is_empty(),
+                "interrupted feature pass needs structure placement"
+            );
+        }
+
+        let captured = self.context.inputs().sources().chunks();
+        let mut positions = Vec::with_capacity(9);
+        for dz in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let x = position
+                    .x
+                    .checked_add(dx)
+                    .context("neighbor chunk X overflow")?;
+                let z = position
+                    .z
+                    .checked_add(dz)
+                    .context("neighbor chunk Z overflow")?;
+                let key = native_persistence::world::ChunkPos { x, z };
+                let expected = captured
+                    .get(&key)
+                    .context("terrain neighbor was not captured")?;
+                let source = batch
+                    .sources
+                    .get(&key)
+                    .context("terrain neighbor is missing")?;
+                match (&expected.terrain, source) {
+                    (None, None) => {}
+                    (Some(saved), Some(source)) if Arc::ptr_eq(&saved.document, source) => {}
+                    _ => bail!("terrain neighbor source differs"),
+                }
+                let selected = context
+                    .biomes
+                    .chunk([x, z])
+                    .context("decoration biome is missing")?;
+                let current = batch
+                    .biomes
+                    .chunk([x, z])
+                    .context("batch biome is missing")?;
+                ensure!(
+                    Arc::ptr_eq(selected, current),
+                    "decoration biome differs from batch"
+                );
+                positions.push(native_world::loaded::ChunkPos { x, z });
+            }
+        }
+        let entity_free = {
+            let evidence = self
+                .feature_entity_evidence
+                .as_ref()
+                .context("feature entity evidence is missing")?;
+            context
+                .plan(self)?
+                .features()
+                .iter()
+                .all(|feature| evidence.get(feature.feature) == Some(&true))
+        };
+        if self.heightmap_tags.is_none() {
+            let blocks = self.resources.vanilla_block_ids()?;
+            self.heightmap_tags = Some(native_resources::heightmap_tags::HeightmapTags::load(
+                &mut self.resources,
+                &blocks,
+            )?);
+        }
+        let mut input = batch
+            .terrain
+            .captured_postprocessing_feature_input(&stage.stage)?;
+        let tags = self
+            .heightmap_tags
+            .as_ref()
+            .context("heightmap tags are missing")?;
+        for &pos in &positions {
+            check()?;
+            if !input.terrain().is_converted_feature_chunk(pos)
+                && input.terrain().worldgen_heightmaps(pos).is_none()
+            {
+                input.prime_worldgen_heightmaps(pos, tags)?;
+            }
+        }
+        let CapturedGenerationLightEngine::Observed(engine) = &light.engine else {
+            bail!("interrupted features require observed light")
+        };
+        let mut schedule = batch.schedule.clone();
+        schedule.complete(position, GenerationStage::Features)?;
+        let (terrain, resumed, engine, placements, proof) = self
+            .with_saved_prepared_decoration_inner(
+                &context,
+                false,
+                false,
+                None,
+                |prepared, registry, _, _, _| {
+                    input.execute_prepared_with_observed_light_and_proof(
+                        &batch.terrain,
+                        &stage.stage,
+                        prepared,
+                        false,
+                        engine,
+                        registry,
+                    )
+                },
+            )?;
+        let revision = Arc::new(());
+        let spawn_heightmaps = spawns
+            .iter()
+            .map(|spawn| {
+                spawn
+                    .lit()
+                    .heightmap_revision()
+                    .rebase_after_light_invariant_features(&proof, &batch.terrain, &terrain)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut proofs = stage.proofs.clone();
+        for entry in proofs.values_mut() {
+            entry.rebase_after_features(&proof, &batch.terrain, &terrain, &revision)?;
+        }
+        let world = terrain.snapshot();
+        if let Some(context) = &features.observed_light_context {
+            ensure!(
+                context.chunks.iter().all(|(pos, original)| world
+                    .chunks
+                    .get(pos)
+                    .is_some_and(|current| Arc::ptr_eq(original, current))),
+                "feature changed saved light context"
+            );
+        }
+        check()?;
+        self.context.packs().verify()?;
+        check()?;
+        features.feature_order.reserve(1);
+
+        batch.schedule = schedule;
+        batch.terrain = terrain;
+        batch.feature_entity_sources.complete(position, entity_free);
+        batch.revision = Arc::clone(&revision);
+        light.revision = Arc::clone(&revision);
+        light.engine = CapturedGenerationLightEngine::Observed(engine);
+        stage.proofs = proofs;
+        stage.stage = resumed;
+        for (spawn, heightmaps) in spawns.iter_mut().zip(spawn_heightmaps) {
+            spawn.lit_mut().bind_expanded_terrain(&revision, heightmaps);
+        }
+        features.feature_order.push(position);
+        if let Some(context) = &mut features.observed_light_context {
+            context.world = world;
+        }
+        Ok(placements)
     }
 
     /// Build a source-bound partial structure draft. No status, terrain,
@@ -19046,6 +19290,7 @@ mod tests {
         let context = actual.prepare_captured_decoration(&batch, saved_target)?;
         assert_eq!(context.plan(&actual)?.features().len(), 1);
         assert!(batch.schedule().ready(target, GenerationStage::Features));
+        feature_resume_tests::check_interrupted_features(&mut actual, &batch, target, second)?;
         let marker = [target.x * 16 + 8, lighting.min_y + 8, target.z * 16 + 8];
         assert_ne!(
             world.block(marker[0], marker[1], marker[2]).unwrap().name,

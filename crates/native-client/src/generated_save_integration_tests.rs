@@ -4771,6 +4771,119 @@ fn verify_expanded_neighbor_terrain(
             },
         "joined terrain changed fluid postprocessing"
     );
+    let mut prepared = prepared;
+    let ready = prepared.ready_features();
+    if let Some(position) = ready
+        .iter()
+        .copied()
+        .find(|position| *position == prepared.neighbor())
+        .or_else(|| ready.first().copied())
+    {
+        use crate::chunk_stream::feature_worker::{
+            MissingNeighborFeatureResult, MissingNeighborFeatureWorker,
+        };
+        let before_feature = prepared.terrain_snapshot();
+        let before_feature_ticks = prepared.postprocessing_ticks();
+        let mut worker = MissingNeighborFeatureWorker::start(
+            prepared,
+            streamer,
+            session,
+            post_inputs.clone(),
+            position,
+        )
+        .map_err(|failure| failure.error)?;
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let (result, needs_replay) = loop {
+            runtime.update(session, streamer, Duration::ZERO)?;
+            check(runtime, streamer, session)?;
+            if let Some(result) = worker.try_result(streamer, session, &post_inputs)? {
+                break match result {
+                    MissingNeighborFeatureResult::Completed {
+                        prepared,
+                        placements,
+                    } => {
+                        eprintln!(
+                            "neighbor {position:?} completed {} feature placements",
+                            placements.len()
+                        );
+                        (prepared, false)
+                    }
+                    MissingNeighborFeatureResult::NeedsTickReplay {
+                        prepared,
+                        placements,
+                    } => {
+                        eprintln!(
+                            "neighbor {position:?} completed {} feature placements before tick replay",
+                            placements.len()
+                        );
+                        (prepared, true)
+                    }
+                    MissingNeighborFeatureResult::Failed {
+                        prepared,
+                        error,
+                        needs_tick_replay,
+                    } => {
+                        ensure!(
+                            Arc::ptr_eq(&before_feature, &prepared.terrain_snapshot())
+                                && prepared.postprocessing_ticks() == before_feature_ticks,
+                            "failed neighbor features changed the paused pass"
+                        );
+                        eprintln!("neighbor {position:?} features remain incomplete: {error:#}");
+                        (prepared, needs_tick_replay)
+                    }
+                };
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "neighbor feature worker timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        prepared = if needs_replay {
+            let (paused, live) = result.into_replay_parts(streamer, session, &post_inputs)?;
+            let mut replay = MissingGenerationPausedTickReplayWorker::start(
+                paused,
+                streamer,
+                session,
+                post_inputs.clone(),
+            )
+            .map_err(|failure| failure.error)?;
+            let deadline = Instant::now() + Duration::from_secs(180);
+            let replayed = loop {
+                runtime.update(session, streamer, Duration::ZERO)?;
+                check(runtime, streamer, session)?;
+                if let Some(result) = replay.try_result(streamer, session, &post_inputs)? {
+                    match result {
+                        MissingGenerationPausedTickReplayResult::Completed(replayed) => {
+                            break replayed;
+                        }
+                        MissingGenerationPausedTickReplayResult::Failed { error, .. } => {
+                            return Err(error);
+                        }
+                        _ => anyhow::bail!("neighbor feature replay returned another result"),
+                    }
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "neighbor feature tick replay timed out"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let (paused, replayed_ticks) = replayed
+                .into_checked_parts(streamer, session, &post_inputs)
+                .map_err(|failure| failure.error)?;
+            crate::generation_staging::discard_async(replayed_ticks);
+            live.bind_replayed(paused, streamer, session, post_inputs.clone())?
+        } else {
+            result
+        };
+        ensure!(
+            prepared.is_current(streamer, session, &post_inputs),
+            "neighbor feature worker lost its live inputs"
+        );
+    } else {
+        eprintln!("no neighbor feature is ready after joining terrain");
+    }
     let duplicate = match MissingNeighborTerrainJoinWorker::start(
         prepared,
         streamer,

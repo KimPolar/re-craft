@@ -27,6 +27,19 @@ impl<'a> EntityIdentityIndex<'a> {
         self.add_records(records, true)
     }
 
+    /// Read one independent entity-list field from a captured NBT document.
+    /// A missing field is treated as empty only when the caller has established
+    /// that the document format and capture make its absence meaningful.
+    pub fn add_disjoint_document(&mut self, document: &'a NamedTag, field: &str) -> Result<()> {
+        self.add_disjoint(document_records(document, field)?)
+    }
+
+    /// Merge a second view only after its source identity has been established
+    /// by the caller. Identical UUIDs must also have identical record NBT.
+    pub fn merge_equivalent_document(&mut self, document: &'a NamedTag, field: &str) -> Result<()> {
+        self.merge_equivalent_snapshot(document_records(document, field)?)
+    }
+
     /// Reserve an independently observed UUID whose complete NBT is absent.
     pub fn reserve(&mut self, uuid: [i32; 4]) -> Result<()> {
         ensure!(
@@ -94,6 +107,27 @@ impl<'a> EntityIdentityIndex<'a> {
             self.records.entry(uuid).or_insert(Some(record));
         }
         Ok(())
+    }
+}
+
+fn document_records<'a>(document: &'a NamedTag, field: &str) -> Result<&'a [Tag]> {
+    let Tag::Compound(fields) = &document.value else {
+        bail!("entity document root is not a compound")
+    };
+    let mut lists = fields.iter().filter(|(name, _)| name.matches(field));
+    let first = lists.next();
+    ensure!(lists.next().is_none(), "entity list field is duplicated");
+    match first.map(|(_, value)| value) {
+        None => Ok(&[]),
+        Some(Tag::List {
+            element_type: TagType::Compound,
+            values,
+        }) => Ok(values),
+        Some(Tag::List {
+            element_type: TagType::End,
+            values,
+        }) if values.is_empty() => Ok(values),
+        _ => bail!("entity document list has an invalid type"),
     }
 }
 
@@ -216,5 +250,50 @@ mod tests {
             assert!(ids.add_disjoint(std::slice::from_ref(case)).is_err());
             assert_eq!(ids.ids().count(), 0);
         }
+    }
+
+    #[test]
+    fn captured_entity_documents_reject_ambiguous_lists_and_conflicts() -> Result<()> {
+        let id = [1, 2, 3, 4];
+        let record = entity(id, vec![], -0.0);
+        let list = |values| Tag::List {
+            element_type: TagType::Compound,
+            values,
+        };
+        let source = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![("entities".into(), list(vec![record.clone()]))]),
+        };
+        let sidecar_view = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![("Entities".into(), list(vec![record]))]),
+        };
+        let duplicate = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![
+                ("entities".into(), list(vec![])),
+                ("entities".into(), list(vec![])),
+            ]),
+        };
+        let malformed = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![("entities".into(), Tag::Int(1))]),
+        };
+        let missing = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![]),
+        };
+        let mut ids = EntityIdentityIndex::default();
+        ids.add_disjoint_document(&source, "entities")?;
+        assert!(
+            ids.add_disjoint_document(&sidecar_view, "Entities")
+                .is_err()
+        );
+        ids.merge_equivalent_document(&sidecar_view, "Entities")?;
+        assert!(ids.add_disjoint_document(&duplicate, "entities").is_err());
+        assert!(ids.add_disjoint_document(&malformed, "entities").is_err());
+        ids.add_disjoint_document(&missing, "entities")?;
+        assert_eq!(ids.ids().collect::<BTreeSet<_>>(), BTreeSet::from([id]));
+        Ok(())
     }
 }

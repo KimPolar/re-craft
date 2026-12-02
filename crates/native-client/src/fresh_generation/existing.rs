@@ -1891,7 +1891,7 @@ impl CapturedPostprocessingProof {
 
     fn rebase_after_features(
         &mut self,
-        proof: &native_session::worldgen::GeneratedLightInvariantFeatureProof,
+        proof: &native_session::worldgen::GeneratedNoLightTaskFeatureProof,
         before: &native_session::worldgen::CarvedTerrainWorld,
         after: &native_session::worldgen::CarvedTerrainWorld,
         revision: &Arc<()>,
@@ -1902,7 +1902,7 @@ impl CapturedPostprocessingProof {
         };
         converted.heightmap_revision = converted
             .heightmap_revision
-            .rebase_after_light_invariant_features(proof, before, after)?;
+            .rebase_after_features_without_light_tasks(proof, before, after)?;
         converted.revision = Arc::clone(revision);
         Ok(())
     }
@@ -9553,7 +9553,7 @@ impl PreparedExistingGenerator {
                 spawn
                     .lit()
                     .heightmap_revision()
-                    .rebase_after_light_invariant_features(&proof, &batch.terrain, &terrain)
+                    .rebase_after_features_without_light_tasks(&proof, &batch.terrain, &terrain)
             })
             .collect::<Result<Vec<_>>>()?;
         let mut proofs = stage.proofs.clone();

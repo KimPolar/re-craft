@@ -287,6 +287,74 @@ impl QueuedGenerationLightEngine {
         Ok(rebound)
     }
 
+    /// Continue an observed revision across validated feature writes that did
+    /// not enqueue a light task. Light-changing callbacks are limited to the
+    /// previously proven, uninitialized arrivals held by this engine.
+    pub fn rebase_after_features_without_light_tasks(
+        &self,
+        proof: &super::GeneratedNoLightTaskFeatureProof,
+        before: &CarvedTerrainWorld,
+        after: &CarvedTerrainWorld,
+    ) -> Result<Self> {
+        ensure!(
+            Arc::ptr_eq(&proof.before, &before.world) && Arc::ptr_eq(&proof.after, &after.world),
+            "feature light proof is stale"
+        );
+        self.verify_terrain(before)?;
+        if let Some(context) = &self.feature_context {
+            ensure!(
+                context.auxiliary.is_disjoint(&proof.changed_protochunks),
+                "feature changed an auxiliary saved-light chunk"
+            );
+        }
+        for position in &proof.unlit_callbacks {
+            let context = self
+                .feature_context
+                .as_ref()
+                .context("unlit feature light context is missing")?;
+            ensure!(
+                context.unlit_arrivals.contains(position)
+                    && proof.changed_protochunks.contains(position)
+                    && !self.registered.contains_key(position)
+                    && !self.tracker.active_chunks().contains(position)
+                    && !self.tracker.has_pending_saved_data(*position)
+                    && !self.sky_sources.contains_key(position),
+                "feature chunk is no longer an unlit light arrival"
+            );
+            for world in [&before.world, &after.world] {
+                let chunk = world
+                    .chunks
+                    .get(position)
+                    .context("unlit feature light chunk is missing")?;
+                ensure!(
+                    chunk.position == *position
+                        && chunk.status.as_deref() == Some("minecraft:terrain")
+                        && !chunk.block_light_correct
+                        && chunk
+                            .sections
+                            .values()
+                            .all(|section| section.block_light.is_none()
+                                && section.sky_light.is_none()),
+                    "feature chunk acquired saved light or a later status"
+                );
+            }
+        }
+        let mut rebound =
+            self.rebase_generation_terrain_checked(before, &BTreeSet::new(), || Ok(()))?;
+        rebound.observed_world = Arc::clone(&after.world);
+        for (position, chunk) in &mut rebound.registered {
+            *chunk = Arc::clone(
+                after
+                    .world
+                    .chunks
+                    .get(position)
+                    .context("registered feature chunk is missing")?,
+            );
+        }
+        rebound.verify_terrain(after)?;
+        Ok(rebound)
+    }
+
     /// Add the saved-world chunks needed by an observed light engine to a
     /// private generation snapshot. `unlit_arrivals` must contain only chunks
     /// proven absent from both the captured save and the observed world. The

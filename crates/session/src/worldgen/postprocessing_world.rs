@@ -749,10 +749,21 @@ pub struct GeneratedLightInvariantFeatureProof {
     pub(super) changed_protochunks: BTreeSet<ChunkPos>,
 }
 
+/// Evidence for feature effects that require no new light task. In addition
+/// to light-invariant writes, this can include explicitly validated writes to
+/// newly generated protochunks before light initialization. The originating
+/// observed light engine must independently validate those protochunks.
+pub struct GeneratedNoLightTaskFeatureProof {
+    pub(super) before: Arc<World>,
+    pub(super) after: Arc<World>,
+    pub(super) changed_protochunks: BTreeSet<ChunkPos>,
+    pub(super) unlit_callbacks: BTreeSet<ChunkPos>,
+}
+
 /// A detached view of terrain after the captured LevelChunk conversions.
-/// Only the explicitly supported light-invariant feature effects can be
-/// reconciled into a new postprocessing draft; publishing requires further
-/// validation and all other effects remain unsupported.
+/// Only explicitly supported feature effects can be reconciled into a new
+/// postprocessing draft. Light-changing callbacks require an observed engine
+/// and a proven uninitialized protochunk; publication needs further validation.
 pub struct CapturedPostprocessingFeatureInput {
     terrain: super::CarvedTerrainWorld,
     source: Arc<World>,
@@ -1108,6 +1119,37 @@ impl CapturedPostprocessingFeatureInput {
         GeneratedPostprocessing,
         GeneratedLightInvariantFeatureProof,
     )> {
+        let (terrain, stage, proof) = self.reconcile_features_without_light_tasks_proved_with(
+            terrain,
+            stage,
+            light_only,
+            &BTreeSet::new(),
+            classify,
+        )?;
+        debug_assert!(proof.unlit_callbacks.is_empty());
+        Ok((
+            terrain,
+            stage,
+            GeneratedLightInvariantFeatureProof {
+                before: proof.before,
+                after: proof.after,
+                changed_protochunks: proof.changed_protochunks,
+            },
+        ))
+    }
+
+    fn reconcile_features_without_light_tasks_proved_with(
+        &self,
+        terrain: &super::CarvedTerrainWorld,
+        stage: &GeneratedPostprocessing,
+        light_only: &BTreeSet<ChunkPos>,
+        unlit_arrivals: &BTreeSet<ChunkPos>,
+        classify: &mut impl FnMut(&BlockState) -> Option<(bool, bool)>,
+    ) -> Result<(
+        super::CarvedTerrainWorld,
+        GeneratedPostprocessing,
+        GeneratedNoLightTaskFeatureProof,
+    )> {
         ensure!(
             self.has_current_block_snapshot(terrain, stage)
                 && self.has_current_tick_snapshot(stage)
@@ -1336,13 +1378,15 @@ impl CapturedPostprocessingFeatureInput {
         );
         let mut feature_writes = Vec::new();
         let mut changed_protochunks = BTreeSet::new();
+        let mut unlit_callbacks = BTreeSet::new();
         for write in combined.into_iter().skip(stage.edits.len()) {
             let [x, _, z] = write.position;
+            let position = ChunkPos {
+                x: x.div_euclid(16),
+                z: z.div_euclid(16),
+            };
             ensure!(
-                !light_only.contains(&ChunkPos {
-                    x: x.div_euclid(16),
-                    z: z.div_euclid(16),
-                }),
+                !light_only.contains(&position),
                 "feature wrote to an auxiliary saved-light chunk"
             );
             ensure!(
@@ -1367,8 +1411,39 @@ impl CapturedPostprocessingFeatureInput {
                         super::CapturedFeatureWriteKind::ChunkSetBlock
                     )
                 );
+            let unlit_water_write = !write.converted
+                && unlit_arrivals.contains(&position)
+                && matches!(old.name.as_str(), "minecraft:sulfur" | "minecraft:stone")
+                && old.properties.is_empty()
+                && new.name == "minecraft:water"
+                && new.properties.len() == 1
+                && new.properties.get("level").map(String::as_str) == Some("0")
+                && matches!(
+                    write.kind,
+                    CapturedGenerationWriteKind::Feature(
+                        super::CapturedFeatureWriteKind::ChunkSetBlock
+                    )
+                );
+            if unlit_water_write {
+                let chunk = before
+                    .chunks
+                    .get(&position)
+                    .context("unlit feature chunk is missing")?;
+                ensure!(
+                    chunk.status.as_deref() == Some("minecraft:terrain")
+                        && !chunk.block_light_correct
+                        && chunk
+                            .sections
+                            .values()
+                            .all(|section| section.block_light.is_none()
+                                && section.sky_light.is_none()),
+                    "feature water source is not an unlit terrain protochunk"
+                );
+                unlit_callbacks.insert(position);
+            }
             ensure!(
                 sulfur_write
+                    || unlit_water_write
                     || matches!(
                         write.kind,
                         CapturedGenerationWriteKind::Feature(
@@ -1388,17 +1463,16 @@ impl CapturedPostprocessingFeatureInput {
                 } else {
                     !old_entity && !new_entity
                 }) && old_air == new_air
-                    && native_world::block_light::same_light_behavior(old, new) == Some(true)
+                    && (!unlit_water_write || !old_air)
+                    && native_world::block_light::same_light_behavior(old, new)
+                        == Some(!unlit_water_write)
                     && native_world::poi::change(old, new).is_none(),
                 "feature transition needs light, POI or block-entity reconciliation"
             );
             if write.converted {
                 feature_writes.push(write);
             } else {
-                changed_protochunks.insert(ChunkPos {
-                    x: x.div_euclid(16),
-                    z: z.div_euclid(16),
-                });
+                changed_protochunks.insert(position);
             }
         }
         let entities = candidate
@@ -1675,10 +1749,11 @@ impl CapturedPostprocessingFeatureInput {
                 .filter(|(pos, _)| !self.converted.contains(pos))
                 .map(|(&pos, heights)| (pos, Arc::clone(heights))),
         );
-        let proof = GeneratedLightInvariantFeatureProof {
+        let proof = GeneratedNoLightTaskFeatureProof {
             before: Arc::clone(&terrain.world),
             after: Arc::clone(&next_terrain.world),
             changed_protochunks,
+            unlit_callbacks,
         };
         Ok((next_terrain, result, proof))
     }
@@ -1953,7 +2028,7 @@ impl CapturedPostprocessingFeatureInput {
         GeneratedPostprocessing,
         super::QueuedGenerationLightEngine,
         Vec<bool>,
-        GeneratedLightInvariantFeatureProof,
+        GeneratedNoLightTaskFeatureProof,
     )> {
         self.execute_prepared_with_observed_light_using(
             terrain,
@@ -1986,7 +2061,7 @@ impl CapturedPostprocessingFeatureInput {
         GeneratedPostprocessing,
         super::QueuedGenerationLightEngine,
         Vec<bool>,
-        GeneratedLightInvariantFeatureProof,
+        GeneratedNoLightTaskFeatureProof,
     )> {
         ensure!(
             self.has_current_block_snapshot(terrain, stage)
@@ -2048,17 +2123,23 @@ impl CapturedPostprocessingFeatureInput {
                 .restore_chunk_view_from(&stage.world, pos)
                 .context("cannot restore auxiliary saved-light chunk")?;
         }
+        let empty_arrivals = BTreeSet::new();
+        let arrivals = engine
+            .feature_context
+            .as_ref()
+            .map_or(&empty_arrivals, |context| &context.unlit_arrivals);
         let (next_terrain, next_stage, proof) = self
-            .reconcile_light_invariant_features_proved_with(
+            .reconcile_features_without_light_tasks_proved_with(
                 terrain,
                 stage,
                 &light_only,
+                arrivals,
                 classify,
             )?;
         // This also validates retained and queued saved-light history before
         // cloning or returning any updated engine state.
         let rebound =
-            engine.rebase_after_light_invariant_features(&proof, terrain, &next_terrain)?;
+            engine.rebase_after_features_without_light_tasks(&proof, terrain, &next_terrain)?;
         Ok((next_terrain, next_stage, rebound, placements, proof))
     }
 }

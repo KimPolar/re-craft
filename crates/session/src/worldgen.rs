@@ -140,9 +140,9 @@ pub use ore::{
 pub use postprocessing_world::{
     CapturedGenerationBlockWrite, CapturedGenerationWriteKind, CapturedPostprocessingFeatureInput,
     CapturedTerrainAppend, GeneratedLavaRules, GeneratedLightInvariantFeatureProof,
-    GeneratedPostprocessing, GeneratedTerrainAppendProof, InitialBonusChestAttempt,
-    PostprocessedGeneratedRegion, PostprocessedTickRebase, PostprocessingAttempt,
-    PreparedPostprocessedTickRebase,
+    GeneratedNoLightTaskFeatureProof, GeneratedPostprocessing, GeneratedTerrainAppendProof,
+    InitialBonusChestAttempt, PostprocessedGeneratedRegion, PostprocessedTickRebase,
+    PostprocessingAttempt, PreparedPostprocessedTickRebase,
 };
 pub use terrain_batch::{
     FreshBatchLight, FreshTerrainBatch, PostprocessedChunkComponents, PostprocessedChunkDraft,

@@ -878,6 +878,24 @@ impl GeneratedHeightmapRevision {
         self.rebase_unchanged_chunk(before, after)
     }
 
+    /// Retain an earlier heightmap only when the reconciled feature pass did
+    /// not change this chunk or its maps. Light and spawn ordering still need
+    /// independent validation by the caller.
+    pub fn rebase_after_features_without_light_tasks(
+        &self,
+        proof: &super::GeneratedNoLightTaskFeatureProof,
+        before: &super::CarvedTerrainWorld,
+        after: &super::CarvedTerrainWorld,
+    ) -> Result<Self> {
+        ensure!(
+            Arc::ptr_eq(&proof.before, &before.world)
+                && Arc::ptr_eq(&proof.after, &after.world)
+                && self.is_current(before),
+            "feature heightmap proof is stale"
+        );
+        self.rebase_unchanged_chunk(before, after)
+    }
+
     fn rebase_unchanged_chunk(
         &self,
         before: &super::CarvedTerrainWorld,

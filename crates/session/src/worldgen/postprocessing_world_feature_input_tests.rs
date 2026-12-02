@@ -2639,6 +2639,129 @@ fn appended_unlit_terrain_preserves_observed_light_and_rejects_stale_inputs() ->
     Ok(())
 }
 
+#[test]
+fn interrupted_unlit_water_features_preserve_observed_light() -> Result<()> {
+    use native_resources::lake_feature::LakeWorld;
+
+    fn check(source: &str, has_sky: bool) -> Result<()> {
+        struct WaterTags;
+        impl ResourceProvider for WaterTags {
+            fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+
+            fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+                Ok(path.contains("blocks_motion_in_heightmap").then(|| {
+                br#"{"values":["minecraft:stone","minecraft:sulfur","minecraft:bee_nest","minecraft:beehive"]}"#.to_vec()
+            }))
+            }
+        }
+        let (terrain, stage, original) = fixture(true, "none");
+        let neighbor = ChunkPos { x: 1, z: 0 };
+        let retained = ChunkPos { x: 5, z: 0 };
+        let engine = observed_feature_light(&terrain, &[original], retained, has_sky)?;
+        let mut added = stone_feature_neighbor(neighbor);
+        let source_id = added.world.intern_state(BlockState {
+            name: format!("minecraft:{source}"),
+            properties: Default::default(),
+        });
+        Arc::make_mut(
+            Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap())
+                .sections
+                .get_mut(&0)
+                .unwrap(),
+        )
+        .blocks
+        .as_mut()
+        .unwrap()
+        .fill(source_id);
+        let mut append = terrain.begin_captured_postprocessing_append(&stage)?;
+        append.insert(&added)?;
+        let (expanded, stage, append_proof) = append.finish()?;
+        let engine = engine.rebase_after_unlit_terrain_append(
+            &append_proof,
+            &terrain,
+            &expanded,
+            &BTreeSet::from([neighbor]),
+            || Ok(()),
+        )?;
+        let terrain = expanded;
+        let water = BlockState {
+            name: "minecraft:water".into(),
+            properties: [("level".into(), "0".into())].into(),
+        };
+        let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+        let tags = ore_tags();
+        let blocks = [
+            "air",
+            "stone",
+            "water",
+            "sulfur",
+            "diamond_block",
+            "bee_nest",
+            "beehive",
+        ]
+        .into_iter()
+        .map(|name| format!("minecraft:{name}"))
+        .collect();
+        let motion = HeightmapTags::load(&mut WaterTags, &blocks)?;
+        let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+        assert!(region.set_lake_block([16, 7, 0], &water)?);
+        region.finish()?;
+        let mut classify = |state: &BlockState| match state.name.as_str() {
+            "minecraft:water" | "minecraft:sulfur" => Some((false, false)),
+            _ => fixture_state(state),
+        };
+        assert!(
+            input
+                .reconcile_light_invariant_features_proved_with(
+                    &terrain,
+                    &stage,
+                    &BTreeSet::new(),
+                    &mut classify,
+                )
+                .is_err()
+        );
+        let (after, resumed, proof) = input.reconcile_features_without_light_tasks_proved_with(
+            &terrain,
+            &stage,
+            &BTreeSet::new(),
+            &BTreeSet::from([neighbor]),
+            &mut classify,
+        )?;
+        assert_eq!(after.world.block(16, 7, 0), Some(&water));
+        assert_eq!(resumed.world.block(16, 7, 0), Some(&water));
+        assert_eq!(
+            terrain.world.block(16, 7, 0).unwrap().name,
+            format!("minecraft:{source}")
+        );
+        assert_eq!(resumed.light_checks, stage.light_checks);
+        let rebound = engine.rebase_after_features_without_light_tasks(&proof, &terrain, &after)?;
+        assert!(rebound.verify_terrain(&after).is_ok());
+        assert!(rebound.tracker().snapshot() == engine.tracker().snapshot());
+        assert!(rebound.tracker().has_pending_saved_data(retained));
+        assert_eq!(rebound.sky_sources(), engine.sky_sources());
+        let mut registered = engine.clone();
+        registered
+            .registered
+            .insert(neighbor, Arc::clone(&terrain.world.chunks[&neighbor]));
+        assert!(
+            registered
+                .rebase_after_features_without_light_tasks(&proof, &terrain, &after)
+                .is_err()
+        );
+        assert!(engine.verify_terrain(&terrain).is_ok());
+        Ok(())
+    }
+
+    for source in ["sulfur", "stone"] {
+        for has_sky in [false, true] {
+            check(source, has_sky)?;
+        }
+    }
+    Ok(())
+}
+
 fn proto_feature_light_trace() -> Vec<String> {
     use crate::worldgen::schedule::GenerationStage;
 
@@ -3432,7 +3555,7 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
             &mut fixture_state,
         )?;
     assert_eq!(primed_placements, placements);
-    original_heightmaps.rebase_after_light_invariant_features(
+    original_heightmaps.rebase_after_features_without_light_tasks(
         &proof,
         &combined,
         &primed_terrain,

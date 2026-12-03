@@ -36,7 +36,9 @@ public class TreeGroundOracle {
       var litter=Blocks.LEAF_LITTER.defaultBlockState();
       var weighted=WeightedList.<BlockState>builder().add(litter,1).add(litter.setValue(LeafLitterBlock.FACING,net.minecraft.core.Direction.EAST).setValue(net.minecraft.world.level.block.SegmentableBlock.AMOUNT,3),2);
       var decorator=new PlaceOnGroundDecorator(30,2,1,Holder.direct(new WeightedStateProvider(weighted)));
-      var random=new WorldgenRandom(new XoroshiroRandomSource(seed));
+      net.minecraft.util.RandomSource random=args.length>0&&args[0].equals("legacy")
+          ? new net.minecraft.world.level.levelgen.LegacyRandomSource(seed)
+          : new WorldgenRandom(new XoroshiroRandomSource(seed));
       decorator.place(new TreeDecorator.Context(world,setter,random,logs,Set.of(),roots));
       out.printf("G %d %d %s R %d%n",seed,mode,String.join(";",writes),random.nextLong());
     }

@@ -36,6 +36,7 @@ pub mod enchantments;
 pub mod entity_category;
 pub mod entity_collision;
 pub mod feature_order;
+pub mod feature_random;
 pub mod fluid_environment;
 pub mod fluid_tags;
 pub mod freeze_feature;

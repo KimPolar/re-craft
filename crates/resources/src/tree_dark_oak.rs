@@ -1,18 +1,19 @@
 //! Java 26.3 dark oak trunk and foliage placement.
+use crate::feature_random::FeatureRandom;
 use anyhow::{Result, ensure};
 use native_core::random::DecorationRandom;
 
 use crate::tree_placers::FoliageAttachment;
 
-pub trait DarkOakTrunkWorld {
+pub trait DarkOakTrunkWorld<R: FeatureRandom = DecorationRandom> {
     fn is_air_or_leaves(&mut self, pos: [i32; 3]) -> Result<bool>;
-    fn place_soil(&mut self, pos: [i32; 3], random: &mut DecorationRandom) -> Result<()>;
-    fn place_log(&mut self, pos: [i32; 3], random: &mut DecorationRandom) -> Result<()>;
+    fn place_soil(&mut self, pos: [i32; 3], random: &mut R) -> Result<()>;
+    fn place_log(&mut self, pos: [i32; 3], random: &mut R) -> Result<()>;
 }
 
-pub fn place_dark_oak_trunk(
-    world: &mut impl DarkOakTrunkWorld,
-    random: &mut DecorationRandom,
+pub fn place_dark_oak_trunk<R: FeatureRandom>(
+    world: &mut impl DarkOakTrunkWorld<R>,
+    random: &mut R,
     origin: [i32; 3],
     height: i32,
 ) -> Result<Vec<FoliageAttachment>> {
@@ -80,12 +81,12 @@ pub fn place_dark_oak_trunk(
 
 /// Emit foliage attempts in Java's order. The callback performs validity and
 /// provider sampling so its random draws remain interleaved with row placement.
-pub fn place_dark_oak_foliage(
-    random: &mut DecorationRandom,
+pub fn place_dark_oak_foliage<R: FeatureRandom>(
+    random: &mut R,
     attachment: FoliageAttachment,
     radius: i32,
     offset_y: i32,
-    mut place: impl FnMut([i32; 3], &mut DecorationRandom) -> Result<()>,
+    mut place: impl FnMut([i32; 3], &mut R) -> Result<()>,
 ) -> Result<()> {
     ensure!(
         (0..=16).contains(&radius) && (0..=16).contains(&offset_y),
@@ -93,7 +94,7 @@ pub fn place_dark_oak_foliage(
     );
     let origin = offset(attachment.position, 0, offset_y, 0);
     let extra = i32::from(attachment.double_trunk);
-    let mut row = |random: &mut DecorationRandom, row_radius: i32, y: i32| -> Result<()> {
+    let mut row = |random: &mut R, row_radius: i32, y: i32| -> Result<()> {
         if row_radius < 0 {
             return Ok(());
         }

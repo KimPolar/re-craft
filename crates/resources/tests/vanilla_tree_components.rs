@@ -1,5 +1,5 @@
 use anyhow::Result;
-use native_core::random::DecorationRandom;
+use native_core::random::{DecorationRandom, LegacyRandom};
 use native_resources::{
     disk_feature::DiskWorld,
     ore_feature::OreWorld,
@@ -27,9 +27,35 @@ struct World {
     writes: Vec<String>,
 }
 
+fn place_with_random(
+    tree: &TreeFeature<State>,
+    world: &mut World,
+    seed: i64,
+    legacy: bool,
+) -> (bool, i64) {
+    if legacy {
+        let mut random = LegacyRandom::new(seed);
+        let placed = tree
+            .place_components(world, &mut random, [3, 3, -4])
+            .unwrap();
+        (placed, random.next_long())
+    } else {
+        let mut random = DecorationRandom::new(seed);
+        let placed = tree
+            .place_components(world, &mut random, [3, 3, -4])
+            .unwrap();
+        (placed, random.next_long())
+    }
+}
+
 #[test]
 #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
 fn bending_tree_components_match_java() {
+    check_bending_tree_components(false);
+    check_bending_tree_components(true);
+}
+
+fn check_bending_tree_components(legacy: bool) {
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
@@ -62,7 +88,8 @@ fn bending_tree_components_match_java() {
     let actual = run(Command::new(java.join("java.exe"))
         .arg("-classpath")
         .arg(&cp)
-        .arg("BendingTreeComponentsOracle"));
+        .arg("BendingTreeComponentsOracle")
+        .arg(if legacy { "legacy" } else { "worldgen" }));
     let mut expected = Vec::new();
     for seed in [0, 1, -1, 42, 987654321, i64::MIN] {
         for mode in 0..6 {
@@ -97,14 +124,11 @@ fn bending_tree_components_match_java() {
                     }
                     _ => {}
                 }
-                let mut random = DecorationRandom::new(seed);
-                let ok = tree
-                    .place_components(&mut world, &mut random, [3, 3, -4])
-                    .unwrap();
+                let (ok, next) = place_with_random(&tree, &mut world, seed, legacy);
                 expected.push(format!(
                     "B {seed} {mode} {ignore} {ok} {} R {}",
                     world.writes.join(";"),
-                    random.next_long()
+                    next
                 ));
             }
         }
@@ -158,6 +182,11 @@ impl OreWorld for World {
 #[test]
 #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
 fn dark_oak_components_match_java() {
+    check_dark_oak_components(false);
+    check_dark_oak_components(true);
+}
+
+fn check_dark_oak_components(legacy: bool) {
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
@@ -186,7 +215,8 @@ fn dark_oak_components_match_java() {
     let actual = run(Command::new(java.join("java.exe"))
         .arg("-classpath")
         .arg(&cp)
-        .arg("DarkOakComponentsOracle"));
+        .arg("DarkOakComponentsOracle")
+        .arg(if legacy { "legacy" } else { "worldgen" }));
     let mut expected = Vec::new();
     for seed in [0, 1, -1, 2, 42, 123, 987654321, i64::MIN] {
         for mode in 0..6 {
@@ -228,14 +258,11 @@ fn dark_oak_components_match_java() {
                     }
                     _ => {}
                 }
-                let mut random = DecorationRandom::new(seed);
-                let ok = tree
-                    .place_components(&mut world, &mut random, [3, 3, -4])
-                    .unwrap();
+                let (ok, next) = place_with_random(&tree, &mut world, seed, legacy);
                 expected.push(format!(
                     "D {seed} {mode} {ignore} {ok} {} R {}",
                     world.writes.join(";"),
-                    random.next_long()
+                    next
                 ));
             }
         }
@@ -392,6 +419,11 @@ fn run(c: &mut Command) -> String {
 #[test]
 #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
 fn straight_blob_tree_components_match_java() {
+    check_straight_blob_tree_components(false);
+    check_straight_blob_tree_components(true);
+}
+
+fn check_straight_blob_tree_components(legacy: bool) {
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
@@ -420,7 +452,8 @@ fn straight_blob_tree_components_match_java() {
     let actual = run(Command::new(java.join("java.exe"))
         .arg("-classpath")
         .arg(&cp)
-        .arg("TreeComponentsOracle"));
+        .arg("TreeComponentsOracle")
+        .arg(if legacy { "legacy" } else { "worldgen" }));
     let mut resources = ResourceStack::open(&game).unwrap();
     let oak: Value = serde_json::from_slice(
         &resources
@@ -492,10 +525,7 @@ fn straight_blob_tree_components_match_java() {
                             }
                             _ => {}
                         }
-                        let mut random = DecorationRandom::new(seed);
-                        let ok = tree
-                            .place_components(&mut world, &mut random, [3, 3, -4])
-                            .unwrap();
+                        let (ok, next) = place_with_random(&tree, &mut world, seed, legacy);
                         expected.push(format!(
                             "{} {seed} {mode} {ignore} {ok} {} R {}",
                             match (branching, fancy) {
@@ -505,7 +535,7 @@ fn straight_blob_tree_components_match_java() {
                                 (true, true) => "G",
                             },
                             world.writes.join(";"),
-                            random.next_long()
+                            next
                         ));
                     }
                 }

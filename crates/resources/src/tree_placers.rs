@@ -1,7 +1,7 @@
 //! Building blocks for 26.3 tree generation. These do not apply a complete
 //! tree: the caller owns collision checks, providers, writes and decoration.
+use crate::feature_random::FeatureRandom;
 use anyhow::{Context, Result, bail, ensure};
-use native_core::random::DecorationRandom;
 use serde_json::Value;
 use std::sync::OnceLock;
 
@@ -209,7 +209,7 @@ impl TrunkHeight {
         })
     }
 
-    pub fn sample(&self, random: &mut DecorationRandom) -> i32 {
+    pub fn sample(&self, random: &mut impl FeatureRandom) -> i32 {
         self.base
             + random.next_int_bound(self.random_a + 1).unwrap()
             + random.next_int_bound(self.random_b + 1).unwrap()
@@ -227,11 +227,11 @@ pub struct FoliageAttachment {
 
 /// The straight trunk placer asks the world to prepare the soil once and then
 /// attempts each log, even if an earlier attempt could not place a log.
-pub fn place_straight_trunk(
-    random: &mut DecorationRandom,
+pub fn place_straight_trunk<R: FeatureRandom>(
+    random: &mut R,
     origin: [i32; 3],
     height: i32,
-    mut place: impl FnMut([i32; 3], bool, &mut DecorationRandom) -> Result<()>,
+    mut place: impl FnMut([i32; 3], bool, &mut R) -> Result<()>,
 ) -> Result<FoliageAttachment> {
     ensure!((0..=80).contains(&height), "invalid straight trunk height");
     place(
@@ -255,13 +255,13 @@ pub fn place_straight_trunk(
 }
 
 /// Emit a bending trunk and its foliage attachments in Java's placement order.
-pub(crate) fn place_bending_trunk(
-    random: &mut DecorationRandom,
+pub(crate) fn place_bending_trunk<R: FeatureRandom>(
+    random: &mut R,
     origin: [i32; 3],
     height: i32,
     min_height_for_leaves: i32,
     bend_length: &crate::placed_feature::IntProvider,
-    mut place: impl FnMut([i32; 3], bool, &mut DecorationRandom) -> Result<()>,
+    mut place: impl FnMut([i32; 3], bool, &mut R) -> Result<()>,
 ) -> Result<Vec<FoliageAttachment>> {
     ensure!((0..=80).contains(&height), "invalid bending trunk height");
     let direction = [[0, -1], [1, 0], [0, 1], [-1, 0]][random.next_int_bound(4).unwrap() as usize];
@@ -285,7 +285,7 @@ pub(crate) fn place_bending_trunk(
         }
         pos[1] = pos[1].wrapping_add(1);
     }
-    for _ in 0..=bend_length.sample(random) {
+    for _ in 0..=bend_length.sample_feature(random) {
         place(pos, false, random)?;
         attachments.push(FoliageAttachment {
             position: pos,
@@ -301,13 +301,13 @@ pub(crate) fn place_bending_trunk(
 
 /// Random spread ignores the sampled vertical offset but still consumes it in
 /// the caller, before drawing the six coordinates for each placement attempt.
-pub fn place_random_spread_foliage(
-    random: &mut DecorationRandom,
+pub fn place_random_spread_foliage<R: FeatureRandom>(
+    random: &mut R,
     attachment: FoliageAttachment,
     foliage_height: i32,
     radius: i32,
     attempts: i32,
-    mut place: impl FnMut([i32; 3], &mut DecorationRandom) -> Result<()>,
+    mut place: impl FnMut([i32; 3], &mut R) -> Result<()>,
 ) -> Result<()> {
     ensure!(
         (1..=512).contains(&foliage_height),
@@ -342,13 +342,13 @@ pub fn place_random_spread_foliage(
 /// Enumerate the vanilla blob foliage placer's candidate writes in order.
 /// The callback performs the actual validity check and state-provider sampling;
 /// it receives the same RNG so those calls interleave with corner selection.
-pub fn place_blob_foliage(
-    random: &mut DecorationRandom,
+pub fn place_blob_foliage<R: FeatureRandom>(
+    random: &mut R,
     attachment: FoliageAttachment,
     height: i32,
     radius: i32,
     offset: i32,
-    mut place: impl FnMut([i32; 3], &mut DecorationRandom) -> Result<()>,
+    mut place: impl FnMut([i32; 3], &mut R) -> Result<()>,
 ) -> Result<()> {
     ensure!((0..=16).contains(&height), "invalid blob foliage height");
     ensure!((0..=16).contains(&radius), "invalid foliage radius");
@@ -400,13 +400,13 @@ pub fn place_blob_foliage(
 }
 
 /// Enumerate the rounded rows of the 26.3 fancy foliage placer.
-pub fn place_fancy_foliage(
-    random: &mut DecorationRandom,
+pub fn place_fancy_foliage<R: FeatureRandom>(
+    random: &mut R,
     attachment: FoliageAttachment,
     height: i32,
     radius: i32,
     offset: i32,
-    mut place: impl FnMut([i32; 3], &mut DecorationRandom) -> Result<()>,
+    mut place: impl FnMut([i32; 3], &mut R) -> Result<()>,
 ) -> Result<()> {
     ensure!((0..=16).contains(&height), "invalid fancy foliage height");
     ensure!((0..=16).contains(&radius), "invalid foliage radius");

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use native_core::random::DecorationRandom;
+use native_core::random::{DecorationRandom, LegacyRandom};
 use native_resources::tree_beehive::{BeehiveDecorator, BeehiveWorld};
 use serde_json::Value;
 use std::{collections::BTreeSet, path::PathBuf, process::Command};
@@ -61,6 +61,11 @@ fn run(c: &mut Command) -> String {
 #[test]
 #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
 fn beehive_decoration_matches_java() {
+    check_beehive_decoration(false);
+    check_beehive_decoration(true);
+}
+
+fn check_beehive_decoration(legacy: bool) {
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
@@ -89,7 +94,8 @@ fn beehive_decoration_matches_java() {
     let actual = run(Command::new(java.join("java.exe"))
         .arg("-classpath")
         .arg(&cp)
-        .arg("BeehiveDecoratorOracle"));
+        .arg("BeehiveDecoratorOracle")
+        .arg(if legacy { "legacy" } else { "worldgen" }));
     let mut expected = Vec::new();
     for seed in [0, 1, -1, 987654321] {
         for mode in 0..6 {
@@ -122,11 +128,20 @@ fn beehive_decoration_matches_java() {
                     bees: Vec::new(),
                     has_entity: mode != 4,
                 };
-                let mut random = DecorationRandom::new(seed);
-                BeehiveDecorator::new(probability)
-                    .unwrap()
-                    .place(&mut world, &mut random, &logs, &leaves)
-                    .unwrap();
+                let decorator = BeehiveDecorator::new(probability).unwrap();
+                let next = if legacy {
+                    let mut random = LegacyRandom::new(seed);
+                    decorator
+                        .place(&mut world, &mut random, &logs, &leaves)
+                        .unwrap();
+                    random.next_long()
+                } else {
+                    let mut random = DecorationRandom::new(seed);
+                    decorator
+                        .place(&mut world, &mut random, &logs, &leaves)
+                        .unwrap();
+                    random.next_long()
+                };
                 let nest = world
                     .nest
                     .map(|p| format!("{},{},{}", p[0], p[1], p[2]))
@@ -140,7 +155,7 @@ fn beehive_decoration_matches_java() {
                 expected.push(format!(
                     "C {seed} {mode} {label} N {nest} B {bees} Q {} R {}",
                     world.queries.join(";"),
-                    random.next_long()
+                    next
                 ));
             }
         }

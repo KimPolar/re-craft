@@ -2,8 +2,8 @@
 //! decorators and shape propagation remain the caller's responsibility.
 use std::{collections::BTreeSet, sync::OnceLock};
 
+use crate::feature_random::FeatureRandom;
 use anyhow::{Context, Result, ensure};
-use native_core::random::DecorationRandom;
 use serde_json::Value;
 
 use crate::{
@@ -251,10 +251,10 @@ impl<S: Clone + Eq> TreeFeature<S> {
                 .any(|d| matches!(d, TreeDecorator::PlaceOnGround(v) if v.needs_survival(name)))
     }
     /// Apply decorators only after successful trunk and foliage placement.
-    pub fn place_decorators(
+    pub fn place_decorators<R: FeatureRandom>(
         &self,
         world: &mut (impl BeehiveWorld + GroundDecorationWorld<State = S>),
-        random: &mut DecorationRandom,
+        random: &mut R,
         logs: &[[i32; 3]],
         leaves: &[[i32; 3]],
     ) -> Result<()> {
@@ -268,19 +268,19 @@ impl<S: Clone + Eq> TreeFeature<S> {
     }
     /// Run `TreeFeature.doPlace`; caller must subsequently run vanilla's tree
     /// finalization before publishing or saving the resulting world.
-    pub fn place_components<W: TreeWorld<State = S>>(
+    pub fn place_components<W: TreeWorld<State = S>, R: FeatureRandom>(
         &self,
         world: &mut W,
-        random: &mut DecorationRandom,
+        random: &mut R,
         origin: [i32; 3],
     ) -> Result<bool> {
         let height = self.trunk_height.sample(random);
         let foliage_height = match &self.foliage_kind {
             FoliageKind::Blob(height) | FoliageKind::Fancy(height) => *height,
             FoliageKind::DarkOak => 4,
-            FoliageKind::RandomSpread { height, .. } => height.sample(random),
+            FoliageKind::RandomSpread { height, .. } => height.sample_feature(random),
         };
-        let radius = self.radius.sample(random);
+        let radius = self.radius.sample_feature(random);
         let min_y = world.tree_min_y();
         let max_y = world.tree_max_y();
         let Some(height) = permitted_tree_height(
@@ -354,8 +354,8 @@ impl<S: Clone + Eq> TreeFeature<S> {
             )?],
         };
         for attachment in attachments {
-            let offset = self.offset.sample(random);
-            let mut place = |pos, random: &mut DecorationRandom| {
+            let offset = self.offset.sample_feature(random);
+            let mut place = |pos, random: &mut R| {
                 if !world.persistent_foliage(pos)? && valid_tree_pos(world, pos)? {
                     let state = self
                         .foliage
@@ -404,7 +404,9 @@ struct DarkOakAdapter<'a, S, W> {
     tree: &'a TreeFeature<S>,
     world: &'a mut W,
 }
-impl<S: Clone + Eq, W: TreeWorld<State = S>> DarkOakTrunkWorld for DarkOakAdapter<'_, S, W> {
+impl<S: Clone + Eq, W: TreeWorld<State = S>, R: FeatureRandom> DarkOakTrunkWorld<R>
+    for DarkOakAdapter<'_, S, W>
+{
     fn is_air_or_leaves(&mut self, pos: [i32; 3]) -> Result<bool> {
         static LEAVES: OnceLock<ResourceId> = OnceLock::new();
         let state = self.world.block(pos)?;
@@ -414,13 +416,13 @@ impl<S: Clone + Eq, W: TreeWorld<State = S>> DarkOakTrunkWorld for DarkOakAdapte
                 LEAVES.get_or_init(|| ResourceId::parse("minecraft:leaves").unwrap()),
             )?)
     }
-    fn place_soil(&mut self, pos: [i32; 3], random: &mut DecorationRandom) -> Result<()> {
+    fn place_soil(&mut self, pos: [i32; 3], random: &mut R) -> Result<()> {
         if let Some(state) = self.tree.below.state(self.world, random, pos)? {
             self.world.write_tree(pos, &state, TreeWrite::Trunk)?;
         }
         Ok(())
     }
-    fn place_log(&mut self, pos: [i32; 3], random: &mut DecorationRandom) -> Result<()> {
+    fn place_log(&mut self, pos: [i32; 3], random: &mut R) -> Result<()> {
         if valid_tree_pos(self.world, pos)? {
             let state = self
                 .tree
@@ -437,7 +439,9 @@ struct FancyTreeAdapter<'a, S, W> {
     tree: &'a TreeFeature<S>,
     world: &'a mut W,
 }
-impl<S: Clone + Eq, W: TreeWorld<State = S>> FancyTrunkWorld for FancyTreeAdapter<'_, S, W> {
+impl<S: Clone + Eq, W: TreeWorld<State = S>, R: FeatureRandom> FancyTrunkWorld<R>
+    for FancyTreeAdapter<'_, S, W>
+{
     fn is_free(&mut self, pos: [i32; 3]) -> Result<bool> {
         if valid_tree_pos(self.world, pos)? {
             return Ok(true);
@@ -449,18 +453,13 @@ impl<S: Clone + Eq, W: TreeWorld<State = S>> FancyTrunkWorld for FancyTreeAdapte
             LOGS.get_or_init(|| ResourceId::parse("minecraft:logs").unwrap()),
         )
     }
-    fn place_soil(&mut self, pos: [i32; 3], random: &mut DecorationRandom) -> Result<()> {
+    fn place_soil(&mut self, pos: [i32; 3], random: &mut R) -> Result<()> {
         if let Some(state) = self.tree.below.state(self.world, random, pos)? {
             self.world.write_tree(pos, &state, TreeWrite::Trunk)?;
         }
         Ok(())
     }
-    fn place_log(
-        &mut self,
-        pos: [i32; 3],
-        axis: LogAxis,
-        random: &mut DecorationRandom,
-    ) -> Result<()> {
+    fn place_log(&mut self, pos: [i32; 3], axis: LogAxis, random: &mut R) -> Result<()> {
         if valid_tree_pos(self.world, pos)? {
             let state = self
                 .tree

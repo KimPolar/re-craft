@@ -34,23 +34,7 @@ trait IntProviderRandom {
     fn bounded(&mut self, bound: i32) -> Option<i32>;
     fn gaussian(&mut self) -> f64;
 }
-impl IntProviderRandom for DecorationRandom {
-    fn bounded(&mut self, bound: i32) -> Option<i32> {
-        self.next_int_bound(bound)
-    }
-    fn gaussian(&mut self) -> f64 {
-        self.next_gaussian()
-    }
-}
-impl IntProviderRandom for LegacyRandom {
-    fn bounded(&mut self, bound: i32) -> Option<i32> {
-        self.next_int_bound(bound)
-    }
-    fn gaussian(&mut self) -> f64 {
-        self.next_gaussian()
-    }
-}
-impl IntProviderRandom for crate::worldgen_region_random::RegionRandom {
+impl<T: crate::feature_random::FeatureRandom> IntProviderRandom for T {
     fn bounded(&mut self, bound: i32) -> Option<i32> {
         self.next_int_bound(bound)
     }
@@ -225,6 +209,12 @@ impl IntProvider {
         }
     }
     pub(crate) fn sample(&self, random: &mut DecorationRandom) -> i32 {
+        self.sample_with(random)
+    }
+    pub(crate) fn sample_feature(
+        &self,
+        random: &mut impl crate::feature_random::FeatureRandom,
+    ) -> i32 {
         self.sample_with(random)
     }
     pub(crate) fn sample_legacy(&self, random: &mut LegacyRandom) -> i32 {

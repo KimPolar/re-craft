@@ -1,4 +1,5 @@
 //! Branching trunk placement used by 26.3 fancy trees.
+use crate::feature_random::FeatureRandom;
 use crate::tree_placers::FoliageAttachment;
 use anyhow::{Result, ensure};
 use native_core::random::DecorationRandom;
@@ -10,17 +11,12 @@ pub enum LogAxis {
     Z,
 }
 
-pub trait FancyTrunkWorld {
+pub trait FancyTrunkWorld<R: FeatureRandom = DecorationRandom> {
     /// Trunk clearance accepts existing logs as well as replaceable blocks.
     fn is_free(&mut self, position: [i32; 3]) -> Result<bool>;
-    fn place_soil(&mut self, position: [i32; 3], random: &mut DecorationRandom) -> Result<()>;
+    fn place_soil(&mut self, position: [i32; 3], random: &mut R) -> Result<()>;
     /// The world checks replaceability and samples the provider if necessary.
-    fn place_log(
-        &mut self,
-        position: [i32; 3],
-        axis: LogAxis,
-        random: &mut DecorationRandom,
-    ) -> Result<()>;
+    fn place_log(&mut self, position: [i32; 3], axis: LogAxis, random: &mut R) -> Result<()>;
 }
 
 fn tree_shape(height: i32, y: i32) -> f32 {
@@ -46,9 +42,9 @@ fn offset(pos: [i32; 3], delta: [i32; 3]) -> [i32; 3] {
     ]
 }
 
-fn limb(
-    world: &mut impl FancyTrunkWorld,
-    random: &mut DecorationRandom,
+fn limb<R: FeatureRandom>(
+    world: &mut impl FancyTrunkWorld<R>,
+    random: &mut R,
     start: [i32; 3],
     end: [i32; 3],
     write: bool,
@@ -86,9 +82,9 @@ fn limb(
 }
 
 /// Run the trunk placer, returning foliage attachments in vanilla order.
-pub fn place_fancy_trunk(
-    world: &mut impl FancyTrunkWorld,
-    random: &mut DecorationRandom,
+pub fn place_fancy_trunk<R: FeatureRandom>(
+    world: &mut impl FancyTrunkWorld<R>,
+    random: &mut R,
     origin: [i32; 3],
     height: i32,
 ) -> Result<Vec<FoliageAttachment>> {

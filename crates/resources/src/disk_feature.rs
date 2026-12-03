@@ -844,7 +844,7 @@ impl<S: Clone> Provider<S> {
     pub(crate) fn state<W: DiskWorld<State = S>>(
         &self,
         world: &mut W,
-        random: &mut DecorationRandom,
+        random: &mut impl crate::feature_random::FeatureRandom,
         pos: [i32; 3],
     ) -> Result<Option<S>>
     where
@@ -921,7 +921,7 @@ impl<S: Clone> Provider<S> {
                 let Some((min, max)) = world.integer_property_bounds(&state, property)? else {
                     return Ok(Some(state));
                 };
-                let value = values.sample(random);
+                let value = values.sample_feature(random);
                 ensure!(
                     (min..=max).contains(&value),
                     "randomized property {property} value {value} is outside {min}..={max}"

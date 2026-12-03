@@ -50,7 +50,9 @@ public class TreeComponentsOracle {
       BiConsumer<BlockPos,BlockState> trunk=(p,s)->{p=p.immutable();blocks.put(p,s);writes.add("T"+p.getX()+","+p.getY()+","+p.getZ()+","+BuiltInRegistries.BLOCK.getKey(s.getBlock()));};
       var foliage=new FoliagePlacer.FoliageSetter(){public void set(BlockPos p,BlockState s){p=p.immutable();blocks.put(p,s);writes.add("L"+p.getX()+","+p.getY()+","+p.getZ()+","+BuiltInRegistries.BLOCK.getKey(s.getBlock())+","+s.getValue(BlockStateProperties.WATERLOGGED));}public boolean isSet(BlockPos p){return false;}};
       var tree=new TreeFeature(BlockStateProvider.holderOf(Blocks.OAK_LOG),branching?new FancyTrunkPlacer(4,2,0):new StraightTrunkPlacer(4,2,0),BlockStateProvider.holderOf(Blocks.OAK_LEAVES),fancy?new FancyFoliagePlacer(ConstantInt.of(2),ConstantInt.of(0),3):new BlobFoliagePlacer(ConstantInt.of(2),ConstantInt.of(0),3),Optional.empty(),new TwoLayersFeatureSize(1,0,1),List.of(),ignore,BlockStateProvider.holderOf(Blocks.DIRT));
-      var random=new WorldgenRandom(new XoroshiroRandomSource(seed));
+      RandomSource random=args.length>0&&args[0].equals("legacy")
+          ? new net.minecraft.world.level.levelgen.LegacyRandomSource(seed)
+          : new WorldgenRandom(new XoroshiroRandomSource(seed));
       boolean ok=(boolean)method.invoke(tree,world,random,new BlockPos(3,3,-4),trunk,trunk,foliage);
       out.printf("%s %d %d %s %s %s R %d%n",branching?(fancy?"G":"B"):(fancy?"F":"C"),seed,mode,ignore,ok,String.join(";",writes),random.nextLong());
     }

@@ -1,8 +1,8 @@
 //! Java 26.3 tree decorator that places state-provider blocks above ground.
 use std::collections::BTreeSet;
 
+use crate::feature_random::FeatureRandom;
 use anyhow::{Context, Result, ensure};
-use native_core::random::DecorationRandom;
 use serde_json::Value;
 
 use crate::{
@@ -80,7 +80,7 @@ impl<S: Clone + Eq> PlaceOnGroundDecorator<S> {
     pub fn place<W: GroundDecorationWorld<State = S>>(
         &self,
         world: &mut W,
-        random: &mut DecorationRandom,
+        random: &mut impl FeatureRandom,
         logs: &[[i32; 3]],
         roots: &[[i32; 3]],
     ) -> Result<()> {
@@ -146,7 +146,7 @@ impl<S: Clone + Eq> PlaceOnGroundDecorator<S> {
     }
 }
 
-fn sample(random: &mut DecorationRandom, min: i32, max: i32) -> Result<i32> {
+fn sample(random: &mut impl FeatureRandom, min: i32, max: i32) -> Result<i32> {
     let bound = max.wrapping_sub(min).wrapping_add(1);
     Ok(random
         .next_int_bound(bound)
@@ -158,6 +158,7 @@ fn sample(random: &mut DecorationRandom, min: i32, max: i32) -> Result<i32> {
 mod tests {
     use super::*;
     use crate::ore_feature::OreWorld;
+    use native_core::random::DecorationRandom;
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -282,6 +283,11 @@ mod tests {
     #[test]
     #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
     fn placements_and_random_state_match_java() {
+        check_placements_and_random_state(false);
+        check_placements_and_random_state(true);
+    }
+
+    fn check_placements_and_random_state(legacy: bool) {
         use std::{path::PathBuf, process::Command};
         let game = std::env::var_os("MINECRAFT_DIR")
             .map(PathBuf::from)
@@ -319,6 +325,7 @@ mod tests {
             .arg("-classpath")
             .arg(&cp)
             .arg("TreeGroundOracle")
+            .arg(if legacy { "legacy" } else { "worldgen" })
             .output()
             .unwrap();
         assert!(
@@ -346,15 +353,24 @@ mod tests {
                     roots.push([5, 2, -4]);
                 }
                 let mut world = World::default();
-                let mut random = DecorationRandom::new(seed);
-                feature(&definition())
-                    .unwrap()
-                    .place(&mut world, &mut random, &logs, &roots)
-                    .unwrap();
+                let decorator = feature(&definition()).unwrap();
+                let next = if legacy {
+                    let mut random = native_core::random::LegacyRandom::new(seed);
+                    decorator
+                        .place(&mut world, &mut random, &logs, &roots)
+                        .unwrap();
+                    random.next_long()
+                } else {
+                    let mut random = DecorationRandom::new(seed);
+                    decorator
+                        .place(&mut world, &mut random, &logs, &roots)
+                        .unwrap();
+                    random.next_long()
+                };
                 expected.push(format!(
                     "G {seed} {mode} {} R {}",
                     world.writes.join(";"),
-                    random.next_long()
+                    next
                 ));
             }
         }

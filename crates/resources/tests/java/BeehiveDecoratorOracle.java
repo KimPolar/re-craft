@@ -34,7 +34,9 @@ public class BeehiveDecoratorOracle {
         if(m.getName().equals("getBlockEntity")){if(scenario==4)return Optional.empty();entity[0]=new BeehiveBlockEntity((BlockPos)v[0],Blocks.BEE_NEST.defaultBlockState());return Optional.of(entity[0]);}
         throw new UnsupportedOperationException(m.toString());
       });
-      var random=new WorldgenRandom(new XoroshiroRandomSource(seed));
+      net.minecraft.util.RandomSource random=args.length>0&&args[0].equals("legacy")
+          ? new net.minecraft.world.level.levelgen.LegacyRandomSource(seed)
+          : new WorldgenRandom(new XoroshiroRandomSource(seed));
       BiConsumer<BlockPos,BlockState> setter=(p,s)->{nest[0]=p.immutable();if(!s.is(Blocks.BEE_NEST)||s.getValue(BeehiveBlock.FACING)!=Direction.SOUTH)throw new AssertionError("unexpected bee nest state");};
       var context=new TreeDecorator.Context(world,setter,random,logs,leaves,Set.of());
       new BeehiveDecorator(probability).place(context);

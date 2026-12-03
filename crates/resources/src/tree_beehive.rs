@@ -1,7 +1,7 @@
 //! 26.3 bee-nest tree decoration. The world owns block-entity persistence.
+use crate::feature_random::FeatureRandom;
 use crate::tree_leaf_update::decorator_positions;
 use anyhow::{Result, ensure};
-use native_core::random::DecorationRandom;
 
 pub trait BeehiveWorld {
     fn is_air(&mut self, pos: [i32; 3]) -> Result<bool>;
@@ -27,7 +27,7 @@ impl BeehiveDecorator {
     pub fn place(
         &self,
         world: &mut impl BeehiveWorld,
-        random: &mut DecorationRandom,
+        random: &mut impl FeatureRandom,
         logs: &[[i32; 3]],
         leaves: &[[i32; 3]],
     ) -> Result<()> {

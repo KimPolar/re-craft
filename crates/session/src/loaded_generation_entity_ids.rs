@@ -15,7 +15,56 @@ use native_persistence::{
 };
 use native_world::loaded::ChunkPos;
 
-use super::{GenerationEntityGuard, LoadedSession, SavedEntityData};
+use super::{GenerationEntityGuard, GenerationEntityGuardDraft, LoadedSession, SavedEntityData};
+
+fn captured_sidecar_sources(
+    disk: &CapturedGenerationEntityIdentities,
+) -> Result<BTreeMap<ChunkPos, Option<Arc<native_persistence::nbt::NamedTag>>>> {
+    let sources = disk
+        .sources()
+        .context("entity source details are missing")?;
+    Ok(sources
+        .iter()
+        .map(|(&pos, source)| {
+            (
+                ChunkPos { x: pos.x, z: pos.z },
+                source.sidecar_document().cloned(),
+            )
+        })
+        .collect())
+}
+
+fn guard_matches_captured_sidecars(
+    guard: &GenerationEntityGuard,
+    disk: &CapturedGenerationEntityIdentities,
+) -> Result<()> {
+    let sources = disk
+        .sources()
+        .context("entity source details are missing")?;
+    ensure!(
+        guard.sources.len() == sources.len(),
+        "entity guard source coverage differs"
+    );
+    for (&position, source) in sources {
+        let key = ChunkPos {
+            x: position.x,
+            z: position.z,
+        };
+        let guarded = guard
+            .sources
+            .get(&key)
+            .context("entity guard source is missing")?;
+        ensure!(
+            match (guarded.as_ref(), source.sidecar_document()) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            },
+            "entity guard source differs at {key:?}"
+        );
+    }
+    Ok(())
+}
 
 /// UUIDs represented by the observed player, entity sidecars, and tracked
 /// item, orb and falling-block drafts. This is not a complete world inventory
@@ -88,6 +137,23 @@ impl LoadedSession {
         context: &'a GenerationContextSnapshot,
         disk: &'a CapturedGenerationEntityIdentities,
     ) -> Result<ComparedGenerationEntityIdentities<'a>> {
+        self.validate_compared_generation_context(context, disk)?;
+        let sidecars = self.capture_generation_entities(&captured_sidecar_sources(disk)?)?;
+        let (live, ids) = self.compare_captured_generation_entity_ids(context, disk)?;
+        Ok(ComparedGenerationEntityIdentities {
+            context,
+            disk,
+            sidecars,
+            live,
+            ids,
+        })
+    }
+
+    fn validate_compared_generation_context(
+        &self,
+        context: &GenerationContextSnapshot,
+        disk: &CapturedGenerationEntityIdentities,
+    ) -> Result<()> {
         let world_session = self
             .saved_world_session
             .as_ref()
@@ -99,19 +165,18 @@ impl LoadedSession {
                 && disk.is_current_for(context),
             "entity inputs belong to another world, dimension, or revision"
         );
+        Ok(())
+    }
+
+    fn compare_captured_generation_entity_ids(
+        &self,
+        context: &GenerationContextSnapshot,
+        disk: &CapturedGenerationEntityIdentities,
+    ) -> Result<(TrackedGenerationEntityIdentities, BTreeSet<[i32; 4]>)> {
+        self.validate_compared_generation_context(context, disk)?;
         let disk_sources = disk
             .sources()
             .context("entity source details are missing")?;
-        let sidecar_sources = disk_sources
-            .iter()
-            .map(|(&pos, source)| {
-                (
-                    ChunkPos { x: pos.x, z: pos.z },
-                    source.sidecar_document().cloned(),
-                )
-            })
-            .collect();
-        let sidecars = self.capture_generation_entities(&sidecar_sources)?;
         let live = self.capture_tracked_generation_entity_identities()?;
         let mut ids = disk.ids().clone();
         for (&pos, live_ids) in live.chunks() {
@@ -138,13 +203,7 @@ impl LoadedSession {
             disk.is_current_for(context),
             "entity input revision changed"
         );
-        Ok(ComparedGenerationEntityIdentities {
-            context,
-            disk,
-            sidecars,
-            live,
-            ids,
-        })
+        Ok((live, ids))
     }
 
     /// Retain the same comparison without borrowing the generator or copying
@@ -160,6 +219,40 @@ impl LoadedSession {
             ids,
             ..
         } = self.capture_compared_generation_entity_identities(context, &disk)?;
+        Ok(OwnedComparedGenerationEntityIdentities {
+            disk,
+            sidecars,
+            live,
+            ids,
+        })
+    }
+
+    /// Capture live sidecar references for a specific disk identity snapshot.
+    /// Validate the returned draft on a worker before binding it to a session.
+    pub fn capture_compared_generation_entity_draft(
+        &self,
+        context: &GenerationContextSnapshot,
+        disk: &CapturedGenerationEntityIdentities,
+    ) -> Result<GenerationEntityGuardDraft> {
+        self.validate_compared_generation_context(context, disk)?;
+        let draft = self.capture_generation_entity_draft(&captured_sidecar_sources(disk)?)?;
+        self.validate_compared_generation_context(context, disk)?;
+        Ok(draft)
+    }
+
+    /// Bind a worker-validated guard only if its exact captured sources and
+    /// live session still match. Uncaptured entities and save safety remain
+    /// separate requirements; a read lease is required when attaching work.
+    pub fn capture_owned_compared_generation_entity_identities_with_guard(
+        &self,
+        context: &GenerationContextSnapshot,
+        disk: Arc<CapturedGenerationEntityIdentities>,
+        sidecars: GenerationEntityGuard,
+    ) -> Result<OwnedComparedGenerationEntityIdentities> {
+        self.validate_compared_generation_context(context, &disk)?;
+        guard_matches_captured_sidecars(&sidecars, &disk)?;
+        self.verify_generation_entities(&sidecars)?;
+        let (live, ids) = self.compare_captured_generation_entity_ids(context, &disk)?;
         Ok(OwnedComparedGenerationEntityIdentities {
             disk,
             sidecars,
@@ -711,6 +804,64 @@ mod tests {
                 .capture_owned_compared_generation_entity_identities(&context, fast_owned)
                 .is_err()
         );
+        assert!(
+            session
+                .capture_compared_generation_entity_draft(&foreign_context, &shared_disk)
+                .is_err()
+        );
+        let draft = session.capture_compared_generation_entity_draft(&context, &shared_disk)?;
+        let sidecars = std::thread::spawn(move || draft.validate())
+            .join()
+            .map_err(|_| anyhow::anyhow!("entity guard worker panicked"))??;
+        let from_worker = session.capture_owned_compared_generation_entity_identities_with_guard(
+            &context,
+            Arc::clone(&shared_disk),
+            sidecars,
+        )?;
+        assert_eq!(from_worker.ids(), compared.ids());
+        session.verify_owned_compared_generation_entity_identities(&context, &from_worker)?;
+
+        let mut partial_sources = captured_sidecar_sources(&shared_disk)?;
+        partial_sources.remove(&proto);
+        let partial_guard = session.capture_generation_entities(&partial_sources)?;
+        assert!(
+            session
+                .capture_owned_compared_generation_entity_identities_with_guard(
+                    &context,
+                    Arc::clone(&shared_disk),
+                    partial_guard,
+                )
+                .is_err()
+        );
+        let mut other_sources = captured_sidecar_sources(&shared_disk)?;
+        let Some(Some(other_source)) = other_sources.get_mut(&home) else {
+            anyhow::bail!("test sidecar source is missing")
+        };
+        *other_source = Arc::new(other_source.as_ref().clone());
+        let other_guard = session.capture_generation_entities(&other_sources)?;
+        assert!(
+            session
+                .capture_owned_compared_generation_entity_identities_with_guard(
+                    &context,
+                    Arc::clone(&shared_disk),
+                    other_guard,
+                )
+                .is_err()
+        );
+        let stale_guard = session
+            .capture_compared_generation_entity_draft(&context, &shared_disk)?
+            .validate()?;
+        session.queue_entity_chunk(home, SavedEntityData::Empty);
+        assert!(
+            session
+                .capture_owned_compared_generation_entity_identities_with_guard(
+                    &context,
+                    Arc::clone(&shared_disk),
+                    stale_guard,
+                )
+                .is_err()
+        );
+        session.incoming.clear();
 
         let original_data = session.entity_chunks[&home].clone();
         let mut altered = original.clone();
@@ -796,10 +947,15 @@ mod tests {
         let mut extended_context = reader.capture_generation_context(positions)?;
         let extended_disk =
             Arc::new(extended_context.capture_entity_identity_sources_checked(|| Ok(()))?);
-        let before_extension = session.capture_owned_compared_generation_entity_identities(
-            &extended_context,
-            extended_disk,
-        )?;
+        let extension_guard = session
+            .capture_compared_generation_entity_draft(&extended_context, &extended_disk)?
+            .validate()?;
+        let before_extension = session
+            .capture_owned_compared_generation_entity_identities_with_guard(
+                &extended_context,
+                extended_disk,
+                extension_guard,
+            )?;
         session.verify_owned_compared_generation_entity_identities(
             &extended_context,
             &before_extension,
@@ -888,6 +1044,7 @@ mod tests {
         drop(expanded);
         drop(expanded_owned);
         drop(compared);
+        drop(from_worker);
         drop(owned);
         drop(shared_disk);
         drop(foreign_context);

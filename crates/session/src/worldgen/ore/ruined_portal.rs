@@ -10,6 +10,10 @@ use native_resources::{
 };
 use native_world::fluid::FluidState;
 
+#[cfg(all(test, target_os = "windows"))]
+#[path = "ruined_portal_oracle_tests.rs"]
+mod oracle_tests;
+
 // These stateless blocks have no updateShape effects; magma marks above itself.
 pub(super) fn portal_full(state: &BlockState) -> bool {
     state.properties.is_empty()

@@ -241,6 +241,206 @@ fn seagrass_reads_source_water_but_changes_block_saving() {
     assert!(session.validate_generation_stage_block_readiness().is_err());
 }
 
+struct SeagrassLoot {
+    tall: bool,
+}
+
+impl ResourceProvider for SeagrassLoot {
+    fn read_asset(&mut self, _: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    fn read_data(&mut self, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let supported = path.ends_with("/blocks/seagrass.json")
+            || (self.tall && path.ends_with("/blocks/tall_seagrass.json"));
+        Ok(supported.then(|| br#"{"type":"minecraft:block","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:seagrass"}]}]}"#.to_vec()))
+    }
+}
+
+fn seagrass_cascade_fixture(tall: bool, loot: bool) -> (LoadedSession, IVec3) {
+    let mut session = filled_session();
+    session.set_seagrass_unsupported_blocks(Arc::new(BTreeSet::new()));
+    session.farmland_water_tag = Some(0b110);
+    if loot {
+        session.set_block_loot(Arc::new(
+            native_resources::loot::BlockLootTables::load(&mut SeagrassLoot { tall: true })
+                .unwrap(),
+        ));
+    }
+    let plant = IVec3::new(8, 10, 8);
+    set_raw(
+        &mut session,
+        plant,
+        if tall {
+            state("minecraft:tall_seagrass", &[("half", "lower")])
+        } else {
+            state("minecraft:seagrass", &[])
+        },
+    );
+    if tall {
+        set_raw(
+            &mut session,
+            plant + IVec3::Y,
+            state("minecraft:tall_seagrass", &[("half", "upper")]),
+        );
+    }
+    (session, plant)
+}
+
+#[test]
+fn seagrass_support_loss_updates_both_halves_and_preserves_water() {
+    for tall in [false, true] {
+        for drops in [false, true] {
+            let (mut session, plant) = seagrass_cascade_fixture(tall, true);
+            session.set_block_drops(drops);
+            assert!(session.set(plant - IVec3::Y, session.states[0]));
+            for offset in 0..=i32::from(tall) {
+                let absolute = session.origin + plant + IVec3::Y * offset;
+                let block = session
+                    .world
+                    .block(absolute.x, absolute.y, absolute.z)
+                    .unwrap();
+                assert_eq!(block.name, "minecraft:water");
+                assert_eq!(block.properties.get("level").map(String::as_str), Some("0"));
+                assert!(session.fluid_ticks.values().any(|tick| {
+                    (tick.key.x, tick.key.y, tick.key.z) == (absolute.x, absolute.y, absolute.z)
+                }));
+            }
+            assert!(!session.unresolved_seagrass_shape);
+            assert_eq!(
+                session.dropped_items.snapshot().len(),
+                if drops { 1 + usize::from(tall) } else { 0 }
+            );
+            let edits: Vec<_> = session.world.block_edits().collect();
+            assert_eq!(edits.len(), 2 + usize::from(tall));
+            assert!(
+                session
+                    .draft_fluid_ticks(session.player_chunk().unwrap())
+                    .is_ok()
+            );
+        }
+    }
+}
+
+#[test]
+fn seagrass_cascade_rejects_unverified_effects_before_support_changes() {
+    for failure in 0..5 {
+        let (mut session, plant) = seagrass_cascade_fixture(true, failure != 0);
+        if failure == 1 {
+            session.set_block_loot(Arc::new(
+                native_resources::loot::BlockLootTables::load(&mut SeagrassLoot { tall: false })
+                    .unwrap(),
+            ));
+        }
+        if failure == 2 {
+            session.farmland_water_tag = None;
+        }
+        if failure == 3 {
+            set_raw(
+                &mut session,
+                plant + IVec3::X,
+                state("minecraft:kelp", &[("age", "17")]),
+            );
+        }
+        if failure == 4 {
+            set_raw(
+                &mut session,
+                plant + IVec3::X,
+                state("minecraft:water", &[("level", "01")]),
+            );
+        }
+        let mut before = session.level_random.clone();
+        let support = plant - IVec3::Y;
+        let replacement = if failure == 2 {
+            session.intern_block(state("minecraft:magma_block", &[]))
+        } else {
+            session.states[0]
+        };
+        assert!(!session.set(support, replacement));
+        for (pos, expected) in [
+            (support, "minecraft:stone"),
+            (plant, "minecraft:tall_seagrass"),
+            (plant + IVec3::Y, "minecraft:tall_seagrass"),
+        ] {
+            let absolute = session.origin + pos;
+            assert_eq!(
+                session
+                    .world
+                    .block(absolute.x, absolute.y, absolute.z)
+                    .unwrap()
+                    .name,
+                expected
+            );
+        }
+        assert!(session.world.block_edits().next().is_none());
+        assert!(session.fluid_ticks.is_empty());
+        assert!(session.dropped_items.snapshot().is_empty());
+        assert_eq!(session.level_random.next_int(), before.next_int());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn seagrass_support_loss_matches_java_cascade() {
+    let rows = crate::worldgen::postprocessing_java_results(
+        "SeagrassCascadeOracle",
+        include_str!("../tests/java/SeagrassCascadeOracle.java"),
+        &[],
+    );
+    assert_eq!(rows.len(), 2);
+    for line in rows {
+        let expected: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let tall = expected["tall"].as_bool().unwrap();
+        let (mut session, plant) = seagrass_cascade_fixture(tall, true);
+        assert!(session.set(plant - IVec3::Y, session.states[0]));
+        let names: Vec<_> = [-1, 0, 1]
+            .into_iter()
+            .map(|offset| {
+                let absolute = session.origin + plant + IVec3::Y * offset;
+                session
+                    .world
+                    .block(absolute.x, absolute.y, absolute.z)
+                    .unwrap()
+                    .name
+                    .clone()
+            })
+            .collect();
+        assert_eq!(serde_json::json!(names), expected["states"], "{line}");
+        let mut ticks = session
+            .fluid_ticks
+            .iter()
+            .map(|(order, tick)| {
+                let key = tick.key;
+                (
+                    order.2,
+                    serde_json::json!([
+                        key.x - session.origin.x,
+                        key.y - session.origin.y,
+                        key.z - session.origin.z,
+                        order.0 - session.scheduled_tick(),
+                        if key.source {
+                            "minecraft:water"
+                        } else {
+                            "minecraft:flowing_water"
+                        },
+                    ]),
+                )
+            })
+            .collect::<Vec<_>>();
+        ticks.sort_by_key(|(order, _)| *order);
+        let ticks: Vec<_> = ticks.into_iter().map(|(_, tick)| tick).collect();
+        assert_eq!(serde_json::json!(ticks), expected["fluidTicks"], "{line}");
+        assert_eq!(
+            session.dropped_items.snapshot().len(),
+            expected["drops"].as_u64().unwrap() as usize,
+            "{line}"
+        );
+        assert_eq!(expected["events"], expected["drops"], "{line}");
+        assert!(!session.unresolved_seagrass_shape);
+    }
+}
+
 #[cfg(windows)]
 fn seagrass_support(index: usize) -> BlockState {
     match index {

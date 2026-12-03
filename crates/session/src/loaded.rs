@@ -2421,6 +2421,7 @@ struct BlockNotification {
     old: BlockStateId,
     new: BlockStateId,
     notify_neighbors: bool,
+    checked_seagrass_removal: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -22055,6 +22056,7 @@ impl LoadedSession {
             old: id,
             new: replacement,
             notify_neighbors: true,
+            checked_seagrass_removal: false,
         });
         self.notify_fluid_neighbors();
         if let Some((position, state)) = partner {
@@ -22729,6 +22731,7 @@ impl LoadedSession {
             old,
             new: id,
             notify_neighbors: false,
+            checked_seagrass_removal: false,
         });
         self.notify_fluid_neighbors();
         true
@@ -22749,6 +22752,9 @@ impl LoadedSession {
             allow_banner_removal,
         )?;
         if notify && !self.door_cascade_safe(relative, &replacement) {
+            return None;
+        }
+        if notify && !self.seagrass_cascade_safe(relative, &replacement) {
             return None;
         }
         Some(checked)
@@ -23056,7 +23062,7 @@ impl LoadedSession {
         notify: bool,
         checked: BlockSetCheck,
     ) -> bool {
-        self.apply_block_set_inner(relative, id, notify, checked, false)
+        self.apply_block_set_inner(relative, id, notify, checked, false, false)
     }
 
     /// Replay an already validated postprocessing write. Its neighbor and
@@ -23068,7 +23074,7 @@ impl LoadedSession {
         id: BlockStateId,
         checked: BlockSetCheck,
     ) {
-        self.apply_block_set_inner(relative, id, false, checked, true);
+        self.apply_block_set_inner(relative, id, false, checked, true, false);
     }
 
     fn apply_block_set_inner(
@@ -23078,6 +23084,7 @@ impl LoadedSession {
         notify: bool,
         checked: BlockSetCheck,
         postprocessed: bool,
+        checked_seagrass_removal: bool,
     ) -> bool {
         let BlockSetCheck {
             pos,
@@ -23298,6 +23305,7 @@ impl LoadedSession {
                 old,
                 new: id,
                 notify_neighbors: true,
+                checked_seagrass_removal,
             });
             self.notify_fluid_neighbors();
         }
@@ -26678,6 +26686,7 @@ impl LoadedSession {
                 notification.old,
                 notification.new,
                 notification.notify_neighbors,
+                notification.checked_seagrass_removal,
             );
         }
         self.notifying_blocks = false;
@@ -27798,6 +27807,30 @@ impl LoadedSession {
         direction: IVec3,
         neighbor: Option<SeagrassPart>,
     ) -> Option<bool> {
+        self.seagrass_shape_unchanged_with(position, part, direction, neighbor, |position| {
+            let Cell::State(id) = cell(
+                &self.world,
+                self.origin,
+                self.bounds,
+                position,
+                self.states[0],
+            ) else {
+                return None;
+            };
+            self.world.state(id)
+        })
+    }
+
+    /// Evaluate against either the live world or a preflight overlay. The
+    /// callback reads support after the triggering block has changed.
+    fn seagrass_shape_unchanged_with<'a>(
+        &self,
+        position: IVec3,
+        part: SeagrassPart,
+        direction: IVec3,
+        neighbor: Option<SeagrassPart>,
+        mut block_at: impl FnMut(IVec3) -> Option<&'a BlockState>,
+    ) -> Option<bool> {
         if ![
             IVec3::NEG_X,
             IVec3::X,
@@ -27820,11 +27853,7 @@ impl LoadedSession {
             return Some(false);
         }
         let below = add(position, IVec3::NEG_Y)?;
-        let Cell::State(below) = cell(&self.world, self.origin, self.bounds, below, self.states[0])
-        else {
-            return None;
-        };
-        let support = self.world.state(below)?;
+        let support = block_at(below)?;
         if part == SeagrassPart::Upper {
             return Some(seagrass_part(support) == Some(SeagrassPart::Lower));
         }
@@ -27841,16 +27870,7 @@ impl LoadedSession {
         if part == SeagrassPart::Short {
             return Some(true);
         }
-        let Cell::State(current) = cell(
-            &self.world,
-            self.origin,
-            self.bounds,
-            position,
-            self.states[0],
-        ) else {
-            return None;
-        };
-        let Some(fluid) = FluidState::from_block(self.world.state(current)?).ok()? else {
+        let Some(fluid) = FluidState::from_block(block_at(position)?).ok()? else {
             return Some(false);
         };
         let bit = match (fluid.kind, fluid.source) {
@@ -27862,8 +27882,129 @@ impl LoadedSession {
         Some(fluid.amount == 8 && self.farmland_water_tag? & bit != 0)
     }
 
-    /// Handle stable seagrass shape callbacks; destruction and its drops must
-    /// still be validated before they can be committed.
+    /// Check all seagrass removals caused by this update before the first
+    /// write, including a tall plant's other half and its loot dependencies.
+    fn seagrass_cascade_safe(&self, position: IVec3, replacement: &BlockState) -> bool {
+        const DIRECTIONS: [IVec3; 6] = [
+            IVec3::NEG_X,
+            IVec3::X,
+            IVec3::NEG_Z,
+            IVec3::Z,
+            IVec3::NEG_Y,
+            IVec3::Y,
+        ];
+        let live = |position| {
+            let Cell::State(id) = cell(
+                &self.world,
+                self.origin,
+                self.bounds,
+                position,
+                self.states[0],
+            ) else {
+                return None;
+            };
+            self.world.state(id)
+        };
+        if !DIRECTIONS.iter().any(|direction| {
+            add(position, *direction)
+                .and_then(live)
+                .is_some_and(|state| {
+                    matches!(
+                        state.name.as_str(),
+                        "minecraft:seagrass" | "minecraft:tall_seagrass"
+                    )
+                })
+        }) {
+            return true;
+        }
+        let water = BlockState {
+            name: "minecraft:water".into(),
+            properties: BTreeMap::from([("level".into(), "0".into())]),
+        };
+        let mut overlay = BTreeMap::from([(position.to_array(), replacement.clone())]);
+        let mut pending = VecDeque::from([(position, replacement.clone())]);
+        let mut steps = 0;
+        while let Some((source, changed)) = pending.pop_front() {
+            steps += 1;
+            if steps > 512 {
+                return false;
+            }
+            for direction in DIRECTIONS {
+                let Some(neighbor) = add(source, direction) else {
+                    return false;
+                };
+                let read = |pos: IVec3| overlay.get(&pos.to_array()).or_else(|| live(pos));
+                let Some(state) = read(neighbor) else {
+                    return false;
+                };
+                if !matches!(
+                    state.name.as_str(),
+                    "minecraft:seagrass" | "minecraft:tall_seagrass"
+                ) {
+                    continue;
+                }
+                let Some(part) = seagrass_part(state) else {
+                    return false;
+                };
+                match self.seagrass_shape_unchanged_with(
+                    neighbor,
+                    part,
+                    -direction,
+                    seagrass_part(&changed),
+                    read,
+                ) {
+                    Some(true) => continue,
+                    None => return false,
+                    Some(false) => {}
+                }
+                // A removal also runs the replacement water's neighbor
+                // callbacks. Do not certify effects from unknown neighbors.
+                for offset in DIRECTIONS {
+                    let Some(adjacent) = add(neighbor, offset).and_then(read) else {
+                        return false;
+                    };
+                    let supported = match adjacent.name.as_str() {
+                        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air" => {
+                            adjacent.properties.is_empty()
+                        }
+                        "minecraft:water" => {
+                            adjacent.properties.len() == 1
+                                && adjacent.properties.get("level").is_some_and(|raw| {
+                                    raw.parse::<u8>().ok().is_some_and(|level| {
+                                        level <= 15 && level.to_string() == *raw
+                                    })
+                                })
+                        }
+                        "minecraft:seagrass" | "minecraft:tall_seagrass" => {
+                            seagrass_part(adjacent).is_some()
+                        }
+                        name => {
+                            adjacent.properties.is_empty()
+                                && crate::worldgen::inert_generated_full_cube(name)
+                        }
+                    };
+                    if !supported {
+                        return false;
+                    }
+                }
+                if overlay.contains_key(&neighbor.to_array())
+                    || !self.can_stage_block_loot_without_entity(state)
+                    || self
+                        .check_block_set_without_door(neighbor, &water, true, false)
+                        .is_none()
+                    || !self.door_cascade_safe(neighbor, &water)
+                {
+                    return false;
+                }
+                overlay.insert(neighbor.to_array(), water.clone());
+                pending.push_back((neighbor, water.clone()));
+            }
+        }
+        true
+    }
+
+    /// Apply a checked shape callback and preserve the source water when the
+    /// plant loses support, just as Level.destroyBlock does.
     fn update_seagrass_neighbor(
         &mut self,
         position: IVec3,
@@ -27871,7 +28012,7 @@ impl LoadedSession {
         direction: IVec3,
         neighbor: BlockStateId,
     ) -> bool {
-        let Some(block) = self.world.state(id) else {
+        let Some(block) = self.world.state(id).cloned() else {
             return false;
         };
         if !matches!(
@@ -27880,14 +28021,58 @@ impl LoadedSession {
         ) {
             return false;
         }
-        let Some(part) = seagrass_part(block) else {
+        let Some(part) = seagrass_part(&block) else {
             self.unresolved_seagrass_shape = true;
             return true;
         };
         let other = self.world.state(neighbor).and_then(seagrass_part);
-        if self.seagrass_shape_unchanged(position, part, direction, other) != Some(true) {
-            self.unresolved_seagrass_shape = true;
-            return true;
+        match self.seagrass_shape_unchanged(position, part, direction, other) {
+            Some(true) => {}
+            None => {
+                self.unresolved_seagrass_shape = true;
+                return true;
+            }
+            Some(false) => {
+                if !matches!(cell(&self.world, self.origin, self.bounds, position, self.states[0]), Cell::State(actual) if actual == id)
+                {
+                    self.unresolved_seagrass_shape = true;
+                    return true;
+                }
+                let Some(absolute) = add(self.origin, position) else {
+                    self.unresolved_seagrass_shape = true;
+                    return true;
+                };
+                let water = self.intern_liquid(FluidState {
+                    kind: FluidKind::Water,
+                    amount: 8,
+                    source: true,
+                    falling: false,
+                });
+                let Some(checked) = self.check_block_set(position, water, true, false) else {
+                    self.unresolved_seagrass_shape = true;
+                    return true;
+                };
+                let Ok((drops, _)) = self.stage_block_loot_without_entity(&block) else {
+                    self.unresolved_seagrass_shape = true;
+                    return true;
+                };
+                self.dropped_items.drop_block_resources(
+                    absolute,
+                    drops,
+                    None,
+                    self.block_drops,
+                    &mut self.level_random,
+                );
+                assert!(self.apply_block_set_inner(position, water, true, checked, false, true));
+                self.dispatch_vibration(
+                    "minecraft:block_destroy",
+                    absolute.as_dvec3() + DVec3::splat(0.5),
+                    None,
+                    None,
+                    Some(&block.name),
+                );
+                return true;
+            }
         }
         if part == SeagrassPart::Short {
             let Some(fluid) = self.simulated_fluid(id) else {
@@ -27901,7 +28086,7 @@ impl LoadedSession {
 
     #[cfg(test)]
     fn notify_one_block(&mut self, position: IVec3, old: BlockStateId, new: BlockStateId) {
-        self.notify_one_block_with_flags(position, old, new, true);
+        self.notify_one_block_with_flags(position, old, new, true, false);
     }
 
     fn notify_one_block_with_flags(
@@ -27910,12 +28095,14 @@ impl LoadedSession {
         old: BlockStateId,
         new: BlockStateId,
         notify_neighbors: bool,
+        checked_seagrass_removal: bool,
     ) {
         let settings = self.fluid_settings();
         let old_name = self.world.state(old).map(|state| state.name.as_str());
         let new_name = self.world.state(new).map(|state| state.name.as_str());
         let changed_kind = old_name != new_name;
-        if old != new
+        if !checked_seagrass_removal
+            && old != new
             && [old_name, new_name]
                 .into_iter()
                 .any(|name| matches!(name, Some("minecraft:seagrass" | "minecraft:tall_seagrass")))

@@ -222,17 +222,28 @@ fn bubble_heightmap_tags() -> HeightmapTags {
             ])
         }
     }
-    let registry = ["air", "stone", "magma_block", "water", "bubble_column"]
-        .into_iter()
-        .map(|name| format!("minecraft:{name}"))
-        .collect();
+    let registry = [
+        "air",
+        "stone",
+        "magma_block",
+        "water",
+        "bubble_column",
+        "seagrass",
+        "tall_seagrass",
+    ]
+    .into_iter()
+    .map(|name| format!("minecraft:{name}"))
+    .collect();
     HeightmapTags::load(&mut Provider, &registry).unwrap()
 }
 
 fn bubble_air_and_fluid(state: &SavedState) -> anyhow::Result<(bool, bool)> {
     Ok((
         state.name.matches("minecraft:air"),
-        state.name.matches("minecraft:water") || state.name.matches("minecraft:bubble_column"),
+        state.name.matches("minecraft:water")
+            || state.name.matches("minecraft:bubble_column")
+            || state.name.matches("minecraft:seagrass")
+            || state.name.matches("minecraft:tall_seagrass"),
     ))
 }
 
@@ -447,6 +458,113 @@ fn bubble_shape_update_preserves_the_block_and_both_tick_queues() {
     )
     .unwrap();
     expected.replace_block_ticks(&blocks).unwrap();
+    expected.replace_fluid_ticks(&fluids).unwrap();
+    for field in [
+        "sections",
+        "block_ticks",
+        "fluid_ticks",
+        "unknown_chunk_data",
+    ] {
+        assert_eq!(
+            draft.document().value.get(field),
+            expected.document().value.get(field),
+            "{field}"
+        );
+    }
+    assert!(draft.matches_source(&source).unwrap());
+}
+
+#[test]
+fn seagrass_support_loss_saves_water_replacements_and_fluid_ticks() {
+    struct Loot;
+    impl native_resources::packs::ResourceProvider for Loot {
+        fn read_asset(&mut self, _: &str) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn read_data(&mut self, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(path
+                .ends_with("/blocks/tall_seagrass.json")
+                .then(|| br#"{"type":"minecraft:block","pools":[]}"#.to_vec()))
+        }
+    }
+
+    let mut session = session();
+    let home = session.player_chunk().unwrap();
+    session.set_block_loot(Arc::new(
+        native_resources::loot::BlockLootTables::load(&mut Loot).unwrap(),
+    ));
+    session.set_seagrass_unsupported_blocks(Arc::new(BTreeSet::new()));
+    session.farmland_water_tag = Some(0b110);
+    session.set_bubble_column_tags(Arc::new(
+        native_resources::fluid_tags::BubbleColumnTags::new(BTreeSet::new(), BTreeSet::new()),
+    ));
+    let plant = IVec3::new(8, 5, 8);
+    let absolute = session.origin + plant;
+    let stone = state("minecraft:stone", &[]);
+    let lower = state("minecraft:tall_seagrass", &[("half", "lower")]);
+    let upper = state("minecraft:tall_seagrass", &[("half", "upper")]);
+    let mut initial_changes = Vec::new();
+    for (pos, replacement) in [
+        (absolute - IVec3::Y, stone.clone()),
+        (absolute, lower.clone()),
+        (absolute + IVec3::Y, upper.clone()),
+    ] {
+        let original = session.world.block(pos.x, pos.y, pos.z).unwrap().clone();
+        let id = session.intern_block(replacement.clone());
+        Arc::make_mut(&mut session.world)
+            .set_block_id(pos.x, pos.y, pos.z, id)
+            .unwrap();
+        initial_changes.push(BlockChange {
+            x: pos.x,
+            y: pos.y,
+            z: pos.z,
+            expected: saved(&original),
+            replacement: saved(&replacement),
+        });
+    }
+    let position = native_persistence::world::ChunkPos {
+        x: home.x,
+        z: home.z,
+    };
+    let source = native_persistence::edit::draft_chunk_blocks(
+        &fixture_chunk_document(home),
+        position,
+        &initial_changes,
+    )
+    .unwrap()
+    .document()
+    .clone();
+    assert!(session.set(plant - IVec3::Y, session.states[0]));
+    assert!(!session.unresolved_seagrass_shape);
+    let fluids = session.draft_fluid_ticks(home).unwrap();
+    assert_eq!(fluids.len(), 2);
+    let draft = session
+        .draft_dirty_chunk_with_heightmaps_and_simulated_ticks(
+            home,
+            &source,
+            &bubble_heightmap_tags(),
+            bubble_air_and_fluid,
+        )
+        .unwrap();
+    let water = state("minecraft:water", &[("level", "0")]);
+    let air = state("minecraft:air", &[]);
+    let changes = [
+        (absolute - IVec3::Y, stone, air),
+        (absolute, lower, water.clone()),
+        (absolute + IVec3::Y, upper, water),
+    ]
+    .map(|(pos, before, after)| BlockChange {
+        x: pos.x,
+        y: pos.y,
+        z: pos.z,
+        expected: saved(&before),
+        replacement: saved(&after),
+    });
+    let mut expected =
+        native_persistence::edit::draft_chunk_blocks(&source, position, &changes).unwrap();
+    expected
+        .replace_block_ticks(&session.draft_block_ticks(home).unwrap())
+        .unwrap();
     expected.replace_fluid_ticks(&fluids).unwrap();
     for field in [
         "sections",

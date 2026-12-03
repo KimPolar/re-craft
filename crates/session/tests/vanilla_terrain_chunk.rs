@@ -1,5 +1,6 @@
 //! End-to-end noise, surface and carver stages versus Java's real generator.
 use anyhow::{Context, Result};
+use native_core::beardifier::{Beardifier, BoundingBox, Junction, RigidPiece, TerrainAdjustment};
 use native_resources::{
     carver::{schedule::CarverCache, tags::CarverBlockTags},
     density::DensityEvaluator,
@@ -46,6 +47,33 @@ fn classify(state: &Value) -> Result<CarverBlockState> {
         ),
         has_fluid: matches!(id, "minecraft:water" | "minecraft:lava") || waterlogged,
     })
+}
+fn surface_kind(state: &Value) -> Result<SurfaceBlockKind> {
+    let facts = classify(state)?;
+    Ok(if facts.is_air {
+        SurfaceBlockKind::Air
+    } else if facts.has_fluid {
+        SurfaceBlockKind::Fluid
+    } else {
+        SurfaceBlockKind::Solid
+    })
+}
+
+fn structure_fixture(chunk: [i32; 2], adjustment: TerrainAdjustment) -> Arc<Beardifier> {
+    let [x, z] = chunk.map(|value| value * 16);
+    let piece = BoundingBox::new([x + 3, 56, z + 2], [x + 12, 70, z + 13]).unwrap();
+    let affected = BoundingBox::new([x - 21, 32, z - 22], [x + 38, 94, z + 37]).unwrap();
+    Arc::new(Beardifier::new(
+        vec![RigidPiece {
+            bounds: piece,
+            adjustment,
+            ground_delta: 2,
+        }],
+        vec![Junction {
+            position: [x + 14, 63, z + 8],
+        }],
+        Some(affected),
+    ))
 }
 fn compare(
     stage: &str,
@@ -234,28 +262,77 @@ fn terrain_matches_java_before_and_after_carvers() {
             "-1",
             "100",
             "-70",
+            // A real noise router with synthetic, non-empty structure context.
+            "beard_thin",
+            "2345",
+            "0",
+            "0",
+            "beard_box",
+            "2345",
+            "0",
+            "0",
+            "bury",
+            "2345",
+            "0",
+            "0",
+            "encapsulate",
+            "2345",
+            "0",
+            "0",
             "custom",
             "2345",
             "0",
             "0",
         ]));
     let cases = [
-        ("minecraft:overworld", 2345, [0, 0], -64, 384),
-        ("minecraft:overworld", 2345, [1, 0], -64, 384),
-        ("minecraft:overworld", 0, [-17, 32], -64, 384),
-        ("minecraft:overworld", 0, [0, 0], -64, 384),
-        ("minecraft:overworld", 0, [-3, 0], -64, 384),
-        ("minecraft:overworld", 42, [4, 0], -64, 384),
-        ("minecraft:overworld", -1, [64, -23], -64, 384),
-        ("minecraft:overworld", -1, [20, 19], -64, 384),
-        ("minecraft:overworld", -1, [21, 19], -64, 384),
-        ("minecraft:overworld", -1, [21, 21], -64, 384),
-        ("minecraft:overworld", 12345, [-100, 17], -64, 384),
-        ("minecraft:the_nether", 42, [0, 0], 0, 256),
-        ("minecraft:the_nether", -1, [100, -70], 0, 256),
-        ("minecraft:the_end", 42, [0, 0], 0, 256),
-        ("minecraft:the_end", -1, [100, -70], 0, 256),
-        ("minecraft:overworld", 2345, [0, 0], -64, 384),
+        ("minecraft:overworld", 2345, [0, 0], -64, 384, None),
+        ("minecraft:overworld", 2345, [1, 0], -64, 384, None),
+        ("minecraft:overworld", 0, [-17, 32], -64, 384, None),
+        ("minecraft:overworld", 0, [0, 0], -64, 384, None),
+        ("minecraft:overworld", 0, [-3, 0], -64, 384, None),
+        ("minecraft:overworld", 42, [4, 0], -64, 384, None),
+        ("minecraft:overworld", -1, [64, -23], -64, 384, None),
+        ("minecraft:overworld", -1, [20, 19], -64, 384, None),
+        ("minecraft:overworld", -1, [21, 19], -64, 384, None),
+        ("minecraft:overworld", -1, [21, 21], -64, 384, None),
+        ("minecraft:overworld", 12345, [-100, 17], -64, 384, None),
+        ("minecraft:the_nether", 42, [0, 0], 0, 256, None),
+        ("minecraft:the_nether", -1, [100, -70], 0, 256, None),
+        ("minecraft:the_end", 42, [0, 0], 0, 256, None),
+        ("minecraft:the_end", -1, [100, -70], 0, 256, None),
+        (
+            "minecraft:overworld",
+            2345,
+            [0, 0],
+            -64,
+            384,
+            Some(TerrainAdjustment::BeardThin),
+        ),
+        (
+            "minecraft:overworld",
+            2345,
+            [0, 0],
+            -64,
+            384,
+            Some(TerrainAdjustment::BeardBox),
+        ),
+        (
+            "minecraft:overworld",
+            2345,
+            [0, 0],
+            -64,
+            384,
+            Some(TerrainAdjustment::Bury),
+        ),
+        (
+            "minecraft:overworld",
+            2345,
+            [0, 0],
+            -64,
+            384,
+            Some(TerrainAdjustment::Encapsulate),
+        ),
+        ("minecraft:overworld", 2345, [0, 0], -64, 384, None),
     ];
     let mut groups = Vec::<Vec<Vec<usize>>>::new();
     let mut registry = BTreeSet::new();
@@ -380,7 +457,7 @@ fn terrain_matches_java_before_and_after_carvers() {
     .unwrap();
     let tags = CarverBlockTags::load(&mut resources, &registry).unwrap();
     let mut assembled = None;
-    for (i, (dimension, seed, pos, min_y, height)) in cases.into_iter().enumerate() {
+    for (i, (dimension, seed, pos, min_y, height, adjustment)) in cases.into_iter().enumerate() {
         let mut probe = native_core::postprocessing::PostProcessing::new(min_y, height).unwrap();
         let bx = pos[0] * 16;
         let bz = pos[1] * 16;
@@ -412,16 +489,54 @@ fn terrain_matches_java_before_and_after_carvers() {
                 "then_run":{"type":"minecraft:block", "result_state":{"id":"minecraft:water"}}});
             generator_definition["settings"] = settings;
         }
-        let mut generator = TerrainGenerator::without_terrain_adjustments(
-            &mut resources,
-            &generator_definition,
-            seed,
-            min_y,
-            height,
-        )
+        let structure = adjustment.map(|adjustment| structure_fixture(pos, adjustment));
+        let mut generator = if structure.is_some() {
+            TerrainGenerator::with_structure_context(
+                &mut resources,
+                &generator_definition,
+                seed,
+                min_y,
+                height,
+            )
+        } else {
+            TerrainGenerator::without_terrain_adjustments(
+                &mut resources,
+                &generator_definition,
+                seed,
+                min_y,
+                height,
+            )
+        }
         .unwrap();
         let mut evaluator = DensityEvaluator::default();
-        let noise = generator.generate_noise(&mut evaluator, pos).unwrap();
+        let noise = if let Some(structure) = &structure {
+            // The baseline uses the same seed and chunk, so each fixture must
+            // actually change the Java noise output rather than pass vacuously.
+            let changed = groups[i * 3]
+                .iter()
+                .zip(&groups[0])
+                .map(|(actual, baseline)| {
+                    actual.iter().zip(baseline).filter(|(a, b)| a != b).count()
+                })
+                .sum::<usize>();
+            let carved = groups[i * 3 + 1]
+                .iter()
+                .zip(&groups[i * 3 + 2])
+                .map(|(surface, carved)| surface.iter().zip(carved).filter(|(a, b)| a != b).count())
+                .sum::<usize>();
+            eprintln!("{adjustment:?}: {changed} changed noise blocks, {carved} carved blocks");
+            assert!(changed > 0, "structure context had no effect");
+            assert!(carved > 0, "structure fixture did not exercise carvers");
+            generator.generate_noise_with_structure_context(
+                &mut evaluator,
+                pos,
+                Arc::clone(structure),
+            )
+        } else {
+            generator.generate_noise(&mut evaluator, pos)
+        }
+        .unwrap();
+        assert!(evaluator.structure_terrain_context().is_none());
         let noise_states = [
             Arc::new(noise.default_block().clone()),
             Arc::new(noise.default_fluid().clone()),
@@ -496,24 +611,26 @@ fn terrain_matches_java_before_and_after_carvers() {
                     .unwrap();
             }
         }
-        let mut chunk = generator
-            .generate_surface(
+        let mut chunk = if let Some(structure) = &structure {
+            generator.generate_surface_with_structure_context(
                 &mut resources,
                 &mut evaluator,
                 pos,
                 &neighborhood,
-                |state| {
-                    let f = classify(state)?;
-                    Ok(if f.is_air {
-                        SurfaceBlockKind::Air
-                    } else if f.has_fluid {
-                        SurfaceBlockKind::Fluid
-                    } else {
-                        SurfaceBlockKind::Solid
-                    })
-                },
+                Arc::clone(structure),
+                surface_kind,
             )
-            .unwrap();
+        } else {
+            generator.generate_surface(
+                &mut resources,
+                &mut evaluator,
+                pos,
+                &neighborhood,
+                surface_kind,
+            )
+        }
+        .unwrap();
+        assert!(evaluator.structure_terrain_context().is_none());
         let surface_marks = chunk.surface_postprocessing.as_ref().unwrap().clone();
         let mut count = 0;
         for (section, values) in surface_marks.sections().iter().enumerate() {
@@ -546,6 +663,7 @@ fn terrain_matches_java_before_and_after_carvers() {
                 pos,
             )
             .unwrap();
+        let previous = evaluator.replace_structure_terrain_context(structure.clone());
         generator
             .apply_carving_to_surface(
                 &mut resources,
@@ -556,6 +674,7 @@ fn terrain_matches_java_before_and_after_carvers() {
                 classify,
             )
             .unwrap();
+        evaluator.replace_structure_terrain_context(previous);
         let carver_marks = chunk.carver_postprocessing.as_ref().unwrap().clone();
         let encoded = native_persistence::postprocessing::encode(&carver_marks);
         let decoded = native_persistence::postprocessing::decode(&encoded, min_y, height).unwrap();

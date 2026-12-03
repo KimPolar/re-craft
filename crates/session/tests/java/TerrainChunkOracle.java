@@ -17,6 +17,10 @@ import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
 import net.minecraft.world.level.levelgen.presets.WorldPresets;
 import net.minecraft.world.level.levelgen.material.rule.*;
 import net.minecraft.world.level.levelgen.material.MaterialRuleContext;
+import net.minecraft.world.level.levelgen.structure.BoundingBox;
+import net.minecraft.world.level.levelgen.structure.TerrainAdjustment;
+import net.minecraft.world.level.levelgen.structure.pools.JigsawJunction;
+import net.minecraft.world.level.levelgen.structure.pools.StructureTemplatePool;
 import com.mojang.serialization.MapCodec;
 import net.minecraft.world.level.dimension.LevelStem;
 
@@ -87,7 +91,7 @@ public class TerrainChunkOracle {
     var registries=VanillaRegistries.createWorldLookup();
     var dimensions=WorldPresets.createNormalWorldDimensions(registries);
     for(int arg=0;arg<args.length;arg+=4){
-    var dimension=switch(args[arg]) {case "overworld","custom"->LevelStem.OVERWORLD;case "nether"->LevelStem.NETHER;case "end"->LevelStem.END;default->throw new IllegalArgumentException(args[arg]);};
+    var dimension=switch(args[arg]) {case "overworld","custom","beard_thin","beard_box","bury","encapsulate"->LevelStem.OVERWORLD;case "nether"->LevelStem.NETHER;case "end"->LevelStem.END;default->throw new IllegalArgumentException(args[arg]);};
     var stem=dimensions.get(dimension).orElseThrow();
     var generator=(NoiseBasedChunkGenerator)stem.generator();var settings=generator.generatorSettings().value();
     MaterialRule rule=settings.materialRule().value();
@@ -119,7 +123,16 @@ public class TerrainChunkOracle {
     var ns=settings.noiseSettings().clampToHeightAccessor(height);
     var picker=(Aquifer.FluidPicker)(x,y,z)->y<Math.min(-54,settings.seaLevel())?new Aquifer.FluidStatus(-54,Blocks.LAVA.defaultBlockState()):new Aquifer.FluidStatus(settings.seaLevel(),settings.defaultFluid());
     var volume=new DensityVolume(16,ns.height(),16,cx*16,ns.minY(),cz*16);
-    try(var noise=new NoiseChunk(random,null,settings,picker,Blender.empty(),volume)) {
+    Beardifier beardifier=null;
+    if(!List.of("overworld","custom","nether","end").contains(args[arg])) {
+      var box=new BoundingBox(bx+3,56,bz+2,bx+12,70,bz+13);
+      var rigid=new Beardifier.Rigid(box,TerrainAdjustment.valueOf(args[arg].toUpperCase(Locale.ROOT)),2);
+      var junction=new JigsawJunction(bx+14,63,bz+8,0,StructureTemplatePool.Projection.RIGID);
+      var junctionBox=new BoundingBox(bx+14,63,bz+8,bx+14,63,bz+8);
+      var affected=BoundingBox.encapsulating(box,junctionBox).inflatedBy(24);
+      beardifier=new Beardifier(List.of(rigid),List.of(junction),affected);
+    }
+    try(var noise=new NoiseChunk(random,beardifier,settings,picker,Blender.empty(),volume)) {
       method("doFill").invoke(generator,noise,chunk);
       dump("noise",chunk,dim.minY(),dim.height());
       method("buildSurface").invoke(generator,chunk,noise,random,biomeManager,generator.getBiomeSource().possibleBiomes(),rule);

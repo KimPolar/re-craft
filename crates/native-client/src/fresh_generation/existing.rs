@@ -5328,7 +5328,6 @@ impl PreparedExistingGenerator {
     /// Inspect only the supplied completed spawn drafts. The returned IDs are
     /// not a durable proof: disk, live entities, unlisted chunks and spawn
     /// inputs must be revalidated before any result is attached or saved.
-    #[allow(dead_code)] // Used when interrupted structure entities are reconciled.
     pub(crate) fn capture_completed_spawn_entity_ids<'a>(
         &self,
         batch: &CapturedTerrainBatch,

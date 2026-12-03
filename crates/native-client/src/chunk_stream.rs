@@ -2887,6 +2887,39 @@ impl MissingGenerationSpawnInputs {
     }
 }
 
+fn require_spawn_entity_reservations(
+    spawned: &BTreeSet<[i32; 4]>,
+    reserved: &BTreeSet<[i32; 4]>,
+    player: Option<[i32; 4]>,
+) -> Result<()> {
+    anyhow::ensure!(
+        spawned.is_subset(reserved),
+        "completed spawn entity UUID is not reserved"
+    );
+    anyhow::ensure!(
+        player.is_none_or(|uuid| reserved.contains(&uuid) && !spawned.contains(&uuid)),
+        "completed spawn conflicts with the player UUID"
+    );
+    Ok(())
+}
+
+/// Check only completed spawn records; live and uncaptured identities still
+/// need separate validation before anything is published or saved.
+fn validate_captured_spawn_reservations<'a>(
+    generator: &crate::fresh_generation::existing::PreparedExistingGenerator,
+    batch: &crate::fresh_generation::existing::CapturedTerrainBatch,
+    light: &crate::fresh_generation::existing::CapturedStagedLight,
+    spawns: impl IntoIterator<
+        Item = crate::fresh_generation::existing::CapturedPostprocessingSpawn<'a>,
+    >,
+    inputs: &MissingGenerationSpawnInputs,
+    reserved: &BTreeSet<[i32; 4]>,
+) -> Result<()> {
+    let spawned =
+        generator.capture_completed_spawn_entity_ids(batch, light, spawns, inputs.captured())?;
+    require_spawn_entity_reservations(&spawned, reserved, inputs.player_uuid)
+}
+
 /// An observed-light spawn pass and all of its staged structure context.
 /// This remains private until later generation and live-world checks finish.
 pub(crate) struct ObservedSpawnedMissingGeneration {
@@ -5322,6 +5355,18 @@ impl MissingGenerationPostprocessingWorker {
                         Ok(())
                     };
                     check()?;
+                    validate_captured_spawn_reservations(
+                        &state.generator,
+                        &state.batch,
+                        &initialized.light,
+                        spawned
+                            .spawns
+                            .iter()
+                            .map(|spawn| spawn.as_postprocessing_spawn()),
+                        &worker_inputs.spawn,
+                        &spawned.used_uuids,
+                    )?;
+                    check()?;
                     let captured = worker_inputs.captured();
                     let converted = state.generator.begin_captured_mixed_postprocessing_region(
                         &state.batch,
@@ -5514,7 +5559,17 @@ impl MissingGenerationPostprocessingWorker {
                         &mut check,
                     );
                     state.generator.set_creature_terrain_guard(None);
-                    result
+                    let next = result?;
+                    validate_captured_spawn_reservations(
+                        &state.generator,
+                        &state.batch,
+                        &initialized.light,
+                        [next.as_postprocessing_spawn()],
+                        &worker_inputs.spawn,
+                        &spawned.used_uuids,
+                    )?;
+                    check()?;
+                    Ok(next)
                 })();
                 let next = match next {
                     Ok(next) => next,
@@ -8222,6 +8277,33 @@ mod tests {
         assert!(merge_generation_reservations(&existing, [player]).is_err());
         assert!(merge_generation_reservations(&existing, [drop, drop]).is_err());
         assert_eq!(existing, BTreeSet::from([player, creature]));
+        Ok(())
+    }
+
+    #[test]
+    fn completed_spawn_reservations_include_passengers_and_exclude_player() -> Result<()> {
+        let creature = [1, 2, 3, 4];
+        let passenger = [5, 6, 7, 8];
+        let player = [9, 10, 11, 12];
+        let attempted = [13, 14, 15, 16];
+        let spawned = BTreeSet::from([creature, passenger]);
+        let reserved = BTreeSet::from([creature, passenger, player, attempted]);
+        require_spawn_entity_reservations(&spawned, &reserved, Some(player))?;
+        require_spawn_entity_reservations(&spawned, &reserved, None)?;
+        assert!(
+            require_spawn_entity_reservations(
+                &spawned,
+                &BTreeSet::from([creature, player]),
+                Some(player),
+            )
+            .is_err()
+        );
+        assert!(require_spawn_entity_reservations(&spawned, &reserved, Some(passenger)).is_err());
+        assert!(require_spawn_entity_reservations(&spawned, &spawned, Some(player)).is_err());
+        assert_eq!(
+            reserved,
+            BTreeSet::from([creature, passenger, player, attempted])
+        );
         Ok(())
     }
 

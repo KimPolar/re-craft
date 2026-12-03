@@ -4587,7 +4587,7 @@ impl MissingNeighborStartPreparationWorker {
                 return Ok((None, None));
             }
             Ok((
-                Some(session.capture_generation_entities(&entity_sources)?),
+                Some(session.capture_generation_entity_draft(&entity_sources)?),
                 Some(
                     session.capture_generation_poi_with_deferred_shapes_and_unstarted_ticks(
                         &poi_sources,
@@ -4625,6 +4625,10 @@ impl MissingNeighborStartPreparationWorker {
                         );
                         Ok(())
                     };
+                    check()?;
+                    let entities = entities
+                        .map(|draft| draft.validate_checked(&check))
+                        .transpose()?;
                     check()?;
                     let added: Vec<_> = extension.additions().keys().copied().collect();
                     let covered: Vec<_> = schedule

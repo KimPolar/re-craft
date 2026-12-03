@@ -866,6 +866,58 @@ pub struct GenerationEntityGuard {
     chunks: BTreeMap<ChunkPos, Option<SavedEntityData>>,
 }
 
+/// Shared live inputs captured on the simulation thread. Entity documents
+/// must be compared on a worker and the resulting guard rechecked before use.
+pub struct GenerationEntityGuardDraft {
+    guard: GenerationEntityGuard,
+    tracked: BTreeMap<ChunkPos, crate::saved_falling_block::FallingEntityChunkDraft>,
+}
+
+impl GenerationEntityGuardDraft {
+    pub fn validate(self) -> anyhow::Result<GenerationEntityGuard> {
+        self.validate_checked(|| Ok(()))
+    }
+
+    pub fn validate_checked(
+        self,
+        mut check: impl FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<GenerationEntityGuard> {
+        for (&pos, source) in &self.guard.sources {
+            check()?;
+            let live = self
+                .guard
+                .chunks
+                .get(&pos)
+                .ok_or_else(|| anyhow::anyhow!("captured entity input is missing at {pos:?}"))?;
+            match (live, source) {
+                (Some(SavedEntityData::Empty), None) | (None, _) => {}
+                (Some(SavedEntityData::Present(actual)), Some(expected)) => {
+                    // Validating one side is enough: exact structural equality
+                    // implies the other side encodes to the same valid bytes.
+                    native_persistence::nbt::write(expected)?;
+                    anyhow::ensure!(
+                        generation_entity_document_matches(&actual.document, expected),
+                        "live entities differ from captured input at {pos:?}"
+                    );
+                }
+                _ => anyhow::bail!("captured entity input differs at {pos:?}"),
+            }
+            if let Some(draft) = self.tracked.get(&pos) {
+                let expected = source.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("tracked entities changed an absent input at {pos:?}")
+                })?;
+                anyhow::ensure!(
+                    draft.matches_source(expected)?
+                        && generation_entity_document_matches(draft.document(), expected),
+                    "tracked entities differ from captured input at {pos:?}"
+                );
+            }
+        }
+        check()?;
+        Ok(self.guard)
+    }
+}
+
 /// Compare a document with a source already validated by NBT serialization.
 /// Exact equality includes compound order and floating-point bit patterns.
 fn generation_entity_document_matches(
@@ -9819,19 +9871,17 @@ impl LoadedSession {
         &self,
         sources: &BTreeMap<ChunkPos, Option<Arc<native_persistence::nbt::NamedTag>>>,
     ) -> anyhow::Result<GenerationEntityGuard> {
-        anyhow::ensure!(!sources.is_empty(), "no generation entity inputs");
-        let chunks = self.generation_entity_chunks(sources)?;
-        Ok(GenerationEntityGuard {
-            session: Arc::clone(&self.generation_identity),
-            sources: sources.clone(),
-            chunks,
-        })
+        self.capture_generation_entity_draft(sources)?.validate()
     }
 
-    fn generation_entity_chunks(
+    /// Capture shared live inputs without comparing sidecar NBT. Tracked entity
+    /// drafts are still prepared here. Validate on a worker, then recheck the
+    /// resulting guard on this session before use.
+    pub fn capture_generation_entity_draft(
         &self,
         sources: &BTreeMap<ChunkPos, Option<Arc<native_persistence::nbt::NamedTag>>>,
-    ) -> anyhow::Result<BTreeMap<ChunkPos, Option<SavedEntityData>>> {
+    ) -> anyhow::Result<GenerationEntityGuardDraft> {
+        anyhow::ensure!(!sources.is_empty(), "no generation entity inputs");
         let tracked = self.draft_tracked_entity_chunks()?;
         let pending: BTreeSet<_> = self.incoming.iter().map(|incoming| incoming.pos).collect();
         let mut chunks = BTreeMap::new();
@@ -9843,33 +9893,26 @@ impl LoadedSession {
             let live = self.entity_chunks.get(&pos).cloned();
             match (&live, source) {
                 (Some(SavedEntityData::Empty), None) => {}
-                (Some(SavedEntityData::Present(actual)), Some(expected)) => {
-                    // Validating one side is enough: exact structural equality
-                    // implies the other side encodes to the same valid bytes.
-                    native_persistence::nbt::write(expected)?;
-                    anyhow::ensure!(
-                        generation_entity_document_matches(&actual.document, expected),
-                        "live entities differ from captured input at {pos:?}"
-                    );
-                }
+                (Some(SavedEntityData::Present(_)), Some(_)) => {}
                 (None, _) if !self.has_resident_or_parked_chunk(pos) => {}
                 _ => anyhow::bail!(
                     "live entities are unavailable or differ from captured input at {pos:?}"
                 ),
             }
-            if let Some(draft) = tracked.get(&pos) {
-                let expected = source.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!("tracked entities changed an absent input at {pos:?}")
-                })?;
-                anyhow::ensure!(
-                    draft.matches_source(expected)?
-                        && generation_entity_document_matches(draft.document(), expected),
-                    "tracked entities differ from captured input at {pos:?}"
-                );
-            }
+            anyhow::ensure!(
+                !tracked.contains_key(&pos) || source.is_some(),
+                "tracked entities changed an absent input at {pos:?}"
+            );
             chunks.insert(pos, live);
         }
-        Ok(chunks)
+        Ok(GenerationEntityGuardDraft {
+            guard: GenerationEntityGuard {
+                session: Arc::clone(&self.generation_identity),
+                sources: sources.clone(),
+                chunks,
+            },
+            tracked,
+        })
     }
 
     /// Recheck on the simulation thread while retaining exclusive access to
@@ -42473,6 +42516,95 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn generation_entity_draft_compares_on_worker_and_rejects_stale_live_state()
+    -> anyhow::Result<()> {
+        use native_persistence::nbt::{NamedTag, Tag};
+
+        let other = session();
+        let mut session = session();
+        let home = session.player_chunk().unwrap();
+        let source = Arc::new(NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![(
+                "marker".into(),
+                Tag::Float(f32::from_bits(0x7fc0_1234)),
+            )]),
+        });
+        let saved = Arc::new(native_persistence::world::SavedEntityChunk {
+            position: native_persistence::world::ChunkPos {
+                x: home.x,
+                z: home.z,
+            },
+            document: Arc::new(source.as_ref().clone()),
+        });
+        session
+            .entity_chunks
+            .insert(home, SavedEntityData::Present(Arc::clone(&saved)));
+        let sources = BTreeMap::from([(home, Some(Arc::clone(&source)))]);
+        let draft = session.capture_generation_entity_draft(&sources)?;
+        // Replacing a live chunk while the worker owns its old snapshot must
+        // invalidate the returned guard, even when the NBT is unchanged.
+        session.entity_chunks.insert(
+            home,
+            SavedEntityData::Present(Arc::new(saved.as_ref().clone())),
+        );
+        let guard = std::thread::spawn(move || draft.validate())
+            .join()
+            .map_err(|_| anyhow::anyhow!("entity validation worker panicked"))??;
+        assert!(session.verify_generation_entities(&guard).is_err());
+        session
+            .entity_chunks
+            .insert(home, SavedEntityData::Present(Arc::clone(&saved)));
+        session.verify_generation_entities(&guard)?;
+        assert!(other.verify_generation_entities(&guard).is_err());
+
+        let changed = Arc::new(NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![(
+                "marker".into(),
+                Tag::Float(f32::from_bits(0x7fc0_4321)),
+            )]),
+        });
+        let changed_sources = BTreeMap::from([(home, Some(changed))]);
+        assert!(
+            session
+                .capture_generation_entity_draft(&changed_sources)?
+                .validate()
+                .is_err()
+        );
+        assert!(session.capture_generation_entities(&changed_sources).is_err());
+
+        let absent = ChunkPos {
+            x: home.x + 1,
+            z: home.z,
+        };
+        let two_sources = BTreeMap::from([
+            (home, Some(Arc::clone(&source))),
+            (absent, None),
+        ]);
+        let mut checks = 0;
+        let cancelled = session
+            .capture_generation_entity_draft(&two_sources)?
+            .validate_checked(|| {
+                checks += 1;
+                anyhow::ensure!(checks < 2, "injected entity capture cancellation");
+                Ok(())
+            });
+        assert!(cancelled.is_err());
+        assert_eq!(checks, 2);
+        let guard = session.capture_generation_entities(&two_sources)?;
+        session.verify_generation_entities(&guard)?;
+
+        let draft = session.capture_generation_entity_draft(&sources)?;
+        session.queue_entity_chunk(home, SavedEntityData::Empty);
+        let guard = draft.validate()?;
+        assert!(session.verify_generation_entities(&guard).is_err());
+        session.incoming.clear();
+        session.verify_generation_entities(&guard)?;
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "manual synthetic generation-guard performance measurement"]
     fn generation_entity_guard_revalidation_performance() {
         use native_persistence::nbt::{NamedTag, Tag};
@@ -42497,16 +42629,25 @@ pub(crate) mod tests {
         let iterations = 10;
         let start = std::time::Instant::now();
         for _ in 0..iterations {
-            std::hint::black_box(session.generation_entity_chunks(&guard.sources).unwrap());
+            std::hint::black_box(session.capture_generation_entities(&guard.sources).unwrap());
         }
-        let before = start.elapsed();
+        let complete = start.elapsed();
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            std::hint::black_box(
+                session
+                    .capture_generation_entity_draft(&guard.sources)
+                    .unwrap(),
+            );
+        }
+        let capture = start.elapsed();
         let start = std::time::Instant::now();
         for _ in 0..iterations {
             std::hint::black_box(session.verify_generation_entities(&guard).unwrap());
         }
         let after = start.elapsed();
         eprintln!(
-            "64 sidecars of 64 KiB, {iterations} checks: full comparison {before:?}, guarded revalidation {after:?}"
+            "64 sidecars of 64 KiB, {iterations} checks: complete capture {complete:?}, draft capture {capture:?}, guarded revalidation {after:?}"
         );
     }
 

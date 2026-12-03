@@ -69,6 +69,7 @@ mod player_statistics;
 mod random_tick;
 pub mod redstone;
 pub mod respawn;
+mod sapling_random_tick;
 pub mod save_capture;
 pub mod save_flow;
 mod saved_banner;

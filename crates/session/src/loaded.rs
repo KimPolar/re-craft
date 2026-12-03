@@ -20448,6 +20448,10 @@ impl LoadedSession {
                                 Some(format!("minecraft:cactus at {absolute:?}: {error:#}"))
                             }
                         }
+                    } else if crate::sapling_random_tick::is_sapling(&state.name) {
+                        self.random_tick_sapling(&state, absolute)
+                            .err()
+                            .map(|error| format!("{} at {absolute:?}: {error:#}", state.name))
                     } else {
                         Some(format!("{} at {absolute:?}", state.name))
                     };
@@ -20749,10 +20753,10 @@ impl LoadedSession {
 
     /// Java's max-local brightness subtracts the cached dimension sky
     /// darkening, unlike the raw light value used by crop growth.
-    fn spreading_soil_brightness(&self, relative: IVec3) -> anyhow::Result<u8> {
+    fn max_local_raw_brightness(&self, relative: IVec3) -> anyhow::Result<u8> {
         use anyhow::{Context, ensure};
 
-        let absolute = add(self.origin, relative).context("soil light position overflow")?;
+        let absolute = add(self.origin, relative).context("light position overflow")?;
         if !(-30_000_000..30_000_000).contains(&absolute.x)
             || !(-30_000_000..30_000_000).contains(&absolute.z)
         {
@@ -20774,7 +20778,7 @@ impl LoadedSession {
                 x: absolute.x.div_euclid(16),
                 z: absolute.z.div_euclid(16),
             })
-            .with_context(|| format!("soil light chunk is unavailable at {absolute:?}"))?;
+            .with_context(|| format!("light chunk is unavailable at {absolute:?}"))?;
         ensure!(
             chunk.block_light_correct,
             "block light is not valid at {absolute:?}"
@@ -21011,6 +21015,73 @@ impl LoadedSession {
                 .get_or_insert_with(|| format!("at {absolute:?}: {error:#}"));
         }
         Some(self.revision != before)
+    }
+
+    fn random_tick_sapling(&mut self, state: &BlockState, absolute: IVec3) -> anyhow::Result<()> {
+        use crate::sapling_random_tick::SaplingTick;
+        use anyhow::{Context, ensure};
+
+        let relative =
+            subtract(absolute, self.origin).context("sapling position is unavailable")?;
+        let above = add(relative, IVec3::Y).context("sapling light position overflow")?;
+        let mut random = self.level_random.clone();
+        let result = crate::sapling_random_tick::random_tick(state, &mut random, || {
+            self.max_local_raw_brightness(above)
+        });
+        self.level_random = random;
+        match result? {
+            SaplingTick::Unchanged => Ok(()),
+            SaplingTick::GrowTree => anyhow::bail!("sapling tree growth is not yet supported"),
+            SaplingTick::AdvanceStage => {
+                // UPDATE_NONE still performs shape callbacks. Until the other
+                // neighbor classes are verified, accept only callbacks proven
+                // to leave blocks, ticks and the level RNG unchanged.
+                ensure!(
+                    !self.notifying_blocks && self.block_notifications.is_empty(),
+                    "sapling stage cannot interrupt pending shape callbacks"
+                );
+                for direction in [
+                    IVec3::NEG_X,
+                    IVec3::X,
+                    IVec3::NEG_Z,
+                    IVec3::Z,
+                    IVec3::NEG_Y,
+                    IVec3::Y,
+                ] {
+                    let neighbor = add(relative, direction).context("sapling neighbor overflow")?;
+                    let Cell::State(id) = cell(
+                        &self.world,
+                        self.origin,
+                        self.bounds,
+                        neighbor,
+                        self.states[0],
+                    ) else {
+                        anyhow::bail!("sapling shape neighbor is unavailable");
+                    };
+                    let neighbor = self
+                        .world
+                        .state(id)
+                        .context("sapling shape state is invalid")?;
+                    let below = direction == IVec3::NEG_Y;
+                    let snowy = below.then(|| self.snowy_setting(&state.name)).flatten();
+                    ensure!(
+                        crate::sapling_random_tick::shape_neighbor_unchanged(
+                            neighbor, below, snowy
+                        ),
+                        "sapling shape callback is not yet supported for {}",
+                        neighbor.name
+                    );
+                }
+                let mut next = state.clone();
+                next.properties.insert("stage".into(), "1".into());
+                let next = self.intern_block(next);
+                ensure!(
+                    self.set_with_shape_updates(relative, next),
+                    "sapling stage update is unavailable"
+                );
+                Ok(())
+            }
+        }
     }
 
     fn random_tick_kelp(&mut self, state: &BlockState, absolute: IVec3) -> anyhow::Result<()> {
@@ -34761,7 +34832,7 @@ impl crate::spreading_soil::SpreadingWorld for SessionSpreadingSoil<'_> {
     fn brightness(&mut self, position: IVec3) -> anyhow::Result<u8> {
         use anyhow::Context;
         self.session
-            .spreading_soil_brightness(position)
+            .max_local_raw_brightness(position)
             .context("soil brightness is unavailable")
     }
 
@@ -35903,8 +35974,17 @@ pub(crate) mod tests {
         let first = expected.next_section_offset();
         let second = expected.next_section_offset();
         let mut session = session();
-        let sapling = session.intern_block(state("minecraft:oak_sapling", &[("stage", "0")]));
-        assert!(session.set(IVec3::from_array(second), sapling));
+        let vine = session.intern_block(state(
+            "minecraft:vine",
+            &[
+                ("east", "false"),
+                ("north", "false"),
+                ("south", "false"),
+                ("up", "false"),
+                ("west", "false"),
+            ],
+        ));
+        assert!(session.set(IVec3::from_array(second), vine));
         session.random_block_position = native_core::random::BlockRandomPosition::new(seed);
         session.set_random_tick_speed(1);
         session.advance_random_block_ticks();
@@ -35923,15 +36003,24 @@ pub(crate) mod tests {
                 .to_string()
                 .contains("unsupported random block or fluid tick")
         );
-        assert!(error.to_string().contains("minecraft:oak_sapling"));
+        assert!(error.to_string().contains("minecraft:vine"));
         assert!(session.validate_generation_block_readiness().is_err());
     }
 
     #[test]
     fn unsupported_random_ticks_skip_extreme_speeds_without_spinning() {
         let mut session = session();
-        let sapling = session.intern_block(state("minecraft:oak_sapling", &[("stage", "0")]));
-        assert!(session.set(IVec3::new(8, 4, 8), sapling));
+        let vine = session.intern_block(state(
+            "minecraft:vine",
+            &[
+                ("east", "false"),
+                ("north", "false"),
+                ("south", "false"),
+                ("up", "false"),
+                ("west", "false"),
+            ],
+        ));
+        assert!(session.set(IVec3::new(8, 4, 8), vine));
         let seed = 123;
         session.random_block_position = native_core::random::BlockRandomPosition::new(seed);
         session.set_random_tick_speed(i32::MAX as u32);
@@ -35943,6 +36032,192 @@ pub(crate) mod tests {
             session.random_block_position.next_section_offset(),
             expected.next_section_offset()
         );
+    }
+
+    fn sapling_test_session(stage: &str, sky: Option<f32>) -> (LoadedSession, IVec3, BlockState) {
+        let mut session = spreading_test_session(sky);
+        let mut ids = session.vanilla_block_ids.as_ref().unwrap().as_ref().clone();
+        ids.insert("minecraft:oak_sapling".into());
+        session.set_vanilla_block_ids(Arc::new(ids));
+        let sapling = state("minecraft:oak_sapling", &[("stage", stage)]);
+        let id = session.intern_block(sapling.clone());
+        let absolute = session.origin + IVec3::new(8, 8, 8);
+        Arc::make_mut(&mut session.world)
+            .set_block_id(absolute.x, absolute.y, absolute.z, id)
+            .unwrap();
+        (session, absolute, sapling)
+    }
+
+    fn sapling_random_seed(success: bool) -> i64 {
+        (0..1000)
+            .find(|&seed| {
+                (native_core::random::LegacyRandom::new(seed).next_int_bound(7) == Some(0))
+                    == success
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn sapling_tick_uses_light_then_random_and_advances_safe_stage() {
+        for (sky, success, expected_stage) in [
+            (4.0, true, "0"),
+            (8.0, true, "0"),
+            (9.0, true, "1"),
+            (15.0, false, "0"),
+            (15.0, true, "1"),
+        ] {
+            let (mut session, pos, sapling) = sapling_test_session("0", Some(sky));
+            let seed = sapling_random_seed(success);
+            session.level_random = native_core::random::LegacyRandom::new(seed);
+            let mut expected_random = native_core::random::LegacyRandom::new(seed);
+            if sky >= 9.0 {
+                expected_random.next_int_bound(7);
+            }
+            let before_edit = session
+                .world
+                .block_edits()
+                .find(|edit| {
+                    edit.position.x == pos.x && edit.position.y == pos.y && edit.position.z == pos.z
+                })
+                .cloned()
+                .expect("fixture sapling placement must be captured");
+            assert_eq!(before_edit.replacement, sapling);
+            session.random_tick_sapling(&sapling, pos).unwrap();
+            assert_eq!(
+                session.world.block(pos.x, pos.y, pos.z).unwrap().properties["stage"],
+                expected_stage
+            );
+            assert_eq!(session.level_random.next_int(), expected_random.next_int());
+            assert!(session.block_notifications.is_empty());
+            let edit = session.world.block_edits().find(|edit| {
+                edit.position.x == pos.x && edit.position.y == pos.y && edit.position.z == pos.z
+            });
+            if expected_stage == "1" {
+                let edit = edit.expect("sapling stage change must be captured for saving");
+                assert_eq!(edit.original, before_edit.original);
+                assert_eq!(edit.replacement.properties["stage"], "1");
+            } else {
+                assert_eq!(edit, Some(&before_edit));
+            }
+        }
+    }
+
+    #[test]
+    fn sapling_tick_rejects_unknown_light_neighbors_and_tree_growth() {
+        for case in ["light", "neighbor", "snow_tag", "tree"] {
+            let (mut session, pos, sapling) = sapling_test_session(
+                if case == "tree" { "1" } else { "0" },
+                if case == "light" { None } else { Some(15.0) },
+            );
+            if case == "neighbor" {
+                let water = session.intern_block(state("minecraft:water", &[("level", "0")]));
+                Arc::make_mut(&mut session.world)
+                    .set_block_id(pos.x + 1, pos.y, pos.z, water)
+                    .unwrap();
+            }
+            if case == "snow_tag" {
+                let grass =
+                    session.intern_block(state("minecraft:grass_block", &[("snowy", "false")]));
+                Arc::make_mut(&mut session.world)
+                    .set_block_id(pos.x, pos.y - 1, pos.z, grass)
+                    .unwrap();
+                session.snowy_tag = None;
+            }
+            let seed = sapling_random_seed(true);
+            session.level_random = native_core::random::LegacyRandom::new(seed);
+            let error = session.random_tick_sapling(&sapling, pos).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(match case {
+                    "light" => "sky darkening",
+                    "neighbor" | "snow_tag" => "shape callback",
+                    _ => "tree growth",
+                }),
+                "{case}: {error:#}"
+            );
+            assert_eq!(session.world.block(pos.x, pos.y, pos.z).unwrap(), &sapling);
+            let mut expected = native_core::random::LegacyRandom::new(seed);
+            if case != "light" {
+                expected.next_int_bound(7);
+            }
+            assert_eq!(
+                session.level_random.next_int(),
+                expected.next_int(),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn sapling_stage_respects_active_snow_tag_on_soil_below() {
+        for (tagged, snowy, allowed) in [
+            (false, false, true),
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let (mut session, pos, sapling) = sapling_test_session("0", Some(15.0));
+            let grass = session.intern_block(state(
+                "minecraft:grass_block",
+                &[("snowy", if snowy { "true" } else { "false" })],
+            ));
+            Arc::make_mut(&mut session.world)
+                .set_block_id(pos.x, pos.y - 1, pos.z, grass)
+                .unwrap();
+            session.set_snowy_tag(Arc::new(if tagged {
+                BTreeSet::from(["minecraft:oak_sapling".to_owned()])
+            } else {
+                BTreeSet::new()
+            }));
+            session.level_random =
+                native_core::random::LegacyRandom::new(sapling_random_seed(true));
+            let result = session.random_tick_sapling(&sapling, pos);
+            assert_eq!(result.is_ok(), allowed, "tagged={tagged} snowy={snowy}");
+            assert_eq!(
+                session.world.block(pos.x, pos.y, pos.z).unwrap().properties["stage"],
+                if allowed { "1" } else { "0" }
+            );
+        }
+    }
+
+    #[test]
+    fn sampled_sapling_tick_updates_stage_or_blocks_unverified_tree_save() {
+        let position_seed = (0_i32..100_000)
+            .map(|seed| seed.wrapping_mul(1_000_003))
+            .find(|&seed| {
+                native_core::random::BlockRandomPosition::new(seed).next_section_offset()
+                    == [8, 8, 8]
+            })
+            .unwrap();
+        for (stage, success, expected_stage, unresolved) in [
+            ("0", false, "0", false),
+            ("0", true, "1", false),
+            ("1", true, "1", true),
+        ] {
+            let (mut session, pos, _) = sapling_test_session(stage, Some(15.0));
+            session.random_block_position =
+                native_core::random::BlockRandomPosition::new(position_seed);
+            let seed = sapling_random_seed(success);
+            session.level_random = native_core::random::LegacyRandom::new(seed);
+            let mut expected_random = native_core::random::LegacyRandom::new(seed);
+            expected_random.next_int_bound(7);
+            session.set_random_tick_speed(1);
+            session.advance_random_block_ticks();
+            assert_eq!(
+                session.world.block(pos.x, pos.y, pos.z).unwrap().properties["stage"],
+                expected_stage
+            );
+            assert_eq!(session.unresolved_other_random_tick, unresolved);
+            assert_eq!(session.level_random.next_int(), expected_random.next_int());
+            if unresolved {
+                assert!(
+                    session
+                        .unresolved_other_random_tick_detail
+                        .as_deref()
+                        .unwrap()
+                        .contains("tree growth")
+                );
+            }
+        }
     }
 
     #[test]
@@ -43317,7 +43592,7 @@ pub(crate) mod tests {
         assert!(!session.sky_lighting.settled());
         assert_eq!(
             session
-                .spreading_soil_brightness(source + IVec3::Y)
+                .max_local_raw_brightness(source + IVec3::Y)
                 .unwrap(),
             13
         );
@@ -43361,7 +43636,7 @@ pub(crate) mod tests {
         assert!(!session.sky_lighting.settled());
         assert_eq!(
             session
-                .spreading_soil_brightness(source + IVec3::Y)
+                .max_local_raw_brightness(source + IVec3::Y)
                 .unwrap(),
             14
         );
@@ -43369,7 +43644,7 @@ pub(crate) mod tests {
         session.pending_light.clear();
         assert!(
             session
-                .spreading_soil_brightness(source + IVec3::Y)
+                .max_local_raw_brightness(source + IVec3::Y)
                 .is_err()
         );
     }

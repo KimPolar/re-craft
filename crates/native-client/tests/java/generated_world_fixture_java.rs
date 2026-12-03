@@ -212,6 +212,7 @@ fn round_trip_world(world_path: &Path, temp: &Path, game: &Path, played: bool) -
     let game_time = reader.game_time()?;
     let clocks = reader.world_clocks()?;
     let rules = reader.fluid_game_rules()?;
+    let random_sequences = reader.random_sequences()?.source().cloned();
     let mut chunks = BTreeMap::new();
     for &pos in &positions {
         chunks.insert(
@@ -319,6 +320,12 @@ fn round_trip_world(world_path: &Path, temp: &Path, game: &Path, played: bool) -
             )),
         "Java world check returned no result"
     );
+    ensure!(
+        output
+            .lines()
+            .any(|line| line == format!("RANDOM_SEQUENCES {}", random_sequences.is_some() as u8)),
+        "Java random-sequence verification returned no result"
+    );
     let counts = output
         .lines()
         .find_map(|line| line.strip_prefix("STRUCTURES "))
@@ -343,6 +350,11 @@ fn round_trip_world(world_path: &Path, temp: &Path, game: &Path, played: bool) -
         .materialize_with_defaults(&dimension, &defaults)
     };
     let reader = &mut native_persistence::world::WorldReader::open(&world_path, dimension.clone())?;
+    let rewritten_sequences = reader.random_sequences()?.source().cloned();
+    ensure!(
+        same_optional_document(random_sequences.as_ref(), rewritten_sequences.as_ref()),
+        "random sequences changed on Java round trip"
+    );
     ensure!(
         reader.saved_world_seed()? == Some(seed)
             && reader.read_player()?.as_ref() == Some(&player)
@@ -362,7 +374,8 @@ fn round_trip_world(world_path: &Path, temp: &Path, game: &Path, played: bool) -
             .context("rewritten entity chunk missing")?
             .document;
         ensure!(
-            original.name == after.name && same_nbt(&original.value, &after.value),
+            original.name == after.name
+                && same_entity_chunk_after_java(&original.value, &after.value),
             "entity chunk {pos:?} changed"
         );
     }
@@ -380,7 +393,7 @@ fn round_trip_world(world_path: &Path, temp: &Path, game: &Path, played: bool) -
         let after = reader
             .read_chunk(pos.x, pos.z)?
             .context("rewritten chunk missing")?;
-        if !same_chunk_metadata(&before.document.value, &after.document.value)
+        if !same_chunk_after_java(&before.document.value, &after.document.value, pos)
             && let (
                 native_persistence::nbt::Tag::Compound(original),
                 native_persistence::nbt::Tag::Compound(rewritten),
@@ -413,7 +426,7 @@ fn round_trip_world(world_path: &Path, temp: &Path, game: &Path, played: bool) -
         ensure!(
             before.status == after.status
                 && before.document.name == after.document.name
-                && same_chunk_metadata(&before.document.value, &after.document.value)
+                && same_chunk_after_java(&before.document.value, &after.document.value, pos)
                 && before.block_light_correct() == after.block_light_correct(),
             "chunk {pos:?} metadata changed"
         );

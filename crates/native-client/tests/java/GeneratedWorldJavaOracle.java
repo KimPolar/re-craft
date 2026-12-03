@@ -149,7 +149,7 @@ public class GeneratedWorldJavaOracle {
             return isPortal(key) || isMineshaft(key);
         }
 
-        void verify(CompoundTag structures, ChunkPos pos, long seed, boolean collect) throws Exception {
+        CompoundTag verify(CompoundTag structures, ChunkPos pos, long seed, boolean collect) throws Exception {
             var originalStarts = structures.getCompoundOrEmpty("starts");
             var originalRefs = structures.getCompoundOrEmpty("References");
             var checkedStarts = new CompoundTag();
@@ -169,14 +169,30 @@ public class GeneratedWorldJavaOracle {
                     throw new AssertionError("invalid structure start or pieces in chunk " + pos);
             }
             var repacked = (CompoundTag) pack.invoke(null, context, pos, decodedStarts, decodedRefs);
-            if (!checked.equals(repacked))
-                throw new AssertionError("structure changed on Java load/save in chunk " + pos + ": "
-                        + checked + " != " + repacked);
-            if (!collect) return;
+            var repackedStarts = repacked.getCompoundOrEmpty("starts");
+            var repackedRefs = repacked.getCompoundOrEmpty("References");
+            if (!checkedStarts.equals(repackedStarts) || !checkedRefs.keySet().equals(repackedRefs.keySet()))
+                throw new AssertionError("structure start or reference key changed in chunk " + pos);
+            for (var key : checkedRefs.keySet()) {
+                var before = checkedRefs.getLongArray(key).orElseThrow();
+                var after = repackedRefs.getLongArray(key).orElseThrow();
+                var first = new HashSet<Long>();
+                var second = new HashSet<Long>();
+                for (var value : before) first.add(value);
+                for (var value : after) second.add(value);
+                if (first.size() != before.length || second.size() != after.length || !first.equals(second))
+                    throw new AssertionError("structure reference membership changed in chunk " + pos);
+            }
+            var normalized = structures.copy();
+            var starts = normalized.getCompoundOrEmpty("starts");
+            var refs = normalized.getCompoundOrEmpty("References");
+            for (var key : checkedStarts.keySet()) starts.put(key, repackedStarts.get(key));
+            for (var key : checkedRefs.keySet()) refs.put(key, repackedRefs.get(key));
+            if (!collect) return normalized;
             for (var key : checkedStarts.keySet()) {
                 var start = checkedStarts.getCompoundOrEmpty(key);
                 if (!start.getStringOr("id", "").equals("INVALID")) {
-                    starts.add(key + " " + pos.pack());
+                    this.starts.add(key + " " + pos.pack());
                     if (isPortal(key)) portalStarts++;
                     else mineshaftStarts++;
                 }
@@ -188,6 +204,7 @@ public class GeneratedWorldJavaOracle {
                     else mineshaftReferences++;
                 }
             }
+            return normalized;
         }
 
         void finish() {
@@ -244,6 +261,22 @@ public class GeneratedWorldJavaOracle {
             rejected = true;
         }
         if (!rejected) throw new AssertionError("portal oracle accepted a reference without its start");
+
+        // Java reconstructs a fastutil set on load, so a saved array can have
+        // a different, deterministic iteration order after the next save.
+        var collidingRefs = new CompoundTag();
+        collidingRefs.putLongArray("minecraft:mineshaft", new long[] { 141733920799L, 107374182425L });
+        var collision = new CompoundTag();
+        collision.put("starts", new CompoundTag());
+        collision.put("References", collidingRefs);
+        var normalized = verifier.verify(collision, new ChunkPos(28, 27), 42L, false);
+        var actual = normalized.getCompoundOrEmpty("References").getLongArray("minecraft:mineshaft").orElseThrow();
+        if (!Arrays.equals(actual, new long[] { 107374182425L, 141733920799L }))
+            throw new AssertionError("unexpected Java reference reload order");
+        var second = verifier.verify(normalized, new ChunkPos(28, 27), 42L, false)
+                .getCompoundOrEmpty("References").getLongArray("minecraft:mineshaft").orElseThrow();
+        if (!Arrays.equals(second, new long[] { 141733920799L, 107374182425L }))
+            throw new AssertionError("unexpected second Java reference reload order");
     }
 
     private static void verifyPlayerRoundTrip(CompoundTag saved) throws Exception {
@@ -334,6 +367,7 @@ public class GeneratedWorldJavaOracle {
         var rewritten = output.buildResult();
         var attributes = rewritten.getList("attributes").orElseThrow();
         if (attributes.size() != 1 || !(attributes.get(0) instanceof CompoundTag movement)
+                || movement.size() != 2
                 || !movement.getStringOr("id", "").equals("minecraft:movement_speed")
                 || movement.getDoubleOr("base", Double.NaN) != (double) 0.23f
                 || movement.get("modifiers") != null)
@@ -374,7 +408,7 @@ public class GeneratedWorldJavaOracle {
         return expected.equals(actual);
     }
 
-    private static void verifyEntityRoundTrip(CompoundTag entity, HolderLookup.Provider registry,
+    private static CompoundTag verifyEntityRoundTrip(CompoundTag entity, HolderLookup.Provider registry,
             TestEntityLevel level, String location) {
         var id = Identifier.parse(entity.getStringOr("id", ""));
         if (!BuiltInRegistries.ENTITY_TYPE.containsKey(id) || entity.read("Pos", Vec3.CODEC).isEmpty())
@@ -389,6 +423,7 @@ public class GeneratedWorldJavaOracle {
         var rewritten = output.buildResult();
         if (!sameEntityAfterReload(entity, rewritten, registry, level))
             throw new AssertionError("entity " + id + " changed on Java load/save in " + location + ": " + entity + " != " + rewritten);
+        return rewritten;
     }
 
     private static void verifyDrownedReloadOracle() throws Exception {
@@ -463,11 +498,13 @@ public class GeneratedWorldJavaOracle {
                 if (kind.equals("entities")) {
                     if (!original.read("Position", ChunkPos.CODEC).orElseThrow().equals(pos))
                         throw new AssertionError("entity position differs: " + pos);
+                    var rewrittenEntities = new ListTag();
                     for (var item : original.getListOrEmpty("Entities")) {
                         if (!(item instanceof CompoundTag entity)) throw new AssertionError("invalid entity: " + pos);
-                        verifyEntityRoundTrip(entity, entityRegistry, entityLevel, pos.toString());
+                        rewrittenEntities.add(verifyEntityRoundTrip(entity, entityRegistry, entityLevel, pos.toString()));
                         entityCount++;
                     }
+                    original.put("Entities", rewrittenEntities);
                 } else {
                     var sections = original.getCompoundOrEmpty("Sections");
                     for (var key : sections.keySet()) {
@@ -483,6 +520,120 @@ public class GeneratedWorldJavaOracle {
             }
         }
         return entityCount;
+    }
+
+    /** Ensure the region receives the entity returned by Java's save method. */
+    private static void verifyEntitySidecarRoundTrip(Path world) throws Exception {
+        var registry = entityRegistry();
+        var level = entityLevel(Difficulty.NORMAL);
+        var drowned = EntityTypes.DROWNED.create(level, EntitySpawnReason.STRUCTURE);
+        if (drowned == null) throw new AssertionError("cannot create sidecar test entity");
+        var output = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, registry);
+        if (!drowned.save(output)) throw new AssertionError("cannot save sidecar test entity");
+        var entity = output.buildResult();
+        var expected = verifyEntityRoundTrip(entity, registry, level, "sidecar fixture");
+        if (entity.equals(expected)) throw new AssertionError("sidecar fixture did not exercise a Java reload change");
+
+        var directory = world.resolve("dimensions/minecraft/overworld/entities");
+        Files.createDirectories(directory);
+        NbtIo.write(entity, world.resolve("entity-before.nbt"));
+        var pos = new ChunkPos(0, 0);
+        var file = directory.resolve("r.0.0.mca");
+        var chunk = new CompoundTag();
+        chunk.putInt("DataVersion", 5023);
+        chunk.putIntArray("Position", new int[] { 0, 0 });
+        var entities = new ListTag();
+        entities.add(entity);
+        chunk.put("Entities", entities);
+        try (var region = new RegionFile(new RegionStorageInfo("sidecar-fixture", null, "entities"),
+                file, directory, RegionFileVersion.VERSION_DEFLATE, false);
+             var stream = region.getChunkDataOutputStream(pos)) {
+            NbtIo.write(chunk, (DataOutput) stream);
+        }
+        var positions = world.resolve("entity-positions.txt");
+        Files.writeString(positions, "0 0\n");
+        if (verifySidecars(world, "entities", positions, Difficulty.NORMAL) != 1)
+            throw new AssertionError("sidecar entity count changed");
+        try (var region = new RegionFile(new RegionStorageInfo("sidecar-fixture", null, "entities"),
+                file, directory, RegionFileVersion.VERSION_DEFLATE, false);
+             var stream = region.getChunkDataInputStream(pos)) {
+            if (stream == null) throw new AssertionError("rewritten sidecar chunk is missing");
+            var rewritten = NbtIo.read((DataInput) stream).getListOrEmpty("Entities");
+            if (rewritten.size() != 1 || !expected.equals(rewritten.get(0)))
+                throw new AssertionError("region did not receive Java's saved entity");
+        }
+    }
+
+    private static int verifyRandomSequences(Path world) throws Exception {
+        var path = world.resolve("data/minecraft/random_sequences.dat");
+        if (!Files.exists(path)) return 0;
+        var document = NbtIo.readCompressed(path, NbtAccounter.unlimitedHeap());
+        if (document.getIntOr("DataVersion", 0) != 5023 || document.get("data") == null)
+            throw new AssertionError("invalid random-sequence saved data");
+        var original = document.get("data");
+        var sequences = net.minecraft.world.RandomSequences.CODEC.parse(NbtOps.INSTANCE, original).getOrThrow();
+        var encoded = net.minecraft.world.RandomSequences.CODEC.encodeStart(NbtOps.INSTANCE, sequences).getOrThrow();
+        if (!Objects.equals(original, encoded))
+            throw new AssertionError("random-sequence data changed on Java serialization: " + original + " != " + encoded);
+        document.put("data", encoded);
+        NbtIo.writeCompressed(document, path);
+        return 1;
+    }
+
+    private static void verifyRandomSequencesSelfTest(Path world) throws Exception {
+        var directory = world.resolve("data/minecraft");
+        Files.createDirectories(directory);
+        var document = new CompoundTag();
+        document.putInt("DataVersion", 5023);
+        var data = new CompoundTag();
+        data.putInt("salt", 0);
+        var entries = new CompoundTag();
+        var sequence = new CompoundTag();
+        sequence.putLongArray("source", new long[] { 42, -91 });
+        entries.put("minecraft:blocks/grass", sequence);
+        data.put("sequences", entries);
+        document.put("data", data);
+        var path = directory.resolve("random_sequences.dat");
+        NbtIo.writeCompressed(document, path);
+        if (verifyRandomSequences(world) != 1)
+            throw new AssertionError("random-sequence fixture was not checked");
+        if (!document.equals(NbtIo.readCompressed(path, NbtAccounter.unlimitedHeap())))
+            throw new AssertionError("random-sequence fixture changed on disk");
+    }
+
+    private static void verifyPoiSidecarRoundTrip(Path world) throws Exception {
+        var directory = world.resolve("dimensions/minecraft/overworld/poi");
+        Files.createDirectories(directory);
+        var pos = new ChunkPos(0, 0);
+        var file = directory.resolve("r.0.0.mca");
+        var chunk = new CompoundTag();
+        chunk.putInt("DataVersion", 5023);
+        var record = new CompoundTag();
+        record.putIntArray("pos", new int[] { 4, 70, 7 });
+        record.putString("type", "minecraft:lodestone");
+        var records = new ListTag();
+        records.add(record);
+        var section = new CompoundTag();
+        section.putBoolean("Valid", true);
+        section.put("Records", records);
+        var sections = new CompoundTag();
+        sections.put("4", section);
+        chunk.put("Sections", sections);
+        NbtIo.write(chunk, world.resolve("poi-before.nbt"));
+        try (var region = new RegionFile(new RegionStorageInfo("sidecar-fixture", null, "poi"),
+                file, directory, RegionFileVersion.VERSION_DEFLATE, false);
+             var stream = region.getChunkDataOutputStream(pos)) {
+            NbtIo.write(chunk, (DataOutput) stream);
+        }
+        var positions = world.resolve("poi-positions.txt");
+        Files.writeString(positions, "0 0\n");
+        verifySidecars(world, "poi", positions, Difficulty.NORMAL);
+        try (var region = new RegionFile(new RegionStorageInfo("sidecar-fixture", null, "poi"),
+                file, directory, RegionFileVersion.VERSION_DEFLATE, false);
+             var stream = region.getChunkDataInputStream(pos)) {
+            if (stream == null || !chunk.equals(NbtIo.read((DataInput) stream)))
+                throw new AssertionError("POI sidecar changed on Java serialization");
+        }
     }
 
     public static void main(String[] args) throws Exception {
@@ -510,6 +661,14 @@ public class GeneratedWorldJavaOracle {
         if (args[0].equals("--drowned-self-test")) {
             verifyDrownedReloadOracle();
             out.println("DROWNED_ORACLE_OK");
+            return;
+        }
+        if (args[0].equals("--entity-sidecar-self-test")) {
+            verifyDrownedReloadOracle();
+            verifyEntitySidecarRoundTrip(Path.of(args[1]));
+            verifyPoiSidecarRoundTrip(Path.of(args[1]));
+            verifyRandomSequencesSelfTest(Path.of(args[1]));
+            out.println("SIDECARS_OK");
             return;
         }
         verifyDrownedReloadOracle();
@@ -611,8 +770,9 @@ public class GeneratedWorldJavaOracle {
             var first = SerializableChunkData.parse(LevelHeightAccessor.create(-64, 384), factory, original);
             if (first == null) throw new AssertionError("Java could not parse chunk: " + chunkPos);
             structureTypes.addAll(original.getCompoundOrEmpty("structures").getCompoundOrEmpty("starts").keySet());
-            structures.verify(original.getCompoundOrEmpty("structures"), chunkPos, seed, true);
+            var normalizedStructures = structures.verify(original.getCompoundOrEmpty("structures"), chunkPos, seed, true);
             var rewritten = first.write();
+            rewritten.put("structures", normalizedStructures);
             var second = SerializableChunkData.parse(LevelHeightAccessor.create(-64, 384), factory, rewritten);
             if (second == null || first.sectionData().size() != second.sectionData().size()) throw new AssertionError("section count differs");
             structures.verify(rewritten.getCompoundOrEmpty("structures"), chunkPos, seed, false);
@@ -627,9 +787,9 @@ public class GeneratedWorldJavaOracle {
                 }
                 if (!sameLight(before.blockLight(), after.blockLight()) || !sameLight(before.skyLight(), after.skyLight())) throw new AssertionError("light changed");
             }
-            if (!Objects.equals(first.structureData(), second.structureData()) || !Objects.equals(first.blockEntities(), second.blockEntities()))
+            if (!Objects.equals(first.blockEntities(), second.blockEntities()))
                 throw new AssertionError("decoded chunk metadata changed");
-            for (var key : new String[]{"structures", "block_entities", "block_ticks", "fluid_ticks", "Heightmaps", "PostProcessing"})
+            for (var key : new String[]{"block_entities", "block_ticks", "fluid_ticks", "Heightmaps", "PostProcessing"})
                 if (!Objects.equals(original.get(key), rewritten.get(key))) throw new AssertionError("chunk " + chunkPos + " field changed: " + key);
             try (var output = region.getChunkDataOutputStream(chunkPos)) { NbtIo.write(rewritten, (DataOutput) output); }
         }
@@ -637,10 +797,12 @@ public class GeneratedWorldJavaOracle {
         structures.finish();
         int entityCount = verifySidecars(world, "entities", Path.of(args[9]), loaded.getDifficulty());
         verifySidecars(world, "poi", Path.of(args[10]), loaded.getDifficulty());
+        int randomSequences = verifyRandomSequences(world);
         out.println("STRUCTURE_TYPES " + String.join(",", structureTypes));
         out.println("STRUCTURES " + structures.portalStarts + " " + structures.portalReferences + " "
                 + structures.mineshaftStarts + " " + structures.mineshaftReferences);
         out.println("ENTITIES " + entityCount);
+        out.println("RANDOM_SEQUENCES " + randomSequences);
         out.println("OK " + positions.size() + " " + Files.readAllLines(Path.of(args[9])).size() + " " + Files.readAllLines(Path.of(args[10])).size());
     }
 }

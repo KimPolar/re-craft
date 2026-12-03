@@ -38,6 +38,125 @@ fn same_nbt(a: &native_persistence::nbt::Tag, b: &native_persistence::nbt::Tag) 
     }
 }
 
+/// Java writes entity attributes and their modifiers in an unspecified order.
+/// Reject malformed or duplicate IDs before sorting rather than concealing a
+/// lost value. The adult drowned reload default is independently checked by
+/// the Java oracle before it rewrites the entity chunk.
+fn normalize_entity_attributes(
+    entity: &mut native_persistence::nbt::Tag,
+    add_java_drowned_default: bool,
+) -> Option<()> {
+    use native_persistence::nbt::{Tag, TagType};
+
+    fn id(tag: &Tag) -> Option<&[u16]> {
+        let Tag::String(value) = tag.get("id")? else {
+            return None;
+        };
+        (!value.0.is_empty()).then_some(value.0.as_slice())
+    }
+
+    fn sort_by_id(values: &mut [Tag]) -> Option<()> {
+        for value in values.iter() {
+            id(value)?;
+        }
+        values.sort_by(|a, b| id(a).unwrap().cmp(id(b).unwrap()));
+        if values.windows(2).any(|pair| id(&pair[0]) == id(&pair[1])) {
+            return None;
+        }
+        Some(())
+    }
+
+    let drowned = matches!(entity.get("id"), Some(Tag::String(id)) if id.matches("minecraft:drowned"))
+        && entity
+            .get("IsBaby")
+            .and_then(Tag::as_java_int)
+            .map(|v| v as i8)
+            == Some(0);
+    let Tag::Compound(entries) = entity else {
+        return None;
+    };
+    if let Some((_, attributes)) = entries
+        .iter_mut()
+        .find(|(name, _)| name.matches("attributes"))
+    {
+        let Tag::List {
+            element_type,
+            values,
+        } = attributes
+        else {
+            return None;
+        };
+        if drowned
+            && add_java_drowned_default
+            && !values.iter().any(|value| {
+                matches!(value.get("id"), Some(Tag::String(id)) if id.matches("minecraft:movement_speed"))
+            })
+        {
+            *element_type = TagType::Compound;
+            values.push(Tag::Compound(vec![
+                ("id".into(), Tag::String("minecraft:movement_speed".into())),
+                ("base".into(), Tag::Double(f64::from(0.23_f32))),
+            ]));
+        }
+        for attribute in values.iter_mut() {
+            let Tag::Compound(fields) = attribute else {
+                return None;
+            };
+            if let Some((_, modifiers)) = fields
+                .iter_mut()
+                .find(|(name, _)| name.matches("modifiers"))
+            {
+                let Tag::List { values, .. } = modifiers else {
+                    return None;
+                };
+                sort_by_id(values)?;
+            }
+        }
+        sort_by_id(values)?;
+    }
+    if let Some((_, passengers)) = entries
+        .iter_mut()
+        .find(|(name, _)| name.matches("Passengers"))
+    {
+        let Tag::List { values, .. } = passengers else {
+            return None;
+        };
+        for passenger in values {
+            normalize_entity_attributes(passenger, add_java_drowned_default)?;
+        }
+    }
+    Some(())
+}
+
+fn same_entity_chunk_after_java(
+    before: &native_persistence::nbt::Tag,
+    after: &native_persistence::nbt::Tag,
+) -> bool {
+    use native_persistence::nbt::Tag;
+
+    fn normalize(chunk: &mut Tag, add_java_drowned_default: bool) -> Option<()> {
+        let Tag::Compound(entries) = chunk else {
+            return None;
+        };
+        let (_, entities) = entries
+            .iter_mut()
+            .find(|(name, _)| name.matches("Entities"))?;
+        let Tag::List { values, .. } = entities else {
+            return None;
+        };
+        for entity in values {
+            normalize_entity_attributes(entity, add_java_drowned_default)?;
+        }
+        Some(())
+    }
+
+    let mut expected = before.clone();
+    let mut actual = after.clone();
+    normalize(&mut expected, true).is_some()
+        && normalize(&mut actual, false).is_some()
+        && same_nbt(&expected, &actual)
+}
+
 fn same_optional_nbt(
     a: Option<&native_persistence::nbt::Tag>,
     b: Option<&native_persistence::nbt::Tag>,
@@ -45,6 +164,19 @@ fn same_optional_nbt(
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => same_nbt(a, b),
+        _ => false,
+    }
+}
+
+fn same_optional_document(
+    before: Option<&native_persistence::nbt::NamedTag>,
+    after: Option<&native_persistence::nbt::NamedTag>,
+) -> bool {
+    match (before, after) {
+        (None, None) => true,
+        (Some(before), Some(after)) => {
+            before.name == after.name && same_nbt(&before.value, &after.value)
+        }
         _ => false,
     }
 }
@@ -70,6 +202,77 @@ fn same_chunk_metadata(a: &native_persistence::nbt::Tag, b: &native_persistence:
         (Some(a), Some(b)) => same_nbt(&a, &b),
         _ => false,
     }
+}
+
+/// Model Java's reconstruction of the supported structure reference sets on
+/// world load. Their serialized order can change even when membership does
+/// not; use the exact fastutil order rather than ignoring the array order.
+fn same_chunk_after_java(
+    before: &native_persistence::nbt::Tag,
+    after: &native_persistence::nbt::Tag,
+    position: ChunkPos,
+) -> bool {
+    use native_persistence::nbt::Tag;
+
+    fn normalized(before: &Tag, position: ChunkPos) -> Option<Tag> {
+        let mut expected = before.clone();
+        let Tag::Compound(chunk) = &mut expected else {
+            return None;
+        };
+        let (_, Tag::Compound(structures)) = chunk
+            .iter_mut()
+            .find(|(name, _)| name.matches("structures"))?
+        else {
+            return None;
+        };
+        let (_, Tag::Compound(references)) = structures
+            .iter_mut()
+            .find(|(name, _)| name.matches("References"))?
+        else {
+            return None;
+        };
+        let mut supported = Vec::new();
+        for (key, value) in references.iter() {
+            let name = String::from_utf16(&key.0).ok()?;
+            if name == "minecraft:mineshaft"
+                || name == "minecraft:mineshaft_mesa"
+                || name == "minecraft:ruined_portal"
+                || name.starts_with("minecraft:ruined_portal_")
+            {
+                let Tag::LongArray(values) = value else {
+                    return None;
+                };
+                if values.iter().copied().collect::<BTreeSet<_>>().len() != values.len() {
+                    return None;
+                }
+                supported.push((key.clone(), value.clone()));
+            }
+        }
+        let supported = Tag::Compound(supported);
+        let restored =
+            native_session::worldgen::structure_references::restore_saved_structure_references(
+                native_world::loaded::ChunkPos {
+                    x: position.x,
+                    z: position.z,
+                },
+                Some(&supported),
+                |_| Ok(true),
+            )
+            .ok()?;
+        if !restored.discarded.is_empty() {
+            return None;
+        }
+        let Tag::Compound(ordered) = restored.references.to_tag() else {
+            return None;
+        };
+        for (name, value) in ordered {
+            let (_, original) = references.iter_mut().find(|(key, _)| *key == name)?;
+            *original = value;
+        }
+        Some(expected)
+    }
+
+    normalized(before, position).is_some_and(|expected| same_chunk_metadata(&expected, after))
 }
 
 #[test]
@@ -127,6 +330,189 @@ fn nbt_comparison_ignores_only_compound_key_order() {
     let lost_field = Tag::Compound(vec![("sections".into(), Tag::Int(2))]);
     assert!(same_chunk_metadata(&with_sections, &reencoded_sections));
     assert!(!same_chunk_metadata(&with_sections, &lost_field));
+}
+
+#[test]
+fn chunk_comparison_requires_java_reference_reload_order() {
+    use native_persistence::nbt::Tag;
+    fn chunk(values: Vec<i64>) -> Tag {
+        Tag::Compound(vec![(
+            "structures".into(),
+            Tag::Compound(vec![
+                ("starts".into(), Tag::Compound(vec![])),
+                (
+                    "References".into(),
+                    Tag::Compound(vec![("minecraft:mineshaft".into(), Tag::LongArray(values))]),
+                ),
+            ]),
+        )])
+    }
+    let before = chunk(vec![141_733_920_799, 107_374_182_425]);
+    let after = chunk(vec![107_374_182_425, 141_733_920_799]);
+    let position = ChunkPos { x: 28, z: 27 };
+    assert!(same_chunk_after_java(&before, &after, position));
+    assert!(same_chunk_after_java(&after, &before, position));
+    assert!(!same_chunk_after_java(&before, &before, position));
+    assert!(!same_chunk_after_java(
+        &before,
+        &chunk(vec![107_374_182_425]),
+        position
+    ));
+    assert!(!same_chunk_after_java(
+        &chunk(vec![107_374_182_425, 107_374_182_425]),
+        &after,
+        position
+    ));
+}
+
+#[test]
+fn entity_chunk_comparison_accepts_only_java_reload_changes() {
+    use native_persistence::nbt::{Tag, TagType};
+
+    fn field<'a>(tag: &'a mut Tag, name: &str) -> &'a mut Tag {
+        let Tag::Compound(entries) = tag else {
+            panic!("compound expected")
+        };
+        &mut entries
+            .iter_mut()
+            .find(|(key, _)| key.matches(name))
+            .unwrap()
+            .1
+    }
+    fn list(tag: &mut Tag) -> &mut Vec<Tag> {
+        let Tag::List { values, .. } = tag else {
+            panic!("list expected")
+        };
+        values
+    }
+    fn modifier(id: &str) -> Tag {
+        Tag::Compound(vec![
+            ("id".into(), Tag::String(id.into())),
+            ("amount".into(), Tag::Double(0.5)),
+        ])
+    }
+    fn attribute(id: &str, base: f64, modifiers: Vec<Tag>) -> Tag {
+        let mut fields = vec![
+            ("id".into(), Tag::String(id.into())),
+            ("base".into(), Tag::Double(base)),
+        ];
+        if !modifiers.is_empty() {
+            fields.push((
+                "modifiers".into(),
+                Tag::List {
+                    element_type: TagType::Compound,
+                    values: modifiers,
+                },
+            ));
+        }
+        Tag::Compound(fields)
+    }
+    fn make_entity(attributes: Vec<Tag>) -> Tag {
+        Tag::Compound(vec![
+            ("id".into(), Tag::String("minecraft:drowned".into())),
+            ("IsBaby".into(), Tag::Byte(0)),
+            ("Health".into(), Tag::Float(20.0)),
+            (
+                "attributes".into(),
+                Tag::List {
+                    element_type: TagType::Compound,
+                    values: attributes,
+                },
+            ),
+            ("custom".into(), Tag::Int(3)),
+        ])
+    }
+    fn chunk(entity: Tag) -> Tag {
+        Tag::Compound(vec![
+            ("DataVersion".into(), Tag::Int(5023)),
+            ("Position".into(), Tag::IntArray(vec![0, 0])),
+            (
+                "Entities".into(),
+                Tag::List {
+                    element_type: TagType::Compound,
+                    values: vec![entity],
+                },
+            ),
+        ])
+    }
+    let maximum = attribute(
+        "minecraft:max_health",
+        21.0,
+        vec![modifier("z:last"), modifier("a:first")],
+    );
+    let reordered = attribute(
+        "minecraft:max_health",
+        21.0,
+        vec![modifier("a:first"), modifier("z:last")],
+    );
+    let movement = attribute("minecraft:movement_speed", f64::from(0.23_f32), vec![]);
+    let before = chunk(make_entity(vec![maximum]));
+    let after = chunk(make_entity(vec![movement.clone(), reordered]));
+    assert!(!same_nbt(&before, &after));
+    assert!(same_entity_chunk_after_java(&before, &after));
+
+    let mut changed_health = after.clone();
+    let entity = &mut list(field(&mut changed_health, "Entities"))[0];
+    *field(entity, "Health") = Tag::Float(19.0);
+    assert!(!same_entity_chunk_after_java(&before, &changed_health));
+
+    let mut changed_movement = after.clone();
+    let entity = &mut list(field(&mut changed_movement, "Entities"))[0];
+    *field(&mut list(field(entity, "attributes"))[0], "base") = Tag::Double(0.5);
+    assert!(!same_entity_chunk_after_java(&before, &changed_movement));
+
+    let mut duplicate = after.clone();
+    let entity = &mut list(field(&mut duplicate, "Entities"))[0];
+    list(field(entity, "attributes")).push(movement);
+    assert!(!same_entity_chunk_after_java(&before, &duplicate));
+
+    let mut changed_unknown = after.clone();
+    let entity = &mut list(field(&mut changed_unknown, "Entities"))[0];
+    *field(entity, "custom") = Tag::Int(4);
+    assert!(!same_entity_chunk_after_java(&before, &changed_unknown));
+
+    let mut baby_before = before.clone();
+    let mut baby_after = after.clone();
+    *field(&mut list(field(&mut baby_before, "Entities"))[0], "IsBaby") = Tag::Byte(1);
+    *field(&mut list(field(&mut baby_after, "Entities"))[0], "IsBaby") = Tag::Byte(1);
+    assert!(!same_entity_chunk_after_java(&baby_before, &baby_after));
+
+    let mut with_passenger_before = before.clone();
+    let mut with_passenger_after = after.clone();
+    for (world, passenger) in [
+        (&mut with_passenger_before, make_entity(vec![])),
+        (
+            &mut with_passenger_after,
+            make_entity(vec![attribute(
+                "minecraft:movement_speed",
+                f64::from(0.23_f32),
+                vec![],
+            )]),
+        ),
+    ] {
+        let parent = &mut list(field(world, "Entities"))[0];
+        let Tag::Compound(fields) = parent else {
+            panic!("compound expected")
+        };
+        fields.push((
+            "Passengers".into(),
+            Tag::List {
+                element_type: TagType::Compound,
+                values: vec![passenger],
+            },
+        ));
+    }
+    assert!(same_entity_chunk_after_java(
+        &with_passenger_before,
+        &with_passenger_after
+    ));
+    let parent = &mut list(field(&mut with_passenger_after, "Entities"))[0];
+    let passenger = &mut list(field(parent, "Passengers"))[0];
+    *field(passenger, "Health") = Tag::Float(19.0);
+    assert!(!same_entity_chunk_after_java(
+        &with_passenger_before,
+        &with_passenger_after
+    ));
 }
 
 /// Enumerate actual region entries instead of assuming the requested chunks
@@ -267,6 +653,120 @@ fn new_player_round_trips_through_java_player() -> Result<()> {
             .lines()
             .any(|line| line == "PLAYER_OK"),
         "Java player check returned no result"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
+fn java_rewrites_entity_poi_and_random_sequences() -> Result<()> {
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let temp = tempfile::tempdir()?;
+    let version = game.join("versions/26.3");
+    let manifest: Value = serde_json::from_slice(&std::fs::read(version.join("26.3.json"))?)?;
+    ensure!(manifest["id"] == "26.3", "wrong Minecraft version");
+    let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+    for library in manifest["libraries"]
+        .as_array()
+        .context("libraries missing")?
+    {
+        if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+            let path = game.join("libraries").join(path);
+            if path.is_file() {
+                paths.push(path);
+            }
+        }
+    }
+    let classpath = std::env::join_paths(paths)?;
+    let java = std::env::var_os("MINECRAFT_JAVA_HOME").or_else(|| std::env::var_os("JAVA_HOME"))
+        .map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap())
+            .join("AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon")).join("bin");
+    let source = temp.path().join("GeneratedWorldJavaOracle.java");
+    std::fs::write(&source, include_str!("GeneratedWorldJavaOracle.java"))?;
+    let compiled = Command::new(java.join("javac.exe"))
+        .arg("-classpath")
+        .arg(&classpath)
+        .arg(&source)
+        .output()?;
+    ensure!(
+        compiled.status.success(),
+        "Java compilation failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let world = temp.path().join("world");
+    let checked = Command::new(java.join("java.exe"))
+        .arg("-classpath")
+        .arg(&classpath)
+        .arg("GeneratedWorldJavaOracle")
+        .arg("--entity-sidecar-self-test")
+        .arg(&world)
+        .output()?;
+    ensure!(
+        checked.status.success(),
+        "Java sidecar check failed: {} {}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    ensure!(
+        String::from_utf8_lossy(&checked.stdout)
+            .lines()
+            .any(|line| line == "SIDECARS_OK"),
+        "Java sidecar check returned no result"
+    );
+
+    let mut region = native_persistence::anvil::RegionReader::open(
+        &world.join("dimensions/minecraft/overworld/entities/r.0.0.mca"),
+    )?;
+    let after = region
+        .read_chunk(0, 0)?
+        .context("rewritten entity chunk missing")?
+        .value;
+    let original =
+        native_persistence::nbt::read(&std::fs::read(world.join("entity-before.nbt"))?)?.value;
+    let mut before = after.clone();
+    let native_persistence::nbt::Tag::Compound(fields) = &mut before else {
+        anyhow::bail!("invalid entity chunk")
+    };
+    let (_, native_persistence::nbt::Tag::List { values, .. }) = fields
+        .iter_mut()
+        .find(|(name, _)| name.matches("Entities"))
+        .context("entity list missing")?
+    else {
+        anyhow::bail!("invalid entity list")
+    };
+    ensure!(values.len() == 1, "unexpected entity count");
+    values[0] = original;
+    ensure!(
+        !same_nbt(&before, &after),
+        "Java reload did not change the fixture"
+    );
+    ensure!(
+        same_entity_chunk_after_java(&before, &after),
+        "Java entity changed unexpectedly"
+    );
+
+    let original_poi =
+        native_persistence::nbt::read(&std::fs::read(world.join("poi-before.nbt"))?)?;
+    let mut poi_region = native_persistence::anvil::RegionReader::open(
+        &world.join("dimensions/minecraft/overworld/poi/r.0.0.mca"),
+    )?;
+    let saved_poi = poi_region
+        .read_chunk(0, 0)?
+        .context("rewritten POI chunk missing")?;
+    ensure!(
+        original_poi.name == saved_poi.name && same_nbt(&original_poi.value, &saved_poi.value),
+        "Java changed the POI record"
+    );
+
+    let sequences = native_persistence::nbt::read_gzip(std::fs::File::open(
+        world.join("data/minecraft/random_sequences.dat"),
+    )?)?;
+    let sequences = native_persistence::random_sequences::RandomSequences::read(Some(sequences))?;
+    ensure!(
+        sequences.get("minecraft:blocks/grass", 0)?.state() == (42, -91_i64 as u64),
+        "Java changed the random-sequence state"
     );
     Ok(())
 }
@@ -531,14 +1031,34 @@ fn generated_world_round_trips_through_java(seed: i64, check: GenerationCheck) -
         .as_ref()
         .context("session targets missing")?
         .clone();
-    let generated_regions = ready.batch.prepare_converted_structure_region_drafts(
-        &ready
-            .postprocessed
-            .as_ref()
-            .context("postprocessed region missing")?
-            .region,
-        1,
-    )?;
+    let processed = &ready
+        .postprocessed
+        .as_ref()
+        .context("postprocessed region missing")?
+        .region;
+    let expected_sequences = processed
+        .block_drops()
+        .map(|drops| drops.random_sequences())
+        .filter(|sequences| sequences.is_dirty())
+        .map(|sequences| sequences.draft())
+        .transpose()?;
+    eprintln!(
+        "Postprocessing random-sequence data present: {}",
+        expected_sequences.is_some()
+    );
+    let generated_regions = if processed
+        .block_drops()
+        .is_some_and(|drops| drops.operations() != 0)
+    {
+        let proof = ready.batch.certify_inert_destroy_events(processed)?;
+        ready
+            .batch
+            .prepare_converted_structure_region_drafts_with_inert_events(processed, 1, &proof)?
+    } else {
+        ready
+            .batch
+            .prepare_converted_structure_region_drafts(processed, 1)?
+    };
     let directory = tempfile::tempdir()?;
     let mut stage = ready.stage_structure_initial_world(directory.path(), 123, 1)?;
     let dimension = native_persistence::world::DimensionId::parse("minecraft:overworld")?;
@@ -587,6 +1107,14 @@ fn generated_world_round_trips_through_java(seed: i64, check: GenerationCheck) -
     let mut guard = native_persistence::save::WorldWriteGuard::acquire(transaction_world.path())?;
     guard.write_plan(save, |_, _| Ok(()))?;
     drop(guard);
+    let transaction_reader =
+        native_persistence::world::WorldReader::open(transaction_world.path(), dimension.clone())?;
+    let transaction_sequences = transaction_reader.random_sequences()?.source().cloned();
+    ensure!(
+        same_optional_document(expected_sequences.as_ref(), transaction_sequences.as_ref()),
+        "transaction did not retain postprocessing random sequences"
+    );
+    drop(transaction_reader);
     let position = native_persistence::world::ChunkPos {
         x: player_spawn.x.div_euclid(16),
         z: player_spawn.z.div_euclid(16),
@@ -621,6 +1149,11 @@ fn generated_world_round_trips_through_java(seed: i64, check: GenerationCheck) -
     );
     ensure!(positions.contains(&position), "player chunk is not saved");
     let mut reader = native_persistence::world::WorldReader::open(stage.path(), dimension.clone())?;
+    let staged_sequences = reader.random_sequences()?.source().cloned();
+    ensure!(
+        same_optional_document(expected_sequences.as_ref(), staged_sequences.as_ref()),
+        "staging did not retain postprocessing random sequences"
+    );
     let mut resources = native_resources::packs::ResourceStack::open(&game)?;
     let defaults = crate::vanilla_world_block_defaults(&mut resources)?;
     let materialize = |position, chunk: native_persistence::world::LoadedChunk| {
@@ -914,6 +1447,12 @@ fn generated_world_round_trips_through_java(seed: i64, check: GenerationCheck) -
         .find_map(|line| line.strip_prefix("ENTITIES "))
         .context("Java entity count missing")?
         .parse()?;
+    ensure!(
+        String::from_utf8_lossy(&checked.stdout)
+            .lines()
+            .any(|line| line == format!("RANDOM_SEQUENCES {}", expected_sequences.is_some() as u8)),
+        "Java random-sequence verification returned no result"
+    );
     if seed == 42 {
         ensure!(
             entity_count > 0,
@@ -930,6 +1469,11 @@ fn generated_world_round_trips_through_java(seed: i64, check: GenerationCheck) -
     let sidecars = transaction_sidecars;
     let mut reader =
         native_persistence::world::WorldReader::open(transaction_world.path(), dimension.clone())?;
+    let rewritten_sequences = reader.random_sequences()?.source().cloned();
+    ensure!(
+        same_optional_document(expected_sequences.as_ref(), rewritten_sequences.as_ref()),
+        "random sequences changed on Java round trip"
+    );
     assert_eq!(reader.read_player()?.as_ref(), Some(&player));
     assert_eq!(reader.world_clocks()?, clocks);
     assert_eq!(reader.fluid_game_rules()?, game_rules);
@@ -948,7 +1492,8 @@ fn generated_world_round_trips_through_java(seed: i64, check: GenerationCheck) -
             .context("rewritten entity chunk missing")?
             .document;
         assert!(
-            rewritten.name == original.name && same_nbt(&rewritten.value, &original.value),
+            rewritten.name == original.name
+                && same_entity_chunk_after_java(&original.value, &rewritten.value),
             "entity chunk {pos:?} differs"
         );
     }
@@ -980,7 +1525,7 @@ fn generated_world_round_trips_through_java(seed: i64, check: GenerationCheck) -
             "chunk {position:?} NBT name"
         );
         assert!(
-            same_chunk_metadata(&before.document.value, &after.document.value),
+            same_chunk_after_java(&before.document.value, &after.document.value, position),
             "chunk {position:?} metadata differs between staging and Java round-trip: {:?} / {:?}",
             chunk_metadata(&before.document.value),
             chunk_metadata(&after.document.value)
@@ -990,7 +1535,6 @@ fn generated_world_round_trips_through_java(seed: i64, check: GenerationCheck) -
             "xPos",
             "yPos",
             "zPos",
-            "structures",
             "block_entities",
             "block_ticks",
             "fluid_ticks",

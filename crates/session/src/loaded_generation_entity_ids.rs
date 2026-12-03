@@ -59,6 +59,26 @@ impl ComparedGenerationEntityIdentities<'_> {
     }
 }
 
+/// An owned comparison that can travel with background generation work.
+/// It covers only the captured disk sources and represented live entities;
+/// it does not establish generation order, complete coverage, or save safety.
+pub struct OwnedComparedGenerationEntityIdentities {
+    disk: Arc<CapturedGenerationEntityIdentities>,
+    sidecars: GenerationEntityGuard,
+    live: TrackedGenerationEntityIdentities,
+    ids: BTreeSet<[i32; 4]>,
+}
+
+impl OwnedComparedGenerationEntityIdentities {
+    pub fn ids(&self) -> &BTreeSet<[i32; 4]> {
+        &self.ids
+    }
+
+    pub fn disk(&self) -> &CapturedGenerationEntityIdentities {
+        &self.disk
+    }
+}
+
 impl LoadedSession {
     /// Compare the observed disk and live UUIDs. Only the same, unchanged
     /// sidecar may appear in both inventories; all other identities must be
@@ -127,27 +147,78 @@ impl LoadedSession {
         })
     }
 
+    /// Retain the same comparison without borrowing the generator or copying
+    /// its disk snapshot. Revalidate it on the simulation thread before use.
+    pub fn capture_owned_compared_generation_entity_identities(
+        &self,
+        context: &GenerationContextSnapshot,
+        disk: Arc<CapturedGenerationEntityIdentities>,
+    ) -> Result<OwnedComparedGenerationEntityIdentities> {
+        let ComparedGenerationEntityIdentities {
+            sidecars,
+            live,
+            ids,
+            ..
+        } = self.capture_compared_generation_entity_identities(context, &disk)?;
+        Ok(OwnedComparedGenerationEntityIdentities {
+            disk,
+            sidecars,
+            live,
+            ids,
+        })
+    }
+
     /// Recheck on the simulation thread. Hold exclusive access to this session
     /// and a current disk read lease through any operation using the result.
     pub fn verify_compared_generation_entity_identities(
         &self,
         compared: &ComparedGenerationEntityIdentities<'_>,
     ) -> Result<()> {
+        self.verify_compared_generation_entity_parts(
+            compared.context,
+            compared.disk,
+            &compared.sidecars,
+            &compared.live,
+        )
+    }
+
+    /// Recheck an owned comparison against the original generation context.
+    /// Hold a current read lease and exclusive session access when attaching.
+    pub fn verify_owned_compared_generation_entity_identities(
+        &self,
+        context: &GenerationContextSnapshot,
+        compared: &OwnedComparedGenerationEntityIdentities,
+    ) -> Result<()> {
+        self.verify_compared_generation_entity_parts(
+            context,
+            &compared.disk,
+            &compared.sidecars,
+            &compared.live,
+        )
+    }
+
+    fn verify_compared_generation_entity_parts(
+        &self,
+        context: &GenerationContextSnapshot,
+        disk: &CapturedGenerationEntityIdentities,
+        sidecars: &GenerationEntityGuard,
+        live: &TrackedGenerationEntityIdentities,
+    ) -> Result<()> {
         let world_session = self
             .saved_world_session
             .as_ref()
             .context("loaded session has no bound world lock")?;
         ensure!(
-            compared.context.stamp().belongs_to_session(world_session)
+            context.stamp().belongs_to_session(world_session)
                 && DimensionId::parse(&self.world.dimension)?
-                    == *compared.context.inputs().sources().dimension()
-                && compared.disk.is_current_for(compared.context),
+                    == *context.inputs().sources().dimension()
+                && disk.is_current_for(context),
             "entity inputs belong to another world, dimension, or revision"
         );
-        self.verify_generation_entities(&compared.sidecars)?;
-        self.verify_tracked_generation_entity_identities(&compared.live)?;
+        self.verify_generation_entities(sidecars)?;
+        self.verify_tracked_generation_entity_identities(live)?;
         ensure!(
-            compared.disk.is_current_for(compared.context),
+            disk.is_current_for(context),
             "entity input revision changed"
         );
         Ok(())
@@ -618,6 +689,28 @@ mod tests {
             &BTreeSet::from([player, parent, passenger, proto_id])
         );
         session.verify_compared_generation_entity_identities(&compared)?;
+        let shared_disk = Arc::new(context.capture_entity_identity_sources_checked(|| Ok(()))?);
+        let owned = session.capture_owned_compared_generation_entity_identities(
+            &context,
+            Arc::clone(&shared_disk),
+        )?;
+        assert!(std::ptr::eq(owned.disk(), shared_disk.as_ref()));
+        assert_eq!(owned.ids(), compared.ids());
+        let owned = std::thread::spawn(move || owned)
+            .join()
+            .map_err(|_| anyhow::anyhow!("entity identity worker panicked"))?;
+        session.verify_owned_compared_generation_entity_identities(&context, &owned)?;
+        assert!(
+            session
+                .verify_owned_compared_generation_entity_identities(&foreign_context, &owned)
+                .is_err()
+        );
+        let fast_owned = Arc::new(context.capture_entity_identities_checked(|| Ok(()))?);
+        assert!(
+            session
+                .capture_owned_compared_generation_entity_identities(&context, fast_owned)
+                .is_err()
+        );
 
         let original_data = session.entity_chunks[&home].clone();
         let mut altered = original.clone();
@@ -635,16 +728,27 @@ mod tests {
         );
         assert!(
             session
+                .verify_owned_compared_generation_entity_identities(&context, &owned)
+                .is_err()
+        );
+        assert!(
+            session
                 .capture_compared_generation_entity_identities(&context, &disk)
                 .is_err()
         );
         session.entity_chunks.insert(home, original_data);
         session.verify_compared_generation_entity_identities(&compared)?;
+        session.verify_owned_compared_generation_entity_identities(&context, &owned)?;
 
         session.set_player_uuid(Some(proto_id));
         assert!(
             session
                 .verify_compared_generation_entity_identities(&compared)
+                .is_err()
+        );
+        assert!(
+            session
+                .verify_owned_compared_generation_entity_identities(&context, &owned)
                 .is_err()
         );
         assert!(
@@ -671,16 +775,71 @@ mod tests {
                 .verify_compared_generation_entity_identities(&compared)
                 .is_err()
         );
+        assert!(
+            session
+                .verify_owned_compared_generation_entity_identities(&context, &owned)
+                .is_err()
+        );
         let expanded = session.capture_compared_generation_entity_identities(&context, &disk)?;
         assert_eq!(
             expanded.ids(),
             &BTreeSet::from([player, parent, passenger, proto_id, extra])
         );
         session.verify_compared_generation_entity_identities(&expanded)?;
+        let expanded_owned = session.capture_owned_compared_generation_entity_identities(
+            &context,
+            Arc::clone(&shared_disk),
+        )?;
+        assert_eq!(expanded_owned.ids(), expanded.ids());
+        session.verify_owned_compared_generation_entity_identities(&context, &expanded_owned)?;
+
+        let mut extended_context = reader.capture_generation_context(positions)?;
+        let extended_disk =
+            Arc::new(extended_context.capture_entity_identity_sources_checked(|| Ok(()))?);
+        let before_extension = session.capture_owned_compared_generation_entity_identities(
+            &extended_context,
+            extended_disk,
+        )?;
+        session.verify_owned_compared_generation_entity_identities(
+            &extended_context,
+            &before_extension,
+        )?;
+        let added_position = DiskPos {
+            x: home.x + 12,
+            z: home.z,
+        };
+        let stamp = extended_context.stamp().clone();
+        let extension = reader.capture_generation_context_extension_checked(
+            &extended_context,
+            &stamp,
+            [added_position],
+            || Ok(()),
+        )?;
+        assert_eq!(
+            extension.attach(&mut extended_context)?,
+            vec![added_position]
+        );
+        assert!(
+            session
+                .verify_owned_compared_generation_entity_identities(
+                    &extended_context,
+                    &before_extension,
+                )
+                .is_err()
+        );
+        drop(before_extension);
+        drop(extended_context);
+        drop(stamp);
+
         session.queue_entity_chunk(home, SavedEntityData::Empty);
         assert!(
             session
                 .verify_compared_generation_entity_identities(&expanded)
+                .is_err()
+        );
+        assert!(
+            session
+                .verify_owned_compared_generation_entity_identities(&context, &expanded_owned)
                 .is_err()
         );
         session.incoming.clear();
@@ -691,14 +850,25 @@ mod tests {
                 .verify_compared_generation_entity_identities(&expanded)
                 .is_err()
         );
+        assert!(
+            other
+                .verify_owned_compared_generation_entity_identities(&context, &expanded_owned)
+                .is_err()
+        );
         Arc::make_mut(&mut session.world).dimension = "minecraft:the_nether".into();
         assert!(
             session
                 .verify_compared_generation_entity_identities(&expanded)
                 .is_err()
         );
+        assert!(
+            session
+                .verify_owned_compared_generation_entity_identities(&context, &expanded_owned)
+                .is_err()
+        );
         Arc::make_mut(&mut session.world).dimension = "minecraft:overworld".into();
         session.verify_compared_generation_entity_identities(&expanded)?;
+        session.verify_owned_compared_generation_entity_identities(&context, &expanded_owned)?;
         drop(lock.acquire_write()?);
         assert!(
             session
@@ -707,11 +877,19 @@ mod tests {
         );
         assert!(
             session
+                .verify_owned_compared_generation_entity_identities(&context, &expanded_owned)
+                .is_err()
+        );
+        assert!(
+            session
                 .capture_compared_generation_entity_identities(&context, &disk)
                 .is_err()
         );
         drop(expanded);
+        drop(expanded_owned);
         drop(compared);
+        drop(owned);
+        drop(shared_disk);
         drop(foreign_context);
         drop(fast);
         drop(disk);

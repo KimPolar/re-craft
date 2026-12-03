@@ -14,7 +14,10 @@ use native_persistence::nbt::{JavaString, Tag};
 use native_resources::{
     enchantments::{EquipmentSlot, OxygenEnchantments},
     packs::ResourceId,
-    recipes::{CraftingRecipe, CraftingRecipes, RecipeBookInventory},
+    recipes::{
+        BannerDuplicateRecipe, CraftingCandidate, CraftingRecipe, CraftingRecipes,
+        RecipeBookInventory,
+    },
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -579,6 +582,8 @@ pub struct PlayerInventory {
     storage: [Option<ItemStack>; 36],
     crafting: [Option<ItemStack>; 9],
     craft_result: Option<ItemStack>,
+    /// Source returned by a special recipe, cached with its displayed result.
+    craft_remainder_source: Option<usize>,
     armor: [Option<ItemStack>; 4],
     offhand: Option<ItemStack>,
     chest: Option<ChestInventory>,
@@ -606,6 +611,7 @@ impl Default for PlayerInventory {
             storage: std::array::from_fn(|_| None),
             crafting: std::array::from_fn(|_| None),
             craft_result: None,
+            craft_remainder_source: None,
             armor: std::array::from_fn(|_| None),
             offhand: None,
             chest: None,
@@ -1015,6 +1021,7 @@ impl PlayerInventory {
         }
         self.crafting.fill(None);
         self.craft_result = None;
+        self.craft_remainder_source = None;
         self.cursor = None;
         self.menu = None;
         self.ghost_recipe = None;
@@ -2191,6 +2198,7 @@ impl PlayerInventory {
             }
         }
         next.craft_result = None;
+        next.craft_remainder_source = None;
         next.ghost_recipe = None;
         next.pointer = None;
         if returned.iter().any(|item| !basic_pickup_supported(item)) {
@@ -2667,40 +2675,73 @@ impl PlayerInventory {
         changed
     }
 
+    fn crafting_preview(&self, recipes: &CraftingRecipes) -> Option<(ItemStack, Option<usize>)> {
+        let width = self.crafting_width();
+        let grid = &self.crafting[..width * width];
+        if !grid
+            .iter()
+            .flatten()
+            .all(|item| basic_pickup_supported(item) && ordinary_return_supported(item))
+        {
+            return None;
+        }
+        let slots: Vec<Option<&str>> = grid
+            .iter()
+            .map(|slot| slot.as_ref().map(ItemStack::id))
+            .collect();
+        let count = slots.iter().flatten().count();
+        for candidate in recipes.candidates(count) {
+            match candidate {
+                CraftingCandidate::Ordinary(recipe)
+                    if recipe.matches(width, width, &slots, &recipes.tags) =>
+                {
+                    let id = format!("{}:{}", recipe.result.id.namespace, recipe.result.id.path);
+                    let max = ordinary_item_default_max(&id)?;
+                    let empty_components =
+                        recipe.result.components.as_ref().is_none_or(|value| {
+                            value.as_object().is_some_and(|map| map.is_empty())
+                        });
+                    if !empty_components || recipe.result.count > max {
+                        return None;
+                    }
+                    return ItemStack::new(id, recipe.result.count, max, Tag::Compound(vec![]))
+                        .map(|item| (item, None));
+                }
+                CraftingCandidate::BannerDuplicate(recipe) => {
+                    let Some(source) = banner_duplicate_source(grid, recipe, recipes) else {
+                        continue;
+                    };
+                    let components = banner_result_components(
+                        &grid[source].as_ref()?.components,
+                        recipe.result.components.as_ref(),
+                    )?;
+                    let id = format!("{}:{}", recipe.result.id.namespace, recipe.result.id.path);
+                    let max = crate::equippable::saved_inventory_max(&id, &components)?;
+                    if recipe.result.count > max {
+                        return None;
+                    }
+                    let output = ItemStack::new(id, recipe.result.count, max, components)?;
+                    return (basic_pickup_supported(&output) && ordinary_return_supported(&output))
+                        .then_some((output, Some(source)));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Refresh a result only where input and output item behavior is known.
     pub fn refresh_crafting(&mut self, recipes: &CraftingRecipes) {
         if matches!(self.menu, Some(InventoryMenu::Chest { .. })) {
             return;
         }
-        let width = self.crafting_width();
-        let grid = &self.crafting[..width * width];
-        let safe = grid
-            .iter()
-            .flatten()
-            .all(|item| basic_pickup_supported(item) && ordinary_return_supported(item));
-        let result = if safe {
-            let slots: Vec<Option<&str>> = grid
-                .iter()
-                .map(|slot| slot.as_ref().map(ItemStack::id))
-                .collect();
-            recipes.matching(width, width, &slots).and_then(|recipe| {
-                let id = format!("{}:{}", recipe.result.id.namespace, recipe.result.id.path);
-                let max = ordinary_item_default_max(&id)?;
-                let empty_components = recipe
-                    .result
-                    .components
-                    .as_ref()
-                    .is_none_or(|value| value.as_object().is_some_and(|map| map.is_empty()));
-                if !empty_components || recipe.result.count > max {
-                    return None;
-                }
-                ItemStack::new(id, recipe.result.count, max, Tag::Compound(vec![]))
-            })
-        } else {
-            None
+        let (result, remainder_source) = match self.crafting_preview(recipes) {
+            Some((result, source)) => (Some(result), source),
+            None => (None, None),
         };
-        if self.craft_result != result {
+        if self.craft_result != result || self.craft_remainder_source != remainder_source {
             self.craft_result = result;
+            self.craft_remainder_source = remainder_source;
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -2788,6 +2829,7 @@ impl PlayerInventory {
             }
         }
         next.craft_result = None;
+        next.craft_remainder_source = None;
         let Some(selected) = selected else {
             next.ghost_recipe = Some(recipe.id.clone());
             next.revision = self.revision.wrapping_add(1);
@@ -2870,19 +2912,26 @@ impl PlayerInventory {
         creative: bool,
     ) -> Vec<ItemStack> {
         let mut drops = Vec::new();
+        let patterned_banner = self.craft_remainder_source;
         for index in 0..self.crafting_width() * self.crafting_width() {
             let Some(item) = self.crafting[index].as_mut() else {
                 continue;
             };
-            let remainder = crafting_remainder(item.id());
+            let remainder = if patterned_banner == Some(index) {
+                item.with_count(1)
+            } else {
+                crafting_remainder(item.id())
+            };
             item.count -= 1;
             if item.count == 0 {
                 self.crafting[index] = remainder;
-            } else if let Some(remainder) = remainder
-                && let Some(remainder) = self.insert_returned(remainder)
-            {
-                if !creative {
-                    drops.push(remainder);
+            } else if let Some(remainder) = remainder {
+                if item.same_item_and_components(&remainder) {
+                    item.count += remainder.count;
+                } else if let Some(remainder) = self.insert_returned(remainder) {
+                    if !creative {
+                        drops.push(remainder);
+                    }
                 }
             }
         }
@@ -2928,6 +2977,126 @@ impl PlayerInventory {
         }
         moved_any.then_some(drops)
     }
+}
+
+fn banner_duplicate_source(
+    grid: &[Option<ItemStack>],
+    recipe: &BannerDuplicateRecipe,
+    recipes: &CraftingRecipes,
+) -> Option<usize> {
+    if grid.iter().flatten().count() != 2 {
+        return None;
+    }
+    let mut color = None;
+    let mut patterned = None;
+    let mut blank = false;
+    for (index, item) in grid
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| item.as_ref().map(|item| (index, item)))
+    {
+        if !is_banner_item(item.id())
+            || recipe.banner.matches_resolved(item.id(), &recipes.tags) != Some(true)
+        {
+            return None;
+        }
+        if color.is_some_and(|id| id != item.id()) {
+            return None;
+        }
+        color = Some(item.id());
+        let layers = match item.components.get("minecraft:banner_patterns") {
+            None => 0,
+            Some(value @ Tag::List { values, .. }) if valid_banner_patterns(value) => values.len(),
+            Some(_) => return None,
+        };
+        match layers {
+            0 if !blank => blank = true,
+            1..=6 if patterned.is_none() => patterned = Some(index),
+            _ => return None,
+        }
+    }
+    blank.then_some(patterned).flatten()
+}
+
+/// Apply the component-patch forms currently understood for banner results.
+/// Unknown component codecs are not guessed.
+fn banner_result_components(source: &Tag, patch: Option<&serde_json::Value>) -> Option<Tag> {
+    use native_persistence::nbt::TagType;
+    let Tag::Compound(mut fields) = source.clone() else {
+        return None;
+    };
+    let Some(patch) = patch else {
+        return Some(Tag::Compound(fields));
+    };
+    let mut seen = BTreeSet::new();
+    for (raw, value) in patch.as_object()? {
+        let (removed, raw_id) = raw
+            .strip_prefix('!')
+            .map_or((false, raw.as_str()), |id| (true, id));
+        let id = ResourceId::parse(raw_id).ok()?;
+        let id = format!("{}:{}", id.namespace, id.path);
+        if !seen.insert(id.clone()) {
+            return None;
+        }
+        let replacement = match (removed, id.as_str()) {
+            (false, "minecraft:custom_name") => Tag::String(value.as_str()?.into()),
+            (false, "minecraft:max_stack_size") => {
+                let max = value.as_u64()?;
+                if !(1..=99).contains(&max) {
+                    return None;
+                }
+                Tag::Int(max as i32)
+            }
+            (false, "minecraft:banner_patterns") => {
+                let values = value
+                    .as_array()?
+                    .iter()
+                    .map(|layer| {
+                        let layer = layer.as_object()?;
+                        if layer.len() != 2 {
+                            return None;
+                        }
+                        Some(Tag::Compound(vec![
+                            (
+                                "pattern".into(),
+                                Tag::String(layer.get("pattern")?.as_str()?.into()),
+                            ),
+                            (
+                                "color".into(),
+                                Tag::String(layer.get("color")?.as_str()?.into()),
+                            ),
+                        ]))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let tag = Tag::List {
+                    element_type: if values.is_empty() {
+                        TagType::End
+                    } else {
+                        TagType::Compound
+                    },
+                    values,
+                };
+                if !valid_banner_patterns(&tag) {
+                    return None;
+                }
+                tag
+            }
+            (true, "minecraft:banner_patterns" | "minecraft:custom_name")
+                if value.as_object().is_some_and(|map| map.is_empty()) =>
+            {
+                Tag::Compound(vec![])
+            }
+            _ => return None,
+        };
+        let removed_id = format!("!{id}");
+        fields.retain(|(key, _)| !key.matches(&id) && !key.matches(&removed_id));
+        if !removed {
+            fields.push((id.as_str().into(), replacement));
+        } else if id == "minecraft:banner_patterns" {
+            fields.push((removed_id.as_str().into(), replacement));
+        }
+    }
+    Some(Tag::Compound(fields))
 }
 
 fn crafting_remainder(id: &str) -> Option<ItemStack> {
@@ -3920,6 +4089,315 @@ pub(crate) fn validate_item_balance<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn banner_recipes(json: &'static str) -> CraftingRecipes {
+        use native_resources::packs::{ResourceId, ResourceProvider};
+        struct Pack(&'static str);
+        impl ResourceProvider for Pack {
+            fn read_asset(&mut self, _: &str) -> anyhow::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn list_data(&mut self, folder: &str) -> anyhow::Result<Vec<ResourceId>> {
+                if folder == "recipe" {
+                    Ok(vec![ResourceId::parse("example:banner")?])
+                } else {
+                    Ok(vec![])
+                }
+            }
+            fn read_data(&mut self, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+                Ok((path == "data/example/recipe/banner.json").then(|| self.0.as_bytes().to_vec()))
+            }
+        }
+        CraftingRecipes::load(&mut Pack(json)).unwrap()
+    }
+
+    fn test_banner(color: &str, layers: usize, count: u32) -> ItemStack {
+        use native_persistence::nbt::TagType;
+        let mut components = Vec::new();
+        if layers > 0 {
+            components.push((
+                "minecraft:banner_patterns".into(),
+                Tag::List {
+                    element_type: TagType::Compound,
+                    values: (0..layers)
+                        .map(|index| {
+                            Tag::Compound(vec![
+                                (
+                                    "pattern".into(),
+                                    Tag::String("minecraft:stripe_bottom".into()),
+                                ),
+                                (
+                                    "color".into(),
+                                    Tag::String(if index % 2 == 0 { "red" } else { "blue" }.into()),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                },
+            ));
+            components.push((
+                "minecraft:custom_name".into(),
+                Tag::String("Patterned banner".into()),
+            ));
+            components.push((
+                "minecraft:custom_data".into(),
+                Tag::Compound(vec![("example".into(), Tag::Int(42))]),
+            ));
+        }
+        ItemStack::new(
+            format!("minecraft:{color}_banner"),
+            count,
+            16,
+            Tag::Compound(components),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn banner_copy_keeps_original_and_uses_recipe_result() {
+        let recipes = banner_recipes(
+            r#"{"type":"minecraft:crafting_special_bannerduplicate","banner":"minecraft:white_banner","result":{"id":"minecraft:white_banner","count":2}}"#,
+        );
+        let mut inventory = PlayerInventory::default();
+        assert!(inventory.toggle());
+        let original = test_banner("white", 3, 4);
+        assert!(inventory.set_slot(PlayerSlot::Crafting(0), Some(original.clone())));
+        assert!(inventory.set_slot(PlayerSlot::Crafting(3), Some(test_banner("white", 0, 3))));
+        inventory.refresh_crafting(&recipes);
+        let preview = inventory.slot(PlayerSlot::CraftResult).unwrap();
+        assert_eq!(preview.count(), 2);
+        assert!(preview.same_item_and_components(&original));
+        assert!(inventory.take_crafting_result(&recipes).unwrap().is_empty());
+        assert_eq!(inventory.slot(PlayerSlot::Crafting(0)), Some(&original));
+        assert_eq!(inventory.slot(PlayerSlot::Crafting(3)).unwrap().count(), 2);
+        assert_eq!(inventory.cursor().unwrap().count(), 2);
+
+        let mut quick = PlayerInventory::default();
+        assert!(quick.open_crafting_table(IVec3::ZERO));
+        assert!(quick.set_slot(PlayerSlot::Crafting(0), Some(original.clone())));
+        assert!(quick.set_slot(PlayerSlot::Crafting(8), Some(test_banner("white", 0, 3))));
+        assert!(quick.quick_crafting_result(&recipes).unwrap().is_empty());
+        assert_eq!(quick.slot(PlayerSlot::Crafting(0)), Some(&original));
+        assert!(quick.slot(PlayerSlot::Crafting(8)).is_none());
+        let output = quick.slot(PlayerSlot::Storage(8)).unwrap();
+        assert_eq!(output.count(), 6);
+        assert!(output.same_item_and_components(&original));
+
+        let mut pointer = PlayerInventory::default();
+        assert!(pointer.toggle());
+        assert!(pointer.set_slot(PlayerSlot::Crafting(0), Some(original.clone())));
+        assert!(pointer.set_slot(PlayerSlot::Crafting(3), Some(test_banner("white", 0, 1))));
+        pointer.refresh_crafting(&recipes);
+        let mut pointer = Arc::new(pointer);
+        let drops = crate::inventory_pointer(
+            &mut pointer,
+            Some(&recipes),
+            InventoryPointerEvent::Press {
+                target: InventoryPointerTarget::Slot(PlayerSlot::CraftResult),
+                button: ClickButton::Primary,
+                shift: false,
+            },
+            false,
+        );
+        assert!(drops.is_empty());
+        assert_eq!(pointer.slot(PlayerSlot::Crafting(0)), Some(&original));
+        assert!(pointer.slot(PlayerSlot::Crafting(3)).is_none());
+        assert_eq!(pointer.cursor().unwrap().count(), 2);
+
+        let mut moved_source = PlayerInventory::default();
+        assert!(moved_source.toggle());
+        assert!(moved_source.set_slot(PlayerSlot::Crafting(0), Some(original.clone())));
+        assert!(moved_source.set_slot(PlayerSlot::Crafting(3), Some(test_banner("white", 0, 1))));
+        moved_source.refresh_crafting(&recipes);
+        assert!(moved_source.set_slot(PlayerSlot::Crafting(0), Some(test_banner("white", 0, 1))));
+        assert!(moved_source.set_slot(PlayerSlot::Crafting(3), Some(original.clone())));
+        moved_source.refresh_crafting(&recipes);
+        assert!(
+            moved_source
+                .take_crafting_result(&recipes)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(moved_source.slot(PlayerSlot::Crafting(0)).is_none());
+        assert_eq!(moved_source.slot(PlayerSlot::Crafting(3)), Some(&original));
+    }
+
+    #[test]
+    fn banner_copy_rejects_invalid_inputs_and_unhandled_result_components() {
+        let recipes = banner_recipes(
+            r#"{"type":"minecraft:crafting_special_bannerduplicate","banner":"minecraft:white_banner","result":{"id":"minecraft:white_banner"}}"#,
+        );
+        for (first, second) in [(0, 0), (1, 1), (7, 0), (0, 7)] {
+            let mut inventory = PlayerInventory::default();
+            assert!(inventory.toggle());
+            assert!(inventory.set_slot(
+                PlayerSlot::Crafting(0),
+                Some(test_banner("white", first, 1))
+            ));
+            assert!(inventory.set_slot(
+                PlayerSlot::Crafting(3),
+                Some(test_banner("white", second, 1))
+            ));
+            inventory.refresh_crafting(&recipes);
+            assert!(
+                inventory.slot(PlayerSlot::CraftResult).is_none(),
+                "{first} {second}"
+            );
+        }
+        let mut mixed = PlayerInventory::default();
+        assert!(mixed.toggle());
+        assert!(mixed.set_slot(PlayerSlot::Crafting(0), Some(test_banner("white", 1, 1))));
+        assert!(mixed.set_slot(PlayerSlot::Crafting(3), Some(test_banner("black", 0, 1))));
+        mixed.refresh_crafting(&recipes);
+        assert!(mixed.slot(PlayerSlot::CraftResult).is_none());
+
+        let unsupported = banner_recipes(
+            r#"{"type":"minecraft:crafting_special_bannerduplicate","banner":"minecraft:white_banner","result":{"id":"minecraft:white_banner","components":{"minecraft:lore":["unhandled"]}}}"#,
+        );
+        assert!(mixed.set_slot(PlayerSlot::Crafting(3), Some(test_banner("white", 0, 1))));
+        mixed.refresh_crafting(&unsupported);
+        assert!(mixed.slot(PlayerSlot::CraftResult).is_none());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
+    fn banner_copy_matches_java_recipe_and_remainders() -> anyhow::Result<()> {
+        use native_resources::packs::ResourceStack;
+
+        const TEMPLATES: [&str; 4] = [
+            r#"{"type":"minecraft:crafting_special_bannerduplicate","banner":"minecraft:white_banner","result":{"id":"minecraft:red_banner","count":2}}"#,
+            r#"{"type":"minecraft:crafting_special_bannerduplicate","banner":"minecraft:white_banner","result":{"id":"minecraft:red_banner","count":2,"components":{"minecraft:custom_name":"Template","minecraft:max_stack_size":2}}}"#,
+            r#"{"type":"minecraft:crafting_special_bannerduplicate","banner":"minecraft:white_banner","result":{"id":"minecraft:red_banner","count":2,"components":{"minecraft:banner_patterns":[{"pattern":"minecraft:cross","color":"blue"},{"pattern":"minecraft:cross","color":"blue"}]}}}"#,
+            r#"{"type":"minecraft:crafting_special_bannerduplicate","banner":"minecraft:white_banner","result":{"id":"minecraft:red_banner","count":2,"components":{"!minecraft:banner_patterns":{},"!minecraft:custom_name":{}}}}"#,
+        ];
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let recipes = CraftingRecipes::load(&mut ResourceStack::open(&game)?)?;
+        let rows = crate::worldgen::java_worldgen_test_results(
+            "BannerDuplicateOracle",
+            include_str!("../tests/java/BannerDuplicateOracle.java"),
+            &[],
+        );
+        assert_eq!(rows.len(), 4_116);
+        for row in rows {
+            let fields = row.split_whitespace().collect::<Vec<_>>();
+            if fields[0] == "T" {
+                let mode: usize = fields[1].parse()?;
+                let recipes = banner_recipes(TEMPLATES[mode]);
+                let mut inventory = PlayerInventory::default();
+                assert!(inventory.toggle());
+                let original = test_banner("white", 1, 4);
+                assert!(inventory.set_slot(PlayerSlot::Crafting(0), Some(original.clone())));
+                assert!(
+                    inventory.set_slot(PlayerSlot::Crafting(1), Some(test_banner("white", 0, 4)))
+                );
+                inventory.refresh_crafting(&recipes);
+                let result = inventory.slot(PlayerSlot::CraftResult).unwrap();
+                assert_eq!(result.id(), fields[2], "{row}");
+                assert_eq!(result.count(), fields[3].parse::<u32>()?, "{row}");
+                assert_eq!(result.max_count(), Some(fields[4].parse::<u32>()?), "{row}");
+                let patterns = result.components().get("minecraft:banner_patterns");
+                assert_eq!(patterns.is_some(), fields[5].parse::<bool>()?, "{row}");
+                let name = match result.components().get("minecraft:custom_name") {
+                    Some(Tag::String(value)) => value.to_string_lossy().replace(' ', "_"),
+                    None => "-".into(),
+                    _ => anyhow::bail!("unexpected banner name"),
+                };
+                assert_eq!(name, fields[6], "{row}");
+                let count = match patterns {
+                    Some(Tag::List { values, .. }) => values.len(),
+                    None => 0,
+                    _ => anyhow::bail!("unexpected banner patterns"),
+                };
+                assert_eq!(count, fields[7].parse::<usize>()?, "{row}");
+                assert_eq!(
+                    result.components().get("minecraft:custom_data").is_some(),
+                    fields[8].parse::<bool>()?,
+                    "{row}"
+                );
+                assert!(inventory.take_crafting_result(&recipes).unwrap().is_empty());
+                assert_eq!(
+                    inventory.slot(PlayerSlot::Crafting(0)),
+                    Some(&original),
+                    "{row}"
+                );
+                continue;
+            }
+            if fields[0] == "M" {
+                let color = fields[1];
+                let other = if color == "black" { "white" } else { "black" };
+                let mut inventory = PlayerInventory::default();
+                assert!(inventory.toggle());
+                assert!(
+                    inventory.set_slot(PlayerSlot::Crafting(0), Some(test_banner(color, 1, 1)))
+                );
+                assert!(
+                    inventory.set_slot(PlayerSlot::Crafting(1), Some(test_banner(other, 0, 1)))
+                );
+                inventory.refresh_crafting(&recipes);
+                assert_eq!(
+                    inventory.slot(PlayerSlot::CraftResult).is_some(),
+                    fields[2].parse::<bool>()?,
+                    "{row}"
+                );
+                continue;
+            }
+            assert_eq!(fields[0], "B");
+            let color = fields[1];
+            let width: usize = fields[2].parse()?;
+            let first: usize = fields[3].parse()?;
+            let second: usize = fields[4].parse()?;
+            let count: u32 = fields[5].parse()?;
+            let matches: bool = fields[6].parse()?;
+            let expected_count: u32 = fields[7].parse()?;
+            let copied: bool = fields[8].parse()?;
+            let remainder_first: u32 = fields[9].parse()?;
+            let remainder_second: u32 = fields[10].parse()?;
+            let mut inventory = PlayerInventory::default();
+            if width == 2 {
+                assert!(inventory.toggle());
+            } else {
+                assert!(inventory.open_crafting_table(IVec3::ZERO));
+            }
+            let last = (width * width - 1) as u8;
+            let first_item = test_banner(color, first, count);
+            let second_item = test_banner(color, second, count);
+            assert!(inventory.set_slot(PlayerSlot::Crafting(0), Some(first_item.clone())));
+            assert!(inventory.set_slot(PlayerSlot::Crafting(last), Some(second_item.clone())));
+            inventory.refresh_crafting(&recipes);
+            let output = inventory.slot(PlayerSlot::CraftResult);
+            assert_eq!(output.is_some(), matches, "{row}");
+            if !matches {
+                continue;
+            }
+            let output = output.unwrap();
+            assert_eq!(output.count(), expected_count, "{row}");
+            let source = if first > 0 && first <= 6 {
+                &first_item
+            } else {
+                &second_item
+            };
+            assert_eq!(output.same_item_and_components(source), copied, "{row}");
+            assert!(
+                inventory.take_crafting_result(&recipes).unwrap().is_empty(),
+                "{row}"
+            );
+            let remaining = |slot| {
+                inventory
+                    .slot(PlayerSlot::Crafting(slot))
+                    .map_or(0, ItemStack::count)
+            };
+            assert_eq!(remaining(0), count - 1 + remainder_first, "{row}");
+            assert_eq!(remaining(last), count - 1 + remainder_second, "{row}");
+            assert!(
+                inventory.cursor().unwrap().same_item_and_components(source),
+                "{row}"
+            );
+        }
+        Ok(())
+    }
 
     fn honey_recipes() -> CraftingRecipes {
         use native_resources::packs::{ResourceId, ResourceProvider};

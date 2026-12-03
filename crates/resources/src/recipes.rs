@@ -1,8 +1,7 @@
-//! Data-driven 26.3 shaped and shapeless crafting recipes.
+//! Data-driven 26.3 crafting recipes.
 //!
-//! Special recipe types, item prototypes and crafting remainders are not
-//! resolved here. Unknown item IDs cannot yet be validated against the full
-//! runtime item registry.
+//! Item prototypes and crafting remainders are resolved by the session.
+//! Unknown item IDs cannot yet be validated against the full runtime registry.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -189,6 +188,19 @@ impl Ingredient {
         })
     }
 
+    /// Return unknown instead of matching an unresolved or malformed tag.
+    pub fn matches_resolved(&self, item: &str, tags: &ItemTags) -> Option<bool> {
+        if self.0.iter().any(|entry| match entry {
+            IngredientEntry::Item(_) => false,
+            IngredientEntry::Tag(id) => {
+                tags.unreliable.contains(id) || !tags.values.contains_key(id)
+            }
+        }) {
+            return None;
+        }
+        Some(self.matches(item, tags))
+    }
+
     pub fn display_items<'a>(&'a self, tags: &'a ItemTags) -> Vec<&'a str> {
         let mut result = BTreeSet::new();
         for entry in &self.0 {
@@ -249,6 +261,26 @@ pub struct RecipeResult {
     pub id: ResourceId,
     pub count: u32,
     pub components: Option<Value>,
+}
+
+/// The 26.3 banner-copy recipe retains the input's components and supplies
+/// the patterned input as a remainder. The session performs those operations.
+#[derive(Clone, Debug)]
+pub struct BannerDuplicateRecipe {
+    pub id: ResourceId,
+    pub banner: Ingredient,
+    pub result: RecipeResult,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CraftingCandidateIndex {
+    Ordinary(usize),
+    BannerDuplicate(usize),
+}
+
+pub enum CraftingCandidate<'a> {
+    Ordinary(&'a CraftingRecipe),
+    BannerDuplicate(&'a BannerDuplicateRecipe),
 }
 
 /// Reuse the same counted inventory across recipe-book availability checks.
@@ -533,6 +565,8 @@ impl CraftingRecipe {
 pub struct CraftingRecipes {
     recipes: Vec<CraftingRecipe>,
     by_count: [Vec<usize>; 10],
+    banner_duplicates: Vec<BannerDuplicateRecipe>,
+    candidates_by_count: [Vec<CraftingCandidateIndex>; 10],
     pub tags: ItemTags,
     pub warnings: Vec<String>,
     pub unsupported_types: BTreeSet<String>,
@@ -544,6 +578,9 @@ impl CraftingRecipes {
         let mut warnings = Vec::new();
         let tags = ItemTags::load(provider, &mut warnings)?;
         let mut recipes = Vec::new();
+        let mut banner_duplicates = Vec::new();
+        let mut candidates_by_count: [Vec<CraftingCandidateIndex>; 10] =
+            std::array::from_fn(|_| Vec::new());
         let mut unsupported_types = BTreeSet::new();
         for id in provider.list_data("recipe")? {
             let path = format!("data/{}/recipe/{}.json", id.namespace, id.path);
@@ -561,16 +598,40 @@ impl CraftingRecipes {
                 warnings.push(format!("recipe {path} has no type"));
                 continue;
             };
-            if !matches!(
-                kind,
-                "minecraft:crafting_shaped" | "minecraft:crafting_shapeless"
-            ) {
-                unsupported_types.insert(kind.to_owned());
-                continue;
-            }
-            match parse_recipe(id, &json) {
-                Ok(recipe) => recipes.push(recipe),
-                Err(error) => warnings.push(format!("invalid recipe {path}: {error:#}")),
+            match kind {
+                "minecraft:crafting_shaped" | "minecraft:crafting_shapeless" => {
+                    match parse_recipe(id, &json) {
+                        Ok(recipe) => {
+                            candidates_by_count[recipe.ingredients]
+                                .push(CraftingCandidateIndex::Ordinary(recipes.len()));
+                            recipes.push(recipe);
+                        }
+                        Err(error) => warnings.push(format!("invalid recipe {path}: {error:#}")),
+                    }
+                }
+                "minecraft:crafting_special_bannerduplicate" => {
+                    let parsed = (|| -> Result<BannerDuplicateRecipe> {
+                        Ok(BannerDuplicateRecipe {
+                            id,
+                            banner: parse_ingredient(
+                                json.get("banner").context("missing banner ingredient")?,
+                            )?,
+                            result: parse_recipe_result(&json)?,
+                        })
+                    })();
+                    match parsed {
+                        Ok(recipe) => {
+                            candidates_by_count[2].push(CraftingCandidateIndex::BannerDuplicate(
+                                banner_duplicates.len(),
+                            ));
+                            banner_duplicates.push(recipe);
+                        }
+                        Err(error) => warnings.push(format!("invalid recipe {path}: {error:#}")),
+                    }
+                }
+                _ => {
+                    unsupported_types.insert(kind.to_owned());
+                }
             }
         }
         let mut by_count: [Vec<usize>; 10] = std::array::from_fn(|_| Vec::new());
@@ -582,6 +643,8 @@ impl CraftingRecipes {
         Ok(Self {
             recipes,
             by_count,
+            banner_duplicates,
+            candidates_by_count,
             tags,
             warnings,
             unsupported_types,
@@ -589,6 +652,7 @@ impl CraftingRecipes {
         })
     }
 
+    /// Ordinary recipes exposed to the recipe book.
     pub fn len(&self) -> usize {
         self.recipes.len()
     }
@@ -602,6 +666,22 @@ impl CraftingRecipes {
 
     pub fn at(&self, index: usize) -> Option<&CraftingRecipe> {
         self.recipes.get(index)
+    }
+
+    /// Iterate ordinary and special recipes in their original data order.
+    pub fn candidates(&self, count: usize) -> impl Iterator<Item = CraftingCandidate<'_>> {
+        self.candidates_by_count
+            .get(count)
+            .into_iter()
+            .flatten()
+            .map(|candidate| match *candidate {
+                CraftingCandidateIndex::Ordinary(index) => {
+                    CraftingCandidate::Ordinary(&self.recipes[index])
+                }
+                CraftingCandidateIndex::BannerDuplicate(index) => {
+                    CraftingCandidate::BannerDuplicate(&self.banner_duplicates[index])
+                }
+            })
     }
 
     pub fn unlocked_by_item(&self, item: &str) -> &[ResourceId] {
@@ -733,6 +813,37 @@ fn canonical_id(id: &ResourceId) -> String {
     format!("{}:{}", id.namespace, id.path)
 }
 
+fn parse_recipe_result(json: &Value) -> Result<RecipeResult> {
+    let result = json
+        .get("result")
+        .and_then(Value::as_object)
+        .context("missing recipe result")?;
+    let result_id = ResourceId::parse(
+        result
+            .get("id")
+            .and_then(Value::as_str)
+            .context("missing result id")?,
+    )?;
+    let count = result
+        .get("count")
+        .map(|count| count.as_u64().context("invalid result count"))
+        .transpose()?
+        .unwrap_or(1);
+    ensure!((1..=99).contains(&count), "result count outside 1–99");
+    let components = result.get("components").cloned();
+    if let Some(components) = &components {
+        ensure!(
+            components.is_object(),
+            "result components must be an object"
+        );
+    }
+    Ok(RecipeResult {
+        id: result_id,
+        count: count as u32,
+        components,
+    })
+}
+
 fn parse_recipe(id: ResourceId, json: &Value) -> Result<CraftingRecipe> {
     let kind = json
         .get("type")
@@ -758,34 +869,7 @@ fn parse_recipe(id: ResourceId, json: &Value) -> Result<CraftingRecipe> {
         .transpose()?
         .unwrap_or("")
         .to_owned();
-    let result = json
-        .get("result")
-        .and_then(Value::as_object)
-        .context("missing recipe result")?;
-    let result_id = ResourceId::parse(
-        result
-            .get("id")
-            .and_then(Value::as_str)
-            .context("missing result id")?,
-    )?;
-    let count = result
-        .get("count")
-        .map(|count| count.as_u64().context("invalid result count"))
-        .transpose()?
-        .unwrap_or(1);
-    ensure!((1..=99).contains(&count), "result count outside 1–99");
-    let components = result.get("components").cloned();
-    if let Some(components) = &components {
-        ensure!(
-            components.is_object(),
-            "result components must be an object"
-        );
-    }
-    let result = RecipeResult {
-        id: result_id,
-        count: count as u32,
-        components,
-    };
+    let result = parse_recipe_result(json)?;
     let (pattern, ingredients) = if kind == "minecraft:crafting_shapeless" {
         let list = json
             .get("ingredients")
@@ -957,6 +1041,72 @@ mod tests {
         let recipes = CraftingRecipes::load(&mut provider).unwrap();
         assert_eq!(recipes.unlocked_by_item("minecraft:stone"), [id]);
         assert!(recipes.unlocked_by_item("minecraft:dirt").is_empty());
+    }
+
+    #[test]
+    fn banner_duplicate_recipes_use_visible_data_and_keep_candidate_order() {
+        let mut provider = MemoryProvider::default();
+        provider.add(
+            "data/example/tags/item/banners.json",
+            r#"{"values":["minecraft:white_banner"]}"#,
+        );
+        provider.add(
+            "data/example/recipe/a.json",
+            r##"{"type":"minecraft:crafting_special_bannerduplicate","banner":"#example:banners","result":{"id":"minecraft:white_banner","count":2}}"##,
+        );
+        provider.add(
+            "data/example/recipe/b.json",
+            r#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:white_banner","minecraft:white_banner"],"result":{"id":"minecraft:stone"}}"#,
+        );
+        let recipes = CraftingRecipes::load(&mut provider).unwrap();
+        let candidates = recipes.candidates(2).collect::<Vec<_>>();
+        let [
+            CraftingCandidate::BannerDuplicate(special),
+            CraftingCandidate::Ordinary(ordinary),
+        ] = candidates.as_slice()
+        else {
+            panic!("wrong crafting candidate order")
+        };
+        assert_eq!(special.id, ResourceId::parse("example:a").unwrap());
+        assert!(
+            special
+                .banner
+                .matches("minecraft:white_banner", &recipes.tags)
+        );
+        assert_eq!(special.result.count, 2);
+        assert_eq!(ordinary.id, ResourceId::parse("example:b").unwrap());
+        assert!(
+            !recipes
+                .unsupported_types
+                .contains("minecraft:crafting_special_bannerduplicate")
+        );
+
+        provider.add("data/example/tags/item/banners.json", "invalid json");
+        let broken = CraftingRecipes::load(&mut provider).unwrap();
+        let special = broken
+            .candidates(2)
+            .find_map(|candidate| match candidate {
+                CraftingCandidate::BannerDuplicate(recipe) => Some(recipe),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            special
+                .banner
+                .matches_resolved("minecraft:white_banner", &broken.tags),
+            None
+        );
+
+        provider.add(
+            "data/example/recipe/a.json",
+            r#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:white_banner","minecraft:white_banner"],"result":{"id":"minecraft:dirt"}}"#,
+        );
+        let replaced = CraftingRecipes::load(&mut provider).unwrap();
+        assert!(
+            replaced
+                .candidates(2)
+                .all(|candidate| matches!(candidate, CraftingCandidate::Ordinary(_)))
+        );
     }
 
     #[derive(Default)]
@@ -1167,6 +1317,13 @@ mod tests {
             .collect();
         assert!(parse_errors.is_empty(), "{parse_errors:?}");
         assert_eq!(recipes.len(), 1202);
+        assert_eq!(
+            recipes
+                .candidates(2)
+                .filter(|candidate| matches!(candidate, CraftingCandidate::BannerDuplicate(_)))
+                .count(),
+            16
+        );
         let four_stone = [Some("minecraft:stone"); 4];
         assert_eq!(
             recipes.matching(2, 2, &four_stone).unwrap().result.id.path,

@@ -56,6 +56,13 @@ pub(crate) fn is_banner_item(id: &str) -> bool {
     banner_color(id).is_some()
 }
 
+/// Item component presence controls block-transform interaction priority.
+pub(crate) fn has_blocks_attacks(item: &ItemStack) -> bool {
+    item.components().get("!minecraft:blocks_attacks").is_none()
+        && (item.id() == "minecraft:shield"
+            || item.components().get("minecraft:blocks_attacks").is_some())
+}
+
 fn valid_base_color(value: &Tag) -> bool {
     matches!(value, Tag::String(color) if DYE_COLORS.iter().any(|name| color.matches(name)))
 }
@@ -3699,6 +3706,11 @@ pub fn saved_item_max(id: &str, components: &Tag) -> Option<u32> {
                 return None;
             }
             1_u64 << 37
+        } else if id == "minecraft:shield" && name.matches("!minecraft:blocks_attacks") {
+            if !matches!(value, Tag::Compound(fields) if fields.is_empty()) {
+                return None;
+            }
+            1_u64 << 38
         } else if matches!(id, "minecraft:potion" | "minecraft:tipped_arrow")
             && name.matches("minecraft:potion_contents")
         {

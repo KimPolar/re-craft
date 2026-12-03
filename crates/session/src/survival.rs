@@ -832,21 +832,34 @@ pub fn food_properties(item: &ItemStack) -> Option<FoodProperties> {
 }
 
 #[derive(Clone, Debug)]
-struct Eating {
+struct UsingItem {
     hand: PlayerSlot,
     item: Arc<ItemStack>,
     remaining: i32,
-    food: FoodProperties,
+    action: UseAction,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum UseAction {
+    Food(FoodProperties),
+    Shield,
+}
+
+const SHIELD_USE_TICKS: i32 = 72_000;
+const SHIELD_BLOCK_DELAY: i32 = 5;
+
+/// The player's single active hand use, including food and shields.
 #[derive(Default)]
-pub struct FoodUse {
-    active: Option<Eating>,
+pub struct ItemUse {
+    active: Option<UsingItem>,
     held: bool,
     repeat: bool,
     drops: Vec<ItemStack>,
     events: Vec<FoodRandomEvent>,
 }
+
+/// Compatibility name for callers that only use food interactions.
+pub type FoodUse = ItemUse;
 
 #[derive(Clone, Debug)]
 pub(crate) enum FoodRandomEvent {
@@ -966,7 +979,7 @@ impl FoodRandomEvent {
     }
 }
 
-impl FoodUse {
+impl ItemUse {
     pub fn is_active(&self) -> bool {
         self.active.is_some()
     }
@@ -992,14 +1005,22 @@ impl FoodUse {
             })
     }
 
+    /// Identify the default shield's hand after its five-tick raising delay.
+    pub fn blocking_hand(&self) -> Option<PlayerSlot> {
+        let active = self.active.as_ref()?;
+        (matches!(active.action, UseAction::Shield)
+            && SHIELD_USE_TICKS - active.remaining >= SHIELD_BLOCK_DELAY)
+            .then_some(active.hand)
+    }
+
     pub fn set_held(&mut self, held: bool) {
         self.held = held;
         if !held {
             self.cancel();
         }
     }
-    /// Returns true if the hand contains a supported food, even when it cannot
-    /// be eaten at full hunger; vanilla then stops looking at the other hand.
+    /// A recognized item consumes the interaction even when food cannot be
+    /// eaten at full hunger; vanilla then stops looking at the other hand.
     pub fn start_hand(
         &mut self,
         inventory: &mut Arc<PlayerInventory>,
@@ -1010,26 +1031,39 @@ impl FoodUse {
         let Some(item) = inventory.slot(hand) else {
             return false;
         };
-        let Some(food) = food_properties(item) else {
+        let food = food_properties(item);
+        let shield = item.id() == "minecraft:shield"
+            && item.components().get("minecraft:blocks_attacks").is_none()
+            && item.components().get("!minecraft:blocks_attacks").is_none();
+        if food.is_none() && !shield {
             return false;
-        };
+        }
         if crate::equippable::saved_ordinary_max_with_enchantments(item.id(), item.components())
             != item.max_count()
             || item.max_count().is_none()
         {
             return false;
         }
-        if mode != crate::GameMode::Spectator
-            && (vitals.food < 20 || food.can_always_eat || mode == crate::GameMode::Creative)
-        {
-            if food.use_ticks == 0 {
-                self.finish(inventory, vitals, mode, hand, food);
+        if mode != crate::GameMode::Spectator {
+            if let Some(food) = food {
+                if vitals.food < 20 || food.can_always_eat || mode == crate::GameMode::Creative {
+                    if food.use_ticks == 0 {
+                        self.finish(inventory, vitals, mode, hand, food);
+                    } else {
+                        self.active = Some(UsingItem {
+                            hand,
+                            item: Arc::new(item.clone()),
+                            remaining: food.use_ticks,
+                            action: UseAction::Food(food),
+                        });
+                    }
+                }
             } else {
-                self.active = Some(Eating {
+                self.active = Some(UsingItem {
                     hand,
                     item: Arc::new(item.clone()),
-                    remaining: food.use_ticks,
-                    food,
+                    remaining: SHIELD_USE_TICKS,
+                    action: UseAction::Shield,
                 });
             }
         }
@@ -1090,24 +1124,25 @@ impl FoodUse {
         let Some(active) = &mut self.active else {
             return;
         };
-        let elapsed = active.food.use_ticks - active.remaining;
-        let threshold = (active.food.use_ticks as f32 * 0.21875_f32) as i32;
-        if elapsed > threshold && active.remaining % 4 == 0 {
-            self.events.push(FoodRandomEvent::ParticlePulse {
-                count: if active.food.consume_particles { 5 } else { 0 },
-                sound: active.food.sound,
-                item: active
-                    .food
-                    .consume_particles
-                    .then(|| Arc::clone(&active.item)),
-            });
+        if let UseAction::Food(food) = active.action {
+            let elapsed = food.use_ticks - active.remaining;
+            let threshold = (food.use_ticks as f32 * 0.21875_f32) as i32;
+            if elapsed > threshold && active.remaining % 4 == 0 {
+                self.events.push(FoodRandomEvent::ParticlePulse {
+                    count: if food.consume_particles { 5 } else { 0 },
+                    sound: food.sound,
+                    item: food.consume_particles.then(|| Arc::clone(&active.item)),
+                });
+            }
         }
         active.remaining = active.remaining.saturating_sub(1);
         if active.remaining != 0 {
             return;
         }
         let active = self.active.take().expect("active use exists");
-        self.finish(inventory, vitals, mode, active.hand, active.food);
+        if let UseAction::Food(food) = active.action {
+            self.finish(inventory, vitals, mode, active.hand, food);
+        }
         self.repeat = self.held;
     }
 
@@ -1844,6 +1879,117 @@ mod tests {
     use crate::{GameMode, GameSession, LocalSession, PlayerCommand};
 
     #[test]
+    fn shield_use_respects_delay_release_and_changed_hand() {
+        for hand in [PlayerSlot::Storage(0), PlayerSlot::Offhand] {
+            let shield = ItemStack::new(
+                "minecraft:shield".into(),
+                1,
+                1,
+                Tag::Compound(vec![("minecraft:damage".into(), Tag::Int(11))]),
+            )
+            .unwrap();
+            let mut inventory = PlayerInventory::default();
+            inventory.set_slot(hand, Some(shield.clone()));
+            let mut inventory = Arc::new(inventory);
+            let mut vitals = PlayerVitals::default();
+            let mut usage = ItemUse::default();
+            assert!(usage.start_hand(&mut inventory, hand, &mut vitals, GameMode::Survival));
+            assert_eq!(
+                usage.visual_state().unwrap().remaining_ticks,
+                SHIELD_USE_TICKS
+            );
+            for _ in 0..4 {
+                usage.tick(&mut inventory, &mut vitals, GameMode::Survival);
+                assert_eq!(usage.blocking_hand(), None);
+            }
+            usage.tick(&mut inventory, &mut vitals, GameMode::Survival);
+            assert_eq!(usage.blocking_hand(), Some(hand));
+            assert!(usage.take_events().is_empty());
+            assert_eq!(inventory.slot(hand), Some(&shield));
+            usage.set_held(false);
+            assert!(!usage.is_active());
+            assert!(usage.start_hand(&mut inventory, hand, &mut vitals, GameMode::Survival));
+            Arc::make_mut(&mut inventory).set_slot(hand, None);
+            usage.prepare(&mut inventory, &mut vitals, GameMode::Survival);
+            assert!(!usage.is_active());
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    #[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
+    fn shield_use_duration_and_block_delay_match_java() -> anyhow::Result<()> {
+        let rows = crate::worldgen::java_worldgen_test_results(
+            "ShieldUseOracle",
+            include_str!("../tests/java/ShieldUseOracle.java"),
+            &[],
+        );
+        let mut rows = rows.iter();
+        for hand in [PlayerSlot::Storage(0), PlayerSlot::Offhand] {
+            for removed in [false, true] {
+                let row = rows.next().unwrap();
+                let fields = row.split_whitespace().collect::<Vec<_>>();
+                assert_eq!(fields[0], "U");
+                assert_eq!(fields[2].parse::<bool>()?, removed);
+                let components = if removed {
+                    Tag::Compound(vec![(
+                        "!minecraft:blocks_attacks".into(),
+                        Tag::Compound(vec![]),
+                    )])
+                } else {
+                    Tag::Compound(vec![])
+                };
+                let shield = ItemStack::new("minecraft:shield".into(), 1, 1, components).unwrap();
+                let mut inventory = PlayerInventory::default();
+                inventory.set_slot(hand, Some(shield));
+                let mut inventory = Arc::new(inventory);
+                let mut vitals = PlayerVitals::default();
+                let mut usage = ItemUse::default();
+                let handled =
+                    usage.start_hand(&mut inventory, hand, &mut vitals, GameMode::Survival);
+                assert_eq!(handled, fields[3].parse::<bool>()?, "{row}");
+                assert_eq!(usage.is_active(), fields[4].parse::<bool>()?, "{row}");
+                if removed {
+                    assert_eq!(fields[5], "0");
+                    assert_eq!(fields[6], "NONE");
+                    continue;
+                }
+                assert_eq!(fields[5].parse::<i32>()?, SHIELD_USE_TICKS);
+                assert_eq!(fields[6], "BLOCK");
+                let properties = rows.next().unwrap().split_whitespace().collect::<Vec<_>>();
+                assert_eq!(properties[0], "P");
+                assert_eq!(properties[1].parse::<i32>()?, SHIELD_BLOCK_DELAY);
+                assert_eq!(properties[2], "false");
+                assert!((properties[3].parse::<f32>()? - 0.2).abs() < 1e-7);
+                let mut elapsed = 0;
+                for _ in 0..6 {
+                    let row = rows.next().unwrap();
+                    let fields = row.split_whitespace().collect::<Vec<_>>();
+                    assert_eq!(fields[0], "T");
+                    let target: i32 = fields[1].parse()?;
+                    while elapsed < target {
+                        usage.tick(&mut inventory, &mut vitals, GameMode::Survival);
+                        elapsed += 1;
+                    }
+                    assert_eq!(
+                        usage.visual_state().unwrap().remaining_ticks,
+                        fields[2].parse::<i32>()?,
+                        "{row}"
+                    );
+                    assert_eq!(
+                        usage.blocking_hand().is_some(),
+                        fields[3].parse::<bool>()?,
+                        "{row}"
+                    );
+                }
+                assert!(usage.take_events().is_empty());
+            }
+        }
+        assert!(rows.next().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn enchanted_potion_can_be_used_and_rejects_invalid_components() {
         for mode in [GameMode::Survival, GameMode::Creative] {
             let components = Tag::Compound(vec![
@@ -1863,7 +2009,7 @@ mod tests {
             );
             let mut inventory = Arc::new(inventory);
             let mut vitals = PlayerVitals::default();
-            let mut usage = FoodUse::default();
+            let mut usage = ItemUse::default();
             assert!(usage.start_hand(&mut inventory, PlayerSlot::Storage(0), &mut vitals, mode));
             for _ in 0..32 {
                 usage.tick(&mut inventory, &mut vitals, mode);
@@ -1893,7 +2039,7 @@ mod tests {
             ItemStack::new("minecraft:potion".into(), 1, 1, invalid),
         );
         let mut inventory = Arc::new(inventory);
-        assert!(!FoodUse::default().start_hand(
+        assert!(!ItemUse::default().start_hand(
             &mut inventory,
             PlayerSlot::Storage(0),
             &mut PlayerVitals::default(),
@@ -1910,7 +2056,7 @@ mod tests {
         );
         let mut inventory = Arc::new(inventory);
         let mut vitals = PlayerVitals::default();
-        let mut usage = FoodUse::default();
+        let mut usage = ItemUse::default();
         assert!(usage.start_hand(
             &mut inventory,
             PlayerSlot::Storage(0),
@@ -2006,7 +2152,7 @@ mod tests {
                         saturation: 5.0,
                         ..Default::default()
                     };
-                    let mut usage = FoodUse::default();
+                    let mut usage = ItemUse::default();
                     assert!(usage.start_hand(&mut inventory, hand, &mut vitals, mode));
                     let mut random =
                         native_core::random::LegacyRandom::new(row["seed"].as_i64().unwrap());
@@ -2252,7 +2398,7 @@ mod tests {
                 saturation: 5.0,
                 ..Default::default()
             };
-            let mut usage = FoodUse::default();
+            let mut usage = ItemUse::default();
             assert_eq!(
                 usage.start_hand(
                     &mut inventory,
@@ -2471,7 +2617,7 @@ mod tests {
                     saturation: 5.0,
                     ..Default::default()
                 };
-                let mut usage = FoodUse::default();
+                let mut usage = ItemUse::default();
                 assert_eq!(
                     usage.start_hand(
                         &mut inventory,
@@ -2636,7 +2782,7 @@ mod tests {
                 saturation: 0.0,
                 ..Default::default()
             };
-            let mut usage = FoodUse::default();
+            let mut usage = ItemUse::default();
             let mut random = native_core::random::LegacyRandom::new(row["seed"].as_i64().unwrap());
             assert!(usage.start_hand(
                 &mut inventory,
@@ -2799,7 +2945,7 @@ mod tests {
                 food: 10,
                 ..Default::default()
             };
-            let mut usage = FoodUse::default();
+            let mut usage = ItemUse::default();
             let mut random = native_core::random::LegacyRandom::new(row["seed"].as_i64().unwrap());
             assert!(usage.start_hand(
                 &mut inventory,
@@ -2948,7 +3094,7 @@ mod tests {
                     saturation: 0.0,
                     ..Default::default()
                 };
-                let mut usage = FoodUse::default();
+                let mut usage = ItemUse::default();
                 assert!(usage.start_hand(
                     &mut inventory,
                     PlayerSlot::Storage(0),
@@ -3185,7 +3331,7 @@ mod tests {
                 food: 10,
                 ..Default::default()
             };
-            assert!(!FoodUse::default().start_hand(
+            assert!(!ItemUse::default().start_hand(
                 &mut inventory,
                 PlayerSlot::Storage(0),
                 &mut vitals,
@@ -3233,7 +3379,7 @@ mod tests {
             food: 10,
             ..Default::default()
         };
-        let mut usage = FoodUse::default();
+        let mut usage = ItemUse::default();
         assert!(!usage.start_hand(
             &mut inventory,
             PlayerSlot::Storage(0),
@@ -3479,7 +3625,7 @@ mod tests {
                 food: 10,
                 ..Default::default()
             };
-            let mut usage = FoodUse::default();
+            let mut usage = ItemUse::default();
             let mut random = native_core::random::LegacyRandom::new(row["seed"].as_i64().unwrap());
             assert!(usage.start_hand(
                 &mut inventory,
@@ -4160,7 +4306,7 @@ mod tests {
     }
 
     #[test]
-    fn food_use_handles_offhand_full_hunger_creative_and_changed_items() {
+    fn item_use_handles_offhand_full_hunger_creative_and_changed_items() {
         let mut session = LocalSession::demo();
         session.set_player_inventory(apple_inventory(PlayerSlot::Offhand));
         session.set_player_vitals(PlayerVitals {
@@ -4252,7 +4398,7 @@ mod tests {
             PlayerSlot::Storage(0),
             ItemStack::unresolved("minecraft:apple".into(), 1, components),
         );
-        let mut use_state = FoodUse::default();
+        let mut use_state = ItemUse::default();
         assert!(!use_state.start_hand(
             &mut Arc::new(inventory),
             PlayerSlot::Storage(0),
@@ -4391,7 +4537,7 @@ mod tests {
             food: 10,
             ..Default::default()
         };
-        let mut use_state = FoodUse::default();
+        let mut use_state = ItemUse::default();
         assert!(use_state.start_hand(
             &mut inventory,
             PlayerSlot::Storage(0),
@@ -4435,7 +4581,7 @@ mod tests {
                 saturation: 0.0,
                 ..Default::default()
             };
-            let mut usage = FoodUse::default();
+            let mut usage = ItemUse::default();
             assert!(usage.start_hand(
                 &mut inventory,
                 PlayerSlot::Offhand,
@@ -4551,7 +4697,7 @@ mod tests {
             food: 10,
             ..Default::default()
         };
-        let mut usage = FoodUse::default();
+        let mut usage = ItemUse::default();
         assert!(usage.start_hand(
             &mut inventory,
             PlayerSlot::Storage(0),
@@ -4590,7 +4736,7 @@ mod tests {
             let item = ItemStack::new("minecraft:dirt".into(), 1, 64, components).unwrap();
             let mut inventory = PlayerInventory::default();
             inventory.set_slot(PlayerSlot::Storage(0), Some(item));
-            let mut state = FoodUse::default();
+            let mut state = ItemUse::default();
             assert_eq!(
                 state.start_hand(
                     &mut Arc::new(inventory),
@@ -4628,7 +4774,7 @@ mod tests {
             let item = ItemStack::new("minecraft:apple".into(), 1, 64, components).unwrap();
             let mut inventory = PlayerInventory::default();
             inventory.set_slot(PlayerSlot::Storage(0), Some(item));
-            let mut state = FoodUse::default();
+            let mut state = ItemUse::default();
             assert!(!state.start_hand(
                 &mut Arc::new(inventory),
                 PlayerSlot::Storage(0),
@@ -4723,7 +4869,7 @@ mod tests {
                 saturation: 1.25,
                 ..Default::default()
             };
-            let mut use_state = FoodUse::default();
+            let mut use_state = ItemUse::default();
             assert!(use_state.start_hand(
                 &mut inventory,
                 PlayerSlot::Storage(0),
@@ -4784,7 +4930,7 @@ mod tests {
                 food: 10,
                 ..Default::default()
             };
-            let mut usage = FoodUse::default();
+            let mut usage = ItemUse::default();
             let mode = if row["creative"].as_bool().unwrap() {
                 GameMode::Creative
             } else {

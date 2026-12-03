@@ -785,7 +785,7 @@ pub struct LocalSession {
     score: i32,
     armor: equipment_attributes::ArmorTracker,
     survival_rules: survival::SurvivalRules,
-    food_use: survival::FoodUse,
+    item_use: survival::ItemUse,
     use_repeat: interaction::UseRepeat,
     mining: mining::Mining,
     attack_charge: combat::AttackCharge,
@@ -975,7 +975,7 @@ impl LocalSession {
     }
 
     fn process_food_events(&mut self) {
-        for event in self.food_use.take_events() {
+        for event in self.item_use.take_events() {
             let item = event.particle_item().cloned();
             let eye = self.motion.position + DVec3::Y * f64::from(self.player.pose.eye_height());
             let yaw = self.player.yaw.to_degrees() - 180.0;
@@ -1028,7 +1028,7 @@ impl LocalSession {
                 }
             }
         }
-        for stack in self.food_use.take_drops() {
+        for stack in self.item_use.take_drops() {
             self.dropped_items.drop_player(
                 stack,
                 IVec3::ZERO,
@@ -1152,7 +1152,7 @@ impl LocalSession {
             score: 0,
             armor: equipment_attributes::ArmorTracker::default(),
             survival_rules: survival::SurvivalRules::default(),
-            food_use: survival::FoodUse::default(),
+            item_use: survival::ItemUse::default(),
             use_repeat: interaction::UseRepeat::default(),
             mining: mining::Mining::default(),
             attack_charge: combat::AttackCharge::default(),
@@ -1529,7 +1529,7 @@ impl LocalSession {
                 return;
             }
             self.mining.release();
-            self.food_use.cancel();
+            self.item_use.cancel();
             self.camera.begin_bob_tick(DVec3::ZERO, false);
             self.camera.tick_with_speed(
                 self.motion.position,
@@ -1562,7 +1562,7 @@ impl LocalSession {
                 command
             } else if !repeated_use
                 && self.use_repeat.ready()
-                && !self.food_use.is_active()
+                && !self.item_use.is_active()
                 && !self.inventory.is_open()
             {
                 repeated_use = true;
@@ -1639,7 +1639,7 @@ impl LocalSession {
                 }
                 PlayerCommand::ToggleInventory => {
                     self.mining.release();
-                    self.food_use.cancel();
+                    self.item_use.cancel();
                     if let Some(drops) = Arc::make_mut(&mut self.inventory).toggle_with_drops() {
                         for stack in drops {
                             self.dropped_items.drop_player(
@@ -1814,7 +1814,7 @@ impl LocalSession {
                     }
                 }
                 PlayerCommand::PickBlock => {}
-                PlayerCommand::Break if self.food_use.is_active() && !self.inventory.is_open() => {
+                PlayerCommand::Break if self.item_use.is_active() && !self.inventory.is_open() => {
                     self.mining.hold_without_start();
                 }
                 PlayerCommand::Break
@@ -1883,14 +1883,14 @@ impl LocalSession {
                 PlayerCommand::StopBreak => self.mining.release(),
                 PlayerCommand::StopUse => {
                     self.use_repeat.release();
-                    self.food_use.cancel();
+                    self.item_use.cancel();
                 }
                 PlayerCommand::UseHeld(held) => {
                     self.use_repeat.set_held(held);
-                    self.food_use.set_held(held);
+                    self.item_use.set_held(held);
                 }
                 PlayerCommand::Place
-                    if self.food_use.is_active() || self.mining.is_destroying() => {}
+                    if self.item_use.is_active() || self.mining.is_destroying() => {}
                 PlayerCommand::Place if !self.inventory.is_open() => {
                     self.use_repeat.used();
                     self.first_person.begin_interaction(&self.inventory);
@@ -1919,7 +1919,7 @@ impl LocalSession {
                                     &self.breathing_effects,
                                 );
                             }
-                        } else if self.food_use.start_hand(
+                        } else if self.item_use.start_hand(
                             &mut self.inventory,
                             main_hand,
                             &mut self.vitals,
@@ -1958,14 +1958,14 @@ impl LocalSession {
                         }
                     }
                     if !handled
-                        && !self.food_use.start_hand(
+                        && !self.item_use.start_hand(
                             &mut self.inventory,
                             main_hand,
                             &mut self.vitals,
                             self.game_mode,
                         )
                     {
-                        self.food_use.start_hand(
+                        self.item_use.start_hand(
                             &mut self.inventory,
                             PlayerSlot::Offhand,
                             &mut self.vitals,
@@ -1986,7 +1986,7 @@ impl LocalSession {
         }
 
         if self.mining.held()
-            && !self.food_use.is_active()
+            && !self.item_use.is_active()
             && self.game_mode.allows_basic_building()
             && !inventory::has_piercing_weapon(
                 self.inventory
@@ -2020,7 +2020,7 @@ impl LocalSession {
         if let Err(error) = self.armor.refresh(&self.inventory) {
             eprintln!("player armor equipment: {error:#}");
         }
-        self.food_use
+        self.item_use
             .prepare(&mut self.inventory, &mut self.vitals, self.game_mode);
         self.process_food_events();
         if self.vitals.health > 1.0 && self.fall.effects().poison_due(self.player_effect_tick) {
@@ -2066,7 +2066,7 @@ impl LocalSession {
         self.sprint.previous_sneak = self.previous_sneak;
         self.sprint.moving_slowly = moving_slowly;
         self.sprint.insufficient_food = !self.vitals.can_sprint(self.game_mode);
-        self.sprint.using_item = self.food_use.is_active();
+        self.sprint.using_item = self.item_use.is_active();
         self.camera.begin_bob_tick(
             self.motion.velocity,
             self.motion.on_ground && self.vitals.health > 0.0,
@@ -2079,7 +2079,7 @@ impl LocalSession {
             sprinting: self
                 .sprint
                 .update_with_window(self.movement.0, self.sprint_window),
-            using_item: self.food_use.is_active(),
+            using_item: self.item_use.is_active(),
             moving_slowly,
         };
         let start_flight_jump =
@@ -2344,7 +2344,7 @@ impl LocalSession {
         update_recipe_unlocks(&mut self.inventory, &before_pickup, self.recipes.as_deref());
         self.tick_experience_orbs(self.death.is_none());
         if self.death.is_none() {
-            self.food_use
+            self.item_use
                 .tick(&mut self.inventory, &mut self.vitals, self.game_mode);
             self.process_food_events();
         }
@@ -2361,7 +2361,7 @@ impl LocalSession {
             eprintln!("player attack speed equipment: {error:#}");
         }
         self.first_person.attack_strength = self.attack_charge.attack_strength();
-        self.first_person.item_use = self.food_use.visual_state();
+        self.first_person.item_use = self.item_use.visual_state();
         self.first_person
             .tick_with_swap(&self.inventory, self.attack_charge.item_swap_scale(1.0));
         if self.death.is_none() {
@@ -2426,7 +2426,7 @@ impl LocalSession {
             self.game_mode,
         );
         self.mining.release();
-        self.food_use.cancel();
+        self.item_use.cancel();
         match Arc::make_mut(&mut self.inventory).take_death_drops(false) {
             Ok(drops) => {
                 for stack in drops.inventory {
@@ -2494,7 +2494,7 @@ impl LocalSession {
         self.ground_without_support = false;
         self.fall = fall::FallTracker::default();
         self.breathing_effects = survival::BreathingEffects::default();
-        self.food_use = survival::FoodUse::default();
+        self.item_use = survival::ItemUse::default();
         self.use_repeat = interaction::UseRepeat::default();
         self.mining.release();
         self.first_person = animation::FirstPersonState::default();
@@ -2681,9 +2681,9 @@ fn tool_hands(inventory: &PlayerInventory, sneaking: bool) -> [Option<(PlayerSlo
         // precedence unless secondary use is active. Unknown components may
         // have that behavior too, so do not assume that they pass.
         if !sneaking
-            && inventory
-                .slot(PlayerSlot::Offhand)
-                .is_some_and(|item| !inventory::ordinary_return_supported(item))
+            && inventory.slot(PlayerSlot::Offhand).is_some_and(|item| {
+                inventory::has_blocks_attacks(item) || !inventory::ordinary_return_supported(item)
+            })
         {
             return [None, None];
         }
@@ -2698,6 +2698,7 @@ fn tool_hands(inventory: &PlayerInventory, sneaking: bool) -> [Option<(PlayerSlo
             && (item.id() == "minecraft:stick"
                 || item.id() == "minecraft:compass"
                 || item.id() == "minecraft:recovery_compass"
+                || (item.id() == "minecraft:shield" && !inventory::has_blocks_attacks(item))
                 || item.id().ends_with("_pickaxe")
                 || item.id().ends_with("_sword"))
     });
@@ -2818,6 +2819,7 @@ fn placement_input_hand(inventory: &PlayerInventory) -> PlayerSlot {
             && (item.id() == "minecraft:stick"
                 || item.id() == "minecraft:compass"
                 || item.id() == "minecraft:recovery_compass"
+                || (item.id() == "minecraft:shield" && !inventory::has_blocks_attacks(item))
                 || item.id().ends_with("_pickaxe")
                 || item.id().ends_with("_sword")
                 || ordinary_tool_kind(item).is_some())
@@ -4553,6 +4555,216 @@ mod tests {
                     .get("minecraft:damage")
                     .and_then(Tag::as_java_int),
                 sneaking.then_some(1)
+            );
+        }
+    }
+
+    #[test]
+    fn shield_use_reaches_the_snapshot_and_stops_on_release_or_hand_change() {
+        use animation::{Hand, ItemUseState};
+        use inventory::ItemStack;
+        use native_persistence::nbt::Tag;
+        for hand in [PlayerSlot::Storage(0), PlayerSlot::Offhand] {
+            for mode in [GameMode::Survival, GameMode::Creative, GameMode::Adventure] {
+                let mut session = LocalSession::demo();
+                session.set_game_mode(mode);
+                let mut inventory = PlayerInventory::default();
+                inventory.set_slot(
+                    hand,
+                    ItemStack::new("minecraft:shield".into(), 1, 1, Tag::Compound(vec![])),
+                );
+                session.set_player_inventory(inventory);
+                let before = session.snapshot();
+                session.submit_command(PlayerCommand::UseHeld(true));
+                session.submit_command(PlayerCommand::Place);
+                session.update(TICK);
+                let using = session.snapshot();
+                assert_eq!(
+                    using.first_person.item_use,
+                    Some(ItemUseState {
+                        hand: if hand == PlayerSlot::Offhand {
+                            Hand::Off
+                        } else {
+                            Hand::Main
+                        },
+                        remaining_ticks: 71_999,
+                    }),
+                    "{hand:?} {mode:?}"
+                );
+                assert!(session.sprint.using_item);
+                assert!(before.first_person.item_use.is_none());
+                session.submit_command(PlayerCommand::StopUse);
+                session.update(TICK);
+                assert!(session.snapshot().first_person.item_use.is_none());
+                assert!(using.first_person.item_use.is_some());
+                assert_eq!(session.snapshot().inventory.slot(hand).unwrap().count(), 1);
+            }
+        }
+        let mut session = LocalSession::demo();
+        let mut inventory = PlayerInventory::default();
+        inventory.set_slot(
+            PlayerSlot::Storage(0),
+            ItemStack::new("minecraft:shield".into(), 1, 1, Tag::Compound(vec![])),
+        );
+        session.set_player_inventory(inventory);
+        session.submit_command(PlayerCommand::UseHeld(true));
+        session.submit_command(PlayerCommand::Place);
+        session.update(TICK);
+        session.submit_command(PlayerCommand::SelectSlot(1));
+        session.update(TICK);
+        assert!(session.snapshot().first_person.item_use.is_none());
+        assert!(!session.sprint.using_item);
+
+        let mut session = LocalSession::demo();
+        session.set_game_mode(GameMode::Spectator);
+        let mut inventory = PlayerInventory::default();
+        inventory.set_slot(
+            PlayerSlot::Offhand,
+            ItemStack::new("minecraft:shield".into(), 1, 1, Tag::Compound(vec![])),
+        );
+        session.set_player_inventory(inventory);
+        session.submit_command(PlayerCommand::UseHeld(true));
+        session.submit_command(PlayerCommand::Place);
+        session.update(TICK);
+        assert!(session.snapshot().first_person.item_use.is_none());
+    }
+
+    #[test]
+    fn offhand_shield_takes_priority_over_main_tool_until_sneaking() {
+        use inventory::ItemStack;
+        use native_persistence::nbt::Tag;
+        use native_world::Axis;
+        for (sneaking, removed) in [(false, false), (true, false), (false, true)] {
+            let position = IVec3::new(0, 4, 3);
+            let source = Block::Wood(
+                native_core::wood::Wood::from_id("minecraft:oak_log").unwrap(),
+                Axis::Y,
+            );
+            let stripped = Block::Wood(
+                native_core::wood::Wood::from_id("minecraft:stripped_poplar_log").unwrap(),
+                Axis::Y,
+            );
+            let mut world = World::demo();
+            world.set_block(position, source);
+            let mut session = LocalSession::new(world);
+            session.set_axe_transformers(test_axe_transformer());
+            let mut inventory = PlayerInventory::default();
+            inventory.set_slot(
+                PlayerSlot::Storage(0),
+                ItemStack::new("minecraft:wooden_axe".into(), 1, 1, Tag::Compound(vec![])),
+            );
+            let components = if removed {
+                Tag::Compound(vec![(
+                    "!minecraft:blocks_attacks".into(),
+                    Tag::Compound(vec![]),
+                )])
+            } else {
+                Tag::Compound(vec![])
+            };
+            inventory.set_slot(
+                PlayerSlot::Offhand,
+                ItemStack::new("minecraft:shield".into(), 1, 1, components),
+            );
+            session.set_player_inventory(inventory);
+            session.submit_command(PlayerCommand::Sneak(sneaking));
+            session.submit_command(PlayerCommand::UseHeld(true));
+            session.submit_command(PlayerCommand::Place);
+            session.update(TICK);
+            let after = session.snapshot();
+            assert_eq!(
+                after.world.demo().unwrap().block(position),
+                if sneaking || removed {
+                    stripped
+                } else {
+                    source
+                },
+                "sneaking={sneaking} removed={removed}"
+            );
+            assert_eq!(after.first_person.item_use.is_some(), !sneaking && !removed);
+        }
+    }
+
+    #[test]
+    fn shield_without_blocking_component_allows_offhand_placement() {
+        use inventory::ItemStack;
+        use native_persistence::nbt::Tag;
+        let mut world = World::demo();
+        world.set_block(IVec3::new(0, 4, 3), Block::Stone);
+        let mut session = LocalSession::new(world);
+        let mut inventory = PlayerInventory::default();
+        inventory.set_slot(
+            PlayerSlot::Storage(0),
+            ItemStack::new(
+                "minecraft:shield".into(),
+                1,
+                1,
+                Tag::Compound(vec![(
+                    "!minecraft:blocks_attacks".into(),
+                    Tag::Compound(vec![]),
+                )]),
+            ),
+        );
+        inventory.set_slot(
+            PlayerSlot::Offhand,
+            ItemStack::new("minecraft:dirt".into(), 2, 64, Tag::Compound(vec![])),
+        );
+        session.set_player_inventory(inventory);
+        session.submit_command(PlayerCommand::Place);
+        session.update(TICK);
+        let after = session.snapshot();
+        assert_eq!(
+            after.world.demo().unwrap().block(IVec3::new(0, 4, 4)),
+            Block::Dirt
+        );
+        assert_eq!(
+            after.inventory.slot(PlayerSlot::Offhand).unwrap().count(),
+            1
+        );
+        assert!(after.first_person.item_use.is_none());
+    }
+
+    #[test]
+    fn shield_and_food_obey_main_hand_use_priority() {
+        use animation::Hand;
+        use inventory::ItemStack;
+        use native_persistence::nbt::Tag;
+        for (main, off, using, block) in [
+            (
+                "minecraft:shield",
+                "minecraft:dirt",
+                Some(Hand::Main),
+                Block::Air,
+            ),
+            ("minecraft:apple", "minecraft:shield", None, Block::Air),
+        ] {
+            let mut world = World::demo();
+            world.set_block(IVec3::new(0, 4, 3), Block::Stone);
+            let mut session = LocalSession::new(world);
+            let item = |id: &str| {
+                let max = inventory::ordinary_item_default_max(id).unwrap();
+                ItemStack::new(id.into(), 1, max, Tag::Compound(vec![]))
+            };
+            let mut inventory = PlayerInventory::default();
+            inventory.set_slot(PlayerSlot::Storage(0), item(main));
+            inventory.set_slot(PlayerSlot::Offhand, item(off));
+            session.set_player_inventory(inventory);
+            session.submit_command(PlayerCommand::UseHeld(true));
+            session.submit_command(PlayerCommand::Place);
+            session.update(TICK);
+            let after = session.snapshot();
+            assert_eq!(
+                after.first_person.item_use.map(|item| item.hand),
+                using,
+                "{main}"
+            );
+            assert_eq!(
+                after.world.demo().unwrap().block(IVec3::new(0, 4, 4)),
+                block,
+                "{main}"
+            );
+            assert_eq!(
+                after.inventory.slot(PlayerSlot::Offhand).unwrap().count(),
+                1
             );
         }
     }

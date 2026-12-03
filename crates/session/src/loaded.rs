@@ -2182,7 +2182,7 @@ pub struct LoadedSession {
     walking_speed: f32,
     flight: crate::physics::FlightState,
     fov_effect_scale: f32,
-    food_use: crate::survival::FoodUse,
+    item_use: crate::survival::ItemUse,
     use_repeat: crate::interaction::UseRepeat,
     mining: mining::Mining,
     attack_charge: crate::combat::AttackCharge,
@@ -3407,7 +3407,7 @@ impl LoadedSession {
     }
 
     fn process_food_events(&mut self) {
-        for event in self.food_use.take_events() {
+        for event in self.item_use.take_events() {
             let item = event.particle_item().cloned();
             let eye = self.origin.as_dvec3()
                 + self.motion.position
@@ -3602,7 +3602,7 @@ impl LoadedSession {
                 }
             }
         }
-        for stack in self.food_use.take_drops() {
+        for stack in self.item_use.take_drops() {
             self.dropped_items.drop_player(
                 stack,
                 self.origin,
@@ -11525,7 +11525,7 @@ impl LoadedSession {
             walking_speed: 0.1,
             flight: crate::physics::FlightState::default(),
             fov_effect_scale: 1.0,
-            food_use: crate::survival::FoodUse::default(),
+            item_use: crate::survival::ItemUse::default(),
             use_repeat: crate::interaction::UseRepeat::default(),
             mining: mining::Mining::default(),
             attack_charge: crate::combat::AttackCharge::default(),
@@ -16520,7 +16520,7 @@ impl LoadedSession {
         self.walking_speed = 0.1;
         self.flight.flying = self.game_mode == GameMode::Spectator;
         self.experience_orbs.reset_player_pickup_delay();
-        self.food_use = crate::survival::FoodUse::default();
+        self.item_use = crate::survival::ItemUse::default();
         self.use_repeat = crate::interaction::UseRepeat::default();
         self.mining.release();
         self.first_person = crate::animation::FirstPersonState::default();
@@ -29176,7 +29176,7 @@ impl LoadedSession {
                 }
             }
             self.mining.release();
-            self.food_use.cancel();
+            self.item_use.cancel();
             self.camera.begin_bob_tick(DVec3::ZERO, false);
             self.camera.tick_with_speed(
                 self.motion.position,
@@ -29316,7 +29316,7 @@ impl LoadedSession {
                 command
             } else if !repeated_use
                 && self.use_repeat.ready()
-                && !self.food_use.is_active()
+                && !self.item_use.is_active()
                 && !self.inventory.is_open()
             {
                 repeated_use = true;
@@ -29469,7 +29469,7 @@ impl LoadedSession {
                 }
                 PlayerCommand::ToggleInventory => {
                     self.mining.release();
-                    self.food_use.cancel();
+                    self.item_use.cancel();
                     if let Some(drops) = Arc::make_mut(&mut self.inventory).toggle_with_drops() {
                         for stack in drops {
                             self.dropped_items.drop_player(
@@ -29669,7 +29669,7 @@ impl LoadedSession {
                     }
                 }
                 PlayerCommand::PickBlock => {}
-                PlayerCommand::Break if self.food_use.is_active() && !self.inventory.is_open() => {
+                PlayerCommand::Break if self.item_use.is_active() && !self.inventory.is_open() => {
                     self.mining.hold_without_start();
                 }
                 PlayerCommand::Break
@@ -29745,14 +29745,14 @@ impl LoadedSession {
                 PlayerCommand::StopBreak => self.mining.release(),
                 PlayerCommand::StopUse => {
                     self.use_repeat.release();
-                    self.food_use.cancel();
+                    self.item_use.cancel();
                 }
                 PlayerCommand::UseHeld(held) => {
                     self.use_repeat.set_held(held);
-                    self.food_use.set_held(held);
+                    self.item_use.set_held(held);
                 }
                 PlayerCommand::Place
-                    if self.food_use.is_active() || self.mining.is_destroying() => {}
+                    if self.item_use.is_active() || self.mining.is_destroying() => {}
                 PlayerCommand::Place if !self.inventory.is_open() => {
                     self.use_repeat.used();
                     self.first_person.begin_interaction(&self.inventory);
@@ -29871,7 +29871,7 @@ impl LoadedSession {
                                 && self.try_make_mud(main_hand, hit))
                                 || (self.game_mode != GameMode::Spectator
                                     && self.try_fill_bottle(main_hand))
-                                || self.food_use.start_hand(
+                                || self.item_use.start_hand(
                                     &mut self.inventory,
                                     main_hand,
                                     &mut self.vitals,
@@ -29975,7 +29975,7 @@ impl LoadedSession {
                         && !(self.game_mode.allows_basic_building()
                             && (self.try_fill_bucket(main_hand)
                                 || self.try_empty_bucket(main_hand)))
-                        && !self.food_use.start_hand(
+                        && !self.item_use.start_hand(
                             &mut self.inventory,
                             main_hand,
                             &mut self.vitals,
@@ -30006,7 +30006,7 @@ impl LoadedSession {
                                     || self
                                         .try_empty_bucket(crate::inventory::PlayerSlot::Offhand)))
                         {
-                            self.food_use.start_hand(
+                            self.item_use.start_hand(
                                 &mut self.inventory,
                                 crate::inventory::PlayerSlot::Offhand,
                                 &mut self.vitals,
@@ -30028,7 +30028,7 @@ impl LoadedSession {
             self.selected = selected_inventory_block(&self.inventory);
         }
         if self.mining.held()
-            && !self.food_use.is_active()
+            && !self.item_use.is_active()
             && self.game_mode.allows_basic_building()
             && !crate::inventory::has_piercing_weapon(self.inventory.slot(
                 crate::inventory::PlayerSlot::Storage(self.inventory.selected()),
@@ -30064,7 +30064,7 @@ impl LoadedSession {
         }
         self.tick_enchantment_effects();
         self.tick_lodestone_compasses();
-        self.food_use
+        self.item_use
             .prepare(&mut self.inventory, &mut self.vitals, self.game_mode);
         self.process_food_events();
         // baseTick reads the previous equipment attributes before detecting changes.
@@ -30307,7 +30307,7 @@ impl LoadedSession {
         self.sprint.previous_sneak = self.previous_sneak;
         self.sprint.moving_slowly = moving_slowly;
         self.sprint.insufficient_food = !self.vitals.can_sprint(self.game_mode);
-        self.sprint.using_item = self.food_use.is_active();
+        self.sprint.using_item = self.item_use.is_active();
         self.sprint.in_water = in_water;
         self.sprint.under_water = under_water;
         self.sprint.swimming = self.swimming;
@@ -30325,7 +30325,7 @@ impl LoadedSession {
             sprinting: self
                 .sprint
                 .update_with_window(self.movement.0, self.sprint_window),
-            using_item: self.food_use.is_active(),
+            using_item: self.item_use.is_active(),
             moving_slowly,
         };
         let jump_power = crate::physics::jump_power(
@@ -31405,7 +31405,7 @@ impl LoadedSession {
         update_recipe_unlocks(&mut self.inventory, &before_pickup, self.recipes.as_deref());
         self.tick_experience_orbs(self.death.is_none());
         if self.death.is_none() {
-            self.food_use
+            self.item_use
                 .tick(&mut self.inventory, &mut self.vitals, self.game_mode);
             self.process_food_events();
         }
@@ -31426,7 +31426,7 @@ impl LoadedSession {
                 .push(format!("player attack speed equipment: {error:#}"));
         }
         self.first_person.attack_strength = self.attack_charge.attack_strength();
-        self.first_person.item_use = self.food_use.visual_state();
+        self.first_person.item_use = self.item_use.visual_state();
         self.first_person
             .tick_with_swap(&self.inventory, self.attack_charge.item_swap_scale(1.0));
         if self.death.is_none() {
@@ -31559,7 +31559,7 @@ impl LoadedSession {
         self.respawn_request_tick = None;
         self.respawn_target_ready = false;
         self.mining.release();
-        self.food_use.cancel();
+        self.item_use.cancel();
         if self.game_mode == GameMode::Spectator {
             return;
         }
@@ -48941,7 +48941,7 @@ pub(crate) mod tests {
                             "minecraft:glass_bottle"
                         }
                     );
-                    assert!(!session.food_use.is_active());
+                    assert!(!session.item_use.is_active());
                 }
             }
         }
@@ -49013,7 +49013,7 @@ pub(crate) mod tests {
                     "minecraft:stone"
                 }
             );
-            assert_eq!(session.food_use.is_active(), !enabled);
+            assert_eq!(session.item_use.is_active(), !enabled);
         }
     }
 
@@ -64043,7 +64043,7 @@ pub(crate) mod tests {
             session.set_player_inventory(inventory);
             session.vitals.food = 10;
             session.refresh_movement_speed();
-            assert!(session.food_use.start_hand(
+            assert!(session.item_use.start_hand(
                 &mut session.inventory,
                 PlayerSlot::Storage(0),
                 &mut session.vitals,
@@ -83317,7 +83317,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn saved_world_food_use_is_shared_in_snapshots_and_stops_on_release() {
+    fn saved_world_item_use_is_shared_in_snapshots_and_stops_on_release() {
         use crate::animation::{Hand, ItemUseState};
         use crate::inventory::{ItemStack, PlayerSlot};
         use crate::survival::PlayerVitals;
@@ -83358,6 +83358,52 @@ pub(crate) mod tests {
                 .unwrap()
                 .count(),
             2
+        );
+    }
+
+    #[test]
+    fn saved_world_shield_use_tracks_delay_and_snapshot_hand() {
+        use crate::animation::{Hand, ItemUseState};
+        use crate::inventory::{ItemStack, PlayerSlot};
+        use native_persistence::nbt::Tag;
+        let mut session = session();
+        let mut inventory = PlayerInventory::default();
+        inventory.set_slot(
+            PlayerSlot::Offhand,
+            ItemStack::new("minecraft:shield".into(), 1, 1, Tag::Compound(vec![])),
+        );
+        session.set_player_inventory(inventory);
+        let before = session.snapshot();
+        session.submit_command(PlayerCommand::UseHeld(true));
+        session.submit_command(PlayerCommand::Place);
+        for elapsed in 1..=5 {
+            session.update(TICK);
+            assert_eq!(
+                session.snapshot().first_person.item_use,
+                Some(ItemUseState {
+                    hand: Hand::Off,
+                    remaining_ticks: 72_000 - elapsed
+                })
+            );
+            assert_eq!(
+                session.item_use.blocking_hand(),
+                (elapsed >= 5).then_some(PlayerSlot::Offhand)
+            );
+            assert!(session.sprint.using_item);
+        }
+        assert!(before.first_person.item_use.is_none());
+        session.submit_command(PlayerCommand::StopUse);
+        session.update(TICK);
+        assert!(session.snapshot().first_person.item_use.is_none());
+        assert!(!session.sprint.using_item);
+        assert_eq!(
+            session
+                .snapshot()
+                .inventory
+                .slot(PlayerSlot::Offhand)
+                .unwrap()
+                .count(),
+            1
         );
     }
 

@@ -1309,6 +1309,38 @@ impl GenerationStage {
         }
     }
 
+    /// Direct dependencies used when Java loads an already saved chunk.
+    pub fn loading_direct(self) -> &'static [Self] {
+        match self {
+            Empty => &[],
+            StructureStarts => &[Empty],
+            StructureReferences => &[StructureStarts],
+            Biomes => &[StructureReferences],
+            Terrain => &[Biomes],
+            Features => &[Terrain],
+            InitializeLight => &[Features],
+            Light => &[InitializeLight, InitializeLight],
+            Spawn => &[Light],
+            Full => &[Spawn],
+        }
+    }
+
+    /// Accumulated dependencies of the 26.3 loading pyramid by distance.
+    pub fn loading_accumulated(self) -> &'static [Self] {
+        match self {
+            Empty => &[],
+            StructureStarts => &[Empty],
+            StructureReferences => &[StructureStarts],
+            Biomes => &[StructureReferences],
+            Terrain => &[Biomes],
+            Features => &[Terrain],
+            InitializeLight => &[Features],
+            Light => &[InitializeLight, InitializeLight],
+            Spawn => &[Light, InitializeLight],
+            Full => &[Spawn, InitializeLight],
+        }
+    }
+
     /// Visit order of one Java generation-pyramid layer without cancellation.
     /// Already-started holders can return existing futures; callbacks may run
     /// concurrently or complete in a different order. Loading-pyramid work and
@@ -1319,11 +1351,31 @@ impl GenerationStage {
         layer: Self,
         center: ChunkPos,
     ) -> Result<impl Iterator<Item = ChunkPos>> {
+        self.layer_positions_from(layer, center, self.accumulated())
+    }
+
+    /// Loading-pyramid visits for a single task; this is not execution order.
+    /// Already-started holders can return an existing future. The caller must
+    /// also validate Java's coordinate bounds, full task cache and live state.
+    pub fn loading_layer_positions(
+        self,
+        layer: Self,
+        center: ChunkPos,
+    ) -> Result<impl Iterator<Item = ChunkPos>> {
+        self.layer_positions_from(layer, center, self.loading_accumulated())
+    }
+
+    fn layer_positions_from(
+        self,
+        layer: Self,
+        center: ChunkPos,
+        accumulated: &'static [Self],
+    ) -> Result<impl Iterator<Item = ChunkPos>> {
         ensure!(layer <= self, "generation layer is beyond its target");
         let radius = if layer == self {
             0
         } else {
-            self.accumulated()
+            accumulated
                 .iter()
                 .rposition(|&dependency| dependency >= layer)
                 .context("generation layer has no accumulated dependency")?
@@ -1346,6 +1398,41 @@ impl GenerationStage {
             .checked_add(radius)
             .context("generation layer Z overflow")?;
         Ok((min_x..=max_x).flat_map(move |x| (min_z..=max_z).map(move |z| ChunkPos { x, z })))
+    }
+
+    /// Reproduce Java's persisted-status decision for one generation task.
+    /// `None` is a captured missing status; an uncaptured position must return
+    /// an error. The caller must still validate live state and task ordering.
+    pub fn can_load_without_generation(
+        self,
+        center: ChunkPos,
+        mut persisted: impl FnMut(ChunkPos) -> Result<Option<Self>>,
+    ) -> Result<bool> {
+        if self == Empty {
+            return Ok(true);
+        }
+        if persisted(center)?.is_none_or(|status| status < self) {
+            return Ok(false);
+        }
+        let dependencies = self.loading_accumulated();
+        let radius = i32::try_from(dependencies.len().saturating_sub(1))
+            .context("loading radius is too large")?;
+        let min_x = center.x.checked_sub(radius).context("loading X overflow")?;
+        let max_x = center.x.checked_add(radius).context("loading X overflow")?;
+        let min_z = center.z.checked_sub(radius).context("loading Z overflow")?;
+        let max_z = center.z.checked_add(radius).context("loading Z overflow")?;
+        for x in min_x..=max_x {
+            for z in min_z..=max_z {
+                let distance = x.abs_diff(center.x).max(z.abs_diff(center.z)) as usize;
+                let required = dependencies
+                    .get(distance)
+                    .context("loading dependency is missing")?;
+                if persisted(ChunkPos { x, z })?.is_none_or(|status| status < *required) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     pub fn block_write_radius(self) -> Option<i32> {
@@ -2926,6 +3013,72 @@ mod tests {
         );
         assert!(Full.generation_layer_positions(Features, edge).is_err());
         assert!(Features.generation_layer_positions(Light, center).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn saved_chunk_loading_checks_persisted_dependencies() -> Result<()> {
+        let center = ChunkPos { x: -3, z: 4 };
+        assert!(Empty.can_load_without_generation(center, |_| panic!("empty has no reads"))?);
+
+        let mut reads = Vec::new();
+        assert!(Full.can_load_without_generation(center, |pos| {
+            reads.push(pos);
+            Ok(Some(if pos == center { Full } else { InitializeLight }))
+        })?);
+        let mut expected = vec![center];
+        for x in center.x - 1..=center.x + 1 {
+            for z in center.z - 1..=center.z + 1 {
+                expected.push(ChunkPos { x, z });
+            }
+        }
+        assert_eq!(reads, expected);
+
+        assert!(!Full.can_load_without_generation(center, |_| Ok(None))?);
+        assert!(!Full.can_load_without_generation(center, |pos| {
+            Ok(Some(if pos == center { Spawn } else { Full }))
+        })?);
+        assert!(!Full.can_load_without_generation(center, |pos| {
+            Ok(if pos == center { Some(Full) } else { None })
+        })?);
+        assert!(!Full.can_load_without_generation(center, |pos| {
+            Ok(Some(if pos == center { Full } else { Features }))
+        })?);
+        assert!(
+            Full.can_load_without_generation(center, |pos| {
+                if pos == center {
+                    Ok(Some(Full))
+                } else {
+                    bail!("neighbor status was not captured")
+                }
+            })
+            .is_err()
+        );
+        assert!(
+            Full.can_load_without_generation(ChunkPos { x: i32::MAX, z: 0 }, |_| Ok(Some(Full)))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn saved_chunk_loading_layers_use_the_smaller_loading_pyramid() -> Result<()> {
+        let center = ChunkPos { x: -3, z: 4 };
+        let loading = Full
+            .loading_layer_positions(Terrain, center)?
+            .collect::<Vec<_>>();
+        let generation = Full
+            .generation_layer_positions(Terrain, center)?
+            .collect::<Vec<_>>();
+        assert_eq!(loading.len(), 9);
+        assert_eq!(generation.len(), 25);
+        assert_eq!(loading[0], ChunkPos { x: -4, z: 3 });
+        assert_eq!(loading[8], ChunkPos { x: -2, z: 5 });
+        assert!(Features.loading_layer_positions(Light, center).is_err());
+        assert!(
+            Full.loading_layer_positions(Terrain, ChunkPos { x: i32::MAX, z: 0 })
+                .is_err()
+        );
         Ok(())
     }
 

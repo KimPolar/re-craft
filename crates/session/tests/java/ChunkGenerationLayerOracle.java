@@ -20,8 +20,11 @@ import net.minecraft.world.level.chunk.status.ChunkStep;
 /** Observe one task's layer submissions, not the execution order of real workers. */
 public final class ChunkGenerationLayerOracle {
     private static final class RecordingHolder extends GenerationChunkHolder {
-        RecordingHolder(ChunkPos position, ChunkStatus layer) {
+        ChunkStatus persisted;
+
+        RecordingHolder(ChunkPos position, ChunkStatus layer, ChunkStatus persisted) {
             super(position);
+            this.persisted = persisted;
             try {
                 Field allowed = GenerationChunkHolder.class.getDeclaredField("highestAllowedStatus");
                 Field started = GenerationChunkHolder.class.getDeclaredField("startedWork");
@@ -36,7 +39,7 @@ public final class ChunkGenerationLayerOracle {
             }
         }
 
-        @Override public ChunkStatus getPersistedStatus() { return ChunkStatus.EMPTY; }
+        @Override public ChunkStatus getPersistedStatus() { return persisted; }
         @Override protected void addSaveDependency(CompletableFuture<?> ignored) { }
         @Override public int getTicketLevel() { return 0; }
         @Override public int getQueueLevel() { return 0; }
@@ -48,11 +51,16 @@ public final class ChunkGenerationLayerOracle {
         final List<ChunkPos> submissions = new ArrayList<>();
         final List<CompletableFuture<ChunkAccess>> pending = new ArrayList<>();
         final ChunkStatus layer;
+        final ChunkStatus persisted;
         boolean asynchronous;
 
-        RecordingMap(ChunkStatus layer) { this.layer = layer; }
+        RecordingMap(ChunkStatus layer) { this(layer, ChunkStatus.EMPTY); }
+        RecordingMap(ChunkStatus layer, ChunkStatus persisted) {
+            this.layer = layer;
+            this.persisted = persisted;
+        }
         @Override public GenerationChunkHolder acquireGeneration(long pos) {
-            return holders.computeIfAbsent(pos, key -> new RecordingHolder(ChunkPos.unpack(key), layer));
+            return holders.computeIfAbsent(pos, key -> new RecordingHolder(ChunkPos.unpack(key), layer, persisted));
         }
         @Override public void releaseGeneration(GenerationChunkHolder ignored) { }
         @Override public CompletableFuture<ChunkAccess> applyStep(
@@ -76,8 +84,10 @@ public final class ChunkGenerationLayerOracle {
         Bootstrap.bootStrap();
         Method schedule = ChunkGenerationTask.class.getDeclaredMethod("scheduleLayer", ChunkStatus.class, boolean.class);
         Method wait = ChunkGenerationTask.class.getDeclaredMethod("waitForScheduledLayer");
+        Method canLoad = ChunkGenerationTask.class.getDeclaredMethod("canLoadWithoutGeneration");
         schedule.setAccessible(true);
         wait.setAccessible(true);
+        canLoad.setAccessible(true);
         var center = new ChunkPos(-3, 4);
         var statuses = ChunkStatus.getStatusList();
         out.println("BEGIN_RESULT");
@@ -88,6 +98,19 @@ public final class ChunkGenerationLayerOracle {
                 var task = ChunkGenerationTask.create(map, target, center);
                 schedule.invoke(task, layer, true);
                 var line = new StringBuilder("L ").append(target.getIndex()).append(' ')
+                        .append(layer.getIndex()).append(' ').append(map.submissions.size());
+                for (var pos : map.submissions) line.append(' ').append(pos.x()).append(',').append(pos.z());
+                out.println(line);
+            }
+        }
+
+        for (var target : statuses) {
+            for (int i = 0; i <= target.getIndex(); i++) {
+                var layer = statuses.get(i);
+                var map = new RecordingMap(layer, ChunkStatus.FULL);
+                var task = ChunkGenerationTask.create(map, target, center);
+                schedule.invoke(task, layer, false);
+                var line = new StringBuilder("R ").append(target.getIndex()).append(' ')
                         .append(layer.getIndex()).append(' ').append(map.submissions.size());
                 for (var pos : map.submissions) line.append(' ').append(pos.x()).append(',').append(pos.z());
                 out.println(line);
@@ -110,6 +133,23 @@ public final class ChunkGenerationLayerOracle {
         for (int i = count - 1; i > 0; i--) map.pending.get(i).complete(null);
         boolean drainsCompletedLayer = wait.invoke(task) == null;
         out.println("W " + waitsForLast + " " + firstCanFinishEarly + " " + drainsCompletedLayer);
+
+        for (var target : statuses) {
+            var decisionMap = new RecordingMap(ChunkStatus.EMPTY, ChunkStatus.FULL);
+            var decisionTask = ChunkGenerationTask.create(decisionMap, target, center);
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    var changed = (RecordingHolder) decisionMap.acquireGeneration(
+                            ChunkPos.pack(center.x() + dx, center.z() + dz));
+                    for (int persistedIndex = -1; persistedIndex < statuses.size(); persistedIndex++) {
+                        changed.persisted = persistedIndex < 0 ? null : statuses.get(persistedIndex);
+                        out.println("D " + target.getIndex() + " " + dx + " " + dz + " "
+                                + persistedIndex + " " + canLoad.invoke(decisionTask));
+                    }
+                    changed.persisted = ChunkStatus.FULL;
+                }
+            }
+        }
         out.println("END_RESULT");
     }
 }

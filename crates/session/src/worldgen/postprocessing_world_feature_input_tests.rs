@@ -6396,7 +6396,54 @@ fn java_generation_layer_visits_match_the_generation_plan() -> Result<()> {
             );
         }
     }
+    for (target_index, target) in GenerationStage::ALL.into_iter().enumerate() {
+        for (layer_index, layer) in GenerationStage::ALL
+            .into_iter()
+            .enumerate()
+            .take(target_index + 1)
+        {
+            let positions: Vec<_> = target.loading_layer_positions(layer, center)?.collect();
+            let mut expected = format!("R {target_index} {layer_index} {}", positions.len());
+            for pos in positions {
+                write!(&mut expected, " {},{}", pos.x, pos.z)?;
+            }
+            assert_eq!(
+                lines.next().as_deref(),
+                Some(expected.as_str()),
+                "loading {target:?} {layer:?}"
+            );
+        }
+    }
     assert_eq!(lines.next().as_deref(), Some("W true true true"));
+    for (target_index, target) in GenerationStage::ALL.into_iter().enumerate() {
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let changed = ChunkPos {
+                    x: center.x + dx,
+                    z: center.z + dz,
+                };
+                for persisted_index in -1..GenerationStage::ALL.len() as i32 {
+                    let status = usize::try_from(persisted_index)
+                        .ok()
+                        .and_then(|index| GenerationStage::ALL.get(index).copied());
+                    let can_load = target.can_load_without_generation(center, |pos| {
+                        Ok(if pos == changed {
+                            status
+                        } else {
+                            Some(GenerationStage::Full)
+                        })
+                    })?;
+                    let expected =
+                        format!("D {target_index} {dx} {dz} {persisted_index} {can_load}");
+                    assert_eq!(
+                        lines.next().as_deref(),
+                        Some(expected.as_str()),
+                        "{expected}"
+                    );
+                }
+            }
+        }
+    }
     assert_eq!(lines.next(), None);
     Ok(())
 }

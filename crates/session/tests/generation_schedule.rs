@@ -69,4 +69,29 @@ fn generation_pyramid_matches_java_26_3() {
             .collect::<Vec<_>>(),
         expected
     );
+    let expected_loading = GenerationStage::ALL
+        .into_iter()
+        .map(|stage| {
+            let list = |stages: &[GenerationStage]| {
+                if stages.is_empty() {
+                    "-".into()
+                } else {
+                    stages.iter().map(|s| s.id()).collect::<Vec<_>>().join(",")
+                }
+            };
+            format!(
+                "loading {} -1 {} {}",
+                stage.id(),
+                list(stage.loading_direct()),
+                list(stage.loading_accumulated())
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual
+            .lines()
+            .filter(|line| line.starts_with("loading minecraft:"))
+            .collect::<Vec<_>>(),
+        expected_loading
+    );
 }

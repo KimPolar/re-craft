@@ -1303,6 +1303,7 @@ pub struct WorldSavePlan {
     generation_settings: Option<GenerationSettingsSnapshot>,
     generation_packs: Option<PlannedGenerationPacks>,
     players: Vec<PlannedPlayerData>,
+    statistics: Vec<PlannedPlayerStatistics>,
     world_clocks: Option<PlannedSharedData>,
     weather: Option<PlannedSharedData>,
     random_sequences: Option<PlannedSharedData>,
@@ -1682,6 +1683,12 @@ struct PlannedPlayerData {
     uuid_words: [i32; 4],
     source_nbt: Option<Vec<u8>>,
     document: crate::nbt::NamedTag,
+}
+
+struct PlannedPlayerStatistics {
+    uuid_words: [i32; 4],
+    source: Option<Vec<u8>>,
+    replacement: Vec<u8>,
 }
 
 struct PlannedSharedData {
@@ -2956,6 +2963,30 @@ impl WorldSavePlan {
         Ok(())
     }
 
+    /// Stage changed statistics with the matching player's data. The caller is
+    /// still responsible for including all other consequences of gameplay.
+    pub fn add_player_statistics(
+        &mut self,
+        uuid_words: [i32; 4],
+        statistics: &crate::statistics::PlayerStatistics,
+    ) -> Result<()> {
+        ensure!(statistics.is_dirty(), "statistics contain no changes");
+        ensure!(
+            !self
+                .statistics
+                .iter()
+                .any(|entry| entry.uuid_words == uuid_words),
+            "world save plan contains duplicate player statistics"
+        );
+        let replacement = statistics.draft()?.context("statistics draft is absent")?;
+        self.statistics.push(PlannedPlayerStatistics {
+            uuid_words,
+            source: statistics.source().map(<[u8]>::to_vec),
+            replacement,
+        });
+        Ok(())
+    }
+
     /// Stage a first local player and its level.dat identity together. This
     /// only coordinates these files; it does not authorize a gameplay save.
     pub fn add_new_singleplayer(
@@ -3121,6 +3152,7 @@ pub struct WorldSaveResult {
     pub entity_region_paths: Vec<PathBuf>,
     pub poi_region_paths: Vec<PathBuf>,
     pub player_paths: Vec<PathBuf>,
+    pub statistics_paths: Vec<PathBuf>,
     pub world_clocks_path: Option<PathBuf>,
     pub weather_path: Option<PathBuf>,
     pub random_sequences_path: Option<PathBuf>,
@@ -4016,6 +4048,14 @@ impl WorldWriteGuard {
                 || plan.level_time.is_some(),
             "world save plan is empty"
         );
+        for statistics in &plan.statistics {
+            ensure!(
+                plan.players
+                    .iter()
+                    .any(|player| player.uuid_words == statistics.uuid_words),
+                "statistics require matching player data in the same transaction"
+            );
+        }
         if !plan.treasure_sources.is_empty()
             || plan.generated_chunks.iter().any(|chunk| chunk.captured)
         {
@@ -4393,6 +4433,7 @@ impl WorldWriteGuard {
         let mut entity_region_paths = Vec::new();
         let mut poi_region_paths = Vec::new();
         let mut player_paths = Vec::with_capacity(plan.players.len());
+        let mut statistics_paths = Vec::with_capacity(plan.statistics.len());
         let mut world_clocks_path = None;
         let mut weather_path = None;
         let mut random_sequences_path = None;
@@ -4712,6 +4753,92 @@ impl WorldWriteGuard {
             player_paths.push(target);
         }
 
+        for planned in &plan.statistics {
+            let mut directory = self.root.clone();
+            for component in ["players", "stats"] {
+                directory.push(component);
+                let (_, exists) =
+                    crate::save_transaction::checked_directory(&self.root, &directory)?;
+                if !exists {
+                    ensure!(
+                        planned.source.is_none(),
+                        "statistics directory changed after its draft was created"
+                    );
+                    fs::create_dir(&directory)?;
+                    ensure!(
+                        crate::save_transaction::checked_directory(&self.root, &directory)?.1,
+                        "statistics directory disappeared"
+                    );
+                }
+            }
+            let directory = directory.canonicalize()?;
+            ensure!(
+                directory.starts_with(&self.root),
+                "statistics directory is outside the world"
+            );
+            let filename = player_data_filename(planned.uuid_words).replace(".dat", ".json");
+            let path = directory.join(&filename);
+            let (target, statistics_backup, original_hash) = match fs::symlink_metadata(&path) {
+                Ok(metadata) => {
+                    let source = planned
+                        .source
+                        .as_ref()
+                        .context("new statistics already exist")?;
+                    ensure!(
+                        metadata.is_file() && ordinary(&metadata),
+                        "statistics must be an ordinary file"
+                    );
+                    let canonical = path.canonicalize()?;
+                    ensure!(
+                        canonical.parent() == Some(directory.as_path()),
+                        "statistics resolve outside their directory"
+                    );
+                    let mut current = Vec::new();
+                    File::open(&canonical)?
+                        .take(crate::statistics::MAX_STATISTICS_BYTES as u64 + 1)
+                        .read_to_end(&mut current)?;
+                    ensure!(
+                        current == *source,
+                        "statistics changed after their draft was created"
+                    );
+                    let original_hash = Sha256::digest(&current).into();
+                    let backup_dir = backup.path().join("player-statistics");
+                    fs::create_dir_all(&backup_dir)?;
+                    let statistics_backup = backup_dir.join(&filename);
+                    copy_sync(&canonical, &statistics_backup)?;
+                    (canonical, Some(statistics_backup), Some(original_hash))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    ensure!(
+                        planned.source.is_none(),
+                        "statistics disappeared after their draft was created"
+                    );
+                    (path, None, None)
+                }
+                Err(error) => return Err(error).context("cannot inspect player statistics"),
+            };
+            let mut stage = tempfile::Builder::new()
+                .prefix(".native-stage-")
+                .tempfile_in(&directory)?;
+            stage.write_all(&planned.replacement)?;
+            stage.flush()?;
+            stage.as_file().sync_all()?;
+            let staged = fs::read(stage.path())?;
+            ensure!(
+                staged == planned.replacement,
+                "staged statistics failed the byte comparison"
+            );
+            crate::statistics::PlayerStatistics::read(Some(&staged))
+                .context("cannot reopen staged statistics")?;
+            replacements.push(crate::save_transaction::Replacement {
+                target: target.clone(),
+                backup: statistics_backup,
+                stage,
+                original_hash,
+            });
+            statistics_paths.push(target);
+        }
+
         for (planned, filename, label, validate) in [
             (
                 &plan.world_clocks,
@@ -4944,7 +5071,7 @@ impl WorldWriteGuard {
         let mut note = File::create(backup.path().join("backup.txt"))?;
         writeln!(
             note,
-            "Minecraft Native coordinated save backup\nregions={}\nchunks={}\nentity_regions={}\nentity_chunks={}\npoi_regions={}\npoi_chunks={}\nabsent_regions={}\nplayers={}\nworld_clocks={}\nweather={}\nrandom_sequences={}\nlevel={}",
+            "Minecraft Native coordinated save backup\nregions={}\nchunks={}\nentity_regions={}\nentity_chunks={}\npoi_regions={}\npoi_chunks={}\nabsent_regions={}\nplayers={}\nstatistics={}\nworld_clocks={}\nweather={}\nrandom_sequences={}\nlevel={}",
             region_paths.len(),
             plan.chunk_count(),
             entity_region_paths.len(),
@@ -4953,6 +5080,7 @@ impl WorldWriteGuard {
             plan.poi_chunks.len(),
             absent_dependencies.len(),
             plan.players.len(),
+            plan.statistics.len(),
             plan.world_clocks.is_some() as usize,
             plan.weather.is_some() as usize,
             plan.random_sequences.is_some() as usize,
@@ -4985,6 +5113,7 @@ impl WorldWriteGuard {
             entity_region_paths,
             poi_region_paths,
             player_paths,
+            statistics_paths,
             world_clocks_path,
             weather_path,
             random_sequences_path,
@@ -5626,6 +5755,105 @@ mod tests {
             .prefix("world-")
             .tempdir_in(root)
             .unwrap()
+    }
+
+    #[test]
+    fn statistics_are_saved_with_player_and_reject_stale_sources() {
+        use crate::statistics::{PlayerStatistics, StatisticType};
+        for existed in [false, true] {
+            let world = test_world();
+            fixture(world.path());
+            let uuid = [1, -2, 3, 4];
+            let player = NamedTag {
+                name: "".into(),
+                value: Tag::Compound(vec![
+                    ("DataVersion".into(), Tag::Int(TARGET_DATA_VERSION)),
+                    ("UUID".into(), Tag::IntArray(uuid.to_vec())),
+                ]),
+            };
+            let player_dir = world.path().join("players/data");
+            fs::create_dir_all(&player_dir).unwrap();
+            let player_path = player_dir.join(player_data_filename(uuid));
+            let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+            gzip.write_all(&nbt::write(&player).unwrap()).unwrap();
+            let original_player = gzip.finish().unwrap();
+            fs::write(&player_path, &original_player).unwrap();
+            let stats_dir = world.path().join("players/stats");
+            fs::create_dir_all(&stats_dir).unwrap();
+            let stats_path = stats_dir.join(player_data_filename(uuid).replace(".dat", ".json"));
+            let original = br#"{"DataVersion":5023,"stats":{"minecraft:used":{"minecraft:shield":4}},"future":{"keep":true}}"#;
+            if existed {
+                fs::write(&stats_path, original).unwrap();
+            }
+            let mut statistics =
+                PlayerStatistics::read(existed.then_some(original.as_slice())).unwrap();
+            statistics
+                .increment(StatisticType::Used, "shield", 3)
+                .unwrap();
+            let mut updated = player.clone();
+            let Tag::Compound(fields) = &mut updated.value else {
+                unreachable!()
+            };
+            fields.push(("Health".into(), Tag::Float(17.0)));
+            let plan = || {
+                let mut plan = WorldSavePlan::new();
+                plan.add_player_data(uuid, &player, &updated, |_, _| Ok(()))
+                    .unwrap();
+                plan.add_player_statistics(uuid, &statistics).unwrap();
+                assert!(plan.add_player_statistics(uuid, &statistics).is_err());
+                plan
+            };
+            let mut guard = WorldWriteGuard::acquire(world.path()).unwrap();
+            let mut orphan = WorldSavePlan::new();
+            orphan
+                .add_player_data([7; 4], &player, &updated, |_, _| Ok(()))
+                .unwrap();
+            orphan.add_player_statistics(uuid, &statistics).unwrap();
+            assert!(guard.write_plan(orphan, |_, _| Ok(())).is_err());
+            fs::write(&stats_path, b"outside writer").unwrap();
+            assert!(guard.write_plan(plan(), |_, _| Ok(())).is_err());
+            assert_eq!(fs::read(&player_path).unwrap(), original_player);
+            assert_eq!(fs::read(&stats_path).unwrap(), b"outside writer");
+            if existed {
+                fs::write(&stats_path, original).unwrap();
+            } else {
+                fs::remove_file(&stats_path).unwrap();
+            }
+            let result = guard.write_plan(plan(), |_, _| Ok(())).unwrap();
+            assert_eq!(
+                result.statistics_paths,
+                vec![stats_path.canonicalize().unwrap()]
+            );
+            let saved = fs::read(&stats_path).unwrap();
+            assert_eq!(
+                PlayerStatistics::read(Some(&saved))
+                    .unwrap()
+                    .value(StatisticType::Used, "shield")
+                    .unwrap(),
+                if existed { 7 } else { 3 }
+            );
+            assert_eq!(
+                nbt::read_gzip(File::open(&player_path).unwrap()).unwrap(),
+                updated
+            );
+            if existed {
+                assert!(
+                    std::str::from_utf8(&saved)
+                        .unwrap()
+                        .contains(r#"{"keep":true}"#)
+                );
+                assert_eq!(
+                    fs::read(
+                        result
+                            .backup_directory
+                            .join("player-statistics")
+                            .join(stats_path.file_name().unwrap())
+                    )
+                    .unwrap(),
+                    original
+                );
+            }
+        }
     }
 
     #[test]

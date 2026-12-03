@@ -198,7 +198,7 @@ fn checked_file(base: &Path, relative: &str, target: bool) -> Result<PathBuf> {
     Ok(checked_path(base, relative, target, false)?.0)
 }
 
-fn checked_target(base: &Path, relative: &str) -> Result<(PathBuf, bool)> {
+pub(crate) fn checked_target(base: &Path, relative: &str) -> Result<(PathBuf, bool)> {
     checked_path(base, relative, true, true)
 }
 
@@ -394,6 +394,7 @@ fn valid_created_target(value: &str, version: u32) -> bool {
         || (version >= 10 && valid_created_player(value))
         || (version >= 11 && valid_created_world_clocks(value))
         || (version >= 12 && valid_created_terrain_region(value))
+        || (version >= 15 && statistics_player_target(value).is_some())
 }
 
 fn valid_created_world_clocks(value: &str) -> bool {
@@ -439,6 +440,31 @@ fn valid_created_player(value: &str) -> bool {
             == value.replace('/', std::path::MAIN_SEPARATOR_STR)
 }
 
+/// A statistics replacement must share a transaction with the matching player.
+fn statistics_player_target(value: &str) -> Option<String> {
+    let parts = Path::new(value).components().collect::<Vec<_>>();
+    let [
+        Component::Normal(players),
+        Component::Normal(stats),
+        Component::Normal(file),
+    ] = parts.as_slice()
+    else {
+        return None;
+    };
+    if *players != "players" || *stats != "stats" {
+        return None;
+    }
+    let name = file.to_str()?;
+    let uuid = name.strip_suffix(".json")?;
+    if ["players", "stats", name].join(std::path::MAIN_SEPARATOR_STR)
+        != value.replace('/', std::path::MAIN_SEPARATOR_STR)
+    {
+        return None;
+    }
+    let player = ["players", "data", &format!("{uuid}.dat")].join(std::path::MAIN_SEPARATOR_STR);
+    valid_created_player(&player).then_some(player)
+}
+
 fn valid_created_random_sequences(value: &str) -> bool {
     Path::new(value).components().collect::<Vec<_>>()
         == [
@@ -468,7 +494,7 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
     ensure!(
         matches!(
             manifest.version,
-            1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14
+            1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15
         ),
         "unsupported transaction version"
     );
@@ -551,6 +577,14 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
                     .iter()
                     .any(|level| level.target == "level.dat" && level.original.is_some()),
                 "created player requires level.dat in the same transaction"
+            );
+        }
+        if manifest.version >= 15
+            && let Some(player) = statistics_player_target(&record.target)
+        {
+            ensure!(
+                file_targets.contains(&relative_path_key(&player)?),
+                "statistics require matching player data in the same transaction"
             );
         }
     }
@@ -848,7 +882,12 @@ fn prepare_with_deletions(
         });
     }
     let manifest = Manifest {
-        version: if pack_tree.is_some() {
+        version: if records
+            .iter()
+            .any(|record| statistics_player_target(&record.target).is_some())
+        {
+            15
+        } else if pack_tree.is_some() {
             14
         } else if absent_directories
             .iter()
@@ -1624,6 +1663,75 @@ mod tests {
         fs::write(&target, b"new world clocks").unwrap();
         assert!(recover(&root).unwrap());
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn statistics_recovery_requires_matching_player_and_canonical_path() {
+        let stats = "players/stats/00000001-ffff-fffe-0000-000300000004.json";
+        let player = "players/data/00000001-ffff-fffe-0000-000300000004.dat";
+        assert!(!valid_created_target(stats, 14));
+        assert!(valid_created_target(stats, 15));
+        for invalid in [
+            "players/stats/player.json",
+            "players/stats/00000001-FFFF-fffe-0000-000300000004.json",
+            "players/stats/00000001-ffff-fffe-0000-000300000004.json.old",
+            "players/stats/../00000001-ffff-fffe-0000-000300000004.json",
+            "players/other/00000001-ffff-fffe-0000-000300000004.json",
+        ] {
+            assert!(!valid_created_target(invalid, 15), "{invalid}");
+        }
+        for replace_player in [false, true] {
+            let dir = fixture();
+            let root = dir.path().canonicalize().unwrap();
+            let backup = root.join(".minecraft-native-backups/transaction-fixture");
+            fs::create_dir_all(root.join("players/stats")).unwrap();
+            let player_path = root.join(player);
+            let stats_path = root.join(stats);
+            fs::write(&player_path, OLD_PLAYER).unwrap();
+            let player_backup = backup.join("matching-player");
+            fs::copy(&player_path, &player_backup).unwrap();
+            let mut stats_stage = tempfile::Builder::new()
+                .prefix(".native-stage-")
+                .tempfile_in(stats_path.parent().unwrap())
+                .unwrap();
+            stats_stage.write_all(b"new statistics").unwrap();
+            let mut player_stage = tempfile::Builder::new()
+                .prefix(".native-stage-")
+                .tempfile_in(player_path.parent().unwrap())
+                .unwrap();
+            player_stage.write_all(NEW_PLAYER).unwrap();
+            let files = vec![
+                Replacement {
+                    target: stats_path.clone(),
+                    backup: None,
+                    stage: stats_stage,
+                    original_hash: None,
+                },
+                Replacement {
+                    target: player_path.clone(),
+                    backup: Some(player_backup),
+                    stage: player_stage,
+                    original_hash: Some(hash_file(&player_path).unwrap()),
+                },
+            ];
+            let mut prepared = prepare(&root, &backup, files, vec![]).unwrap();
+            assert_eq!(prepared.manifest.version, 15);
+            let player_record = prepared.manifest.files.pop().unwrap();
+            assert!(validate_manifest(&prepared.manifest).is_err());
+            prepared.manifest.files.push(player_record);
+            replace_one(&root, &prepared.manifest.files[0], prepared.files.remove(0)).unwrap();
+            if replace_player {
+                replace_one(&root, &prepared.manifest.files[1], prepared.files.remove(0)).unwrap();
+            }
+            drop(prepared);
+            fs::write(&stats_path, b"outside writer").unwrap();
+            assert!(recover(&root).is_err());
+            assert_eq!(fs::read(&stats_path).unwrap(), b"outside writer");
+            fs::write(&stats_path, b"new statistics").unwrap();
+            assert!(recover(&root).unwrap());
+            assert!(!stats_path.exists());
+            assert_eq!(fs::read(&player_path).unwrap(), OLD_PLAYER);
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -380,6 +381,7 @@ pub struct SessionSaveSources {
     level: Arc<NamedTag>,
     player_uuid: Option<[i32; 4]>,
     player: Option<NamedTag>,
+    statistics: Option<crate::statistics::PlayerStatistics>,
     clocks: Option<NamedTag>,
     chunks: GenerationSourceSnapshot,
     stamp: crate::save::WorldReadStamp,
@@ -432,6 +434,10 @@ impl SessionSaveSources {
 
     pub fn player(&self) -> Option<&NamedTag> {
         self.player.as_ref()
+    }
+
+    pub fn statistics(&self) -> Option<&crate::statistics::PlayerStatistics> {
+        self.statistics.as_ref()
     }
 
     pub fn clocks(&self) -> Option<&NamedTag> {
@@ -1725,6 +1731,7 @@ impl WorldReader {
         let fresh = Self::open_inner(&self.root, self.dimension.clone(), false)?;
         let player_uuid = fresh.singleplayer_uuid_words()?;
         let player = fresh.read_player()?;
+        let statistics = fresh.read_player_statistics()?;
         let clocks = fresh.world_clocks_document()?;
         let level = Arc::clone(&fresh.level);
         let positions: Vec<_> = positions.into_iter().collect();
@@ -1745,6 +1752,7 @@ impl WorldReader {
             level,
             player_uuid,
             player,
+            statistics,
             clocks,
             chunks,
             stamp,
@@ -2892,6 +2900,47 @@ impl WorldReader {
         })?))
     }
 
+    /// Read the singleplayer's source-bound statistics without following links.
+    /// A missing file is represented by an empty document, and is not created
+    /// unless the caller later records a statistic and commits a save plan.
+    pub fn read_player_statistics(&self) -> Result<Option<crate::statistics::PlayerStatistics>> {
+        let Some(uuid) = self.singleplayer_uuid()? else {
+            return Ok(None);
+        };
+        let _cache = self
+            .region_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(session) = &self.session_guard {
+            session.ensure_reader_available()?;
+        }
+        let mut directory = self.root.clone();
+        for component in ["players", "stats"] {
+            directory.push(component);
+            if !crate::save_transaction::checked_directory(&self.root, &directory)?.1 {
+                return Ok(Some(crate::statistics::PlayerStatistics::read(None)?));
+            }
+        }
+        let relative = Path::new("players")
+            .join("stats")
+            .join(format!("{uuid}.json"));
+        let (path, exists) = crate::save_transaction::checked_target(
+            &self.root,
+            relative.to_str().context("invalid statistics path")?,
+        )?;
+        if !exists {
+            return Ok(Some(crate::statistics::PlayerStatistics::read(None)?));
+        }
+        let mut bytes = Vec::new();
+        File::open(&path)?
+            .take(crate::statistics::MAX_STATISTICS_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        Ok(Some(
+            crate::statistics::PlayerStatistics::read(Some(&bytes))
+                .with_context(|| format!("invalid player statistics {}", path.display()))?,
+        ))
+    }
+
     /// Enumerate actual saved entries without decoding chunk payloads. Missing
     /// stores are empty, while malformed region headers are reported as errors.
     pub fn saved_chunk_positions(&self, store: RegionStore) -> Result<BTreeSet<ChunkPos>> {
@@ -3864,6 +3913,60 @@ mod tests {
         assert_eq!(reader.read_player().unwrap(), Some(player));
         write_gzip(&dir.path().join("level.dat"), &level(1));
         assert!(WorldReader::open(dir.path(), DimensionId::parse("overworld").unwrap()).is_err());
+    }
+
+    #[test]
+    fn reads_player_statistics_and_rejects_unsupported_files() {
+        use crate::statistics::StatisticType;
+        let dir = tempfile::tempdir().unwrap();
+        write_gzip(&dir.path().join("level.dat"), &level(TARGET_DATA_VERSION));
+        let reader =
+            WorldReader::open(dir.path(), DimensionId::parse("overworld").unwrap()).unwrap();
+        let absent = reader.read_player_statistics().unwrap().unwrap();
+        assert!(absent.source().is_none());
+        assert!(absent.draft().unwrap().is_none());
+        let directory = dir.path().join("players/stats");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("00112233-4455-6677-8899-aabbccddeeff.json");
+        let bytes = br#"{"DataVersion":5023,"stats":{"minecraft:used":{"minecraft:shield":4}}}"#;
+        std::fs::write(&path, bytes).unwrap();
+        let captured = reader.read_player_statistics().unwrap().unwrap();
+        assert_eq!(captured.source(), Some(bytes.as_slice()));
+        assert_eq!(captured.value(StatisticType::Used, "shield").unwrap(), 4);
+        std::fs::write(&path, br#"{"DataVersion":1,"stats":{}}"#).unwrap();
+        assert!(reader.read_player_statistics().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn session_save_capture_includes_the_original_statistics() {
+        use crate::statistics::StatisticType;
+        let dir = tempfile::tempdir().unwrap();
+        write_gzip(&dir.path().join("level.dat"), &level(TARGET_DATA_VERSION));
+        let player_dir = dir.path().join("players/data");
+        std::fs::create_dir_all(&player_dir).unwrap();
+        write_gzip(
+            &player_dir.join("00112233-4455-6677-8899-aabbccddeeff.dat"),
+            &NamedTag {
+                name: "".into(),
+                value: Tag::Compound(vec![("DataVersion".into(), Tag::Int(TARGET_DATA_VERSION))]),
+            },
+        );
+        let stats_dir = dir.path().join("players/stats");
+        std::fs::create_dir_all(&stats_dir).unwrap();
+        let path = stats_dir.join("00112233-4455-6677-8899-aabbccddeeff.json");
+        let original = br#"{"DataVersion":5023,"stats":{"minecraft:used":{"minecraft:shield":4}}}"#;
+        std::fs::write(&path, original).unwrap();
+        let mut reader = WorldReader::open_for_session(
+            dir.path(),
+            DimensionId::parse("overworld").unwrap(),
+        )
+        .unwrap();
+        let sources = reader.capture_session_save_sources([]).unwrap();
+        std::fs::write(&path, br#"{"DataVersion":5023,"stats":{}}"#).unwrap();
+        let captured = sources.statistics().unwrap();
+        assert_eq!(captured.source(), Some(original.as_slice()));
+        assert_eq!(captured.value(StatisticType::Used, "shield").unwrap(), 4);
     }
 
     #[test]

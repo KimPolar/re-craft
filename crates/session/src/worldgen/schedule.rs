@@ -1435,6 +1435,32 @@ impl GenerationStage {
         Ok(true)
     }
 
+    /// Apply the loading decision to captured disk sources. A missing terrain
+    /// entry has no persisted status; an uncaptured or unsupported queried
+    /// entry is an error. EMPTY does not query any chunk. This is only a disk
+    /// observation: the caller must recheck the world stamp and live state
+    /// before using it, and separately restore and validate chunk contents.
+    pub fn can_load_captured_without_generation(
+        self,
+        center: ChunkPos,
+        context: &native_persistence::world::GenerationContextSnapshot,
+    ) -> Result<bool> {
+        ensure!(context.stamp().is_current(), "loading capture is stale");
+        let sources = context.inputs().sources().chunks();
+        let result = self.can_load_without_generation(center, |position| {
+            let key = native_persistence::world::ChunkPos {
+                x: position.x,
+                z: position.z,
+            };
+            let source = sources
+                .get(&key)
+                .context("loading chunk was not captured")?;
+            captured_saved_stage(key, source.terrain.as_ref())
+        })?;
+        ensure!(context.stamp().is_current(), "loading capture is stale");
+        Ok(result)
+    }
+
     pub fn block_write_radius(self) -> Option<i32> {
         match self {
             Terrain => Some(0),
@@ -1442,6 +1468,32 @@ impl GenerationStage {
             _ => None,
         }
     }
+}
+
+fn captured_saved_stage(
+    position: native_persistence::world::ChunkPos,
+    terrain: Option<&native_persistence::world::LoadedChunk>,
+) -> Result<Option<GenerationStage>> {
+    let Some(terrain) = terrain else {
+        return Ok(None);
+    };
+    ensure!(
+        terrain.position == position,
+        "saved loading chunk position differs"
+    );
+    ensure!(
+        terrain.data_version == native_persistence::world::TARGET_DATA_VERSION,
+        "unsupported saved loading data version"
+    );
+    let status = terrain
+        .status
+        .as_ref()
+        .context("saved loading status is missing")?;
+    let stage = GenerationStage::ALL
+        .into_iter()
+        .find(|stage| status.matches(stage.id()))
+        .context("unknown or invalid saved loading status")?;
+    Ok(Some(stage))
 }
 
 /// Single-threaded plan. A caller may record a step only after performing the
@@ -3079,6 +3131,44 @@ mod tests {
             Full.loading_layer_positions(Terrain, ChunkPos { x: i32::MAX, z: 0 })
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn captured_loading_status_rejects_unsupported_saved_chunks() -> Result<()> {
+        use native_persistence::{
+            nbt::{JavaString, NamedTag, Tag},
+            world::{ChunkPos as DiskPos, LoadedChunk, TARGET_DATA_VERSION},
+        };
+        use std::sync::Arc;
+
+        let position = DiskPos { x: -3, z: 4 };
+        let mut chunk = LoadedChunk {
+            position,
+            data_version: TARGET_DATA_VERSION,
+            status: None,
+            document: Arc::new(NamedTag {
+                name: "".into(),
+                value: Tag::Compound(vec![]),
+            }),
+            sections: vec![],
+        };
+        assert_eq!(captured_saved_stage(position, None)?, None);
+        assert!(captured_saved_stage(position, Some(&chunk)).is_err());
+        for stage in GenerationStage::ALL {
+            chunk.status = Some(stage.id().into());
+            assert_eq!(captured_saved_stage(position, Some(&chunk))?, Some(stage));
+        }
+        chunk.status = Some("minecraft:unknown".into());
+        assert!(captured_saved_stage(position, Some(&chunk)).is_err());
+        chunk.status = Some(JavaString(vec![0xd800]));
+        assert!(captured_saved_stage(position, Some(&chunk)).is_err());
+        chunk.status = Some("minecraft:full".into());
+        chunk.data_version -= 1;
+        assert!(captured_saved_stage(position, Some(&chunk)).is_err());
+        chunk.data_version = TARGET_DATA_VERSION;
+        chunk.position.x += 1;
+        assert!(captured_saved_stage(position, Some(&chunk)).is_err());
         Ok(())
     }
 

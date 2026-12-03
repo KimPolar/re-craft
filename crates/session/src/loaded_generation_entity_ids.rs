@@ -746,6 +746,16 @@ mod tests {
             },
         ];
         let context = reader.capture_generation_context(positions)?;
+        use crate::worldgen::schedule::GenerationStage;
+        assert!(GenerationStage::Biomes.can_load_captured_without_generation(proto, &context)?);
+        assert!(!GenerationStage::Terrain.can_load_captured_without_generation(proto, &context)?);
+        assert!(!GenerationStage::Biomes.can_load_captured_without_generation(home, &context)?);
+        assert!(
+            GenerationStage::Biomes
+                .can_load_captured_without_generation(outside, &context)
+                .is_err()
+        );
+        assert!(GenerationStage::Empty.can_load_captured_without_generation(outside, &context)?);
         let disk = context.capture_entity_identity_sources_checked(|| Ok(()))?;
         let fast = context.capture_entity_identities_checked(|| Ok(()))?;
         let foreign_context = reader.capture_generation_context(positions)?;
@@ -1026,6 +1036,16 @@ mod tests {
         session.verify_compared_generation_entity_identities(&expanded)?;
         session.verify_owned_compared_generation_entity_identities(&context, &expanded_owned)?;
         drop(lock.acquire_write()?);
+        assert!(
+            GenerationStage::Empty
+                .can_load_captured_without_generation(proto, &context)
+                .is_err()
+        );
+        assert!(
+            GenerationStage::Biomes
+                .can_load_captured_without_generation(proto, &context)
+                .is_err()
+        );
         assert!(
             session
                 .verify_compared_generation_entity_identities(&expanded)

@@ -272,15 +272,26 @@ pub struct BannerDuplicateRecipe {
     pub result: RecipeResult,
 }
 
+/// A banner applies its color and patterns to a target's existing components.
+#[derive(Clone, Debug)]
+pub struct ShieldDecorationRecipe {
+    pub id: ResourceId,
+    pub banner: Ingredient,
+    pub target: Ingredient,
+    pub result: RecipeResult,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum CraftingCandidateIndex {
     Ordinary(usize),
     BannerDuplicate(usize),
+    ShieldDecoration(usize),
 }
 
 pub enum CraftingCandidate<'a> {
     Ordinary(&'a CraftingRecipe),
     BannerDuplicate(&'a BannerDuplicateRecipe),
+    ShieldDecoration(&'a ShieldDecorationRecipe),
 }
 
 /// Reuse the same counted inventory across recipe-book availability checks.
@@ -566,6 +577,7 @@ pub struct CraftingRecipes {
     recipes: Vec<CraftingRecipe>,
     by_count: [Vec<usize>; 10],
     banner_duplicates: Vec<BannerDuplicateRecipe>,
+    shield_decorations: Vec<ShieldDecorationRecipe>,
     candidates_by_count: [Vec<CraftingCandidateIndex>; 10],
     pub tags: ItemTags,
     pub warnings: Vec<String>,
@@ -579,6 +591,7 @@ impl CraftingRecipes {
         let tags = ItemTags::load(provider, &mut warnings)?;
         let mut recipes = Vec::new();
         let mut banner_duplicates = Vec::new();
+        let mut shield_decorations = Vec::new();
         let mut candidates_by_count: [Vec<CraftingCandidateIndex>; 10] =
             std::array::from_fn(|_| Vec::new());
         let mut unsupported_types = BTreeSet::new();
@@ -629,6 +642,29 @@ impl CraftingRecipes {
                         Err(error) => warnings.push(format!("invalid recipe {path}: {error:#}")),
                     }
                 }
+                "minecraft:crafting_special_shielddecoration" => {
+                    let parsed = (|| -> Result<ShieldDecorationRecipe> {
+                        Ok(ShieldDecorationRecipe {
+                            id,
+                            banner: parse_ingredient(
+                                json.get("banner").context("missing banner ingredient")?,
+                            )?,
+                            target: parse_ingredient(
+                                json.get("target").context("missing target ingredient")?,
+                            )?,
+                            result: parse_recipe_result(&json)?,
+                        })
+                    })();
+                    match parsed {
+                        Ok(recipe) => {
+                            candidates_by_count[2].push(CraftingCandidateIndex::ShieldDecoration(
+                                shield_decorations.len(),
+                            ));
+                            shield_decorations.push(recipe);
+                        }
+                        Err(error) => warnings.push(format!("invalid recipe {path}: {error:#}")),
+                    }
+                }
                 _ => {
                     unsupported_types.insert(kind.to_owned());
                 }
@@ -644,6 +680,7 @@ impl CraftingRecipes {
             recipes,
             by_count,
             banner_duplicates,
+            shield_decorations,
             candidates_by_count,
             tags,
             warnings,
@@ -680,6 +717,9 @@ impl CraftingRecipes {
                 }
                 CraftingCandidateIndex::BannerDuplicate(index) => {
                     CraftingCandidate::BannerDuplicate(&self.banner_duplicates[index])
+                }
+                CraftingCandidateIndex::ShieldDecoration(index) => {
+                    CraftingCandidate::ShieldDecoration(&self.shield_decorations[index])
                 }
             })
     }
@@ -1106,6 +1146,58 @@ mod tests {
             replaced
                 .candidates(2)
                 .all(|candidate| matches!(candidate, CraftingCandidate::Ordinary(_)))
+        );
+    }
+
+    #[test]
+    fn shield_decoration_uses_data_pack_ingredients_and_candidate_order() {
+        let mut provider = MemoryProvider::default();
+        provider.add(
+            "data/example/tags/item/banners.json",
+            r#"{"values":["minecraft:white_banner"]}"#,
+        );
+        provider.add(
+            "data/example/recipe/a.json",
+            r##"{"type":"minecraft:crafting_special_shielddecoration","banner":"#example:banners","target":"minecraft:shield","result":{"id":"minecraft:shield"}}"##,
+        );
+        provider.add(
+            "data/example/recipe/b.json",
+            r#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:white_banner","minecraft:shield"],"result":{"id":"minecraft:stone"}}"#,
+        );
+        let recipes = CraftingRecipes::load(&mut provider).unwrap();
+        let candidates = recipes.candidates(2).collect::<Vec<_>>();
+        let [
+            CraftingCandidate::ShieldDecoration(special),
+            CraftingCandidate::Ordinary(ordinary),
+        ] = candidates.as_slice()
+        else {
+            panic!("wrong crafting candidate order");
+        };
+        assert_eq!(special.id, ResourceId::parse("example:a").unwrap());
+        assert!(
+            special
+                .banner
+                .matches("minecraft:white_banner", &recipes.tags)
+        );
+        assert!(special.target.matches("minecraft:shield", &recipes.tags));
+        assert_eq!(ordinary.id, ResourceId::parse("example:b").unwrap());
+        assert!(
+            !recipes
+                .unsupported_types
+                .contains("minecraft:crafting_special_shielddecoration")
+        );
+
+        provider.add(
+            "data/example/recipe/a.json",
+            r#"{"type":"minecraft:crafting_special_shielddecoration","banner":"minecraft:white_banner","result":{"id":"minecraft:shield"}}"#,
+        );
+        let invalid = CraftingRecipes::load(&mut provider).unwrap();
+        assert_eq!(invalid.candidates(2).count(), 1);
+        assert!(
+            invalid
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("missing target ingredient"))
         );
     }
 

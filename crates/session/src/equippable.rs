@@ -208,7 +208,7 @@ pub fn saved_inventory_max(id: &str, components: &Tag) -> Option<u32> {
     Some(max)
 }
 
-fn valid_enchantments(value: &Tag) -> bool {
+pub(crate) fn valid_enchantments(value: &Tag) -> bool {
     let Tag::Compound(entries) = value else {
         return false;
     };

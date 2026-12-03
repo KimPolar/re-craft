@@ -16,7 +16,7 @@ use native_resources::{
     packs::ResourceId,
     recipes::{
         BannerDuplicateRecipe, CraftingCandidate, CraftingRecipe, CraftingRecipes,
-        RecipeBookInventory,
+        RecipeBookInventory, ShieldDecorationRecipe,
     },
 };
 
@@ -28,29 +28,36 @@ pub struct ItemStack {
     components: Tag,
 }
 
+const DYE_COLORS: [&str; 16] = [
+    "white",
+    "orange",
+    "magenta",
+    "light_blue",
+    "yellow",
+    "lime",
+    "pink",
+    "gray",
+    "light_gray",
+    "cyan",
+    "purple",
+    "blue",
+    "brown",
+    "green",
+    "red",
+    "black",
+];
+
+fn banner_color(id: &str) -> Option<&str> {
+    let color = id.strip_prefix("minecraft:")?.strip_suffix("_banner")?;
+    DYE_COLORS.contains(&color).then_some(color)
+}
+
 pub(crate) fn is_banner_item(id: &str) -> bool {
-    matches!(
-        id.strip_prefix("minecraft:")
-            .and_then(|v| v.strip_suffix("_banner")),
-        Some(
-            "white"
-                | "orange"
-                | "magenta"
-                | "light_blue"
-                | "yellow"
-                | "lime"
-                | "pink"
-                | "gray"
-                | "light_gray"
-                | "cyan"
-                | "purple"
-                | "blue"
-                | "brown"
-                | "green"
-                | "red"
-                | "black"
-        )
-    )
+    banner_color(id).is_some()
+}
+
+fn valid_base_color(value: &Tag) -> bool {
+    matches!(value, Tag::String(color) if DYE_COLORS.iter().any(|name| color.matches(name)))
 }
 
 fn valid_banner_patterns(value: &Tag) -> bool {
@@ -91,27 +98,7 @@ fn valid_banner_patterns(value: &Tag) -> bool {
         let Some(Tag::String(color)) = layer.get("color") else {
             return false;
         };
-        valid_pattern
-            && [
-                "white",
-                "orange",
-                "magenta",
-                "light_blue",
-                "yellow",
-                "lime",
-                "pink",
-                "gray",
-                "light_gray",
-                "cyan",
-                "purple",
-                "blue",
-                "brown",
-                "green",
-                "red",
-                "black",
-            ]
-            .iter()
-            .any(|name| color.matches(name))
+        valid_pattern && DYE_COLORS.iter().any(|name| color.matches(name))
     })
 }
 
@@ -2724,6 +2711,42 @@ impl PlayerInventory {
                     return (basic_pickup_supported(&output) && ordinary_return_supported(&output))
                         .then_some((output, Some(source)));
                 }
+                CraftingCandidate::ShieldDecoration(recipe) => {
+                    let Some((banner, target)) = shield_decoration_sources(grid, recipe, recipes)
+                    else {
+                        continue;
+                    };
+                    let banner = grid[banner].as_ref()?;
+                    let target = grid[target].as_ref()?;
+                    let mut components = banner_result_components(
+                        &target.components,
+                        recipe.result.components.as_ref(),
+                    )?;
+                    let Tag::Compound(fields) = &mut components else {
+                        return None;
+                    };
+                    fields.retain(|(key, _)| {
+                        !key.matches("minecraft:base_color")
+                            && !key.matches("!minecraft:base_color")
+                            && !key.matches("minecraft:banner_patterns")
+                            && !key.matches("!minecraft:banner_patterns")
+                    });
+                    if let Some(patterns) = banner.components.get("minecraft:banner_patterns") {
+                        fields.push(("minecraft:banner_patterns".into(), patterns.clone()));
+                    }
+                    fields.push((
+                        "minecraft:base_color".into(),
+                        Tag::String(banner_color(banner.id())?.into()),
+                    ));
+                    let id = format!("{}:{}", recipe.result.id.namespace, recipe.result.id.path);
+                    let max = saved_item_max(&id, &components)?;
+                    if recipe.result.count > max {
+                        return None;
+                    }
+                    let output = ItemStack::new(id, recipe.result.count, max, components)?;
+                    return (basic_pickup_supported(&output) && ordinary_return_supported(&output))
+                        .then_some((output, None));
+                }
                 _ => {}
             }
         }
@@ -3018,7 +3041,46 @@ fn banner_duplicate_source(
     blank.then_some(patterned).flatten()
 }
 
-/// Apply the component-patch forms currently understood for banner results.
+fn shield_decoration_sources(
+    grid: &[Option<ItemStack>],
+    recipe: &ShieldDecorationRecipe,
+    recipes: &CraftingRecipes,
+) -> Option<(usize, usize)> {
+    if grid.iter().flatten().count() != 2 {
+        return None;
+    }
+    let mut banner = None;
+    let mut target = None;
+    for (index, item) in grid
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| item.as_ref().map(|item| (index, item)))
+    {
+        if recipe.banner.matches_resolved(item.id(), &recipes.tags) == Some(true)
+            && is_banner_item(item.id())
+        {
+            if banner.replace(index).is_some() {
+                return None;
+            }
+        } else if recipe.target.matches_resolved(item.id(), &recipes.tags) == Some(true) {
+            if target.replace(index).is_some() {
+                return None;
+            }
+            if let Some(patterns) = item.components.get("minecraft:banner_patterns") {
+                if !valid_banner_patterns(patterns)
+                    || !matches!(patterns, Tag::List { values, .. } if values.is_empty())
+                {
+                    return None;
+                }
+            }
+        } else {
+            return None;
+        }
+    }
+    Some((banner?, target?))
+}
+
+/// Apply the component-patch forms currently understood for special recipes.
 /// Unknown component codecs are not guessed.
 fn banner_result_components(source: &Tag, patch: Option<&serde_json::Value>) -> Option<Tag> {
     use native_persistence::nbt::TagType;
@@ -3040,6 +3102,13 @@ fn banner_result_components(source: &Tag, patch: Option<&serde_json::Value>) -> 
         }
         let replacement = match (removed, id.as_str()) {
             (false, "minecraft:custom_name") => Tag::String(value.as_str()?.into()),
+            (false, "minecraft:base_color") => {
+                let color = Tag::String(value.as_str()?.into());
+                if !valid_base_color(&color) {
+                    return None;
+                }
+                color
+            }
             (false, "minecraft:max_stack_size") => {
                 let max = value.as_u64()?;
                 if !(1..=99).contains(&max) {
@@ -3081,18 +3150,20 @@ fn banner_result_components(source: &Tag, patch: Option<&serde_json::Value>) -> 
                 }
                 tag
             }
-            (true, "minecraft:banner_patterns" | "minecraft:custom_name")
-                if value.as_object().is_some_and(|map| map.is_empty()) =>
-            {
-                Tag::Compound(vec![])
-            }
+            (
+                true,
+                "minecraft:banner_patterns" | "minecraft:custom_name" | "minecraft:base_color",
+            ) if value.as_object().is_some_and(|map| map.is_empty()) => Tag::Compound(vec![]),
             _ => return None,
         };
         let removed_id = format!("!{id}");
         fields.retain(|(key, _)| !key.matches(&id) && !key.matches(&removed_id));
         if !removed {
             fields.push((id.as_str().into(), replacement));
-        } else if id == "minecraft:banner_patterns" {
+        } else if matches!(
+            id.as_str(),
+            "minecraft:banner_patterns" | "minecraft:base_color"
+        ) {
             fields.push((removed_id.as_str().into(), replacement));
         }
     }
@@ -3428,6 +3499,7 @@ pub fn ordinary_item_default_max(id: &str) -> Option<u32> {
     if matches!(
         id,
         "minecraft:shears"
+            | "minecraft:shield"
             | "minecraft:cake"
             | "minecraft:milk_bucket"
             | "minecraft:potion"
@@ -3589,27 +3661,44 @@ pub fn saved_item_max(id: &str, components: &Tag) -> Option<u32> {
                 .and_then(|value| u32::try_from(value).ok())
                 .filter(|value| (1..=99).contains(value))?;
             1
-        } else if name.matches("minecraft:damage") && ordinary_item_default_durability(id).is_some()
+        } else if name.matches("minecraft:damage")
+            && (ordinary_item_default_durability(id).is_some() || id == "minecraft:shield")
         {
             if !matches!(value, Tag::Int(damage) if *damage >= 0) {
                 return None;
             }
             2
-        } else if is_banner_item(id) && name.matches("minecraft:banner_patterns") {
+        } else if (is_banner_item(id) || id == "minecraft:shield")
+            && name.matches("minecraft:banner_patterns")
+        {
             if !valid_banner_patterns(value) {
                 return None;
             }
             262144
-        } else if is_banner_item(id) && name.matches("minecraft:custom_name") {
+        } else if (is_banner_item(id) || id == "minecraft:shield")
+            && name.matches("minecraft:custom_name")
+        {
             if !matches!(value, Tag::String(_) | Tag::Compound(_) | Tag::List { .. }) {
                 return None;
             }
             1048576
-        } else if is_banner_item(id) && name.matches("!minecraft:banner_patterns") {
+        } else if (is_banner_item(id) || id == "minecraft:shield")
+            && name.matches("!minecraft:banner_patterns")
+        {
             if !matches!(value, Tag::Compound(fields) if fields.is_empty()) {
                 return None;
             }
             524288
+        } else if id == "minecraft:shield" && name.matches("minecraft:base_color") {
+            if !valid_base_color(value) {
+                return None;
+            }
+            1_u64 << 36
+        } else if id == "minecraft:shield" && name.matches("!minecraft:base_color") {
+            if !matches!(value, Tag::Compound(fields) if fields.is_empty()) {
+                return None;
+            }
+            1_u64 << 37
         } else if matches!(id, "minecraft:potion" | "minecraft:tipped_arrow")
             && name.matches("minecraft:potion_contents")
         {
@@ -3757,6 +3846,11 @@ pub fn saved_item_max(id: &str, components: &Tag) -> Option<u32> {
                 return None;
             }
             32768
+        } else if id == "minecraft:shield" && name.matches("minecraft:enchantments") {
+            if !crate::equippable::valid_enchantments(value) {
+                return None;
+            }
+            32
         } else if name.matches("minecraft:enchantments")
             && ordinary_item_default_durability(id).is_some()
         {
@@ -3823,6 +3917,9 @@ pub fn saved_item_max(id: &str, components: &Tag) -> Option<u32> {
         return None;
     }
     if seen & (3_u64 << 34) == (3_u64 << 34) {
+        return None;
+    }
+    if seen & (3_u64 << 36) == (3_u64 << 36) {
         return None;
     }
     // Durable item prototypes require special stackability rules when their
@@ -4257,6 +4354,289 @@ mod tests {
         assert!(mixed.set_slot(PlayerSlot::Crafting(3), Some(test_banner("white", 0, 1))));
         mixed.refresh_crafting(&unsupported);
         assert!(mixed.slot(PlayerSlot::CraftResult).is_none());
+    }
+
+    #[test]
+    fn shield_decoration_preserves_target_components_and_consumes_both_inputs() {
+        let recipes = banner_recipes(
+            r#"{"type":"minecraft:crafting_special_shielddecoration","banner":"minecraft:red_banner","target":"minecraft:shield","result":{"id":"minecraft:shield"}}"#,
+        );
+        let banner = test_banner("red", 3, 4);
+        let shield = ItemStack::new(
+            "minecraft:shield".into(),
+            1,
+            1,
+            Tag::Compound(vec![
+                ("minecraft:damage".into(), Tag::Int(11)),
+                ("minecraft:base_color".into(), Tag::String("blue".into())),
+                (
+                    "minecraft:custom_name".into(),
+                    Tag::String("Shield name".into()),
+                ),
+                (
+                    "minecraft:custom_data".into(),
+                    Tag::Compound(vec![("example".into(), Tag::Int(42))]),
+                ),
+                (
+                    "minecraft:enchantments".into(),
+                    Tag::Compound(vec![("minecraft:unbreaking".into(), Tag::Int(2))]),
+                ),
+            ]),
+        )
+        .unwrap();
+        let mut inventory = PlayerInventory::default();
+        assert!(inventory.toggle());
+        assert!(inventory.set_slot(PlayerSlot::Crafting(0), Some(banner.clone())));
+        assert!(inventory.set_slot(PlayerSlot::Crafting(3), Some(shield.clone())));
+        inventory.refresh_crafting(&recipes);
+        let output = inventory.slot(PlayerSlot::CraftResult).unwrap().clone();
+        assert_eq!(
+            output.components().get("minecraft:base_color"),
+            Some(&Tag::String("red".into()))
+        );
+        assert_eq!(
+            output.components().get("minecraft:banner_patterns"),
+            banner.components().get("minecraft:banner_patterns")
+        );
+        for key in [
+            "minecraft:damage",
+            "minecraft:custom_name",
+            "minecraft:custom_data",
+            "minecraft:enchantments",
+        ] {
+            assert_eq!(
+                output.components().get(key),
+                shield.components().get(key),
+                "{key}"
+            );
+        }
+        assert_eq!(saved_item_max(output.id(), output.components()), Some(1));
+        assert!(inventory.take_crafting_result(&recipes).unwrap().is_empty());
+        assert_eq!(inventory.slot(PlayerSlot::Crafting(0)).unwrap().count(), 3);
+        assert!(inventory.slot(PlayerSlot::Crafting(3)).is_none());
+        assert_eq!(inventory.cursor(), Some(&output));
+
+        let mut quick = PlayerInventory::default();
+        assert!(quick.open_crafting_table(IVec3::ZERO));
+        assert!(quick.set_slot(PlayerSlot::Crafting(1), Some(shield)));
+        assert!(quick.set_slot(PlayerSlot::Crafting(8), Some(banner)));
+        assert!(quick.quick_crafting_result(&recipes).unwrap().is_empty());
+        assert!(quick.slot(PlayerSlot::Crafting(1)).is_none());
+        assert_eq!(quick.slot(PlayerSlot::Crafting(8)).unwrap().count(), 3);
+        assert!((0..36).any(|i| quick.slot(PlayerSlot::Storage(i)) == Some(&output)));
+    }
+
+    #[test]
+    fn shield_decoration_rejects_patterned_targets_and_invalid_components() {
+        let recipes = banner_recipes(
+            r#"{"type":"minecraft:crafting_special_shielddecoration","banner":"minecraft:red_banner","target":"minecraft:shield","result":{"id":"minecraft:shield"}}"#,
+        );
+        let patterns = test_banner("white", 1, 1)
+            .components
+            .get("minecraft:banner_patterns")
+            .unwrap()
+            .clone();
+        let mut inventory = PlayerInventory::default();
+        assert!(inventory.toggle());
+        assert!(inventory.set_slot(PlayerSlot::Crafting(0), Some(test_banner("red", 1, 1))));
+        let patterned = ItemStack::new(
+            "minecraft:shield".into(),
+            1,
+            1,
+            Tag::Compound(vec![("minecraft:banner_patterns".into(), patterns)]),
+        )
+        .unwrap();
+        assert!(inventory.set_slot(PlayerSlot::Crafting(3), Some(patterned)));
+        inventory.refresh_crafting(&recipes);
+        assert!(inventory.slot(PlayerSlot::CraftResult).is_none());
+        for components in [
+            Tag::Compound(vec![(
+                "minecraft:base_color".into(),
+                Tag::String("unknown".into()),
+            )]),
+            Tag::Compound(vec![("minecraft:banner_patterns".into(), Tag::Int(1))]),
+            Tag::Compound(vec![
+                ("minecraft:base_color".into(), Tag::String("red".into())),
+                ("!minecraft:base_color".into(), Tag::Compound(vec![])),
+            ]),
+        ] {
+            assert_eq!(saved_item_max("minecraft:shield", &components), None);
+        }
+    }
+
+    #[test]
+    fn shield_crafting_and_decoration_apply_result_template_in_order() {
+        let shield_recipe = banner_recipes(
+            r#"{"type":"minecraft:crafting_shaped","pattern":["PIP","PPP"," P "],"key":{"P":"minecraft:oak_planks","I":"minecraft:iron_ingot"},"result":{"id":"minecraft:shield"}}"#,
+        );
+        let mut inventory = PlayerInventory::default();
+        assert!(inventory.open_crafting_table(IVec3::ZERO));
+        for (slot, id) in [
+            (0, "minecraft:oak_planks"),
+            (1, "minecraft:iron_ingot"),
+            (2, "minecraft:oak_planks"),
+            (3, "minecraft:oak_planks"),
+            (4, "minecraft:oak_planks"),
+            (5, "minecraft:oak_planks"),
+            (7, "minecraft:oak_planks"),
+        ] {
+            let item = ItemStack::new(id.into(), 1, 64, Tag::Compound(vec![])).unwrap();
+            assert!(inventory.set_slot(PlayerSlot::Crafting(slot), Some(item)));
+        }
+        inventory.refresh_crafting(&shield_recipe);
+        let shield = inventory.slot(PlayerSlot::CraftResult).unwrap().clone();
+        assert_eq!(shield.id(), "minecraft:shield");
+        assert!(
+            inventory
+                .take_crafting_result(&shield_recipe)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(inventory.cursor(), Some(&shield));
+
+        let decoration = banner_recipes(
+            r#"{"type":"minecraft:crafting_special_shielddecoration","banner":"minecraft:red_banner","target":"minecraft:shield","result":{"id":"minecraft:shield","components":{"minecraft:custom_name":"Template","minecraft:base_color":"green","minecraft:banner_patterns":[{"pattern":"minecraft:cross","color":"blue"}]}}}"#,
+        );
+        let banner = test_banner("red", 1, 1);
+        let mut inventory = PlayerInventory::default();
+        assert!(inventory.toggle());
+        assert!(inventory.set_slot(PlayerSlot::Crafting(0), Some(banner.clone())));
+        assert!(inventory.set_slot(PlayerSlot::Crafting(1), Some(shield)));
+        inventory.refresh_crafting(&decoration);
+        let decorated = inventory.slot(PlayerSlot::CraftResult).unwrap();
+        assert_eq!(
+            decorated.components().get("minecraft:custom_name"),
+            Some(&Tag::String("Template".into()))
+        );
+        assert_eq!(
+            decorated.components().get("minecraft:base_color"),
+            Some(&Tag::String("red".into()))
+        );
+        assert_eq!(
+            decorated.components().get("minecraft:banner_patterns"),
+            banner.components().get("minecraft:banner_patterns")
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
+    fn shield_decoration_matches_java_recipe_and_remainders() -> anyhow::Result<()> {
+        use native_resources::packs::ResourceStack;
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let recipes = CraftingRecipes::load(&mut ResourceStack::open(&game)?)?;
+        let rows = crate::worldgen::java_worldgen_test_results(
+            "ShieldDecorationOracle",
+            include_str!("../tests/java/ShieldDecorationOracle.java"),
+            &[],
+        );
+        assert_eq!(rows.len(), 1024);
+        for row in rows {
+            let fields = row.split_whitespace().collect::<Vec<_>>();
+            assert_eq!(fields[0], "S");
+            let color = fields[1];
+            let width: usize = fields[2].parse()?;
+            let layers: usize = fields[3].parse()?;
+            let target_layers: usize = fields[4].parse()?;
+            let colored: bool = fields[5].parse()?;
+            let reversed: bool = fields[6].parse()?;
+            let matches: bool = fields[7].parse()?;
+            let mut target_fields = vec![
+                ("minecraft:damage".into(), Tag::Int(11)),
+                (
+                    "minecraft:custom_name".into(),
+                    Tag::String("Shield name".into()),
+                ),
+                (
+                    "minecraft:custom_data".into(),
+                    Tag::Compound(vec![("example".into(), Tag::Int(42))]),
+                ),
+            ];
+            if target_layers != 0 {
+                let patterns = test_banner("white", target_layers, 1)
+                    .components
+                    .get("minecraft:banner_patterns")
+                    .unwrap()
+                    .clone();
+                target_fields.push(("minecraft:banner_patterns".into(), patterns));
+            }
+            if colored {
+                target_fields.push(("minecraft:base_color".into(), Tag::String("blue".into())));
+            }
+            let target = ItemStack::new(
+                "minecraft:shield".into(),
+                1,
+                1,
+                Tag::Compound(target_fields),
+            )
+            .unwrap();
+            let mut inventory = PlayerInventory::default();
+            if width == 2 {
+                assert!(inventory.toggle());
+            } else {
+                assert!(inventory.open_crafting_table(IVec3::ZERO));
+            }
+            let last = (width * width - 1) as u8;
+            let (banner_slot, target_slot) = if reversed { (last, 0) } else { (0, last) };
+            assert!(inventory.set_slot(
+                PlayerSlot::Crafting(banner_slot),
+                Some(test_banner(color, layers, 4))
+            ));
+            assert!(inventory.set_slot(PlayerSlot::Crafting(target_slot), Some(target)));
+            inventory.refresh_crafting(&recipes);
+            let result = inventory.slot(PlayerSlot::CraftResult);
+            assert_eq!(result.is_some(), matches, "{row}");
+            if !matches {
+                continue;
+            }
+            let result = result.unwrap();
+            assert!(
+                matches!(result.components().get("minecraft:base_color"), Some(Tag::String(value)) if value.matches(fields[8])),
+                "{row}"
+            );
+            let result_layers = match result.components().get("minecraft:banner_patterns") {
+                Some(Tag::List { values, .. }) => values.len(),
+                None => 0,
+                _ => anyhow::bail!("invalid output patterns"),
+            };
+            assert_eq!(result_layers, fields[9].parse::<usize>()?, "{row}");
+            assert_eq!(
+                result
+                    .components()
+                    .get("minecraft:damage")
+                    .and_then(Tag::as_java_int),
+                Some(fields[10].parse::<i32>()?),
+                "{row}"
+            );
+            assert!(
+                matches!(result.components().get("minecraft:custom_name"), Some(Tag::String(value)) if value.to_string_lossy().replace(' ', "_") == fields[11]),
+                "{row}"
+            );
+            assert_eq!(
+                result.components().get("minecraft:custom_data").is_some(),
+                fields[12].parse::<bool>()?,
+                "{row}"
+            );
+            assert!(inventory.take_crafting_result(&recipes).unwrap().is_empty());
+            assert_eq!(
+                inventory
+                    .slot(PlayerSlot::Crafting(banner_slot))
+                    .unwrap()
+                    .count(),
+                3 + fields[13].parse::<u32>()?,
+                "{row}"
+            );
+            assert_eq!(
+                inventory
+                    .slot(PlayerSlot::Crafting(target_slot))
+                    .map_or(0, ItemStack::count),
+                fields[14].parse::<u32>()?,
+                "{row}"
+            );
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]

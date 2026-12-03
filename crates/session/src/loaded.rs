@@ -866,6 +866,15 @@ pub struct GenerationEntityGuard {
     chunks: BTreeMap<ChunkPos, Option<SavedEntityData>>,
 }
 
+/// Compare a document with a source already validated by NBT serialization.
+/// Exact equality includes compound order and floating-point bit patterns.
+fn generation_entity_document_matches(
+    actual: &native_persistence::nbt::NamedTag,
+    validated_source: &native_persistence::nbt::NamedTag,
+) -> bool {
+    actual.name == validated_source.name && actual.value.exact_eq(&validated_source.value)
+}
+
 /// Inputs for inspecting one generated chunk batch in an unbound initial
 /// session. The caller must bind the materialized outputs to the same
 /// completed generation pass and verify the remaining world effects.
@@ -9824,19 +9833,22 @@ impl LoadedSession {
         sources: &BTreeMap<ChunkPos, Option<Arc<native_persistence::nbt::NamedTag>>>,
     ) -> anyhow::Result<BTreeMap<ChunkPos, Option<SavedEntityData>>> {
         let tracked = self.draft_tracked_entity_chunks()?;
+        let pending: BTreeSet<_> = self.incoming.iter().map(|incoming| incoming.pos).collect();
         let mut chunks = BTreeMap::new();
         for (&pos, source) in sources {
             anyhow::ensure!(
-                !self.incoming.iter().any(|incoming| incoming.pos == pos),
+                !pending.contains(&pos),
                 "generation entity data is pending at {pos:?}"
             );
             let live = self.entity_chunks.get(&pos).cloned();
             match (&live, source) {
                 (Some(SavedEntityData::Empty), None) => {}
                 (Some(SavedEntityData::Present(actual)), Some(expected)) => {
+                    // Validating one side is enough: exact structural equality
+                    // implies the other side encodes to the same valid bytes.
+                    native_persistence::nbt::write(expected)?;
                     anyhow::ensure!(
-                        native_persistence::nbt::write(&actual.document)?
-                            == native_persistence::nbt::write(expected)?,
+                        generation_entity_document_matches(&actual.document, expected),
                         "live entities differ from captured input at {pos:?}"
                     );
                 }
@@ -9851,8 +9863,7 @@ impl LoadedSession {
                 })?;
                 anyhow::ensure!(
                     draft.matches_source(expected)?
-                        && native_persistence::nbt::write(draft.document())?
-                            == native_persistence::nbt::write(expected)?,
+                        && generation_entity_document_matches(draft.document(), expected),
                     "tracked entities differ from captured input at {pos:?}"
                 );
             }
@@ -9896,8 +9907,7 @@ impl LoadedSession {
                     })?;
                 anyhow::ensure!(
                     draft.matches_source(source)?
-                        && native_persistence::nbt::write(draft.document())?
-                            == native_persistence::nbt::write(source)?,
+                        && generation_entity_document_matches(draft.document(), source),
                     "tracked entities differ from captured input at {pos:?}"
                 );
             }
@@ -42384,6 +42394,81 @@ pub(crate) mod tests {
         let position = session.origin.as_dvec3() + DVec3::new(8.5, 2.0, 8.5);
         session.dropped_items.spawn_from_entity(position, stack);
         assert!(session.verify_generation_entities(&guard).is_err());
+        assert!(session.capture_generation_entities(&sources).is_err());
+    }
+
+    #[test]
+    fn generation_entity_comparison_preserves_encoded_nbt_and_rejects_invalid_sources() {
+        use native_persistence::nbt::{self, NamedTag, Tag, TagType};
+
+        let document = |nan_bits, zero, name: &str| NamedTag {
+            name: name.into(),
+            value: Tag::Compound(vec![
+                ("nan".into(), Tag::Float(f32::from_bits(nan_bits))),
+                (
+                    "nested".into(),
+                    Tag::List {
+                        element_type: TagType::Compound,
+                        values: vec![Tag::Compound(vec![("zero".into(), Tag::Double(zero))])],
+                    },
+                ),
+            ]),
+        };
+        let first = document(0x7fc0_1234, -0.0, "root");
+        let copies = [
+            first.clone(),
+            document(0x7fc0_4321, -0.0, "root"),
+            document(0x7fc0_1234, 0.0, "root"),
+            document(0x7fc0_1234, -0.0, "other"),
+            NamedTag {
+                name: "root".into(),
+                value: Tag::Compound(vec![
+                    ("nested".into(), first.value.get("nested").unwrap().clone()),
+                    ("nan".into(), Tag::Float(f32::from_bits(0x7fc0_1234))),
+                ]),
+            },
+        ];
+        for candidate in &copies {
+            assert_eq!(
+                generation_entity_document_matches(&first, candidate),
+                nbt::write(&first).unwrap() == nbt::write(candidate).unwrap()
+            );
+        }
+
+        let mut session = session();
+        let home = session.player_chunk().unwrap();
+        let make_saved = |document: Arc<NamedTag>| {
+            SavedEntityData::Present(Arc::new(native_persistence::world::SavedEntityChunk {
+                position: native_persistence::world::ChunkPos {
+                    x: home.x,
+                    z: home.z,
+                },
+                document,
+            }))
+        };
+        session
+            .entity_chunks
+            .insert(home, make_saved(Arc::new(first.clone())));
+        let sources = BTreeMap::from([(home, Some(Arc::new(first.clone())))]);
+        let guard = session.capture_generation_entities(&sources).unwrap();
+        session.verify_generation_entities(&guard).unwrap();
+        for changed in &copies[1..] {
+            let changed_sources = BTreeMap::from([(home, Some(Arc::new(changed.clone())))]);
+            assert!(session.capture_generation_entities(&changed_sources).is_err());
+        }
+
+        let invalid = Arc::new(NamedTag {
+            name: "".into(),
+            value: Tag::List {
+                element_type: TagType::End,
+                values: vec![Tag::Int(1)],
+            },
+        });
+        session
+            .entity_chunks
+            .insert(home, make_saved(Arc::clone(&invalid)));
+        let invalid_sources = BTreeMap::from([(home, Some(invalid))]);
+        assert!(session.capture_generation_entities(&invalid_sources).is_err());
         assert!(session.capture_generation_entities(&sources).is_err());
     }
 

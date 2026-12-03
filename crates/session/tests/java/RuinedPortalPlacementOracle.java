@@ -29,6 +29,10 @@ import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.structures.RuinedPortalPiece;
 import net.minecraft.world.level.levelgen.structure.templatesystem.*;
+import net.minecraft.world.level.material.Fluid;
+import net.minecraft.world.ticks.ProtoChunkTicks;
+import net.minecraft.world.ticks.ScheduledTick;
+import net.minecraft.world.ticks.TickPriority;
 
 /** Runs the actual 26.3 portal piece on a bounded, flat in-memory world. */
 public class RuinedPortalPlacementOracle {
@@ -120,6 +124,8 @@ public class RuinedPortalPlacementOracle {
                 Rotation.valueOf(args[2]), Mirror.valueOf(args[3]), new BlockPos(size.getX() / 2, 0, size.getZ() / 2));
         var states = new HashMap<BlockPos, BlockState>();
         var entities = new HashMap<BlockPos, BlockEntity>();
+        var blockTicks = new HashMap<ChunkPos, ProtoChunkTicks<Block>>();
+        var fluidTicks = new HashMap<ChunkPos, ProtoChunkTicks<Fluid>>();
         var worldRandom = RandomSource.create(0);
         var attributes = EnvironmentAttributeSystem.builder().build();
         if (ChunkStatus.TERRAIN.heightmapsAfter().contains(Heightmap.Types.WORLD_SURFACE_WG)
@@ -131,7 +137,20 @@ public class RuinedPortalPlacementOracle {
                 case "registryAccess" -> access;
                 case "getRandom" -> worldRandom;
                 case "environmentAttributes" -> attributes;
-                case "scheduleTick", "updateNeighborsAt" -> null;
+                case "updateNeighborsAt" -> null;
+                case "scheduleTick" -> {
+                    var pos = ((BlockPos)a[0]).immutable();
+                    var chunk = new ChunkPos(Math.floorDiv(pos.getX(), 16), Math.floorDiv(pos.getZ(), 16));
+                    int delay = (int)a[2];
+                    var priority = a.length == 4 ? (TickPriority)a[3] : TickPriority.NORMAL;
+                    if (a[1] instanceof Fluid fluid)
+                        fluidTicks.computeIfAbsent(chunk, ignored -> new ProtoChunkTicks<>())
+                                .schedule(new ScheduledTick<>(fluid, pos, delay, priority, 0L));
+                    else
+                        blockTicks.computeIfAbsent(chunk, ignored -> new ProtoChunkTicks<>())
+                                .schedule(new ScheduledTick<>((Block)a[1], pos, delay, priority, 0L));
+                    yield null;
+                }
                 case "getMinY" -> 0;
                 case "getMaxY" -> 48;
                 case "getBlockState" -> states.getOrDefault((BlockPos)a[0], initial((BlockPos)a[0]));
@@ -173,6 +192,16 @@ public class RuinedPortalPlacementOracle {
             var pos = entry.getKey(); String filename = "portal-entity-" + index++ + ".nbt";
             NbtIo.write(entry.getValue().saveWithFullMetadata(lookup), Path.of(args[6], filename));
             out.printf("ENTITY\t%d\t%d\t%d\t%s%n", pos.getX(), pos.getY(), pos.getZ(), filename);
+        }
+        for (var ticks : blockTicks.values()) for (var tick : ticks.pack(0)) {
+            var pos = tick.pos();
+            out.printf("BTICK\t%d\t%d\t%d\t%s\t%d\t%d%n", pos.getX(), pos.getY(), pos.getZ(),
+                    BuiltInRegistries.BLOCK.getKey(tick.type()), tick.delay(), tick.priority().getValue());
+        }
+        for (var ticks : fluidTicks.values()) for (var tick : ticks.pack(0)) {
+            var pos = tick.pos();
+            out.printf("FTICK\t%d\t%d\t%d\t%s\t%d\t%d%n", pos.getX(), pos.getY(), pos.getZ(),
+                    BuiltInRegistries.FLUID.getKey(tick.type()), tick.delay(), tick.priority().getValue());
         }
         out.printf("CLIP\t%d\t%d\t%d\t%d\t%d\t%d%n", clip.minX(), clip.minY(), clip.minZ(), clip.maxX(), clip.maxY(), clip.maxZ());
         out.printf("RANDOM\t%d%n", random.nextLong());

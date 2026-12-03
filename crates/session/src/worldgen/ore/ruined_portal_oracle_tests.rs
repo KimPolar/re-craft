@@ -8,7 +8,7 @@ use native_resources::{
     ruined_portal::{GenerationPoint, InitialSelection, Setup, VerticalPlacement},
     structure_transform::{Mirror, Rotation, bounding_box},
 };
-use native_world::loaded::{BLOCK_COUNT, BlockStateId, Section};
+use native_world::loaded::{BLOCK_COUNT, BlockStateId, SavedBlockTick, SavedFluidTick, Section};
 use std::{collections::BTreeMap, path::PathBuf, process::Command};
 
 fn canonicalize(tag: &mut Tag) {
@@ -141,6 +141,7 @@ fn installed_ruined_portal_pieces_match_java_on_flat_terrain() -> Result<()> {
         ));
     }
     let mut compared_entities = 0;
+    let mut compared_ticks = 0;
     for (name, rotation, java_rotation, mirror, java_mirror, style, seed) in cases {
         let context = format!("{name}, {java_rotation}, {java_mirror}, style {style}, seed {seed}");
         let output = Command::new(java.join("java.exe"))
@@ -163,6 +164,8 @@ fn installed_ruined_portal_pieces_match_java_on_flat_terrain() -> Result<()> {
         );
         let mut expected_blocks = BTreeMap::new();
         let mut expected_entities = BTreeMap::new();
+        let mut expected_block_ticks = BTreeMap::<ChunkPos, Vec<SavedBlockTick>>::new();
+        let mut expected_fluid_ticks = BTreeMap::<ChunkPos, Vec<SavedFluidTick>>::new();
         let mut expected_clip = None;
         let mut expected_random = None;
         for line in std::str::from_utf8(&output.stdout)?.lines() {
@@ -197,6 +200,38 @@ fn installed_ruined_portal_pieces_match_java_on_flat_terrain() -> Result<()> {
                         expected_entities.insert(pos, data).is_none(),
                         "duplicate Java entity"
                     );
+                }
+                ["BTICK", x, y, z, id, delay, priority] => {
+                    let pos = [x.parse::<i32>()?, y.parse::<i32>()?, z.parse::<i32>()?];
+                    let chunk = ChunkPos {
+                        x: pos[0].div_euclid(16),
+                        z: pos[2].div_euclid(16),
+                    };
+                    expected_block_ticks
+                        .entry(chunk)
+                        .or_default()
+                        .push(SavedBlockTick {
+                            block: (*id).into(),
+                            position: pos,
+                            delay: delay.parse()?,
+                            priority: priority.parse()?,
+                        });
+                }
+                ["FTICK", x, y, z, id, delay, priority] => {
+                    let pos = [x.parse::<i32>()?, y.parse::<i32>()?, z.parse::<i32>()?];
+                    let chunk = ChunkPos {
+                        x: pos[0].div_euclid(16),
+                        z: pos[2].div_euclid(16),
+                    };
+                    expected_fluid_ticks
+                        .entry(chunk)
+                        .or_default()
+                        .push(SavedFluidTick {
+                            fluid: (*id).into(),
+                            position: pos,
+                            delay: delay.parse()?,
+                            priority: priority.parse()?,
+                        });
                 }
                 ["CLIP", x0, y0, z0, x1, y1, z1] => {
                     let bounds = BoundingBox::new(
@@ -366,6 +401,22 @@ fn installed_ruined_portal_pieces_match_java_on_flat_terrain() -> Result<()> {
             actual_entities, expected_entities,
             "block entities: {context}"
         );
+        let block_ticks: BTreeMap<_, _> = world
+            .saved_block_ticks
+            .iter()
+            .filter(|(_, ticks)| !ticks.is_empty())
+            .map(|(chunk, ticks)| (*chunk, ticks.clone()))
+            .collect();
+        let fluid_ticks: BTreeMap<_, _> = world
+            .saved_fluid_ticks
+            .iter()
+            .filter(|(_, ticks)| !ticks.is_empty())
+            .map(|(chunk, ticks)| (*chunk, ticks.clone()))
+            .collect();
+        assert_eq!(block_ticks, expected_block_ticks, "block ticks: {context}");
+        assert_eq!(fluid_ticks, expected_fluid_ticks, "fluid ticks: {context}");
+        compared_ticks += block_ticks.values().map(Vec::len).sum::<usize>()
+            + fluid_ticks.values().map(Vec::len).sum::<usize>();
         compared_entities += actual_entities.len();
         assert_eq!(
             Some(random.next_long()),
@@ -377,5 +428,6 @@ fn installed_ruined_portal_pieces_match_java_on_flat_terrain() -> Result<()> {
         compared_entities > 0,
         "no Java block entities were compared"
     );
+    ensure!(compared_ticks > 0, "no Java scheduled ticks were compared");
     Ok(())
 }

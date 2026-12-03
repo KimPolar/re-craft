@@ -13,8 +13,14 @@ public class NormalNoiseOracle {
         long[] seeds = {0, -1, 2345, Long.MIN_VALUE};
         double[][] points = {{0,0,0}, {-1.5, 64, 2.75}, {1234.5, -31.125, -789.25},
             {16777216, -16777216, 33554432}, {-30000000.5, 0.75, 123456789.125}, {0.001,0.002,0.003}};
+        var parameters = NormalNoise.class.getDeclaredField("parameters");
+        parameters.setAccessible(true);
         for (int index=0; index<definitions.size(); index++) {
             var noise = NormalNoise.DIRECT_CODEC.parse(JsonOps.INSTANCE, definitions.get(index)).getOrThrow();
+            var decoded = parameters.get(noise);
+            var amplitude = decoded.getClass().getDeclaredField("baseAmplitude");
+            amplitude.setAccessible(true);
+            System.out.printf("A %d %d%n", index, Double.doubleToRawLongBits(amplitude.getDouble(decoded)));
             for (int mode=0; mode<2; mode++) for (long seed:seeds) {
                 RandomSource random = mode == 0 ? new LegacyRandomSource(seed) : new XoroshiroRandomSource(seed);
                 var sampler = noise.create(random);

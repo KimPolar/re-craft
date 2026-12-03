@@ -76,6 +76,11 @@ jobs:
       - name: Stamp workspace version
         run: python scripts/release_version.py stamp ${{ steps.version.outputs.version }}
 
+      # A workspace-wide test can enable serde_json features through unrelated
+      # dev-dependencies. Test this crate alone to match release feature resolution.
+      - name: Test production noise precision
+        run: cargo test --locked -p native-resources --test noise_float_precision --target x86_64-pc-windows-msvc
+
       - name: Test Rust workspace
         run: cargo test --workspace --locked --target x86_64-pc-windows-msvc
 

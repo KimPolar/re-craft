@@ -53,19 +53,26 @@ fn installed_and_custom_normal_noise_match_java() {
         {
             let mut text = String::new();
             entry.read_to_string(&mut text).unwrap();
-            definitions.push(serde_json::from_str::<Value>(&text).unwrap());
+            // Keep the original decimal spellings for the Java oracle. Parsing
+            // and serializing first could round both implementations to the
+            // same incorrect value and hide a release-only mismatch.
+            definitions.push(text);
         }
     }
     let installed_count = definitions.len();
     assert_eq!(installed_count, 64);
-    definitions.extend([
-        json!({"base_octave":0}),
-        json!({"base_octave":-4,"octave_count":4,"amplitude_modifiers":[0,1,0,2]}),
-        json!({"base_octave":-4,"octave_count":4,"amplitude_modifiers":[0,1,0,2],"normalize":false}),
-        json!({"base_octave":-4,"octave_count":4,"amplitude_modifiers":[0,1,0,2],"normalize":"legacy"}),
-        json!({"base_octave":-32,"base_amplitude":0.00001,"octave_count":3,"amplitude_modifiers":[0,0,0]}),
-        json!({"base_octave":32,"base_amplitude":1000000,"octave_count":4,"amplitude_modifiers":[1,0.00001,999999,0.3]}),
-    ]);
+    definitions.extend(
+        [
+            json!({"base_octave":0}),
+            json!({"base_octave":-4,"octave_count":4,"amplitude_modifiers":[0,1,0,2]}),
+            json!({"base_octave":-4,"octave_count":4,"amplitude_modifiers":[0,1,0,2],"normalize":false}),
+            json!({"base_octave":-4,"octave_count":4,"amplitude_modifiers":[0,1,0,2],"normalize":"legacy"}),
+            json!({"base_octave":-32,"base_amplitude":0.00001,"octave_count":3,"amplitude_modifiers":[0,0,0]}),
+            json!({"base_octave":32,"base_amplitude":1000000,"octave_count":4,"amplitude_modifiers":[1,0.00001,999999,0.3]}),
+        ]
+        .into_iter()
+        .map(|value| serde_json::to_string(&value).unwrap()),
+    );
     let modifiers: Vec<f64> = (0..32)
         .map(|i| {
             if i % 7 == 0 {
@@ -76,10 +83,12 @@ fn installed_and_custom_normal_noise_match_java() {
         })
         .collect();
     for normalization in [json!(true), json!(false), json!("legacy")] {
-        definitions.push(json!({"base_octave":-17,"base_amplitude":5.678901234,"octave_count":32,"amplitude_modifiers":modifiers,"normalize":normalization}));
+        definitions.push(
+            serde_json::to_string(&json!({"base_octave":-17,"base_amplitude":5.678901234,"octave_count":32,"amplitude_modifiers":modifiers,"normalize":normalization})).unwrap(),
+        );
     }
     let input = temp.path().join("noise.json");
-    std::fs::write(&input, serde_json::to_vec(&definitions).unwrap()).unwrap();
+    std::fs::write(&input, format!("[{}]", definitions.join(","))).unwrap();
     let output = run(Command::new(java.join("java.exe"))
         .arg("-classpath")
         .arg(&cp)
@@ -87,14 +96,26 @@ fn installed_and_custom_normal_noise_match_java() {
         .arg(input));
     let parameters: Vec<_> = definitions
         .iter()
-        .map(|v| decode_normal_noise(&serde_json::to_vec(v).unwrap()).unwrap())
+        .map(|text| decode_normal_noise(text.as_bytes()).unwrap())
         .collect();
     let mut sampler = None;
+    let mut amplitudes = 0;
     let mut groups = 0;
     let mut samples = 0;
     for line in output.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
         match fields.first().copied() {
+            Some("A") => {
+                let index: usize = fields[1].parse().unwrap();
+                let bits = fields[2].parse::<i64>().unwrap() as u64;
+                assert_eq!(
+                    parameters[index].base_amplitude.to_bits(),
+                    bits,
+                    "amplitude index={index}: {}",
+                    definitions[index]
+                );
+                amplitudes += 1;
+            }
             Some("S") => {
                 let index: usize = fields[1].parse().unwrap();
                 let mode: i32 = fields[2].parse().unwrap();
@@ -148,6 +169,7 @@ fn installed_and_custom_normal_noise_match_java() {
             _ => {}
         }
     }
+    assert_eq!(amplitudes, definitions.len());
     assert_eq!(groups, definitions.len() * 8);
     assert_eq!(samples, groups * 6);
 }

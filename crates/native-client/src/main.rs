@@ -1419,6 +1419,13 @@ fn prepare_world_with_session(
             session.set_water_evaporation_environment(Arc::new(environment));
         }
         session.set_player_uuid(reader.singleplayer_uuid_words()?);
+        if let Some(uuid) = session.player_uuid() {
+            match reader.read_player_statistics() {
+                Ok(Some(statistics)) => session.restore_player_statistics(uuid, statistics)?,
+                Ok(None) => eprintln!("Player statistics are unavailable"),
+                Err(error) => eprintln!("Player statistics are unavailable: {error:#}"),
+            }
+        }
         match reader.world_spawn() {
             Ok(spawn) => session.set_world_spawn(spawn)?,
             Err(error) => eprintln!("World spawn is unavailable for compass rendering: {error:#}"),

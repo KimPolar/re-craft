@@ -196,6 +196,26 @@ fn shield_bypass_uses_the_active_damage_type_tag() {
 #[test]
 #[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
 fn shield_damage_and_cooldown_match_java() {
+    compare_shield_damage_oracle(
+        include_str!("../tests/java/ShieldDamageOracle.java"),
+        "ShieldDamageOracle",
+        false,
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
+fn shield_statistics_match_java_server() {
+    compare_shield_damage_oracle(
+        include_str!("../tests/java/ShieldStatisticsOracle.java"),
+        "ShieldStatisticsOracle",
+        true,
+    );
+}
+
+#[cfg(target_os = "windows")]
+fn compare_shield_damage_oracle(oracle: &str, class_name: &str, statistics: bool) {
     use std::{path::PathBuf, process::Command};
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
@@ -221,12 +241,8 @@ fn shield_damage_and_cooldown_match_java() {
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
             "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon"
         )).join("bin");
-    let source = temp.path().join("ShieldDamageOracle.java");
-    std::fs::write(
-        &source,
-        include_str!("../tests/java/ShieldDamageOracle.java"),
-    )
-    .unwrap();
+    let source = temp.path().join(format!("{class_name}.java"));
+    std::fs::write(&source, oracle).unwrap();
     let compiled = Command::new(java.join("javac.exe"))
         .arg("-cp")
         .arg(&classpath)
@@ -241,7 +257,7 @@ fn shield_damage_and_cooldown_match_java() {
     let run = Command::new(java.join("java.exe"))
         .arg("-cp")
         .arg(&classpath)
-        .arg("ShieldDamageOracle")
+        .arg(class_name)
         .output()
         .unwrap();
     assert!(
@@ -253,7 +269,7 @@ fn shield_damage_and_cooldown_match_java() {
     let mut count = 0;
     for line in output.lines().filter(|line| line.starts_with("D ")) {
         let row: Vec<_> = line.split_whitespace().collect();
-        assert_eq!(row.len(), 22, "{line}");
+        assert_eq!(row.len(), if statistics { 26 } else { 22 }, "{line}");
         let elapsed: i32 = row[1].parse().unwrap();
         let yaw: f32 = row[2].parse().unwrap();
         let direction: usize = row[3].parse().unwrap();
@@ -353,7 +369,38 @@ fn shield_damage_and_cooldown_match_java() {
         );
         assert_eq!(outcome.shield_used, row[15] == "1", "{line}");
         assert_eq!(inventory.slot(hand).is_none(), row[16] == "1", "{line}");
+        if statistics {
+            use native_persistence::statistics::{PlayerStatistics, StatisticType};
+            let uuid = [1, 2, 3, 4];
+            let mut tracked = crate::player_statistics::SessionStatistics::new(
+                uuid,
+                PlayerStatistics::read(None).unwrap(),
+            )
+            .unwrap();
+            if outcome.shield_used {
+                tracked
+                    .shield_hit(Some(uuid), outcome, inventory.slot(hand).is_none())
+                    .unwrap();
+            }
+            for (index, kind, id) in [
+                (22, StatisticType::Used, "shield"),
+                (23, StatisticType::Broken, "shield"),
+                (24, StatisticType::Custom, "damage_blocked_by_shield"),
+            ] {
+                assert_eq!(
+                    tracked.data.value(kind, id).unwrap(),
+                    row[index].parse::<i32>().unwrap(),
+                    "{line}"
+                );
+            }
+            let draft = tracked.data.draft().unwrap().unwrap_or_default();
+            assert_eq!(
+                String::from_utf8_lossy(&draft).contains("minecraft:damage_blocked_by_shield"),
+                row[25] == "1",
+                "{line}"
+            );
+        }
         count += 1;
     }
-    assert_eq!(count, 3840);
+    assert_eq!(count, if statistics { 8448 } else { 3840 });
 }

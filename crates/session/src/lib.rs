@@ -65,6 +65,7 @@ pub mod orbs;
 pub mod physics;
 pub mod player_data;
 mod player_loading;
+mod player_statistics;
 mod random_tick;
 pub mod redstone;
 pub mod respawn;

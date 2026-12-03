@@ -22,6 +22,10 @@ mod frosted_ice_save_tests;
 mod hurt_time_save_tests;
 
 #[cfg(test)]
+#[path = "loaded_statistics_tests.rs"]
+mod statistics_tests;
+
+#[cfg(test)]
 #[path = "loaded_bubble_save_tests.rs"]
 mod bubble_save_tests;
 
@@ -1167,6 +1171,7 @@ pub struct WorldClockDraft {
 pub struct PartialSessionSaveDraft {
     dimension: native_persistence::world::DimensionId,
     new_player: Option<([i32; 4], native_persistence::nbt::NamedTag)>,
+    statistics: Option<crate::player_statistics::SessionStatistics>,
     player_and_terrain: PlayerWorldDraft,
     entity_chunks: BTreeMap<ChunkPos, crate::saved_falling_block::FallingEntityChunkDraft>,
     clocks: WorldClockDraft,
@@ -1601,6 +1606,10 @@ impl PartialSessionSaveDraft {
         );
         let mut plan = native_persistence::save::WorldSavePlan::new();
         let (player, chunks) = self.player_and_terrain.into_parts();
+        let uuid = existing_player
+            .map(|(uuid, _)| uuid)
+            .or_else(|| self.new_player.as_ref().map(|(uuid, _)| *uuid))
+            .ok_or_else(|| anyhow::anyhow!("player identity is unavailable"))?;
         if let Some((uuid, source)) = existing_player {
             player.add_to_save_plan(&mut plan, uuid, source)?;
             if let Some(level) = &self.level_time {
@@ -1624,6 +1633,10 @@ impl PartialSessionSaveDraft {
                 &level.source,
                 level.time,
             )?;
+        }
+        if let Some(statistics) = &self.statistics {
+            statistics.validate(Some(uuid))?;
+            plan.add_player_statistics(uuid, &statistics.data)?;
         }
         if let Some(source) = clock_source {
             self.clocks.add_to_save_plan(&mut plan, source)?;
@@ -1999,6 +2012,7 @@ pub struct LoadedSession {
     inventory: Arc<PlayerInventory>,
     saved_player_inventory_source: Option<Vec<u8>>,
     new_player_source: Option<([i32; 4], native_persistence::nbt::NamedTag)>,
+    player_statistics: Option<crate::player_statistics::SessionStatistics>,
     last_death_dirty: bool,
     recipes: Option<Arc<CraftingRecipes>>,
     item_registry: Option<Arc<native_resources::item_registry::ItemRegistry>>,
@@ -3797,10 +3811,16 @@ impl LoadedSession {
         };
         let shield_remains = if outcome.shield_used {
             let hand = shield_hand.expect("a used shield has a hand");
-            // Java awards item-used statistics and triggers advancements on
-            // this path; saving is unsafe until those data are preserved.
+            // Advancements and scoreboards still prevent a gameplay save.
             self.unresolved_player_damage = true;
             let remains = self.inventory.slot(hand).is_some();
+            if let Some(statistics) = &mut self.player_statistics
+                && statistics.is_valid()
+                && let Err(error) = statistics.shield_hit(self.player_uuid, outcome, !remains)
+            {
+                self.stream_errors
+                    .push(format!("shield statistics: {error:#}"));
+            }
             if !remains && let Some(item) = previous_inventory.slot(hand).cloned() {
                 self.queue_broken_item(item);
             }
@@ -4118,7 +4138,8 @@ impl LoadedSession {
                 && self.accumulated == Duration::ZERO
                 && self.player_uuid.is_none()
                 && self.saved_player_inventory_source.is_none()
-                && self.new_player_source.is_none(),
+                && self.new_player_source.is_none()
+                && self.player_statistics.is_none(),
             "new player identity must be initialized once before the first tick"
         );
         let mut bytes = [0u8; 16];
@@ -4135,9 +4156,11 @@ impl LoadedSession {
         });
         let source =
             crate::player_data::new_player_source(uuid, 0, self.game_mode, self.flight.flying)?;
+        let statistics = native_persistence::statistics::PlayerStatistics::read(None)?;
         self.restore_saved_player_inventory(&source)?;
         self.new_player_source = Some((uuid, source));
         self.set_player_uuid(Some(uuid));
+        self.restore_player_statistics(uuid, statistics)?;
         Ok(uuid)
     }
 
@@ -6026,6 +6049,12 @@ impl LoadedSession {
         }
         let entity_chunks = self.draft_tracked_entity_chunks()?;
         let clocks = self.draft_world_clocks_from(clock)?;
+        let statistics = if let Some(statistics) = &self.player_statistics {
+            statistics.validate(self.player_uuid)?;
+            statistics.data.is_dirty().then(|| statistics.clone())
+        } else {
+            None
+        };
         anyhow::ensure!(
             self.can_have_weather != Some(true) || self.weather.is_some(),
             "saved weather is unavailable for this dimension"
@@ -6033,6 +6062,7 @@ impl LoadedSession {
         Ok(PartialSessionSaveDraft {
             dimension: native_persistence::world::DimensionId::parse(&self.world.dimension)?,
             new_player: self.new_player_source.clone(),
+            statistics,
             player_and_terrain,
             entity_chunks,
             clocks,
@@ -6353,6 +6383,23 @@ impl LoadedSession {
                 sources.player().context("saved player source is missing")?
             }
         };
+        if let Some(statistics) = &self.player_statistics {
+            statistics.validate(self.player_uuid)?;
+            if statistics.data.is_dirty() {
+                if self.new_player_source.is_some() {
+                    ensure!(
+                        statistics.data.source().is_none() && sources.statistics().is_none(),
+                        "new player statistics source is not absent"
+                    );
+                } else {
+                    let captured = sources.statistics().context("statistics source is missing")?;
+                    ensure!(
+                        captured.source() == statistics.data.source(),
+                        "statistics source changed since loading"
+                    );
+                }
+            }
+        }
         let captured = sources.chunks().chunks();
         self.validate_landing_listener_sources(captured)?;
         let preparation = self.prove_deferred_saved_postprocessing(sources.chunks())?;
@@ -11403,6 +11450,7 @@ impl LoadedSession {
             inventory,
             saved_player_inventory_source: None,
             new_player_source: None,
+            player_statistics: None,
             last_death_dirty: false,
             recipes: None,
             item_registry: None,
@@ -12806,6 +12854,25 @@ impl LoadedSession {
     /// Current player identity, if it has been established for this session.
     pub fn player_uuid(&self) -> Option<[i32; 4]> {
         self.player_uuid
+    }
+
+    /// Bind the statistics loaded for this player before the first tick.
+    pub fn restore_player_statistics(
+        &mut self,
+        uuid: [i32; 4],
+        statistics: native_persistence::statistics::PlayerStatistics,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.tick == 0
+                && self.accumulated == Duration::ZERO
+                && self.player_uuid == Some(uuid)
+                && self.player_statistics.is_none(),
+            "statistics must be bound once to the current player before ticking"
+        );
+        self.player_statistics = Some(crate::player_statistics::SessionStatistics::new(
+            uuid, statistics,
+        )?);
+        Ok(())
     }
 
     pub fn set_item_damage_rules(

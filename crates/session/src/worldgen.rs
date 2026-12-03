@@ -67,6 +67,8 @@ mod mob_placement;
 mod mob_spawner;
 pub mod ocean_ruin;
 mod ore;
+#[cfg(all(feature = "worldgen-oracle", debug_assertions))]
+pub use ore::portal_oracle;
 pub(crate) use ore::{directional_multiface_support, generation_face_sturdy};
 pub mod postprocessing;
 pub mod postprocessing_drops;

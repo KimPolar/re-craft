@@ -95,6 +95,8 @@ mod magma_aquatic_tests;
 mod magma_wood_tests;
 mod mineshaft;
 mod ocean_ruin;
+#[cfg(all(feature = "worldgen-oracle", debug_assertions))]
+pub mod portal_oracle;
 #[cfg(test)]
 mod potent_sulfur_tests;
 mod ruined_portal;
@@ -3086,6 +3088,20 @@ impl<'p, 's> PreparedDecoration<'p, 's> {
                                                 z: start.chunk[1],
                                             },
                                         );
+                                        #[cfg(all(feature = "worldgen-oracle", debug_assertions))]
+                                        let portal_observation = portal_oracle::begin(
+                                            &region,
+                                            start,
+                                            clip,
+                                            &random,
+                                            self.plan
+                                                .decoration_seed()
+                                                .wrapping_add(i64::from(plan[index].entry.index))
+                                                .wrapping_add(
+                                                    i64::from(plan[index].entry.step)
+                                                        .wrapping_mul(10_000),
+                                                ),
+                                        );
                                         ocean.place_ruined_portal(
                                             &mut region,
                                             &key,
@@ -3093,6 +3109,8 @@ impl<'p, 's> PreparedDecoration<'p, 's> {
                                             clip,
                                             &mut random,
                                         )?;
+                                        #[cfg(all(feature = "worldgen-oracle", debug_assertions))]
+                                        portal_oracle::finish(portal_observation, &region, &random);
                                         ensure!(
                                             original.chunk == start.chunk
                                                 && original.point == start.point

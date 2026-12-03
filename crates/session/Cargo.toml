@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+worldgen-oracle = []
+
 [dependencies]
 anyhow.workspace = true
 glam.workspace = true

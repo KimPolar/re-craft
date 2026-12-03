@@ -21,6 +21,7 @@ pub mod postprocessing;
 pub mod random_sequences;
 pub mod save;
 mod save_transaction;
+pub mod scoreboard;
 pub mod snbt;
 pub mod statistics;
 pub mod structure_block_age;

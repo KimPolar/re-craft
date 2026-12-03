@@ -2477,6 +2477,39 @@ impl WorldReader {
         })
     }
 
+    /// Read the shared scoreboard without following links or changing the file.
+    pub fn scoreboard(&self) -> Result<crate::scoreboard::Scoreboard> {
+        let _cache = self
+            .region_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(session) = &self.session_guard {
+            session.ensure_reader_available()?;
+        }
+        let mut directory = self.root.clone();
+        for component in ["data", "minecraft"] {
+            directory.push(component);
+            if !crate::save_transaction::checked_directory(&self.root, &directory)?.1 {
+                return crate::scoreboard::Scoreboard::read(None);
+            }
+        }
+        let (path, exists) =
+            crate::save_transaction::checked_target(&self.root, "data/minecraft/scoreboard.dat")?;
+        if !exists {
+            return crate::scoreboard::Scoreboard::read(None);
+        }
+        let file = File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
+        let bytes = nbt::decompress_limited(file)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        let document = if bytes.starts_with(&[0x1f, 0x8b]) {
+            nbt::read_gzip(bytes.as_slice())
+        } else {
+            nbt::read(&bytes)
+        }
+        .with_context(|| format!("invalid {}", path.display()))?;
+        crate::scoreboard::Scoreboard::read(Some(document))
+    }
+
     /// Read the shared world random sequences without modifying the source file.
     pub fn random_sequences(&self) -> Result<crate::random_sequences::RandomSequences> {
         let path = self.root.join("data/minecraft/random_sequences.dat");

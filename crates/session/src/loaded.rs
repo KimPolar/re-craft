@@ -1172,6 +1172,7 @@ pub struct PartialSessionSaveDraft {
     dimension: native_persistence::world::DimensionId,
     new_player: Option<([i32; 4], native_persistence::nbt::NamedTag)>,
     statistics: Option<crate::player_statistics::SessionStatistics>,
+    scoreboard: Option<crate::player_statistics::SessionScoreboard>,
     player_and_terrain: PlayerWorldDraft,
     entity_chunks: BTreeMap<ChunkPos, crate::saved_falling_block::FallingEntityChunkDraft>,
     clocks: WorldClockDraft,
@@ -1638,6 +1639,10 @@ impl PartialSessionSaveDraft {
             statistics.validate(Some(uuid))?;
             plan.add_player_statistics(uuid, &statistics.data)?;
         }
+        if let Some(scoreboard) = &self.scoreboard {
+            scoreboard.validate(Some(uuid))?;
+            plan.add_scoreboard(&scoreboard.data)?;
+        }
         if let Some(source) = clock_source {
             self.clocks.add_to_save_plan(&mut plan, source)?;
         } else {
@@ -2013,6 +2018,7 @@ pub struct LoadedSession {
     saved_player_inventory_source: Option<Vec<u8>>,
     new_player_source: Option<([i32; 4], native_persistence::nbt::NamedTag)>,
     player_statistics: Option<crate::player_statistics::SessionStatistics>,
+    scoreboard: Option<crate::player_statistics::SessionScoreboard>,
     last_death_dirty: bool,
     recipes: Option<Arc<CraftingRecipes>>,
     item_registry: Option<Arc<native_resources::item_registry::ItemRegistry>>,
@@ -3811,7 +3817,7 @@ impl LoadedSession {
         };
         let shield_remains = if outcome.shield_used {
             let hand = shield_hand.expect("a used shield has a hand");
-            // Advancements and scoreboards still prevent a gameplay save.
+            // Advancements and other unresolved effects still prevent a gameplay save.
             self.unresolved_player_damage = true;
             let remains = self.inventory.slot(hand).is_some();
             if let Some(statistics) = &mut self.player_statistics
@@ -3820,6 +3826,13 @@ impl LoadedSession {
             {
                 self.stream_errors
                     .push(format!("shield statistics: {error:#}"));
+            }
+            if let Some(scoreboard) = &mut self.scoreboard
+                && scoreboard.is_valid()
+                && let Err(error) = scoreboard.shield_hit(self.player_uuid, outcome, !remains)
+            {
+                self.stream_errors
+                    .push(format!("shield scoreboard: {error:#}"));
             }
             if !remains && let Some(item) = previous_inventory.slot(hand).cloned() {
                 self.queue_broken_item(item);
@@ -6055,6 +6068,12 @@ impl LoadedSession {
         } else {
             None
         };
+        let scoreboard = if let Some(scoreboard) = &self.scoreboard {
+            scoreboard.validate(self.player_uuid)?;
+            scoreboard.data.is_dirty().then(|| scoreboard.clone())
+        } else {
+            None
+        };
         anyhow::ensure!(
             self.can_have_weather != Some(true) || self.weather.is_some(),
             "saved weather is unavailable for this dimension"
@@ -6063,6 +6082,7 @@ impl LoadedSession {
             dimension: native_persistence::world::DimensionId::parse(&self.world.dimension)?,
             new_player: self.new_player_source.clone(),
             statistics,
+            scoreboard,
             player_and_terrain,
             entity_chunks,
             clocks,
@@ -11451,6 +11471,7 @@ impl LoadedSession {
             saved_player_inventory_source: None,
             new_player_source: None,
             player_statistics: None,
+            scoreboard: None,
             last_death_dirty: false,
             recipes: None,
             item_registry: None,
@@ -12871,6 +12892,27 @@ impl LoadedSession {
         );
         self.player_statistics = Some(crate::player_statistics::SessionStatistics::new(
             uuid, statistics,
+        )?);
+        Ok(())
+    }
+
+    /// Bind a scoreboard and its exact profile name before the first tick.
+    /// An unknown name is kept unknown rather than inferred from the UUID.
+    pub fn restore_scoreboard(
+        &mut self,
+        uuid: [i32; 4],
+        owner: Option<String>,
+        scoreboard: native_persistence::scoreboard::Scoreboard,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.tick == 0
+                && self.accumulated == Duration::ZERO
+                && self.player_uuid == Some(uuid)
+                && self.scoreboard.is_none(),
+            "scoreboard must be bound once to the current player before ticking"
+        );
+        self.scoreboard = Some(crate::player_statistics::SessionScoreboard::new(
+            uuid, owner, scoreboard,
         )?);
         Ok(())
     }

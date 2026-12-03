@@ -4,10 +4,58 @@ use super::{
 };
 use crate::inventory::{ItemStack, PlayerSlot};
 use native_persistence::{
-    nbt::{self, NamedTag, Tag},
+    nbt::{self, NamedTag, Tag, TagType},
+    scoreboard::Scoreboard,
     statistics::{PlayerStatistics, StatisticType},
     world::{DimensionId, WorldReader},
 };
+
+fn scoreboard_fixture() -> NamedTag {
+    let objective = |name: &str, criterion: &str| {
+        Tag::Compound(vec![
+            ("Name".into(), Tag::String(name.into())),
+            ("CriteriaName".into(), Tag::String(criterion.into())),
+            ("DisplayName".into(), Tag::String(name.into())),
+        ])
+    };
+    NamedTag {
+        name: "".into(),
+        value: Tag::Compound(vec![
+            ("DataVersion".into(), Tag::Int(5023)),
+            (
+                "data".into(),
+                Tag::Compound(vec![
+                    (
+                        "Objectives".into(),
+                        Tag::List {
+                            element_type: TagType::Compound,
+                            values: vec![
+                                objective("used", "minecraft.used:minecraft.shield"),
+                                objective("broken", "minecraft.broken:minecraft.shield"),
+                                objective(
+                                    "blocked",
+                                    "minecraft.custom:minecraft.damage_blocked_by_shield",
+                                ),
+                            ],
+                        },
+                    ),
+                    (
+                        "PlayerScores".into(),
+                        Tag::List {
+                            element_type: TagType::Compound,
+                            values: vec![Tag::Compound(vec![
+                                ("Name".into(), Tag::String("Alex".into())),
+                                ("Objective".into(), Tag::String("used".into())),
+                                ("Score".into(), Tag::Int(i32::MAX)),
+                                ("Locked".into(), Tag::Byte(1)),
+                            ])],
+                        },
+                    ),
+                ]),
+            ),
+        ]),
+    }
+}
 
 #[test]
 fn statistics_restore_requires_current_player_and_unmodified_source() {
@@ -18,7 +66,34 @@ fn statistics_restore_requires_current_player_and_unmodified_source() {
             .restore_player_statistics(uuid, PlayerStatistics::read(None).unwrap())
             .is_err()
     );
+    assert!(
+        session
+            .restore_scoreboard(uuid, Some("Alex".into()), Scoreboard::read(None).unwrap())
+            .is_err()
+    );
     session.set_player_uuid(Some(uuid));
+    let mut modified_board = Scoreboard::read(Some(scoreboard_fixture())).unwrap();
+    modified_board
+        .award(Some("Alex"), &[(StatisticType::Used, "shield", 1)])
+        .unwrap();
+    assert!(
+        session
+            .restore_scoreboard(uuid, Some("Alex".into()), modified_board)
+            .is_err()
+    );
+    assert!(
+        session
+            .restore_scoreboard(uuid, Some(String::new()), Scoreboard::read(None).unwrap())
+            .is_err()
+    );
+    session
+        .restore_scoreboard(uuid, Some("Alex".into()), Scoreboard::read(None).unwrap())
+        .unwrap();
+    assert!(
+        session
+            .restore_scoreboard(uuid, Some("Alex".into()), Scoreboard::read(None).unwrap())
+            .is_err()
+    );
     let mut modified = PlayerStatistics::read(None).unwrap();
     modified
         .increment(StatisticType::Custom, "jump", 1)
@@ -43,6 +118,13 @@ fn shield_hits_update_statistics_but_still_block_partial_saves() {
         let source = br#"{"DataVersion":5023,"stats":{"minecraft:used":{"minecraft:shield":7},"minecraft:broken":{"minecraft:shield":2},"minecraft:custom":{"minecraft:damage_blocked_by_shield":9}}}"#;
         session
             .restore_player_statistics(uuid, PlayerStatistics::read(Some(source)).unwrap())
+            .unwrap();
+        session
+            .restore_scoreboard(
+                uuid,
+                Some("Alex".into()),
+                Scoreboard::read(Some(scoreboard_fixture())).unwrap(),
+            )
             .unwrap();
         let hand = PlayerSlot::Offhand;
         let mut inventory = PlayerInventory::default();
@@ -106,6 +188,17 @@ fn shield_hits_update_statistics_but_still_block_partial_saves() {
                 .unwrap(),
             49
         );
+        let scoreboard = &session.scoreboard.as_ref().unwrap().data;
+        assert_eq!(
+            scoreboard.score("Alex", "used"),
+            Some(if damage == 0 { i32::MIN + 1 } else { i32::MIN })
+        );
+        assert_eq!(
+            scoreboard.score("Alex", "broken"),
+            if damage == 0 { None } else { Some(1) }
+        );
+        assert_eq!(scoreboard.score("Alex", "blocked"), Some(40));
+        assert_eq!(scoreboard.score("Steve", "used"), None);
         assert!(session.unresolved_player_damage);
         let player = NamedTag {
             name: "".into(),
@@ -124,6 +217,13 @@ fn unsupported_shield_statistics_are_reported_once_without_stopping_damage() {
         br#"{"DataVersion":5023,"stats":{"minecraft:used":{"minecraft:shield":"unsupported"}}}"#;
     session
         .restore_player_statistics(uuid, PlayerStatistics::read(Some(source)).unwrap())
+        .unwrap();
+    session
+        .restore_scoreboard(
+            uuid,
+            None,
+            Scoreboard::read(Some(scoreboard_fixture())).unwrap(),
+        )
         .unwrap();
     let hand = PlayerSlot::Offhand;
     let mut inventory = PlayerInventory::default();
@@ -169,6 +269,23 @@ fn unsupported_shield_statistics_are_reported_once_without_stopping_damage() {
         1
     );
     assert!(!session.player_statistics.as_ref().unwrap().data.is_dirty());
+    assert_eq!(
+        session
+            .stream_errors
+            .iter()
+            .filter(|error| error.contains("shield scoreboard"))
+            .count(),
+        1
+    );
+    assert!(!session.scoreboard.as_ref().unwrap().data.is_dirty());
+    assert!(
+        session
+            .scoreboard
+            .as_ref()
+            .unwrap()
+            .validate(Some(uuid))
+            .is_err()
+    );
     assert!(session.unresolved_player_damage);
     assert_eq!(session.vitals.health, 20.0);
 }
@@ -224,6 +341,9 @@ fn captured_statistics_are_source_bound_and_saved_with_player() {
             .join("players/data/00000000-0000-0000-0000-000000000001.dat");
         gzip(&player_path, &player);
         gzip(&root.path().join("data/minecraft/world_clocks.dat"), &clock);
+        let scoreboard_path = root.path().join("data/minecraft/scoreboard.dat");
+        gzip(&scoreboard_path, &scoreboard_fixture());
+        let original_scoreboard = std::fs::read(&scoreboard_path).unwrap();
         let stats_path = root
             .path()
             .join("players/stats/00000000-0000-0000-0000-000000000001.json");
@@ -243,6 +363,9 @@ fn captured_statistics_are_source_bound_and_saved_with_player() {
         session
             .restore_player_statistics(uuid, reader.read_player_statistics().unwrap().unwrap())
             .unwrap();
+        session
+            .restore_scoreboard(uuid, Some("Alex".into()), reader.scoreboard().unwrap())
+            .unwrap();
         session.set_initial_game_time(41).unwrap();
         session
             .capture_level_time_source(Arc::clone(&level))
@@ -256,6 +379,13 @@ fn captured_statistics_are_source_bound_and_saved_with_player() {
             .unwrap()
             .data
             .increment(StatisticType::Custom, "jump", 2)
+            .unwrap();
+        session
+            .scoreboard
+            .as_mut()
+            .unwrap()
+            .data
+            .award(Some("Alex"), &[(StatisticType::Used, "shield", 1)])
             .unwrap();
         let assemble = |sources: &native_persistence::world::SessionSaveSources| {
             session.draft_captured_partial_save(
@@ -301,6 +431,18 @@ fn captured_statistics_are_source_bound_and_saved_with_player() {
         assert_eq!(
             result.statistics_paths,
             vec![stats_path.canonicalize().unwrap()]
+        );
+        assert_eq!(
+            result.scoreboard_path.as_deref(),
+            Some(scoreboard_path.canonicalize().unwrap().as_path())
+        );
+        assert_eq!(
+            reader.scoreboard().unwrap().score("Alex", "used"),
+            Some(i32::MIN)
+        );
+        assert_eq!(
+            std::fs::read(result.backup_directory.join("world-data/scoreboard.dat")).unwrap(),
+            original_scoreboard
         );
         if existed {
             assert!(

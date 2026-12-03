@@ -1307,6 +1307,7 @@ pub struct WorldSavePlan {
     world_clocks: Option<PlannedSharedData>,
     weather: Option<PlannedSharedData>,
     random_sequences: Option<PlannedSharedData>,
+    scoreboard: Option<PlannedSharedData>,
     level_time: Option<PlannedLevelTime>,
 }
 
@@ -2819,6 +2820,10 @@ impl WorldSavePlan {
         self.random_sequences.is_some()
     }
 
+    pub fn has_scoreboard(&self) -> bool {
+        self.scoreboard.is_some()
+    }
+
     pub fn has_level_time(&self) -> bool {
         self.level_time.is_some()
     }
@@ -3131,6 +3136,22 @@ impl WorldSavePlan {
         Ok(())
     }
 
+    /// Stage a changed scoreboard alongside all other effects of the event.
+    /// This partial transaction does not authorize saving a gameplay session.
+    pub fn add_scoreboard(&mut self, scoreboard: &crate::scoreboard::Scoreboard) -> Result<()> {
+        ensure!(self.scoreboard.is_none(), "duplicate scoreboard data");
+        ensure!(scoreboard.is_dirty(), "scoreboard has not changed");
+        let document = scoreboard
+            .draft()?
+            .context("scoreboard source is missing")?;
+        crate::scoreboard::Scoreboard::read(Some(document.clone()))?;
+        self.scoreboard = Some(PlannedSharedData {
+            source_nbt: scoreboard.source().map(nbt::write).transpose()?,
+            document,
+        });
+        Ok(())
+    }
+
     /// Stage a time-only level.dat update and preserve every other NBT field.
     pub fn add_level_time(&mut self, source: &nbt::NamedTag, time: i64) -> Result<()> {
         ensure!(
@@ -3156,6 +3177,7 @@ pub struct WorldSaveResult {
     pub world_clocks_path: Option<PathBuf>,
     pub weather_path: Option<PathBuf>,
     pub random_sequences_path: Option<PathBuf>,
+    pub scoreboard_path: Option<PathBuf>,
     pub level_path: Option<PathBuf>,
     pub backup_directory: PathBuf,
 }
@@ -3172,6 +3194,11 @@ fn validate_world_clock_document(document: &nbt::NamedTag) -> Result<()> {
 
 fn validate_random_sequences_document(document: &nbt::NamedTag) -> Result<()> {
     crate::random_sequences::RandomSequences::read(Some(document.clone()))?;
+    Ok(())
+}
+
+fn validate_scoreboard_document(document: &nbt::NamedTag) -> Result<()> {
+    crate::scoreboard::Scoreboard::read(Some(document.clone()))?;
     Ok(())
 }
 
@@ -4045,6 +4072,7 @@ impl WorldWriteGuard {
                 || plan.world_clocks.is_some()
                 || plan.weather.is_some()
                 || plan.random_sequences.is_some()
+                || plan.scoreboard.is_some()
                 || plan.level_time.is_some(),
             "world save plan is empty"
         );
@@ -4324,6 +4352,7 @@ impl WorldWriteGuard {
                 + plan.world_clocks.is_some() as usize
                 + plan.weather.is_some() as usize
                 + plan.random_sequences.is_some() as usize
+                + plan.scoreboard.is_some() as usize
                 + 2 * plan.level_time.is_some() as usize,
         );
         let mut dependencies = BTreeMap::<PathBuf, PathBuf>::new();
@@ -4437,6 +4466,7 @@ impl WorldWriteGuard {
         let mut world_clocks_path = None;
         let mut weather_path = None;
         let mut random_sequences_path = None;
+        let mut scoreboard_path = None;
         let mut level_path = None;
 
         for (group_index, ((kind, dimension, region_x, region_z), chunks)) in
@@ -4858,6 +4888,12 @@ impl WorldWriteGuard {
                 "random sequences",
                 validate_random_sequences_document,
             ),
+            (
+                &plan.scoreboard,
+                "scoreboard.dat",
+                "scoreboard",
+                validate_scoreboard_document,
+            ),
         ] {
             let Some(planned) = planned else { continue };
             let mut directory = self.root.clone();
@@ -4969,8 +5005,10 @@ impl WorldWriteGuard {
                 world_clocks_path = Some(target);
             } else if filename == "weather.dat" {
                 weather_path = Some(target);
-            } else {
+            } else if filename == "random_sequences.dat" {
                 random_sequences_path = Some(target);
+            } else {
+                scoreboard_path = Some(target);
             }
         }
 
@@ -5071,7 +5109,7 @@ impl WorldWriteGuard {
         let mut note = File::create(backup.path().join("backup.txt"))?;
         writeln!(
             note,
-            "Minecraft Native coordinated save backup\nregions={}\nchunks={}\nentity_regions={}\nentity_chunks={}\npoi_regions={}\npoi_chunks={}\nabsent_regions={}\nplayers={}\nstatistics={}\nworld_clocks={}\nweather={}\nrandom_sequences={}\nlevel={}",
+            "Minecraft Native coordinated save backup\nregions={}\nchunks={}\nentity_regions={}\nentity_chunks={}\npoi_regions={}\npoi_chunks={}\nabsent_regions={}\nplayers={}\nstatistics={}\nworld_clocks={}\nweather={}\nrandom_sequences={}\nscoreboard={}\nlevel={}",
             region_paths.len(),
             plan.chunk_count(),
             entity_region_paths.len(),
@@ -5084,6 +5122,7 @@ impl WorldWriteGuard {
             plan.world_clocks.is_some() as usize,
             plan.weather.is_some() as usize,
             plan.random_sequences.is_some() as usize,
+            plan.scoreboard.is_some() as usize,
             plan.level_time.is_some() as usize
         )?;
         note.sync_all()?;
@@ -5117,6 +5156,7 @@ impl WorldWriteGuard {
             world_clocks_path,
             weather_path,
             random_sequences_path,
+            scoreboard_path,
             level_path,
             backup_directory,
         })
@@ -6103,6 +6143,153 @@ mod tests {
             assert!(guard.write_plan(stale, |_, _| Ok(())).is_err());
             assert_eq!(fs::read(&path).unwrap(), after);
             assert_eq!(fs::read(&old).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn scoreboard_save_preserves_backup_and_rejects_stale_sources_atomically() {
+        use crate::statistics::{PlayerStatistics, StatisticType};
+        use crate::world::{SavedWeather, WorldReader};
+        for compressed in [false, true] {
+            let world = test_world();
+            fixture(world.path());
+            let path = world.path().join("data/minecraft/scoreboard.dat");
+            let weather_path = path.parent().unwrap().join("weather.dat");
+            let reader =
+                WorldReader::open(world.path(), DimensionId::parse("the_nether").unwrap()).unwrap();
+            assert!(reader.scoreboard().unwrap().source().is_none());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let source = crate::scoreboard::tests::fixture();
+            let bytes = nbt::write(&source).unwrap();
+            let original = if compressed {
+                let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+                gzip.write_all(&bytes).unwrap();
+                gzip.finish().unwrap()
+            } else {
+                bytes
+            };
+            fs::write(&path, &original).unwrap();
+            let weather =
+                WorldReader::update_weather_document(None, SavedWeather::default()).unwrap();
+            let weather_bytes = nbt::write(&weather).unwrap();
+            fs::write(&weather_path, &weather_bytes).unwrap();
+            let uuid = [1, -2, 3, 4];
+            let player = NamedTag {
+                name: "".into(),
+                value: Tag::Compound(vec![
+                    ("DataVersion".into(), Tag::Int(TARGET_DATA_VERSION)),
+                    ("UUID".into(), Tag::IntArray(uuid.to_vec())),
+                ]),
+            };
+            let player_path = world
+                .path()
+                .join("players/data")
+                .join(player_data_filename(uuid));
+            fs::create_dir_all(player_path.parent().unwrap()).unwrap();
+            let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+            gzip.write_all(&nbt::write(&player).unwrap()).unwrap();
+            let original_player = gzip.finish().unwrap();
+            fs::write(&player_path, &original_player).unwrap();
+            let mut player_after = player.clone();
+            let Tag::Compound(fields) = &mut player_after.value else {
+                unreachable!()
+            };
+            fields.push(("Health".into(), Tag::Float(17.0)));
+            let statistics_path = world
+                .path()
+                .join("players/stats")
+                .join(player_data_filename(uuid).replace(".dat", ".json"));
+            fs::create_dir_all(statistics_path.parent().unwrap()).unwrap();
+            let original_statistics = br#"{"DataVersion":5023,"stats":{"minecraft:used":{"minecraft:shield":7}}}"#;
+            fs::write(&statistics_path, original_statistics).unwrap();
+            let mut statistics = PlayerStatistics::read(Some(original_statistics)).unwrap();
+            statistics
+                .increment(StatisticType::Used, "shield", 1)
+                .unwrap();
+            let mut scoreboard = reader.scoreboard().unwrap();
+            assert_eq!(scoreboard.source(), Some(&source));
+            assert_eq!(fs::read(&path).unwrap(), original);
+            scoreboard
+                .award(Some("Alex"), &[(StatisticType::Used, "shield", 1)])
+                .unwrap();
+            let mut guard = WorldWriteGuard::acquire(world.path()).unwrap();
+            let mut plan = WorldSavePlan::new();
+            plan.add_player_data(uuid, &player, &player_after, |_, _| Ok(()))
+                .unwrap();
+            plan.add_player_statistics(uuid, &statistics).unwrap();
+            plan.add_scoreboard(&scoreboard).unwrap();
+            assert!(plan.has_scoreboard());
+            assert!(plan.add_scoreboard(&scoreboard).is_err());
+            plan.add_weather(
+                Some(&weather),
+                SavedWeather {
+                    raining: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut changed = source.clone();
+            let Tag::Compound(root) = &mut changed.value else {
+                unreachable!()
+            };
+            root.push(("other".into(), Tag::Int(1)));
+            let stale = nbt::write(&changed).unwrap();
+            fs::write(&path, &stale).unwrap();
+            assert!(guard.write_plan(plan, |_, _| Ok(())).is_err());
+            assert_eq!(fs::read(&path).unwrap(), stale);
+            assert_eq!(fs::read(&weather_path).unwrap(), weather_bytes);
+            assert_eq!(fs::read(&player_path).unwrap(), original_player);
+            assert_eq!(fs::read(&statistics_path).unwrap(), original_statistics);
+
+            fs::write(&path, &original).unwrap();
+            let mut plan = WorldSavePlan::new();
+            plan.add_player_data(uuid, &player, &player_after, |_, _| Ok(()))
+                .unwrap();
+            plan.add_player_statistics(uuid, &statistics).unwrap();
+            plan.add_scoreboard(&scoreboard).unwrap();
+            plan.add_weather(
+                Some(&weather),
+                SavedWeather {
+                    raining: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let result = guard.write_plan(plan, |_, _| Ok(())).unwrap();
+            assert_eq!(
+                result.scoreboard_path.as_deref(),
+                Some(path.canonicalize().unwrap().as_path())
+            );
+            assert_eq!(
+                fs::read(result.backup_directory.join("world-data/scoreboard.dat")).unwrap(),
+                original
+            );
+            let output = fs::read(&path).unwrap();
+            assert_eq!(output.starts_with(&[0x1f, 0x8b]), compressed);
+            let saved = if compressed {
+                nbt::read_gzip(output.as_slice()).unwrap()
+            } else {
+                nbt::read(&output).unwrap()
+            };
+            let restored = crate::scoreboard::Scoreboard::read(Some(saved)).unwrap();
+            assert_eq!(restored.score("Alex", "used"), Some(i32::MIN));
+            assert_eq!(
+                restored.source().unwrap().value.get("future_root"),
+                Some(&Tag::Long(42))
+            );
+            assert_eq!(
+                nbt::read_gzip(File::open(&player_path).unwrap()).unwrap(),
+                player_after
+            );
+            let saved_statistics = fs::read(&statistics_path).unwrap();
+            assert_eq!(
+                PlayerStatistics::read(Some(&saved_statistics))
+                    .unwrap()
+                    .value(StatisticType::Used, "shield")
+                    .unwrap(),
+                8
+            );
+            assert_ne!(fs::read(&weather_path).unwrap(), weather_bytes);
         }
     }
 

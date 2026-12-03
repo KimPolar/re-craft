@@ -1425,6 +1425,10 @@ fn prepare_world_with_session(
                 Ok(None) => eprintln!("Player statistics are unavailable"),
                 Err(error) => eprintln!("Player statistics are unavailable: {error:#}"),
             }
+            match reader.scoreboard() {
+                Ok(scoreboard) => session.restore_scoreboard(uuid, None, scoreboard)?,
+                Err(error) => eprintln!("Scoreboard is unavailable: {error:#}"),
+            }
         }
         match reader.world_spawn() {
             Ok(spawn) => session.set_world_spawn(spawn)?,

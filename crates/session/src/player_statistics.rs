@@ -1,9 +1,89 @@
 //! Player statistics that remain bound to the loaded player's source file.
 
 use anyhow::{Result, ensure};
-use native_persistence::statistics::{PlayerStatistics, StatisticType};
+use native_persistence::{
+    scoreboard::Scoreboard,
+    statistics::{PlayerStatistics, StatisticType},
+};
 
 use crate::fall::DamageOutcome;
+
+type Award = (StatisticType, &'static str, i32);
+
+fn shield_awards(outcome: DamageOutcome, broke: bool) -> Result<([Award; 3], usize)> {
+    ensure!(outcome.shield_used, "shield was not used");
+    let mut awards = [(StatisticType::Used, "minecraft:shield", 1); 3];
+    let mut count = 1;
+    if broke {
+        awards[count] = (StatisticType::Broken, "minecraft:shield", 1);
+        count += 1;
+    }
+    if (outcome.accepted || outcome.fresh_hit)
+        && outcome.blocked_damage > 0.0
+        && outcome.blocked_damage < 3.4028235e37_f32
+    {
+        awards[count] = (
+            StatisticType::Custom,
+            "minecraft:damage_blocked_by_shield",
+            (outcome.blocked_damage * 10.0_f32).round() as i32,
+        );
+        count += 1;
+    }
+    Ok((awards, count))
+}
+
+#[derive(Clone)]
+pub(crate) struct SessionScoreboard {
+    uuid: [i32; 4],
+    owner: Option<String>,
+    pub(crate) data: Scoreboard,
+    valid: bool,
+}
+
+impl SessionScoreboard {
+    pub(crate) fn new(uuid: [i32; 4], owner: Option<String>, data: Scoreboard) -> Result<Self> {
+        ensure!(
+            !data.is_dirty(),
+            "scoreboard source already contains changes"
+        );
+        ensure!(owner.as_deref() != Some(""), "scoreboard owner is empty");
+        Ok(Self {
+            uuid,
+            owner,
+            data,
+            valid: true,
+        })
+    }
+
+    pub(crate) fn validate(&self, uuid: Option<[i32; 4]>) -> Result<()> {
+        ensure!(self.valid, "scoreboard statistics could not be tracked");
+        ensure!(
+            uuid == Some(self.uuid),
+            "scoreboard belongs to another player"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    pub(crate) fn shield_hit(
+        &mut self,
+        uuid: Option<[i32; 4]>,
+        outcome: DamageOutcome,
+        broke: bool,
+    ) -> Result<()> {
+        let result = self.validate(uuid).and_then(|()| {
+            let (awards, count) = shield_awards(outcome, broke)?;
+            self.data.award(self.owner.as_deref(), &awards[..count])
+        });
+        if result.is_err() {
+            self.valid = false;
+        }
+        result
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct SessionStatistics {
@@ -60,34 +140,14 @@ impl SessionStatistics {
         broke: bool,
     ) -> Result<()> {
         self.validate(uuid)?;
-        ensure!(outcome.shield_used, "shield was not used");
-        let blocked = ((outcome.accepted || outcome.fresh_hit)
-            && outcome.blocked_damage > 0.0
-            && outcome.blocked_damage < 3.4028235e37_f32)
-            .then(|| (outcome.blocked_damage * 10.0_f32).round() as i32);
-
+        let (awards, count) = shield_awards(outcome, broke)?;
         // Validate every source value before changing any of these distinct
         // statistics, so an unsupported value cannot leave a partial event.
-        self.data.value(StatisticType::Used, "minecraft:shield")?;
-        if broke {
-            self.data.value(StatisticType::Broken, "minecraft:shield")?;
+        for &(kind, value, _) in &awards[..count] {
+            self.data.value(kind, value)?;
         }
-        if blocked.is_some() {
-            self.data
-                .value(StatisticType::Custom, "minecraft:damage_blocked_by_shield")?;
-        }
-        self.data
-            .increment(StatisticType::Used, "minecraft:shield", 1)?;
-        if broke {
-            self.data
-                .increment(StatisticType::Broken, "minecraft:shield", 1)?;
-        }
-        if let Some(value) = blocked {
-            self.data.increment(
-                StatisticType::Custom,
-                "minecraft:damage_blocked_by_shield",
-                value,
-            )?;
+        for &(kind, value, amount) in &awards[..count] {
+            self.data.increment(kind, value, amount)?;
         }
         Ok(())
     }
@@ -104,6 +164,22 @@ mod tests {
             fresh_hit: processed,
             ..DamageOutcome::default()
         }
+    }
+
+    #[test]
+    fn missing_scoreboard_name_is_safe_when_no_objective_matches() -> Result<()> {
+        let uuid = [1, 2, 3, 4];
+        let mut scoreboard = SessionScoreboard::new(uuid, None, Scoreboard::read(None)?)?;
+        scoreboard.shield_hit(Some(uuid), hit(4.0, true), true)?;
+        assert!(scoreboard.is_valid());
+        assert!(!scoreboard.data.is_dirty());
+        assert!(
+            scoreboard
+                .shield_hit(Some([9; 4]), hit(4.0, true), false)
+                .is_err()
+        );
+        assert!(scoreboard.validate(Some(uuid)).is_err());
+        Ok(())
     }
 
     #[test]

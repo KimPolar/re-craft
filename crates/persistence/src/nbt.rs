@@ -1,6 +1,6 @@
 //! Java Edition NBT, including Java's modified UTF-8 strings.
 
-use std::io::{Cursor, Read, Write};
+use std::io::{self, BufWriter, Cursor, Read, Write};
 
 use anyhow::{Context, Result, bail, ensure};
 use flate2::read::{GzDecoder, ZlibDecoder};
@@ -230,9 +230,7 @@ pub fn decompress_limited(reader: impl Read) -> Result<Vec<u8>> {
 
 pub fn write(root: &NamedTag) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    bytes.push(root.value.tag_type() as u8);
-    write_string(&mut bytes, &root.name)?;
-    write_payload(&mut bytes, &root.value, 0)?;
+    write_document(&mut bytes, root)?;
     ensure!(
         bytes.len() <= MAX_NBT_BYTES,
         "serialized NBT exceeds the {MAX_NBT_BYTES}-byte limit"
@@ -243,8 +241,50 @@ pub fn write(root: &NamedTag) -> Result<Vec<u8>> {
 /// Fingerprint the complete decoded document, including unknown fields, for
 /// comparison with the source used by a running session.
 pub fn fingerprint(root: &NamedTag) -> Result<[u8; 32]> {
-    use sha2::{Digest, Sha256};
-    Ok(Sha256::digest(write(root)?).into())
+    use sha2::Digest;
+
+    let mut output = BufWriter::with_capacity(8 * 1024, FingerprintWriter::default());
+    write_document(&mut output, root)?;
+    output.flush()?;
+    let output = output.into_inner().map_err(|error| error.into_error())?;
+    ensure!(
+        output.length <= MAX_NBT_BYTES,
+        "serialized NBT exceeds the {MAX_NBT_BYTES}-byte limit"
+    );
+    Ok(output.digest.finalize().into())
+}
+
+#[derive(Default)]
+struct FingerprintWriter {
+    digest: sha2::Sha256,
+    length: usize,
+}
+
+impl Write for FingerprintWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        use sha2::Digest;
+
+        self.length = self
+            .length
+            .checked_add(bytes.len())
+            .ok_or_else(|| io::Error::other("serialized NBT length overflow"))?;
+        // Continue validating later tags after the size limit is exceeded,
+        // but no digest can be returned for that oversized document.
+        if self.length <= MAX_NBT_BYTES {
+            self.digest.update(bytes);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_document(output: &mut impl Write, root: &NamedTag) -> Result<()> {
+    output.write_all(&[root.value.tag_type() as u8])?;
+    write_string(output, &root.name)?;
+    write_payload(output, &root.value, 0)
 }
 
 struct Parser<'a> {
@@ -400,7 +440,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn write_string(output: &mut Vec<u8>, value: &JavaString) -> Result<()> {
+fn write_string(output: &mut impl Write, value: &JavaString) -> Result<()> {
     let mut encoded = Vec::new();
     for &unit in &value.0 {
         if (1..=0x7f).contains(&unit) {
@@ -416,29 +456,29 @@ fn write_string(output: &mut Vec<u8>, value: &JavaString) -> Result<()> {
     }
     let length =
         u16::try_from(encoded.len()).context("Java NBT string exceeds 65535 encoded bytes")?;
-    output.extend_from_slice(&length.to_be_bytes());
-    output.extend_from_slice(&encoded);
+    output.write_all(&length.to_be_bytes())?;
+    output.write_all(&encoded)?;
     Ok(())
 }
 
-fn write_length(output: &mut Vec<u8>, length: usize) -> Result<()> {
+fn write_length(output: &mut impl Write, length: usize) -> Result<()> {
     let length = i32::try_from(length).context("NBT collection exceeds signed 32-bit length")?;
-    output.extend_from_slice(&length.to_be_bytes());
+    output.write_all(&length.to_be_bytes())?;
     Ok(())
 }
 
-fn write_payload(output: &mut Vec<u8>, value: &Tag, depth: usize) -> Result<()> {
+fn write_payload(output: &mut impl Write, value: &Tag, depth: usize) -> Result<()> {
     ensure!(depth <= MAX_DEPTH, "NBT nesting exceeds {MAX_DEPTH}");
     match value {
-        Tag::Byte(value) => output.push(*value as u8),
-        Tag::Short(value) => output.extend_from_slice(&value.to_be_bytes()),
-        Tag::Int(value) => output.extend_from_slice(&value.to_be_bytes()),
-        Tag::Long(value) => output.extend_from_slice(&value.to_be_bytes()),
-        Tag::Float(value) => output.extend_from_slice(&value.to_bits().to_be_bytes()),
-        Tag::Double(value) => output.extend_from_slice(&value.to_bits().to_be_bytes()),
+        Tag::Byte(value) => output.write_all(&[*value as u8])?,
+        Tag::Short(value) => output.write_all(&value.to_be_bytes())?,
+        Tag::Int(value) => output.write_all(&value.to_be_bytes())?,
+        Tag::Long(value) => output.write_all(&value.to_be_bytes())?,
+        Tag::Float(value) => output.write_all(&value.to_bits().to_be_bytes())?,
+        Tag::Double(value) => output.write_all(&value.to_bits().to_be_bytes())?,
         Tag::ByteArray(values) => {
             write_length(output, values.len())?;
-            output.extend_from_slice(values);
+            output.write_all(values)?;
         }
         Tag::String(value) => write_string(output, value)?,
         Tag::List {
@@ -453,7 +493,7 @@ fn write_payload(output: &mut Vec<u8>, value: &Tag, depth: usize) -> Result<()> 
                 values.iter().all(|value| value.tag_type() == *element_type),
                 "NBT list has mixed element types"
             );
-            output.push(*element_type as u8);
+            output.write_all(&[*element_type as u8])?;
             write_length(output, values.len())?;
             for value in values {
                 write_payload(output, value, depth + 1)?;
@@ -461,11 +501,11 @@ fn write_payload(output: &mut Vec<u8>, value: &Tag, depth: usize) -> Result<()> 
         }
         Tag::Compound(entries) => {
             for (name, value) in entries {
-                output.push(value.tag_type() as u8);
+                output.write_all(&[value.tag_type() as u8])?;
                 write_string(output, name)?;
                 write_payload(output, value, depth + 1)?;
             }
-            output.push(TagType::End as u8);
+            output.write_all(&[TagType::End as u8])?;
         }
         Tag::IntArray(values) => {
             write_length(output, values.len())?;
@@ -551,6 +591,186 @@ fn validate_java_lz4(bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_fingerprint_matches_serialized_nbt() {
+        use sha2::Digest;
+
+        let root = NamedTag {
+            name: JavaString(vec![0, 0x41, 0xd800]),
+            value: Tag::Compound(vec![
+                ("byte".into(), Tag::Byte(-128)),
+                ("short".into(), Tag::Short(i16::MIN)),
+                ("int".into(), Tag::Int(i32::MIN)),
+                ("long".into(), Tag::Long(i64::MAX)),
+                ("nan".into(), Tag::Float(f32::from_bits(0x7fc0_1234))),
+                ("negative_zero".into(), Tag::Double(-0.0)),
+                ("bytes".into(), Tag::ByteArray(vec![0x5a; 20_000])),
+                (
+                    "string".into(),
+                    Tag::String(JavaString(vec![0, 0xd83d, 0xde00, 0xd800])),
+                ),
+                ("ints".into(), Tag::IntArray(vec![i32::MIN, 0, i32::MAX])),
+                ("longs".into(), Tag::LongArray(vec![i64::MIN, 0, i64::MAX])),
+                (
+                    "empty".into(),
+                    Tag::List {
+                        element_type: TagType::End,
+                        values: vec![],
+                    },
+                ),
+                (
+                    "list".into(),
+                    Tag::List {
+                        element_type: TagType::Compound,
+                        values: vec![Tag::Compound(vec![
+                            ("same".into(), Tag::Int(1)),
+                            ("same".into(), Tag::Int(2)),
+                        ])],
+                    },
+                ),
+            ]),
+        };
+        let expected: [u8; 32] = sha2::Sha256::digest(write(&root).unwrap()).into();
+        assert_eq!(fingerprint(&root).unwrap(), expected);
+
+        let mut changed = root.clone();
+        let Tag::Compound(fields) = &mut changed.value else {
+            unreachable!()
+        };
+        fields[4].1 = Tag::Float(f32::from_bits(0x7fc0_4321));
+        assert_ne!(fingerprint(&root).unwrap(), fingerprint(&changed).unwrap());
+        changed = root.clone();
+        let Tag::Compound(fields) = &mut changed.value else {
+            unreachable!()
+        };
+        fields[5].1 = Tag::Double(0.0);
+        assert_ne!(fingerprint(&root).unwrap(), fingerprint(&changed).unwrap());
+    }
+
+    #[test]
+    fn streaming_fingerprint_preserves_validation_errors() {
+        let mut too_deep = Tag::Int(1);
+        for _ in 0..=MAX_DEPTH {
+            too_deep = Tag::List {
+                element_type: too_deep.tag_type(),
+                values: vec![too_deep],
+            };
+        }
+        let invalid = [
+            Tag::List {
+                element_type: TagType::Int,
+                values: vec![Tag::String("x".into())],
+            },
+            Tag::List {
+                element_type: TagType::End,
+                values: vec![Tag::Int(1)],
+            },
+            Tag::String(JavaString(vec![0; 32_768])),
+            too_deep,
+        ];
+        for value in invalid {
+            let root = NamedTag {
+                name: "".into(),
+                value,
+            };
+            assert_eq!(
+                write(&root).unwrap_err().to_string(),
+                fingerprint(&root).unwrap_err().to_string()
+            );
+        }
+        let mut bytes = vec![0; MAX_NBT_BYTES];
+        bytes.truncate(MAX_NBT_BYTES - 7);
+        let mut root = NamedTag {
+            name: "".into(),
+            value: Tag::ByteArray(bytes),
+        };
+        // Root tag, empty name and array length occupy seven bytes.
+        assert!(fingerprint(&root).is_ok());
+        let Tag::ByteArray(bytes) = &mut root.value else {
+            unreachable!()
+        };
+        bytes.push(0);
+        assert!(
+            fingerprint(&root)
+                .unwrap_err()
+                .to_string()
+                .contains("serialized NBT exceeds")
+        );
+        let oversized = std::mem::replace(&mut root.value, Tag::Int(0));
+        root.value = Tag::Compound(vec![
+            ("oversized".into(), oversized),
+            (
+                "invalid".into(),
+                Tag::List {
+                    element_type: TagType::Int,
+                    values: vec![Tag::String("x".into())],
+                },
+            ),
+        ]);
+        assert!(
+            fingerprint(&root)
+                .unwrap_err()
+                .to_string()
+                .contains("mixed element types")
+        );
+    }
+
+    #[test]
+    #[ignore = "manual timing with RECRAFT_NBT_BENCHMARK_WORLD pointing to a private world copy"]
+    fn benchmark_saved_chunk_fingerprints() -> Result<()> {
+        use sha2::Digest;
+        use std::{hint::black_box, path::PathBuf, time::Instant};
+
+        let path = PathBuf::from(
+            std::env::var_os("RECRAFT_NBT_BENCHMARK_WORLD")
+                .context("set RECRAFT_NBT_BENCHMARK_WORLD to a private world copy")?,
+        );
+        let mut reader =
+            crate::world::WorldReader::open(&path, crate::world::DimensionId::parse("overworld")?)?;
+        let mut chunks = Vec::new();
+        for (x, z) in [(25, 18), (22, 20), (26, 17)] {
+            if let Some(chunk) = reader.read_chunk(x, z)? {
+                chunks.push(chunk.document);
+            }
+        }
+        ensure!(!chunks.is_empty(), "no benchmark chunks are present");
+        for chunk in &chunks {
+            let expected: [u8; 32] = sha2::Sha256::digest(write(chunk)?).into();
+            ensure!(
+                fingerprint(chunk)? == expected,
+                "saved chunk fingerprint differs"
+            );
+        }
+        let bytes: usize = chunks.iter().map(|chunk| write(chunk).unwrap().len()).sum();
+        let mut buffered = Vec::new();
+        let mut streaming = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            for _ in 0..10 {
+                for chunk in &chunks {
+                    black_box(sha2::Sha256::digest(write(black_box(chunk))?));
+                }
+            }
+            buffered.push(start.elapsed());
+            let start = Instant::now();
+            for _ in 0..10 {
+                for chunk in &chunks {
+                    black_box(fingerprint(black_box(chunk))?);
+                }
+            }
+            streaming.push(start.elapsed());
+        }
+        buffered.sort_unstable();
+        streaming.sort_unstable();
+        eprintln!(
+            "{} saved chunks, {bytes} encoded bytes, 10 passes: buffered {:?}; streaming {:?}",
+            chunks.len(),
+            buffered[2],
+            streaming[2]
+        );
+        Ok(())
+    }
 
     #[test]
     fn all_types_round_trip_including_java_utf16_and_empty_list_type() {

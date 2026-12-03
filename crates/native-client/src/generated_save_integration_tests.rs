@@ -276,11 +276,31 @@ fn generated_world_prepares_initial_entity_ticking() -> Result<()> {
 #[test]
 #[ignore = "requires a private generated 5x5 FULL world and Java 25"]
 fn existing_generated_world_saves_ticked_ore_entities() -> Result<()> {
+    verify_ticked_ore_entities(false)
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "requires a private generated 5x5 FULL world and Java 25"]
+fn existing_generated_world_saves_ticked_ore_entities_with_random_ticks() -> Result<()> {
+    verify_ticked_ore_entities(true)
+}
+
+fn verify_ticked_ore_entities(random_ticks: bool) -> Result<()> {
     use native_session::{inventory::PlayerSlot, ticking_preparation::TickingFutureState};
 
     let fixture = private_play_save_world()?;
     let original = private_world_files(&fixture)?;
     let (_copy, path) = private_play_save_copy()?;
+    #[cfg(debug_assertions)]
+    if random_ticks {
+        enable_default_random_ticks(&path)?;
+    }
+    #[cfg(not(debug_assertions))]
+    ensure!(
+        !random_ticks,
+        "random tick probes require a development build"
+    );
     equip_private_ore_mining_fixture(&path)?;
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
@@ -288,8 +308,8 @@ fn existing_generated_world_saves_ticked_ore_entities() -> Result<()> {
     let reader = WorldReader::open_for_session(&path, DimensionId::parse("overworld")?)?;
     ensure!(reader.saved_world_seed()? == Some(-1), "wrong test seed");
     ensure!(
-        reader.fluid_game_rules()?.random_tick_speed == 0,
-        "random ticks are enabled"
+        reader.fluid_game_rules()?.random_tick_speed == if random_ticks { 3 } else { 0 },
+        "unexpected random tick speed"
     );
     let lock = reader
         .session_guard()
@@ -316,6 +336,10 @@ fn existing_generated_world_saves_ticked_ore_entities() -> Result<()> {
         holder_runtime,
         ..
     } = *prepared;
+    #[cfg(debug_assertions)]
+    if random_ticks {
+        session.debug_seed_random_ticks(42, 1234);
+    }
     let spawn = session.snapshot();
     let position = (spawn.origin.as_vec3() + spawn.player.position)
         .floor()
@@ -336,6 +360,11 @@ fn existing_generated_world_saves_ticked_ore_entities() -> Result<()> {
             "initial entity holder did not become available"
         );
         std::thread::sleep(Duration::from_millis(5));
+    }
+    if random_ticks {
+        for _ in 0..40 {
+            advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+        }
     }
     let mined =
         place_and_mine_survival_ore(&mut runtime, &mut session, &mut streamer, Some(center))?;
@@ -363,6 +392,15 @@ fn existing_generated_world_saves_ticked_ore_entities() -> Result<()> {
         std::thread::sleep(Duration::from_millis(5));
     }
     let expected = session.snapshot();
+    #[cfg(debug_assertions)]
+    if random_ticks {
+        let (_, samples) = session.debug_random_tick_samples();
+        let samples = samples.context("random tick sampling was not enabled")?;
+        ensure!(
+            samples[1..].iter().sum::<u64>() > 0,
+            "no randomly ticking block was sampled: {samples:?}"
+        );
+    }
     ensure!(
         expected.experience_orbs.iter().any(|orb| orb.age > 0),
         "mining did not leave a ticked experience orb to save"
@@ -464,6 +502,10 @@ fn existing_generated_world_saves_ticked_ore_entities() -> Result<()> {
         holder_runtime,
         ..
     } = *reopened;
+    #[cfg(debug_assertions)]
+    if random_ticks {
+        session.debug_seed_random_ticks(42, 1234);
+    }
     let mut runtime = holder_runtime.context("reopened holder runtime is missing")?;
     // Initial saved entity sidecars become live during the first session tick.
     advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
@@ -740,6 +782,10 @@ fn existing_generated_world_saves_ticked_ore_entities() -> Result<()> {
         holder_runtime,
         ..
     } = *reopened;
+    #[cfg(debug_assertions)]
+    if random_ticks {
+        session.debug_seed_random_ticks(42, 1234);
+    }
     let mut runtime = holder_runtime.context("pickup holder runtime missing")?;
     advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
     let reopened = session.snapshot();
@@ -929,6 +975,10 @@ fn existing_generated_world_saves_ticked_ore_entities() -> Result<()> {
         holder_runtime,
         ..
     } = *reopened;
+    #[cfg(debug_assertions)]
+    if random_ticks {
+        session.debug_seed_random_ticks(42, 1234);
+    }
     let mut runtime = holder_runtime.context("landed-item holder runtime missing")?;
     advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
     let reopened = session.snapshot();
@@ -1164,10 +1214,17 @@ fn generated_portal_world_saves_after_forty_ticks_without_random_ticks() -> Resu
     verify_generated_portal_play_save(40, false)
 }
 
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "requires Minecraft Java Edition 26.3 and long-running world generation"]
+fn generated_portal_world_saves_after_forty_ticks_with_random_ticks() -> Result<()> {
+    verify_generated_portal_play_save_inner(40, false, false, false, Some((42, 1234)))
+}
+
 #[test]
 #[ignore = "requires Minecraft 26.3, Java 25 and long-running world generation"]
 fn generated_portal_world_saves_after_survival_mining() -> Result<()> {
-    verify_generated_portal_play_save_inner(40, false, false, true)
+    verify_generated_portal_play_save_inner(40, false, false, true, None)
 }
 
 /// Reuse an already generated private fixture to diagnose the gameplay and
@@ -7219,7 +7276,7 @@ fn generated_world_saved_ticking_future_uses_full_neighbors() -> Result<()> {
         drop(reader);
         return verify_saved_ticking(&path, &game, lock);
     }
-    verify_generated_portal_play_save_inner(0, false, true, false)
+    verify_generated_portal_play_save_inner(0, false, true, false, None)
 }
 
 fn verify_generated_portal_play_save(
@@ -7231,6 +7288,7 @@ fn verify_generated_portal_play_save(
         check_saved_postprocessing,
         false,
         false,
+        None,
     )
 }
 
@@ -7239,6 +7297,7 @@ fn verify_generated_portal_play_save_inner(
     check_saved_postprocessing: bool,
     check_saved_ticking: bool,
     mine_ground: bool,
+    random_seed: Option<(i32, i64)>,
 ) -> Result<()> {
     ensure!(
         !mine_ground || (!check_saved_postprocessing && !check_saved_ticking),
@@ -7255,7 +7314,7 @@ fn verify_generated_portal_play_save_inner(
     let parent_path = parent.path().to_path_buf();
     let mut settings = crate::world_creation::WorldCreationSettings::new("Test".into());
     settings.seed = crate::chat_input::ChatInput::field("-1");
-    if additional_ticks != 0 {
+    if additional_ticks != 0 && random_seed.is_none() {
         // Keep this test focused on scheduled fluid and block ticks. Default
         // random ticks still need complete sky-light and neighboring chunks.
         settings.game_rules.random_tick_speed = 0;
@@ -7359,7 +7418,7 @@ fn verify_generated_portal_play_save_inner(
         MiningScenario::None
     };
     let result =
-        verify_portal_play_save_scenario(&path, &game, lock, additional_ticks, None, mining);
+        verify_portal_play_save_scenario(&path, &game, lock, additional_ticks, random_seed, mining);
     if result.is_err() && std::env::var_os("RECRAFT_KEEP_FAILED_GENERATED_WORLD").is_some() {
         let kept = parent.keep();
         eprintln!("kept private failed test world: {}", kept.display());

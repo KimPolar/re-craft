@@ -859,18 +859,48 @@ impl LocalSession {
         source: &str,
     ) -> anyhow::Result<fall::DamageOutcome> {
         let before = Arc::clone(&self.inventory);
-        let outcome = self.fall.damage_with_equipment(
-            amount,
-            source,
-            Arc::make_mut(&mut self.inventory),
-            &mut self.armor,
-            &mut self.vitals,
-            self.game_mode,
-            self.survival_rules,
-            &mut self.damage_cooldown,
-            &mut self.level_random,
-            None,
-        )?;
+        let shield_hand = self.item_use.blocking_hand_in(&self.inventory);
+        let outcome = if let Some(hand) = shield_hand {
+            self.fall.damage_with_shield(
+                amount,
+                source,
+                fall::ShieldHit {
+                    hand,
+                    source_offset: None,
+                    yaw_degrees: self.player.yaw.to_degrees() - 180.0,
+                },
+                Arc::make_mut(&mut self.inventory),
+                &mut self.armor,
+                &mut self.vitals,
+                self.game_mode,
+                self.survival_rules,
+                &mut self.damage_cooldown,
+                &mut self.level_random,
+                None,
+            )?
+        } else {
+            self.fall.damage_with_equipment(
+                amount,
+                source,
+                Arc::make_mut(&mut self.inventory),
+                &mut self.armor,
+                &mut self.vitals,
+                self.game_mode,
+                self.survival_rules,
+                &mut self.damage_cooldown,
+                &mut self.level_random,
+                None,
+            )?
+        };
+        if outcome.shield_used {
+            let hand = shield_hand.expect("a used shield has a hand");
+            if self.inventory.slot(hand).is_none()
+                && let Some(item) = before.slot(hand).cloned()
+            {
+                self.queue_broken_item(item);
+            }
+            self.item_use.update_blocking_item(hand, &self.inventory);
+        }
         if outcome.accepted {
             self.queue_broken_equipment(&before);
         }

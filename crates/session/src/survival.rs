@@ -1013,6 +1013,40 @@ impl ItemUse {
             .then_some(active.hand)
     }
 
+    pub(crate) fn blocking_hand_in(&self, inventory: &PlayerInventory) -> Option<PlayerSlot> {
+        let hand = self.blocking_hand()?;
+        let active = self.active.as_ref()?;
+        let selected = match hand {
+            PlayerSlot::Storage(index) => index == inventory.selected(),
+            PlayerSlot::Offhand => true,
+            _ => false,
+        };
+        (selected
+            && !inventory.is_open()
+            && inventory
+                .slot(hand)
+                .is_some_and(|item| item.same_item_and_components(&active.item)))
+        .then_some(hand)
+    }
+
+    /// Shield wear mutates the very stack being used, and must not interrupt
+    /// use merely because its components changed during the hit.
+    pub(crate) fn update_blocking_item(&mut self, hand: PlayerSlot, inventory: &PlayerInventory) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        if active.hand != hand || !matches!(active.action, UseAction::Shield) {
+            return;
+        }
+        if let Some(item) = inventory.slot(hand) {
+            if active.item.as_ref() != item {
+                active.item = Arc::new(item.clone());
+            }
+        } else {
+            self.active = None;
+        }
+    }
+
     pub fn set_held(&mut self, held: bool) {
         self.held = held;
         if !held {

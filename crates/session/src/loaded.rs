@@ -3750,18 +3750,42 @@ impl LoadedSession {
         source_position: Option<DVec3>,
     ) -> Option<crate::fall::DamageOutcome> {
         let previous_inventory = Arc::clone(&self.inventory);
-        let outcome = match self.fall.damage_with_equipment(
-            amount,
-            source,
-            Arc::make_mut(&mut self.inventory),
-            &mut self.armor,
-            &mut self.vitals,
-            self.game_mode,
-            self.survival_rules,
-            &mut self.damage_cooldown,
-            &mut self.level_random,
-            self.item_registry.as_deref(),
-        ) {
+        let shield_hand = self.item_use.blocking_hand_in(&self.inventory);
+        let hit = shield_hand.map(|hand| crate::fall::ShieldHit {
+            hand,
+            source_offset: source_position
+                .map(|position| position - (self.origin.as_dvec3() + self.motion.position)),
+            yaw_degrees: self.player.yaw.to_degrees() - 180.0,
+        });
+        let damage = if let Some(hit) = hit {
+            self.fall.damage_with_shield(
+                amount,
+                source,
+                hit,
+                Arc::make_mut(&mut self.inventory),
+                &mut self.armor,
+                &mut self.vitals,
+                self.game_mode,
+                self.survival_rules,
+                &mut self.damage_cooldown,
+                &mut self.level_random,
+                self.item_registry.as_deref(),
+            )
+        } else {
+            self.fall.damage_with_equipment(
+                amount,
+                source,
+                Arc::make_mut(&mut self.inventory),
+                &mut self.armor,
+                &mut self.vitals,
+                self.game_mode,
+                self.survival_rules,
+                &mut self.damage_cooldown,
+                &mut self.level_random,
+                self.item_registry.as_deref(),
+            )
+        };
+        let outcome = match damage {
             Ok(outcome) => outcome,
             Err(error) => {
                 let label = source.strip_prefix("minecraft:").unwrap_or(source);
@@ -3771,11 +3795,25 @@ impl LoadedSession {
                 return None;
             }
         };
-        if !outcome.accepted {
+        let shield_remains = if outcome.shield_used {
+            let hand = shield_hand.expect("a used shield has a hand");
+            // Java awards item-used statistics and triggers advancements on
+            // this path; saving is unsafe until those data are preserved.
+            self.unresolved_player_damage = true;
+            let remains = self.inventory.slot(hand).is_some();
+            if !remains && let Some(item) = previous_inventory.slot(hand).cloned() {
+                self.queue_broken_item(item);
+            }
+            self.item_use.update_blocking_item(hand, &self.inventory);
+            remains
+        } else {
+            false
+        };
+        if !outcome.accepted && !outcome.fresh_hit {
             return Some(outcome);
         }
         self.queue_broken_equipment(&previous_inventory);
-        self.player_damage_feedback(source, outcome, source_position);
+        self.player_damage_feedback(source, outcome, source_position, shield_remains);
         if self.death.is_none() && self.vitals.health <= 0.0 {
             self.death = Some(DeathInfo {
                 cause,
@@ -3796,17 +3834,24 @@ impl LoadedSession {
         source: &str,
         outcome: crate::fall::DamageOutcome,
         source_position: Option<DVec3>,
+        shield_remains: bool,
     ) {
-        if !outcome.accepted {
+        if !outcome.accepted && !outcome.fresh_hit {
             return;
         }
         if outcome.fresh_hit {
-            self.camera.damage_event();
             // LivingEntity resets the saved hurt animation only for a fresh
             // hit; a stronger hit during the cooldown keeps its current time.
             self.player_hurt_time = 10;
+            if outcome.blocked_damage > 0.0 && shield_remains {
+                let pitch = 0.8_f32 + self.level_random.next_float() * 0.4_f32;
+                self.queue_player_sound("item.shield.block", 1.0, pitch);
+            } else {
+                self.camera.damage_event();
+            }
             match self.fall.blocks_damage_knockback(source) {
                 Ok(true) => {}
+                Ok(false) if outcome.blocked_damage > 0.0 && !outcome.accepted => {}
                 Ok(false) => {
                     let offset = source_position.map_or(DVec3::ZERO, |source| {
                         source - (self.origin.as_dvec3() + self.motion.position)
@@ -30952,7 +30997,7 @@ impl LoadedSession {
                 }
             }
             if let Some(source) = landing.source {
-                self.player_damage_feedback(source, landing.damage, None);
+                self.player_damage_feedback(source, landing.damage, None, false);
             }
             if self.death.is_none() && self.vitals.health <= 0.0 {
                 self.death = Some(DeathInfo {
@@ -78938,7 +78983,12 @@ pub(crate) mod tests {
                             &mut test.damage_cooldown,
                         )
                         .unwrap();
-                    test.player_damage_feedback(landing.source.unwrap(), landing.damage, None);
+                    test.player_damage_feedback(
+                        landing.source.unwrap(),
+                        landing.damage,
+                        None,
+                        false,
+                    );
                 } else {
                     let (id, cause) = match *source {
                         "lava" => ("minecraft:lava", DeathCause::Lava),
@@ -83405,6 +83455,121 @@ pub(crate) mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn raised_shield_blocks_damage_and_preserves_wear_feedback() {
+        use crate::inventory::{ItemStack, PlayerSlot};
+        use native_persistence::nbt::{NamedTag, Tag};
+
+        for initial_damage in [0, 335] {
+            let mut session = session();
+            let hand = PlayerSlot::Offhand;
+            let mut inventory = PlayerInventory::default();
+            inventory.set_slot(
+                hand,
+                ItemStack::new(
+                    "minecraft:shield".into(),
+                    1,
+                    1,
+                    Tag::Compound(vec![("minecraft:damage".into(), Tag::Int(initial_damage))]),
+                ),
+            );
+            session.set_player_inventory(inventory);
+            assert!(session.item_use.start_hand(
+                &mut session.inventory,
+                hand,
+                &mut session.vitals,
+                GameMode::Survival,
+            ));
+            for _ in 0..5 {
+                session.item_use.tick(
+                    &mut session.inventory,
+                    &mut session.vitals,
+                    GameMode::Survival,
+                );
+            }
+            session.player.yaw = std::f32::consts::PI;
+            session.level_random = native_core::random::LegacyRandom::new(13);
+            let mut expected_random = session.level_random.clone();
+            let position = session.origin.as_dvec3() + session.motion.position + DVec3::Z;
+            let velocity = session.motion.velocity;
+            let outcome = session
+                .apply_player_damage_at(
+                    4.0,
+                    "minecraft:mob_attack",
+                    DeathCause::FallingStalactite,
+                    Some(position),
+                )
+                .unwrap();
+            assert!(!outcome.accepted);
+            assert!(outcome.fresh_hit);
+            assert_eq!(outcome.blocked_damage, 4.0);
+            assert_eq!(session.vitals.health, 20.0);
+            assert_eq!(session.player_hurt_time, 10);
+            assert_eq!(session.motion.velocity, velocity);
+            let sounds = session.take_consume_sounds();
+            assert!(
+                sounds
+                    .iter()
+                    .any(|sound| sound.info.event == "entity.player.hurt")
+            );
+            if initial_damage == 0 {
+                let sound = sounds
+                    .iter()
+                    .find(|sound| sound.info.event == "item.shield.block")
+                    .unwrap();
+                assert_eq!(sound.info.volume, 1.0);
+                assert_eq!(
+                    sound.info.pitch,
+                    0.8_f32 + expected_random.next_float() * 0.4_f32
+                );
+                assert_eq!(session.level_random.state(), expected_random.state());
+                assert_eq!(
+                    session.item_use.blocking_hand_in(&session.inventory),
+                    Some(hand)
+                );
+                let second = session
+                    .apply_player_damage_at(
+                        4.0,
+                        "minecraft:mob_attack",
+                        DeathCause::FallingStalactite,
+                        Some(position),
+                    )
+                    .unwrap();
+                assert!(!second.accepted && !second.fresh_hit);
+                assert!(session.take_consume_sounds().is_empty());
+                assert_eq!(
+                    session
+                        .inventory
+                        .slot(hand)
+                        .unwrap()
+                        .components()
+                        .get("minecraft:damage"),
+                    Some(&Tag::Int(10))
+                );
+            } else {
+                assert!(
+                    sounds
+                        .iter()
+                        .any(|sound| sound.info.event == "item.shield.break")
+                );
+                assert!(
+                    !sounds
+                        .iter()
+                        .any(|sound| sound.info.event == "item.shield.block")
+                );
+                assert!(session.inventory.slot(hand).is_none());
+                assert!(!session.item_use.is_active());
+                assert_eq!(session.consume_particles.len(), 5);
+            }
+            assert!(session.unresolved_player_damage);
+            let source = NamedTag {
+                name: "".into(),
+                value: Tag::Compound(vec![("DataVersion".into(), Tag::Int(5023))]),
+            };
+            assert!(session.draft_player_state(&source).is_err());
+        }
     }
 
     #[test]

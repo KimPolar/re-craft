@@ -157,6 +157,42 @@ pub(crate) struct DamageOutcome {
     pub accepted: bool,
     pub fresh_hit: bool,
     pub health_damage: f32,
+    pub shield_used: bool,
+    pub blocked_damage: f32,
+}
+
+/// A raised vanilla shield and the source position relative to the player.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShieldHit {
+    pub hand: PlayerSlot,
+    pub source_offset: Option<glam::DVec3>,
+    pub yaw_degrees: f32,
+}
+
+fn shield_blocked_amount(amount: f32, hit: ShieldHit) -> f32 {
+    let angle = if let Some(offset) = hit.source_offset {
+        let horizontal = glam::DVec3::new(offset.x, 0.0, offset.z);
+        let length = horizontal.length();
+        let direction = if length < f64::from(1.0e-5_f32) {
+            glam::DVec3::ZERO
+        } else {
+            horizontal / length
+        };
+        let yaw = -hit.yaw_degrees * 0.017453292_f32;
+        let look = glam::DVec3::new(
+            f64::from(crate::physics::java_sin(f64::from(yaw), false)),
+            0.0,
+            f64::from(crate::physics::java_sin(f64::from(yaw), true)),
+        );
+        direction.dot(look).acos()
+    } else {
+        f64::from(std::f32::consts::PI)
+    };
+    if angle > f64::from(90.0_f32 * 0.017453292_f32) {
+        0.0
+    } else {
+        amount
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -178,6 +214,12 @@ impl DamageCooldown {
         if amount == 0.0 {
             return None;
         }
+        self.accept_reduced(amount, bypass)
+    }
+
+    // Blocking happens after Player.hurtServer's zero check, so the remaining
+    // damage can be zero while still starting a fresh damage cooldown.
+    fn accept_reduced(&mut self, amount: f32, bypass: bool) -> Option<f32> {
         let amount = if amount < 0.0 {
             0.0
         } else if amount.is_finite() {
@@ -407,7 +449,38 @@ impl FallTracker {
                         | "minecraft:drown"
                         | "minecraft:starve"
                         | "minecraft:magic"
+                        | "minecraft:on_fire"
+                        | "minecraft:in_wall"
+                        | "minecraft:cramming"
+                        | "minecraft:fly_into_wall"
+                        | "minecraft:generic"
+                        | "minecraft:wither"
+                        | "minecraft:dragon_breath"
+                        | "minecraft:ender_pearl"
+                        | "minecraft:freeze"
+                        | "minecraft:indirect_magic"
+                        | "minecraft:out_of_world"
+                        | "minecraft:generic_kill"
+                        | "minecraft:sonic_boom"
+                        | "minecraft:outside_border"
                 ),
+                "minecraft:bypasses_shield" => {
+                    self.damage_tag("minecraft:bypasses_armor", damage)?
+                        || matches!(
+                            damage,
+                            "minecraft:cactus"
+                                | "minecraft:campfire"
+                                | "minecraft:dry_out"
+                                | "minecraft:falling_anvil"
+                                | "minecraft:falling_stalactite"
+                                | "minecraft:hot_floor"
+                                | "minecraft:sulfur_cube_hot"
+                                | "minecraft:in_fire"
+                                | "minecraft:lava"
+                                | "minecraft:lightning_bolt"
+                                | "minecraft:sweet_berry_bush"
+                        )
+                }
                 "minecraft:bypasses_effects" => damage == "minecraft:starve",
                 "minecraft:is_fire" => matches!(
                     damage,
@@ -441,6 +514,14 @@ impl FallTracker {
 
     pub(crate) fn blocks_damage_knockback(&self, damage: &str) -> Result<bool> {
         self.damage_tag("minecraft:no_knockback", damage)
+    }
+
+    fn shield_bypassed(&self, damage: &str) -> Result<bool> {
+        if let Some(registry) = &self.enchantments {
+            registry.damage_type_has_optional_tag("minecraft:bypasses_shield", damage)
+        } else {
+            self.damage_tag("minecraft:bypasses_shield", damage)
+        }
     }
 
     /// Player.isInvulnerableTo checks these tags in order, returning at the
@@ -741,7 +822,9 @@ impl FallTracker {
             | "minecraft:in_fire"
             | "minecraft:campfire"
             | "minecraft:hot_floor" => (0.1, DamageEffects::Burning),
-            "minecraft:cactus" | "minecraft:falling_stalactite" => (0.1, DamageEffects::Hurt),
+            "minecraft:cactus" | "minecraft:falling_stalactite" | "minecraft:mob_attack" => {
+                (0.1, DamageEffects::Hurt)
+            }
             "minecraft:on_fire" => (0.0, DamageEffects::Burning),
             "minecraft:fall" | "minecraft:stalagmite" | "minecraft:starve" | "minecraft:magic" => {
                 (0.0, DamageEffects::Hurt)
@@ -826,6 +909,123 @@ impl FallTracker {
             armor.refresh(inventory)?;
         }
         Ok(result)
+    }
+
+    /// Resolve the default shield before damage cooldown, then stage the hit
+    /// and equipment changes together. A rejected cooldown still damages the
+    /// shield, exactly as LivingEntity.hurtServer does.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn damage_with_shield(
+        &self,
+        amount: f32,
+        damage: &str,
+        hit: ShieldHit,
+        inventory: &mut PlayerInventory,
+        armor: &mut crate::equipment_attributes::ArmorTracker,
+        vitals: &mut PlayerVitals,
+        mode: GameMode,
+        rules: SurvivalRules,
+        cooldown: &mut DamageCooldown,
+        random: &mut native_core::random::LegacyRandom,
+        item_registry: Option<&native_resources::item_registry::ItemRegistry>,
+    ) -> Result<DamageOutcome> {
+        if amount <= 0.0 || self.shield_bypassed(damage)? {
+            return self.damage_with_equipment(
+                amount,
+                damage,
+                inventory,
+                armor,
+                vitals,
+                mode,
+                rules,
+                cooldown,
+                random,
+                item_registry,
+            );
+        }
+        ensure!(amount.is_finite(), "shield damage is not finite");
+        if vitals.health <= 0.0
+            || matches!(mode, GameMode::Creative | GameMode::Spectator)
+            || self.rule_prevents_damage(damage, rules)?
+            || self.immune_to_damage(inventory, damage)?
+            || (self.effects.fire_resistance.is_some()
+                && self.damage_tag("minecraft:is_fire", damage)?)
+        {
+            return Ok(DamageOutcome::default());
+        }
+        let item = inventory
+            .slot(hit.hand)
+            .context("blocking shield is missing")?;
+        ensure!(
+            item.id() == "minecraft:shield"
+                && item.components().get("minecraft:blocks_attacks").is_none()
+                && item.components().get("!minecraft:blocks_attacks").is_none(),
+            "unsupported blocking item component"
+        );
+        let blocked = shield_blocked_amount(amount, hit);
+        let remaining = amount - blocked;
+        let mut staged_inventory = inventory.clone();
+        let mut staged_random = random.clone();
+        if blocked >= 3.0 {
+            let wear = (1.0_f32 + blocked).floor() as i32;
+            staged_inventory.change_equipped_item_damage(
+                hit.hand,
+                wear,
+                false,
+                &mut staged_random,
+            )?;
+        }
+        let mut next_cooldown = *cooldown;
+        let bypass = self.damage_tag("minecraft:bypasses_cooldown", damage)?;
+        let fresh_hit = next_cooldown.ticks <= 10 || bypass;
+        let Some(accepted) = next_cooldown.accept_reduced(remaining, bypass) else {
+            if staged_inventory.revision() != inventory.revision() {
+                armor.value_for(&staged_inventory)?;
+                *inventory = staged_inventory;
+                armor.refresh(inventory)?;
+            }
+            *random = staged_random;
+            return Ok(DamageOutcome {
+                shield_used: true,
+                blocked_damage: blocked,
+                ..DamageOutcome::default()
+            });
+        };
+        if !self.damage_tag("minecraft:bypasses_armor", damage)? {
+            staged_inventory.damage_equipped_armor(
+                accepted,
+                damage,
+                &mut staged_random,
+                self.enchantments.as_deref(),
+                item_registry,
+            )?;
+        }
+        let changed = staged_inventory.revision() != inventory.revision();
+        let staged_armor = if changed {
+            Some(armor.value_for(&staged_inventory)?)
+        } else {
+            armor.value()
+        };
+        let mut final_vitals = *vitals;
+        let mut outcome = self.finish_damage(
+            accepted,
+            damage,
+            &staged_inventory,
+            staged_armor,
+            &mut final_vitals,
+            fresh_hit,
+        )?;
+        outcome.accepted = blocked == 0.0 || remaining > 0.0;
+        outcome.shield_used = true;
+        outcome.blocked_damage = blocked;
+        *inventory = staged_inventory;
+        *random = staged_random;
+        *vitals = final_vitals;
+        *cooldown = next_cooldown;
+        if changed {
+            armor.refresh(inventory)?;
+        }
+        Ok(outcome)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -930,6 +1130,8 @@ impl FallTracker {
             accepted: true,
             fresh_hit,
             health_damage,
+            shield_used: false,
+            blocked_damage: 0.0,
         })
     }
 }
@@ -937,6 +1139,10 @@ impl FallTracker {
 #[cfg(test)]
 #[path = "damage_rule_tests.rs"]
 mod damage_rule_tests;
+
+#[cfg(test)]
+#[path = "shield_damage_tests.rs"]
+mod shield_damage_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1299,7 +1505,8 @@ mod tests {
             DamageOutcome {
                 accepted: true,
                 fresh_hit: true,
-                health_damage: 1.0
+                health_damage: 1.0,
+                ..DamageOutcome::default()
             }
         );
         assert_eq!(
@@ -1307,7 +1514,8 @@ mod tests {
             DamageOutcome {
                 accepted: true,
                 fresh_hit: false,
-                health_damage: 3.0
+                health_damage: 3.0,
+                ..DamageOutcome::default()
             }
         );
         assert_eq!(
@@ -1321,7 +1529,8 @@ mod tests {
             DamageOutcome {
                 accepted: true,
                 fresh_hit: true,
-                health_damage: 0.0
+                health_damage: 0.0,
+                ..DamageOutcome::default()
             }
         );
         assert_eq!(vitals.health, 16.0);

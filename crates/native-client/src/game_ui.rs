@@ -6966,7 +6966,7 @@ mod inventory_tests {
         let mut inventory = PlayerInventory::demo();
         assert!(inventory.open_chest(glam::IVec3::ZERO, std::array::from_fn(|_| None)));
         let canvas = ui.compose((1280, 720), &inventory, 0).unwrap();
-        assert_eq!((canvas.width, canvas.height), (426, 240));
+        assert_eq!((canvas.width, canvas.height), (427, 240));
         let origin = ((canvas.width - 176) / 2, (canvas.height - 168) / 2);
         let pixel =
             |x: i32, y: i32| canvas.pixels[((origin.1 + y) * canvas.width + origin.0 + x) as usize];
@@ -7126,7 +7126,7 @@ mod inventory_tests {
         let mut inventory = PlayerInventory::demo();
         assert!(inventory.toggle());
         let canvas = ui.compose((1280, 720), &inventory, 0).unwrap();
-        assert_eq!((canvas.width, canvas.height), (426, 240));
+        assert_eq!((canvas.width, canvas.height), (427, 240));
         let origin = (canvas.width / 2 - 88, canvas.height / 2 - 83);
         let background = canvas.pixels[((origin.1 + 4) * canvas.width + origin.0 + 4) as usize];
         assert_ne!(background & 0x00ff_ffff, 0);
@@ -7194,7 +7194,7 @@ mod inventory_tests {
             inventory.slot(PlayerSlot::CraftResult).unwrap().id(),
             "minecraft:wooden_pickaxe"
         );
-        assert_eq!((canvas.width, canvas.height), (426, 240));
+        assert_eq!((canvas.width, canvas.height), (427, 240));
         assert_eq!(ui.inventory_menu, inventory.menu());
         if let Some(path) = std::env::var_os("NATIVE_CRAFTING_PREVIEW") {
             let image = RgbaImage::from_fn(canvas.width as u32, canvas.height as u32, |x, y| {

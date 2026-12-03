@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [features]
 worldgen-oracle = []
+terrain-benchmark = []
 
 [dependencies]
 anyhow.workspace = true
@@ -21,4 +22,9 @@ serde_json.workspace = true
 flate2.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 tempfile = "3.27"
+
+[[bench]]
+name = "terrain_generation"
+harness = false
+required-features = ["terrain-benchmark"]
 

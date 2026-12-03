@@ -67,9 +67,22 @@ impl BiomeZoomCache {
         ];
         let base = IVec3::new(shifted[0] >> 2, shifted[1] >> 2, shifted[2] >> 2);
         if self.base != Some(base) {
+            // Neighboring quart cells share up to four corners. Reuse their
+            // already computed offsets while preserving the exact corner order.
+            let previous_base = self.base;
+            let previous_offsets = self.offsets;
             for index in 0..8 {
                 let delta = IVec3::new((index >> 2) & 1, (index >> 1) & 1, index & 1);
-                self.offsets[index as usize] = offsets(self.seed, base + delta);
+                let corner = base + delta;
+                let previous_index = previous_base.and_then(|previous| {
+                    let relative = corner - previous;
+                    (relative.min_element() >= 0 && relative.max_element() <= 1)
+                        .then(|| ((relative.x << 2) | (relative.y << 1) | relative.z) as usize)
+                });
+                self.offsets[index as usize] = match previous_index {
+                    Some(previous) => previous_offsets[previous],
+                    None => offsets(self.seed, corner),
+                };
             }
             self.base = Some(base);
         }
@@ -164,6 +177,43 @@ mod tests {
                                 origin_z.wrapping_add(z),
                             );
                             assert_eq!(cache.quart_position(block), quart_position(seed, block));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_corners_match_seeded_offsets_after_all_adjacent_transitions() {
+        for seed in [0, 1, -1, i64::MIN, i64::MAX] {
+            let seed = obfuscate_seed(seed);
+            let mut cache = BiomeZoomCache::new(seed);
+            for origin in [
+                IVec3::ZERO,
+                IVec3::new(-17, -64, 31),
+                IVec3::new(i32::MIN, i32::MAX, i32::MIN),
+                IVec3::new(i32::MAX, i32::MIN, i32::MAX),
+            ] {
+                for dx in [-4i32, 0, 4] {
+                    for dy in [-4i32, 0, 4] {
+                        for dz in [-4i32, 0, 4] {
+                            cache.quart_position(origin);
+                            let block = IVec3::new(
+                                origin.x.wrapping_add(dx),
+                                origin.y.wrapping_add(dy),
+                                origin.z.wrapping_add(dz),
+                            );
+                            assert_eq!(cache.quart_position(block), quart_position(seed, block));
+                            let base = cache.base.unwrap();
+                            for index in 0..8 {
+                                let delta =
+                                    IVec3::new((index >> 2) & 1, (index >> 1) & 1, index & 1);
+                                assert_eq!(
+                                    cache.offsets[index as usize].map(f64::to_bits),
+                                    offsets(seed, base + delta).map(f64::to_bits)
+                                );
+                            }
                         }
                     }
                 }

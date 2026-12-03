@@ -21700,6 +21700,13 @@ impl LoadedSession {
         let Some(name) = self.world.state(id).map(|state| state.name.clone()) else {
             return;
         };
+        if matches!(
+            name.as_str(),
+            "minecraft:seagrass" | "minecraft:tall_seagrass"
+        ) {
+            self.finish_breaking_seagrass(relative, id);
+            return;
+        }
         if matches!(name.as_str(), "minecraft:chest" | "minecraft:trapped_chest") {
             self.finish_breaking_chest(relative, id);
             return;
@@ -21931,6 +21938,127 @@ impl LoadedSession {
                         .stream_errors
                         .push(format!("ore experience for {name}: {error:#}")),
                 }
+            }
+        }
+    }
+
+    /// Reproduce the player's water replacement and the distinct two-block
+    /// plant callback order. Untracked player effects still block a save.
+    fn finish_breaking_seagrass(&mut self, relative: IVec3, id: BlockStateId) {
+        let Some(original) = self.world.state(id).cloned() else {
+            return;
+        };
+        let Some(part) = seagrass_part(&original) else {
+            self.unresolved_seagrass_shape = true;
+            return;
+        };
+        let Some(absolute) = add(self.origin, relative) else {
+            self.unresolved_seagrass_shape = true;
+            return;
+        };
+        let hand = self
+            .inventory
+            .slot(crate::inventory::PlayerSlot::Storage(
+                self.inventory.selected(),
+            ))
+            .cloned();
+        let Some(properties) =
+            self.mining_properties_for(&original.name, mining::Material::Seagrass, hand.as_ref())
+        else {
+            return;
+        };
+        let creative = self.game_mode == GameMode::Creative;
+        if creative && !properties.can_destroy_in_creative {
+            return;
+        }
+        let water_state = state("minecraft:water", &[("level", "0")]);
+
+        if creative && part == SeagrassPart::Upper {
+            let Some(lower) = add(relative, IVec3::NEG_Y) else {
+                self.unresolved_seagrass_shape = true;
+                return;
+            };
+            let Cell::State(lower_id) =
+                cell(&self.world, self.origin, self.bounds, lower, self.states[0])
+            else {
+                self.unresolved_seagrass_shape = true;
+                return;
+            };
+            if self.world.state(lower_id).and_then(seagrass_part) == Some(SeagrassPart::Lower) {
+                // DoublePlantBlock removes the lower half with flag 35 before
+                // emitting the player's event for the upper half. Its shape
+                // callback can still drop the upper half without a player.
+                let Some(checked) = self.check_block_state(lower, &water_state, true, false) else {
+                    return;
+                };
+                let water = self.intern_block(water_state);
+                assert!(self.apply_block_set(lower, water, true, checked));
+                self.player_block_vibration("minecraft:block_destroy", relative, id);
+                return;
+            }
+        }
+
+        let Some(checked) = self.check_block_state(relative, &water_state, true, false) else {
+            return;
+        };
+        if !creative {
+            // Validate every branch before any world or item mutation. Tall
+            // seagrass drops during playerWillDestroy, before shape callbacks;
+            // short seagrass drops later from playerDestroy.
+            let Ok((_, checkpoint)) = self.stage_block_loot(&original, hand.as_ref(), true) else {
+                return;
+            };
+            self.rollback_block_loot(checkpoint);
+            if part != SeagrassPart::Short {
+                let (drops, _) = self
+                    .stage_block_loot(&original, hand.as_ref(), true)
+                    .expect("preflighted seagrass loot remains evaluable");
+                self.dropped_items.drop_block_resources(
+                    absolute,
+                    drops,
+                    None,
+                    self.block_drops,
+                    &mut self.level_random,
+                );
+            }
+        }
+
+        let water = self.intern_block(water_state);
+        self.player_block_vibration("minecraft:block_destroy", relative, id);
+        assert!(self.apply_block_set(relative, water, true, checked));
+        if !creative {
+            let used_tool = hand
+                .as_ref()
+                .filter(|item| !mining::basic_hand(Some(item)))
+                .map(crate::inventory::ItemStack::id);
+            if let Some(statistics) = &mut self.player_statistics
+                && statistics.is_valid()
+                && let Err(error) =
+                    statistics.mined_block(self.player_uuid, &original.name, used_tool)
+            {
+                self.stream_errors
+                    .push(format!("mining statistics: {error:#}"));
+            }
+            if let Some(scoreboard) = &mut self.scoreboard
+                && scoreboard.is_valid()
+                && let Err(error) =
+                    scoreboard.mined_block(self.player_uuid, &original.name, used_tool)
+            {
+                self.stream_errors
+                    .push(format!("mining scoreboard: {error:#}"));
+            }
+            self.vitals.add_exhaustion(0.005);
+            if part == SeagrassPart::Short && properties.correct_for_drops {
+                let (drops, _) = self
+                    .stage_block_loot(&original, hand.as_ref(), true)
+                    .expect("preflighted seagrass loot remains evaluable");
+                self.dropped_items.drop_block_resources(
+                    absolute,
+                    drops,
+                    None,
+                    self.block_drops,
+                    &mut self.level_random,
+                );
             }
         }
     }
@@ -22744,17 +22872,27 @@ impl LoadedSession {
         notify: bool,
         allow_banner_removal: bool,
     ) -> Option<BlockSetCheck> {
-        let replacement = self.world.state(id)?.clone();
-        let checked = self.check_block_set_without_door(
+        self.check_block_state(
             relative,
-            &replacement,
+            self.world.state(id)?,
             notify,
             allow_banner_removal,
-        )?;
-        if notify && !self.door_cascade_safe(relative, &replacement) {
+        )
+    }
+
+    fn check_block_state(
+        &self,
+        relative: IVec3,
+        replacement: &BlockState,
+        notify: bool,
+        allow_banner_removal: bool,
+    ) -> Option<BlockSetCheck> {
+        let checked =
+            self.check_block_set_without_door(relative, replacement, notify, allow_banner_removal)?;
+        if notify && !self.door_cascade_safe(relative, replacement) {
             return None;
         }
-        if notify && !self.seagrass_cascade_safe(relative, &replacement) {
+        if notify && !self.seagrass_cascade_safe(relative, replacement) {
             return None;
         }
         Some(checked)

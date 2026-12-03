@@ -32,6 +32,20 @@ fn shield_awards(outcome: DamageOutcome, broke: bool) -> Result<([Award; 3], usi
     Ok((awards, count))
 }
 
+/// `ItemStack.mineBlock` awards a tool-use statistic before the block's
+/// `playerDestroy` callback awards its mined statistic.
+fn mining_awards<'a>(
+    block: &'a str,
+    used_tool: Option<&'a str>,
+) -> Vec<(StatisticType, &'a str, i32)> {
+    let mut awards = Vec::with_capacity(2);
+    if let Some(tool) = used_tool {
+        awards.push((StatisticType::Used, tool, 1));
+    }
+    awards.push((StatisticType::Mined, block, 1));
+    awards
+}
+
 #[derive(Clone)]
 pub(crate) struct SessionScoreboard {
     uuid: [i32; 4],
@@ -83,6 +97,22 @@ impl SessionScoreboard {
         }
         result
     }
+
+    pub(crate) fn mined_block(
+        &mut self,
+        uuid: Option<[i32; 4]>,
+        block: &str,
+        used_tool: Option<&str>,
+    ) -> Result<()> {
+        let result = self.validate(uuid).and_then(|()| {
+            self.data
+                .award(self.owner.as_deref(), &mining_awards(block, used_tool))
+        });
+        if result.is_err() {
+            self.valid = false;
+        }
+        result
+    }
 }
 
 #[derive(Clone)]
@@ -127,6 +157,28 @@ impl SessionStatistics {
         broke: bool,
     ) -> Result<()> {
         let result = self.shield_hit_inner(uuid, outcome, broke);
+        if result.is_err() {
+            self.valid = false;
+        }
+        result
+    }
+
+    pub(crate) fn mined_block(
+        &mut self,
+        uuid: Option<[i32; 4]>,
+        block: &str,
+        used_tool: Option<&str>,
+    ) -> Result<()> {
+        let result = self.validate(uuid).and_then(|()| {
+            let awards = mining_awards(block, used_tool);
+            for &(kind, value, _) in &awards {
+                self.data.value(kind, value)?;
+            }
+            for (kind, value, amount) in awards {
+                self.data.increment(kind, value, amount)?;
+            }
+            Ok(())
+        });
         if result.is_err() {
             self.valid = false;
         }

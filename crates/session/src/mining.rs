@@ -92,6 +92,7 @@ pub enum Material {
     Snow,
     SnowBlock,
     Crop,
+    Seagrass,
     HoneyBlock,
     DirtPath,
     Stone,
@@ -187,6 +188,7 @@ impl Material {
             | "minecraft:carrots"
             | "minecraft:potatoes"
             | "minecraft:beetroots" => Some(Self::Crop),
+            "minecraft:seagrass" | "minecraft:tall_seagrass" => Some(Self::Seagrass),
             "minecraft:honey_block" => Some(Self::HoneyBlock),
             "minecraft:stone" => Some(Self::Stone),
             "minecraft:stone_bricks" => Some(Self::StoneBricks),
@@ -273,7 +275,7 @@ impl Material {
             Self::DirtPath => 0.65,
             Self::Snow => 0.1,
             Self::SnowBlock => 0.2,
-            Self::HoneyBlock | Self::Crop => 0.0,
+            Self::HoneyBlock | Self::Crop | Self::Seagrass => 0.0,
             Self::RedstoneLamp => 0.3,
             Self::Ladder => 0.4,
             Self::Banner => 1.0,
@@ -957,6 +959,24 @@ impl Mining {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seagrass_mining_starts_and_finishes_in_one_survival_tick() {
+        for name in ["minecraft:seagrass", "minecraft:tall_seagrass"] {
+            let material = Material::from_block_name(name).unwrap();
+            assert_eq!(material, Material::Seagrass);
+            assert_eq!(material.hardness(), 0.0);
+            let position = IVec3::new(8, 10, 8);
+            let mut mining = Mining::default();
+            let candidate = Candidate {
+                position,
+                material: Some(material),
+                tags: None,
+                custom: None,
+            };
+            assert_eq!(mining.press(Some(candidate), None, false), Some(position));
+        }
+    }
     use native_persistence::nbt::Tag;
 
     fn candidate(position: IVec3, material: Material) -> Candidate {

@@ -379,6 +379,412 @@ fn seagrass_cascade_rejects_unverified_effects_before_support_changes() {
     }
 }
 
+fn seagrass_player_scoreboard() -> native_persistence::scoreboard::Scoreboard {
+    use native_persistence::nbt::{NamedTag, Tag, TagType};
+    let objectives = [
+        ("short", "minecraft.mined:minecraft.seagrass"),
+        ("tall", "minecraft.mined:minecraft.tall_seagrass"),
+        ("shears", "minecraft.used:minecraft.shears"),
+    ]
+    .into_iter()
+    .map(|(name, criterion)| {
+        Tag::Compound(vec![
+            ("Name".into(), Tag::String(name.into())),
+            ("CriteriaName".into(), Tag::String(criterion.into())),
+        ])
+    })
+    .collect();
+    native_persistence::scoreboard::Scoreboard::read(Some(NamedTag {
+        name: "".into(),
+        value: Tag::Compound(vec![
+            ("DataVersion".into(), Tag::Int(5023)),
+            (
+                "data".into(),
+                Tag::Compound(vec![(
+                    "Objectives".into(),
+                    Tag::List {
+                        element_type: TagType::Compound,
+                        values: objectives,
+                    },
+                )]),
+            ),
+        ]),
+    }))
+    .unwrap()
+}
+
+fn seagrass_player_fixture(part: u8, creative: bool, shears: bool) -> (LoadedSession, IVec3) {
+    use crate::inventory::{ItemStack, PlayerInventory, PlayerSlot};
+    use native_persistence::nbt::Tag;
+    let (mut session, plant) = seagrass_cascade_fixture(part != 0, true);
+    session.game_mode = if creative {
+        GameMode::Creative
+    } else {
+        GameMode::Survival
+    };
+    session.set_block_drops(true);
+    if shears {
+        let mut inventory = PlayerInventory::default();
+        assert!(inventory.set_slot(
+            PlayerSlot::Storage(0),
+            ItemStack::new("minecraft:shears".into(), 1, 1, Tag::Compound(vec![]))
+        ));
+        session.set_player_inventory(inventory);
+    }
+    let uuid = [1, 2, 3, 4];
+    session.set_player_uuid(Some(uuid));
+    session
+        .restore_player_statistics(
+            uuid,
+            native_persistence::statistics::PlayerStatistics::read(None).unwrap(),
+        )
+        .unwrap();
+    session
+        .restore_scoreboard(uuid, Some("Alex".into()), seagrass_player_scoreboard())
+        .unwrap();
+    (session, if part == 2 { plant + IVec3::Y } else { plant })
+}
+
+#[test]
+fn player_breaks_seagrass_with_water_loot_statistics_and_exhaustion() {
+    use native_persistence::statistics::StatisticType;
+    for part in 0..3 {
+        for creative in [false, true] {
+            for shears in [false, true] {
+                let (mut session, target) = seagrass_player_fixture(part, creative, shears);
+                let before_exhaustion = session.vitals.exhaustion;
+                let before_tool = session
+                    .inventory
+                    .slot(crate::inventory::PlayerSlot::Storage(0))
+                    .cloned();
+                session.finish_breaking(session.origin + target);
+                assert_eq!(
+                    session
+                        .inventory
+                        .slot(crate::inventory::PlayerSlot::Storage(0)),
+                    before_tool.as_ref()
+                );
+                let plant = if part == 2 { target - IVec3::Y } else { target };
+                for offset in 0..=i32::from(part != 0) {
+                    let absolute = session.origin + plant + IVec3::Y * offset;
+                    let state = session
+                        .world
+                        .block(absolute.x, absolute.y, absolute.z)
+                        .unwrap();
+                    assert_eq!(state.name, "minecraft:water", "{part} {creative} {shears}");
+                    assert_eq!(state.properties.get("level").map(String::as_str), Some("0"));
+                }
+                let expected_drops = usize::from(!creative) + usize::from(part != 0);
+                assert_eq!(
+                    session.dropped_items.snapshot().len(),
+                    expected_drops,
+                    "{part} {creative} {shears}"
+                );
+                let name = if part == 0 {
+                    "minecraft:seagrass"
+                } else {
+                    "minecraft:tall_seagrass"
+                };
+                let objective = if part == 0 { "short" } else { "tall" };
+                let stats = &session.player_statistics.as_ref().unwrap().data;
+                let scoreboard = &session.scoreboard.as_ref().unwrap().data;
+                assert_eq!(
+                    stats.value(StatisticType::Mined, name).unwrap(),
+                    i32::from(!creative)
+                );
+                assert_eq!(
+                    stats
+                        .value(StatisticType::Used, "minecraft:shears")
+                        .unwrap(),
+                    i32::from(!creative && shears)
+                );
+                assert_eq!(
+                    scoreboard.score("Alex", objective),
+                    (!creative).then_some(1)
+                );
+                assert_eq!(
+                    scoreboard.score("Alex", "shears"),
+                    (!creative && shears).then_some(1)
+                );
+                assert_eq!(
+                    session.vitals.exhaustion,
+                    before_exhaustion + if creative { 0.0 } else { 0.005 }
+                );
+                // The player's other effects are not yet fully tracked for saving.
+                assert!(session.unresolved_seagrass_shape);
+            }
+        }
+    }
+}
+
+#[test]
+fn player_break_command_mines_seagrass_in_one_tick() {
+    use crate::inventory::{ItemStack, PlayerInventory, PlayerSlot};
+    use native_persistence::nbt::Tag;
+
+    let mut session = super::tests::session();
+    session.set_random_tick_speed(0);
+    session.set_game_mode(GameMode::Survival);
+    session.set_block_drops(true);
+    session.set_block_loot(Arc::new(
+        native_resources::loot::BlockLootTables::load(&mut SeagrassLoot { tall: true }).unwrap(),
+    ));
+    let mut inventory = PlayerInventory::default();
+    assert!(inventory.set_slot(
+        PlayerSlot::Storage(0),
+        ItemStack::new("minecraft:shears".into(), 1, 1, Tag::Compound(vec![]))
+    ));
+    session.set_player_inventory(inventory);
+    let target = IVec3::new(8, 2, 7);
+    set_raw(
+        &mut session,
+        target - IVec3::Y,
+        state("minecraft:stone", &[]),
+    );
+    set_raw(&mut session, target, state("minecraft:seagrass", &[]));
+    assert_eq!(session.ray_hit().unwrap().position, target);
+
+    session.submit_command(PlayerCommand::Break);
+    session.update(TICK);
+
+    let absolute = session.origin + target;
+    let block = session
+        .world
+        .block(absolute.x, absolute.y, absolute.z)
+        .unwrap();
+    assert_eq!(block.name, "minecraft:water");
+    assert_eq!(block.properties.get("level").map(String::as_str), Some("0"));
+    assert_eq!(session.dropped_items.snapshot().len(), 1);
+}
+
+#[test]
+fn player_seagrass_break_waits_for_missing_loot_without_mutating_state() {
+    use native_persistence::statistics::StatisticType;
+    for (part, creative) in [(0, false), (1, false), (1, true), (2, true)] {
+        let (mut session, target) = seagrass_player_fixture(part, creative, true);
+        session.loot = None;
+        let before = Arc::clone(&session.world);
+        let mut random = session.level_random.clone();
+        let exhaustion = session.vitals.exhaustion;
+        session.finish_breaking(session.origin + target);
+        assert!(Arc::ptr_eq(&before, &session.world), "{part} {creative}");
+        assert!(session.fluid_ticks.is_empty());
+        assert!(session.dropped_items.snapshot().is_empty());
+        assert_eq!(session.vitals.exhaustion, exhaustion);
+        assert_eq!(session.level_random.next_int(), random.next_int());
+        let stats = &session.player_statistics.as_ref().unwrap().data;
+        assert_eq!(
+            stats
+                .value(StatisticType::Used, "minecraft:shears")
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            stats
+                .value(StatisticType::Mined, "minecraft:tall_seagrass")
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            stats
+                .value(StatisticType::Mined, "minecraft:seagrass")
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
+fn mining_scoreboard_without_a_player_name_blocks_a_save_draft() {
+    use crate::player_statistics::SessionScoreboard;
+    let (mut session, target) = seagrass_player_fixture(0, false, true);
+    session.scoreboard =
+        Some(SessionScoreboard::new([1, 2, 3, 4], None, seagrass_player_scoreboard()).unwrap());
+    session.finish_breaking(session.origin + target);
+    let scoreboard = session.scoreboard.as_ref().unwrap();
+    assert!(!scoreboard.is_valid());
+    assert!(!scoreboard.data.is_dirty());
+    assert!(scoreboard.validate(session.player_uuid).is_err());
+    assert!(session.unresolved_seagrass_shape);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn player_seagrass_breaks_match_java_states_ticks_and_statistics() {
+    use native_persistence::statistics::StatisticType;
+    let rows = crate::worldgen::postprocessing_java_results(
+        "SeagrassPlayerBreakOracle",
+        include_str!("../tests/java/SeagrassPlayerBreakOracle.java"),
+        &[],
+    );
+    assert_eq!(rows.len(), 6);
+    for line in rows {
+        let expected: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let part = expected["part"].as_u64().unwrap() as u8;
+        let creative = expected["creative"].as_bool().unwrap();
+        let (mut session, target) = seagrass_player_fixture(part, creative, true);
+        let before_exhaustion = session.vitals.exhaustion;
+        session.finish_breaking(session.origin + target);
+        let plant = if part == 2 { target - IVec3::Y } else { target };
+        let names: Vec<_> = [0, 1]
+            .into_iter()
+            .map(|offset| {
+                let absolute = session.origin + plant + IVec3::Y * offset;
+                session
+                    .world
+                    .block(absolute.x, absolute.y, absolute.z)
+                    .unwrap()
+                    .name
+                    .clone()
+            })
+            .collect();
+        assert_eq!(serde_json::json!(names), expected["states"], "{line}");
+        let mut ticks = session
+            .fluid_ticks
+            .iter()
+            .map(|(order, tick)| {
+                let key = tick.key;
+                (
+                    order.2,
+                    serde_json::json!([
+                        key.x - session.origin.x,
+                        key.y - session.origin.y,
+                        key.z - session.origin.z,
+                        order.0 - session.scheduled_tick(),
+                        if key.source {
+                            "minecraft:water"
+                        } else {
+                            "minecraft:flowing_water"
+                        },
+                    ]),
+                )
+            })
+            .collect::<Vec<_>>();
+        ticks.sort_by_key(|(order, _)| *order);
+        let ticks: Vec<_> = ticks.into_iter().map(|(_, tick)| tick).collect();
+        assert_eq!(serde_json::json!(ticks), expected["fluidTicks"], "{line}");
+        let expected_drops =
+            expected["automaticLoot"].as_array().unwrap().len() + usize::from(!creative);
+        assert_eq!(
+            session.dropped_items.snapshot().len(),
+            expected_drops,
+            "{line}"
+        );
+        if !creative {
+            let stats = &session.player_statistics.as_ref().unwrap().data;
+            let board = &session.scoreboard.as_ref().unwrap().data;
+            let block = if part == 0 {
+                "minecraft:seagrass"
+            } else {
+                "minecraft:tall_seagrass"
+            };
+            let objective = if part == 0 { "short" } else { "tall" };
+            assert_eq!(
+                stats
+                    .value(StatisticType::Used, "minecraft:shears")
+                    .unwrap(),
+                1
+            );
+            assert_eq!(stats.value(StatisticType::Mined, block).unwrap(), 1);
+            assert_eq!(board.score("Alex", "shears"), Some(1));
+            assert_eq!(board.score("Alex", objective), Some(1));
+            assert_eq!(
+                expected["shearsAwards"][0],
+                "minecraft.used:minecraft.shears"
+            );
+            assert_eq!(
+                expected["shearsAwards"][1],
+                format!("minecraft.mined:{}", block.replace(':', "."))
+            );
+            let expected_exhaustion = expected["exhaustion"].as_f64().unwrap() as f32;
+            assert!(
+                (session.vitals.exhaustion - before_exhaustion - expected_exhaustion).abs() < 1e-6
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn player_seagrass_loot_and_random_streams_match_java() {
+    struct CustomLoot;
+    impl ResourceProvider for CustomLoot {
+        fn read_asset(&mut self, _: &str) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn read_data(&mut self, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok((path.ends_with("/blocks/seagrass.json") || path.ends_with("/blocks/tall_seagrass.json"))
+                .then(|| br#"{"type":"minecraft:block","random_sequence":"example:shared","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:seagrass"},{"type":"minecraft:item","name":"minecraft:kelp"}]}]}"#.to_vec()))
+        }
+    }
+    let rows = crate::worldgen::postprocessing_java_results(
+        "SeagrassPlayerLootOracle",
+        include_str!("../tests/java/SeagrassPlayerLootOracle.java"),
+        &[],
+    );
+    assert_eq!(rows.len(), 240);
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let mut resources = native_resources::packs::ResourceStack::open(&game).unwrap();
+    let loot = Arc::new(native_resources::loot::BlockLootTables::load(&mut resources).unwrap());
+    let custom_loot =
+        Arc::new(native_resources::loot::BlockLootTables::load(&mut CustomLoot).unwrap());
+    for line in rows {
+        let expected: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let seed = expected["seed"].as_i64().unwrap();
+        let part = expected["part"].as_u64().unwrap() as u8;
+        let creative = expected["creative"].as_bool().unwrap();
+        let shears = expected["shears"].as_bool().unwrap();
+        let enabled = expected["enabled"].as_bool().unwrap();
+        let custom = expected["custom"].as_bool().unwrap();
+        let (mut session, target) = seagrass_player_fixture(part, creative, shears);
+        session.set_block_loot(Arc::clone(if custom { &custom_loot } else { &loot }));
+        session.set_block_drops(enabled);
+        session.level_random = native_core::random::LegacyRandom::new(9182);
+        session
+            .set_random_sequences(
+                seed,
+                native_persistence::random_sequences::RandomSequences::read(None).unwrap(),
+            )
+            .unwrap();
+        session.finish_breaking(session.origin + target);
+        let drops: Vec<_> = session
+            .dropped_items
+            .snapshot()
+            .iter()
+            .map(|item| serde_json::json!([item.stack.id(), item.stack.count()]))
+            .collect();
+        assert_eq!(serde_json::json!(drops), expected["drops"], "{line}");
+        let sequence = if custom {
+            "example:shared"
+        } else if part == 0 {
+            "minecraft:blocks/seagrass"
+        } else {
+            "minecraft:blocks/tall_seagrass"
+        };
+        let sequences = &session.random_sequences.as_ref().unwrap().data;
+        assert_eq!(
+            sequences.is_dirty(),
+            expected["touched"].as_bool().unwrap(),
+            "{line}"
+        );
+        let mut random = sequences.get(sequence, seed).unwrap();
+        assert_eq!(
+            random.next_long(),
+            expected["sequenceNext"].as_i64().unwrap(),
+            "{line}"
+        );
+        assert_eq!(
+            session.level_random.clone().next_double().to_bits(),
+            expected["levelNext"].as_f64().unwrap().to_bits(),
+            "{line}"
+        );
+    }
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]

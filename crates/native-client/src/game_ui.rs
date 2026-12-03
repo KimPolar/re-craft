@@ -3152,8 +3152,30 @@ impl GameUi {
         let hands = &snapshot.first_person;
         let main = hands.main.item.as_deref();
         let off = hands.off.item.as_deref();
-        let main_model = main.and_then(|item| self.held_models.get_item(item));
-        let off_model = off.and_then(|item| self.held_models.get_item(item));
+        let using = |hand, displayed: &ItemStack, slot| {
+            hands.item_use.is_some_and(|usage| usage.hand == hand)
+                && inventory.slot(slot) == Some(displayed)
+        };
+        let main_model = main.and_then(|item| {
+            self.held_models.get_item_in_use(
+                item,
+                using(
+                    native_session::animation::Hand::Main,
+                    item,
+                    PlayerSlot::Storage(inventory.selected()),
+                ),
+            )
+        });
+        let off_model = off.and_then(|item| {
+            self.held_models.get_item_in_use(
+                item,
+                using(
+                    native_session::animation::Hand::Off,
+                    item,
+                    PlayerSlot::Offhand,
+                ),
+            )
+        });
         renderer.update_first_person(FirstPersonInput {
             skin: Arc::clone(&self.skin),
             main_left: self.assets.main_hand_left,

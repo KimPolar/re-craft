@@ -136,8 +136,10 @@ struct ModelKey {
     dye: Option<u32>,
     potion_color: Option<u32>,
     banner_patterns: Option<Vec<crate::banner_item::Layer>>,
+    shield_base_color: Option<Option<u32>>,
     glint: bool,
     lodestone_tracker: bool,
+    using_item: bool,
     /// Raw numeric-property bits. A missing owner yields zero in Java.
     compass_angle: u32,
 }
@@ -150,8 +152,10 @@ impl ModelKey {
             dye: None,
             potion_color: None,
             banner_patterns: Some(Vec::new()),
+            shield_base_color: Some(None),
             glint: false,
             lodestone_tracker: false,
+            using_item: false,
             compass_angle: 0.0_f32.to_bits(),
         }
     }
@@ -178,6 +182,7 @@ impl ModelKey {
             dye,
             potion_color: native_session::survival::potion_color(item.components()),
             banner_patterns: crate::banner_item::patterns(item.components()),
+            shield_base_color: crate::banner_item::base_color(item.components()),
             glint: item.has_glint(),
             lodestone_tracker: item
                 .components()
@@ -187,47 +192,55 @@ impl ModelKey {
                     .components()
                     .get("!minecraft:lodestone_tracker")
                     .is_none(),
+            using_item: false,
             compass_angle: 0.0_f32.to_bits(),
         }
     }
 }
 
-fn selected_model<'a>(mut entry: &'a Value, key: &ModelKey) -> Result<&'a Value> {
+fn selected_model<'a>(entry: &'a Value, key: &ModelKey) -> Result<&'a Value> {
+    selected_model_with_transformations(entry, key).map(|(model, _)| model)
+}
+
+fn selected_model_with_transformations<'a>(
+    mut entry: &'a Value,
+    key: &ModelKey,
+) -> Result<(&'a Value, Vec<&'a Value>)> {
+    let mut transformations = Vec::new();
     for _ in 0..32 {
+        if let Some(transformation) = entry.get("transformation") {
+            transformations.push(transformation);
+        }
         match entry.get("type").and_then(Value::as_str) {
             Some("minecraft:model" | "model" | "minecraft:special" | "special") => {
-                return Ok(entry);
+                return Ok((entry, transformations));
             }
             Some("minecraft:condition" | "condition") => {
-                ensure!(
-                    matches!(
-                        entry.get("property").and_then(Value::as_str),
-                        Some("minecraft:has_component" | "has_component")
-                    ),
-                    "unsupported item condition"
-                );
-                ensure!(
-                    matches!(
-                        entry.get("component").and_then(Value::as_str),
-                        Some("minecraft:lodestone_tracker" | "lodestone_tracker")
-                    ),
-                    "unsupported item condition component"
-                );
-                let ignore_default = match entry.get("ignore_default") {
-                    None => false,
-                    Some(Value::Bool(value)) => *value,
-                    _ => bail!("invalid ignore_default"),
+                let condition = match entry.get("property").and_then(Value::as_str) {
+                    Some("minecraft:using_item" | "using_item") => key.using_item,
+                    Some("minecraft:has_component" | "has_component") => {
+                        ensure!(
+                            matches!(
+                                entry.get("component").and_then(Value::as_str),
+                                Some("minecraft:lodestone_tracker" | "lodestone_tracker")
+                            ),
+                            "unsupported item condition component"
+                        );
+                        let ignore_default = match entry.get("ignore_default") {
+                            None => false,
+                            Some(Value::Bool(value)) => *value,
+                            _ => bail!("invalid ignore_default"),
+                        };
+                        ensure!(
+                            !ignore_default || key.id == "minecraft:compass",
+                            "unknown component prototype"
+                        );
+                        key.lodestone_tracker
+                    }
+                    _ => bail!("unsupported item condition"),
                 };
-                ensure!(
-                    !ignore_default || key.id == "minecraft:compass",
-                    "unknown component prototype"
-                );
                 entry = entry
-                    .get(if key.lodestone_tracker {
-                        "on_true"
-                    } else {
-                        "on_false"
-                    })
+                    .get(if condition { "on_true" } else { "on_false" })
                     .context("item condition has no selected model")?;
             }
             Some("minecraft:range_dispatch" | "range_dispatch") => {
@@ -591,6 +604,32 @@ impl Loader {
         Ok((body, Arc::new(flag)))
     }
 
+    fn shield_texture(
+        &mut self,
+        base_color: Option<u32>,
+        patterns: &[crate::banner_item::Layer],
+    ) -> Result<Arc<RgbaImage>> {
+        if base_color.is_none() && patterns.is_empty() {
+            return self.texture(&ResourceId::parse(
+                "minecraft:entity/shield/shield_base_nopattern",
+            )?);
+        }
+        let base = self.texture(&ResourceId::parse("minecraft:entity/shield/shield_base")?)?;
+        let mut shield = base.as_ref().clone();
+        let mask = self.texture(&ResourceId::parse("minecraft:entity/shield/base")?)?;
+        crate::banner_item::overlay(&mut shield, &mask, base_color.unwrap_or(0xf9fffe))?;
+        for layer in patterns {
+            let asset = crate::banner_item::asset_id(&mut self.stack, &layer.pattern)?;
+            let sprite = ResourceId {
+                namespace: asset.namespace,
+                path: format!("entity/shield/{}", asset.path),
+            };
+            let texture = self.texture(&sprite)?;
+            crate::banner_item::overlay(&mut shield, &texture, layer.color)?;
+        }
+        Ok(Arc::new(shield))
+    }
+
     /// Resolve generated item sprites such as armor trims through the active
     /// atlas sources and palette textures instead of assuming a PNG exists.
     fn paletted_item_texture(&mut self, id: &ResourceId) -> Result<Option<RgbaImage>> {
@@ -690,7 +729,10 @@ impl Loader {
             .read_asset(&path)?
             .with_context(|| format!("missing {path}"))?;
         let definition: Value = serde_json::from_slice(&bytes)?;
-        let entry = selected_model(definition.get("model").context("missing item model")?, key)?;
+        let (entry, transformations) = selected_model_with_transformations(
+            definition.get("model").context("missing item model")?,
+            key,
+        )?;
         let special = matches!(
             entry.get("type").and_then(Value::as_str),
             Some("minecraft:special" | "special")
@@ -736,36 +778,52 @@ impl Loader {
             && gui.translation == Vec3::ZERO
             && gui.scale == Vec3::ONE;
         let mut gui_glint_quads = (key.glint && !flat_gui && !special).then(Vec::new);
+        let mut shield = false;
         if special {
             let special_model = entry.get("model").context("missing special model")?;
-            ensure!(
-                matches!(
-                    special_model.get("type").and_then(Value::as_str),
-                    Some("minecraft:banner" | "banner")
-                ),
-                "unsupported special item renderer"
-            );
-            let color = crate::banner_item::color(
-                special_model
-                    .get("color")
-                    .and_then(Value::as_str)
-                    .context("missing banner color")?,
-            )
-            .context("invalid banner color")?;
             let patterns = key
                 .banner_patterns
                 .as_ref()
                 .context("invalid banner pattern components")?;
-            let (body_texture, flag_texture) = self.banner_textures(color, patterns)?;
-            let (body, flag) = crate::banner_item::geometry(entry.get("transformation"))?;
-            for (geometry, texture) in [(body, body_texture), (flag, flag_texture)] {
-                quads.extend(geometry.into_iter().map(|quad| TexturedQuad {
-                    vertices: quad.vertices,
-                    normal: quad.normal,
-                    texture: Arc::clone(&texture),
-                    tint: [1.; 3],
-                    layer: 0,
-                }));
+            match special_model.get("type").and_then(Value::as_str) {
+                Some("minecraft:banner" | "banner") => {
+                    let color = crate::banner_item::color(
+                        special_model
+                            .get("color")
+                            .and_then(Value::as_str)
+                            .context("missing banner color")?,
+                    )
+                    .context("invalid banner color")?;
+                    let (body_texture, flag_texture) = self.banner_textures(color, patterns)?;
+                    let (body, flag) = crate::banner_item::geometry(entry.get("transformation"))?;
+                    for (geometry, texture) in [(body, body_texture), (flag, flag_texture)] {
+                        quads.extend(geometry.into_iter().map(|quad| TexturedQuad {
+                            vertices: quad.vertices,
+                            normal: quad.normal,
+                            texture: Arc::clone(&texture),
+                            tint: [1.; 3],
+                            layer: 0,
+                        }));
+                    }
+                }
+                Some("minecraft:shield" | "shield") => {
+                    shield = true;
+                    let base_color = key.shield_base_color.context("invalid shield base color")?;
+                    let texture = self.shield_texture(base_color, patterns)?;
+                    let mut geometry = crate::banner_item::shield_geometry();
+                    crate::banner_item::transform_geometry(&mut geometry, &transformations)?;
+                    quads.extend(geometry.into_iter().map(|quad| TexturedQuad {
+                        vertices: quad.vertices,
+                        normal: quad.normal,
+                        texture: Arc::clone(&texture),
+                        tint: [1.; 3],
+                        layer: 0,
+                    }));
+                    if key.glint {
+                        glint_materials.push((texture, None));
+                    }
+                }
+                _ => bail!("unsupported special item renderer"),
             }
         } else if model.generated {
             let textures = model
@@ -860,7 +918,7 @@ impl Loader {
             quads,
             particle_texture,
             numeric_item_id,
-            glint: key.glint && !special,
+            glint: key.glint && (!special || shield),
             glint_materials,
             right,
             left,
@@ -1358,7 +1416,31 @@ impl ItemModelCache {
         item: &ItemStack,
         seed: i32,
     ) -> Option<Arc<HeldModel>> {
+        self.get_item_with_state(item, seed, false)
+    }
+
+    pub(crate) fn get_item_in_use(
+        &mut self,
+        item: &ItemStack,
+        using_item: bool,
+    ) -> Option<Arc<HeldModel>> {
+        let model = self.get_item_with_state(item, 0, using_item);
+        if model.is_none() && using_item {
+            // Keep the hand visible until the worker has baked the active variant.
+            self.get_item_with_state(item, 0, false)
+        } else {
+            model
+        }
+    }
+
+    fn get_item_with_state(
+        &mut self,
+        item: &ItemStack,
+        seed: i32,
+        using_item: bool,
+    ) -> Option<Arc<HeldModel>> {
         let mut key = ModelKey::from_item(item);
+        key.using_item = using_item;
         if let Some(definition) = self.compass.definitions.get(&key.id)
             && let Some(branch) = compass_range_branch(definition, &key)
             && let Some(context) = self.compass.context.as_ref()
@@ -1768,6 +1850,28 @@ mod tests {
             selected_model(&definition, &key).unwrap()["model"],
             "linked"
         );
+    }
+
+    #[test]
+    fn using_item_selects_the_matching_branch_and_keeps_parent_transforms() {
+        let definition = serde_json::json!({
+            "type": "minecraft:condition", "property": "minecraft:using_item",
+            "transformation": {"scale": [1, -1, -1]},
+            "on_false": {"type": "minecraft:special", "base": "minecraft:item/shield",
+                         "model": {"type": "minecraft:shield"}},
+            "on_true": {"type": "minecraft:special", "base": "minecraft:item/shield_blocking",
+                        "transformation": {"translation": [1, 0, 0]},
+                        "model": {"type": "minecraft:shield"}}
+        });
+        let mut key = ModelKey::plain("minecraft:shield");
+        let (normal, transforms) = selected_model_with_transformations(&definition, &key).unwrap();
+        assert_eq!(normal["base"], "minecraft:item/shield");
+        assert_eq!(transforms.len(), 1);
+        key.using_item = true;
+        let (blocking, transforms) =
+            selected_model_with_transformations(&definition, &key).unwrap();
+        assert_eq!(blocking["base"], "minecraft:item/shield_blocking");
+        assert_eq!(transforms.len(), 2);
     }
 
     #[test]
@@ -2211,6 +2315,241 @@ public class PaletteOracle {
             stack.push_pack(path).unwrap();
         }
         Loader::from_stack(stack)
+    }
+
+    #[test]
+    #[ignore = "requires the locally installed Minecraft 26.3 assets"]
+    fn shields_render_plain_and_patterns_with_resource_pack_overrides() {
+        use native_persistence::nbt::TagType;
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let item = |components| {
+            ItemStack::new("minecraft:shield".into(), 1, 1, Tag::Compound(components)).unwrap()
+        };
+        let plain = item(vec![]);
+        let colored = item(vec![(
+            "minecraft:base_color".into(),
+            Tag::String("blue".into()),
+        )]);
+        let patterned = item(vec![
+            ("minecraft:base_color".into(), Tag::String("blue".into())),
+            (
+                "minecraft:banner_patterns".into(),
+                Tag::List {
+                    element_type: TagType::Compound,
+                    values: vec![Tag::Compound(vec![
+                        ("pattern".into(), Tag::String("minecraft:cross".into())),
+                        ("color".into(), Tag::String("red".into())),
+                    ])],
+                },
+            ),
+        ]);
+        let enchanted = item(vec![(
+            "minecraft:enchantment_glint_override".into(),
+            Tag::Byte(1),
+        )]);
+        let mut loader = open_loader(&game, &[]);
+        let plain_model = loader.load_visual(&ModelKey::from_item(&plain)).unwrap();
+        let colored_model = loader.load_visual(&ModelKey::from_item(&colored)).unwrap();
+        let patterned_key = ModelKey::from_item(&patterned);
+        let patterned_model = loader.load_visual(&patterned_key).unwrap();
+        for model in [&plain_model, &colored_model, &patterned_model] {
+            assert_eq!(model.quads.len(), 12);
+            assert!(
+                crate::item_gui::render(model)
+                    .unwrap()
+                    .pixels()
+                    .any(|p| p[3] != 0)
+            );
+        }
+        assert_ne!(
+            plain_model.quads[0].texture.as_raw(),
+            colored_model.quads[0].texture.as_raw()
+        );
+        assert_ne!(
+            colored_model.quads[0].texture.as_raw(),
+            patterned_model.quads[0].texture.as_raw()
+        );
+        assert_ne!(
+            crate::item_gui::render(&plain_model).unwrap().as_raw(),
+            crate::item_gui::render(&patterned_model).unwrap().as_raw()
+        );
+        let enchanted_model = loader
+            .load_visual(&ModelKey::from_item(&enchanted))
+            .unwrap();
+        assert!(enchanted_model.glint && enchanted_model.glint_materials.len() == 1);
+        let mut blocking_key = ModelKey::from_item(&plain);
+        blocking_key.using_item = true;
+        let blocking = loader.load_visual(&blocking_key).unwrap();
+        assert_ne!(
+            plain_model.first_right.rotation,
+            blocking.first_right.rotation
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let texture = dir
+            .path()
+            .join("assets/minecraft/textures/entity/shield/cross.png");
+        std::fs::create_dir_all(texture.parent().unwrap()).unwrap();
+        RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 255]))
+            .save(&texture)
+            .unwrap();
+        let overridden = open_loader(&game, &[dir.path().to_path_buf()])
+            .load_visual(&patterned_key)
+            .unwrap();
+        assert_ne!(
+            overridden.quads[0].texture.as_raw(),
+            patterned_model.quads[0].texture.as_raw()
+        );
+
+        let worker = Arc::new(Mutex::new(Loader::from_stack(
+            ResourceStack::open(&game).unwrap(),
+        )));
+        let mut cache = ItemModelCache::new(Arc::clone(&worker));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let (normal, decorated) = loop {
+            cache.poll();
+            let models = (cache.get_item(&plain), cache.get_item(&patterned));
+            if let (Some(normal), Some(decorated)) = models {
+                break (normal, decorated);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shield model worker timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        let guard = worker.lock().unwrap();
+        let fallback = cache.get_item_in_use(&plain, true).unwrap();
+        assert!(Arc::ptr_eq(&normal, &fallback));
+        drop(guard);
+        let active = loop {
+            cache.poll();
+            if let Some(active) = cache.get_item_in_use(&plain, true)
+                && !Arc::ptr_eq(&normal, &active)
+            {
+                break active;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shield model worker timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert_ne!(
+            normal.gui_icon.as_ref().unwrap().as_raw(),
+            decorated.gui_icon.as_ref().unwrap().as_raw()
+        );
+        assert_ne!(normal.first_right.rotation, active.first_right.rotation);
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    #[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
+    fn shield_geometry_and_gui_transform_match_java() {
+        use std::process::Command;
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let version = game.join("versions/26.3");
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(version.join("26.3.json")).unwrap()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+        for lib in manifest["libraries"].as_array().unwrap() {
+            if let Some(path) = lib["downloads"]["artifact"]["path"].as_str() {
+                let path = game.join("libraries").join(path);
+                if path.is_file() {
+                    paths.push(path);
+                }
+            }
+        }
+        let cp = std::env::join_paths(paths).unwrap();
+        let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+            .or_else(|| std::env::var_os("JAVA_HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap())
+                .join("AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon"))
+            .join("bin");
+        let source = temp.path().join("ShieldGeometryOracle.java");
+        let output = temp.path().join("shield.json");
+        std::fs::write(
+            &source,
+            include_str!("../tests/java/ShieldGeometryOracle.java"),
+        )
+        .unwrap();
+        for command in [
+            Command::new(java.join("javac.exe"))
+                .arg("-cp")
+                .arg(&cp)
+                .arg(&source),
+            Command::new(java.join("java.exe"))
+                .arg("-cp")
+                .arg(&cp)
+                .arg("ShieldGeometryOracle")
+                .arg(&output),
+        ] {
+            let result = command.output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        let expected: Value = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+        let model = open_loader(&game, &[])
+            .load_visual(&ModelKey::plain("minecraft:shield"))
+            .unwrap();
+        for mode in ["local", "gui"] {
+            let vertices = expected[mode].as_array().unwrap();
+            assert_eq!(vertices.len(), model.quads.len() * 4);
+            for (quad, expected) in model.quads.iter().zip(vertices.chunks_exact(4)) {
+                for (vertex, want) in quad.vertices.iter().zip(expected) {
+                    let local = Vec3::from_array(vertex.position);
+                    let actual = if mode == "gui" {
+                        model.gui.translation
+                            + model.gui.rotation(false)
+                                * (model.gui.scale * (local - Vec3::splat(0.5)))
+                    } else {
+                        local
+                    };
+                    for (actual, want) in actual
+                        .to_array()
+                        .iter()
+                        .zip(want["position"].as_array().unwrap())
+                    {
+                        assert!(
+                            (f64::from(*actual) - want.as_f64().unwrap()).abs() < 0.000002,
+                            "{mode} {want}"
+                        );
+                    }
+                    for (actual, want) in vertex.uv.iter().zip(want["uv"].as_array().unwrap()) {
+                        assert!(
+                            (f64::from(*actual) - want.as_f64().unwrap()).abs() < 0.000002,
+                            "{mode} {want}"
+                        );
+                    }
+                    let normal = Vec3::from_array(quad.normal);
+                    let actual = if mode == "gui" {
+                        model.gui.rotation(false) * normal
+                    } else {
+                        normal
+                    };
+                    for (actual, want) in actual
+                        .to_array()
+                        .iter()
+                        .zip(want["normal"].as_array().unwrap())
+                    {
+                        assert!(
+                            (f64::from(*actual) - want.as_f64().unwrap()).abs() < 0.000002,
+                            "{mode} {want}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

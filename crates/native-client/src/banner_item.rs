@@ -1,4 +1,4 @@
-//! Vanilla banner special-model geometry and item component decoding.
+//! Vanilla banner and shield special-model geometry and item component decoding.
 
 use anyhow::{Context, Result, ensure};
 use glam::{Quat, Vec3};
@@ -89,6 +89,17 @@ fn string(value: &Tag) -> Option<String> {
     match value {
         Tag::String(s) => String::from_utf16(&s.0).ok(),
         _ => None,
+    }
+}
+
+/// Distinguish an absent base color from a malformed component.
+pub fn base_color(components: &Tag) -> Option<Option<u32>> {
+    if components.get("!minecraft:base_color").is_some() {
+        return Some(None);
+    }
+    match components.get("minecraft:base_color") {
+        None => Some(None),
+        Some(value) => Some(Some(color(&string(value)?)?)),
     }
 }
 
@@ -327,6 +338,44 @@ pub fn geometry(transformation: Option<&Value>) -> Result<(Vec<Quad>, Vec<Quad>)
         &transform,
     );
     Ok((body, flag))
+}
+
+/// The two cuboids of Java's ShieldModel before item-model transformations.
+pub fn shield_geometry() -> Vec<Quad> {
+    let identity = Transform::parse(None).expect("identity transformation is valid");
+    let mut quads = cube(
+        Vec3::new(-6., -11., -2.),
+        Vec3::new(12., 22., 1.),
+        [0., 0.],
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        &identity,
+    );
+    quads.extend(cube(
+        Vec3::new(-1., -3., -1.),
+        Vec3::new(2., 6., 6.),
+        [26., 0.],
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        &identity,
+    ));
+    quads
+}
+
+/// Item model transformations are composed from the root toward the leaf.
+pub fn transform_geometry(quads: &mut [Quad], transformations: &[&Value]) -> Result<()> {
+    for value in transformations.iter().rev() {
+        let transform = Transform::parse(Some(value))?;
+        for quad in quads.iter_mut() {
+            for vertex in &mut quad.vertices {
+                vertex.position = transform
+                    .position(Vec3::from_array(vertex.position))
+                    .to_array();
+            }
+            quad.normal = transform.normal(Vec3::from_array(quad.normal)).to_array();
+        }
+    }
+    Ok(())
 }
 
 /// Java's block entity renderer uses a different model for wall banners and
@@ -573,6 +622,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(base.get_pixel(1, 1).0, [0x12, 0x34, 0x56, 255]);
+    }
+
+    #[test]
+    fn shield_components_and_nested_transformations_preserve_meaning() {
+        assert_eq!(base_color(&Tag::Compound(vec![])), Some(None));
+        assert_eq!(
+            base_color(&Tag::Compound(vec![(
+                "minecraft:base_color".into(),
+                Tag::String("red".into()),
+            )])),
+            Some(Some(0xb02e26))
+        );
+        assert_eq!(
+            base_color(&Tag::Compound(vec![(
+                "minecraft:base_color".into(),
+                Tag::String("unknown".into()),
+            )])),
+            None
+        );
+        assert_eq!(
+            base_color(&Tag::Compound(vec![
+                ("minecraft:base_color".into(), Tag::String("red".into())),
+                ("!minecraft:base_color".into(), Tag::Compound(vec![])),
+            ])),
+            Some(None)
+        );
+        let outer = serde_json::json!({"scale": [2., 1., 1.]});
+        let inner = serde_json::json!({"translation": [1., 0., 0.]});
+        let mut quads = shield_geometry();
+        let before = quads[0].vertices[0].position;
+        transform_geometry(&mut quads, &[&outer, &inner]).unwrap();
+        let after = quads[0].vertices[0].position;
+        assert!((after[0] - (before[0] + 1.) * 2.).abs() < 1e-6);
+        assert_eq!(&after[1..], &before[1..]);
     }
 
     #[test]

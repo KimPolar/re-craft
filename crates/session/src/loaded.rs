@@ -34685,6 +34685,31 @@ impl crate::bubble_column::ColumnWorld for BubbleTickStage<'_> {
                         .context("kelp fluid is unavailable")?;
                     self.push(BubbleTickAction::Fluid(neighbor, fluid))?;
                 }
+                "minecraft:seagrass" | "minecraft:tall_seagrass" => {
+                    let part =
+                        seagrass_part(&state).context("invalid bubble-adjacent seagrass state")?;
+                    // The survival proof reads the original session. It is
+                    // valid only if this staged column has not changed the
+                    // plant's support; paired-half changes must also survive.
+                    let support = add(neighbor, IVec3::NEG_Y)
+                        .context("seagrass support position overflow")?;
+                    anyhow::ensure!(
+                        !self.overlay.contains_key(&support.to_array())
+                            && self.session.seagrass_shape_unchanged(
+                                neighbor,
+                                part,
+                                -direction,
+                                seagrass_part(next),
+                            ) == Some(true),
+                        "bubble update needs an unsupported seagrass callback"
+                    );
+                    if part == SeagrassPart::Short {
+                        let fluid = FluidState::from_block(&state)
+                            .map_err(anyhow::Error::msg)?
+                            .context("seagrass fluid is unavailable")?;
+                        self.push(BubbleTickAction::Fluid(neighbor, fluid))?;
+                    }
+                }
                 "minecraft:air"
                 | "minecraft:cave_air"
                 | "minecraft:void_air"
@@ -62301,6 +62326,135 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn bubble_ticks_preserve_seagrass_and_reject_unverified_neighbors() {
+        for case in 0..7 {
+            let mut session = session();
+            session.set_bubble_column_tags(Arc::new(
+                native_resources::fluid_tags::BubbleColumnTags::new(
+                    BTreeSet::from(["minecraft:stone".into()]),
+                    BTreeSet::new(),
+                ),
+            ));
+            let center = IVec3::new(8, 10, 8);
+            let plant = match case {
+                3 => center + IVec3::Y,
+                4..=6 => center - IVec3::Y,
+                _ => center + IVec3::X,
+            };
+            let stone = session.intern_block(state("minecraft:stone", &[]));
+            let water = session.intern_block(state("minecraft:water", &[("level", "0")]));
+            let bubble =
+                session.intern_block(state("minecraft:bubble_column", &[("drag", "true")]));
+            let grass = session.intern_block(match case {
+                1 | 6 => state("minecraft:tall_seagrass", &[("half", "lower")]),
+                5 => state("minecraft:tall_seagrass", &[("half", "upper")]),
+                _ => state("minecraft:seagrass", &[]),
+            });
+            assert!(session.set_with_notify(center - IVec3::Y, stone, false));
+            assert!(session.set_with_notify(
+                center,
+                if case >= 4 { bubble } else { water },
+                false,
+            ));
+            if case != 3 && case != 5 {
+                assert!(session.set_with_notify(plant - IVec3::Y, stone, false));
+            }
+            if case == 5 {
+                let lower = session.intern_block(state(
+                    "minecraft:tall_seagrass",
+                    &[("half", "lower")],
+                ));
+                assert!(session.set_with_notify(plant - IVec3::Y, lower, false));
+                assert!(session.set_with_notify(plant - 2 * IVec3::Y, stone, false));
+            }
+            assert!(session.set_with_notify(plant, grass, false));
+            if case == 1 {
+                let upper = session.intern_block(state(
+                    "minecraft:tall_seagrass",
+                    &[("half", "upper")],
+                ));
+                assert!(session.set_with_notify(plant + IVec3::Y, upper, false));
+            }
+            if case == 2 {
+                session.set_seagrass_unsupported_blocks(Arc::new(BTreeSet::from([
+                    "minecraft:stone".into(),
+                ])));
+            }
+            session.enqueue_saved_bubble(&[SavedBlockTick {
+                block: if case >= 4 {
+                    "minecraft:bubble_column"
+                } else {
+                    "minecraft:water"
+                }
+                .into(),
+                position: (session.origin + center).to_array(),
+                delay: 0,
+                priority: 0,
+            }]);
+            session.advance_block_ticks();
+            let actual = session
+                .world
+                .block(
+                    session.origin.x + center.x,
+                    session.origin.y + center.y,
+                    session.origin.z + center.z,
+                )
+                .unwrap();
+            if matches!(case, 0 | 1 | 4 | 5) {
+                assert_eq!(
+                    actual.name,
+                    if case < 2 {
+                        "minecraft:bubble_column"
+                    } else {
+                        "minecraft:water"
+                    }
+                );
+                assert!(!session.unresolved_bubble_tick);
+                assert!(session.bubble_deferred.is_empty());
+                let absolute = session.origin + plant;
+                assert_eq!(
+                    session.fluid_ticks.values().any(|tick| {
+                        (tick.key.x, tick.key.y, tick.key.z)
+                            == (absolute.x, absolute.y, absolute.z)
+                    }),
+                    matches!(case, 0 | 4)
+                );
+                let saved_ticks = session
+                    .draft_fluid_ticks(session.player_chunk().unwrap())
+                    .unwrap();
+                assert_eq!(
+                    saved_ticks
+                        .iter()
+                        .filter(|tick| {
+                            tick.position == absolute.to_array()
+                                && tick.fluid == "minecraft:water"
+                                && tick.delay == 5
+                        })
+                        .count(),
+                    usize::from(matches!(case, 0 | 4))
+                );
+                assert!(
+                    session
+                        .draft_block_ticks(session.player_chunk().unwrap())
+                        .is_ok()
+                );
+            } else {
+                assert_eq!(
+                    actual.name,
+                    if case == 6 {
+                        "minecraft:bubble_column"
+                    } else {
+                        "minecraft:water"
+                    }
+                );
+                assert!(session.unresolved_bubble_tick);
+                assert_eq!(session.bubble_deferred.len(), 1);
+                assert!(session.fluid_ticks.is_empty());
+            }
+        }
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
@@ -62352,7 +62506,7 @@ pub(crate) mod tests {
         }
         let rows: Vec<serde_json::Value> =
             serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
-        assert_eq!(rows.len(), 10368);
+        assert_eq!(rows.len(), 22464);
         let block = |id: u64| match id {
             0 => state("minecraft:air", &[]),
             1 => state("minecraft:water", &[("level", "0")]),
@@ -62387,6 +62541,9 @@ pub(crate) mod tests {
             ),
             10 => state("minecraft:kelp", &[("age", "17")]),
             11 => state("minecraft:kelp_plant", &[]),
+            12 => state("minecraft:seagrass", &[]),
+            13 => state("minecraft:tall_seagrass", &[("half", "lower")]),
+            14 => state("minecraft:tall_seagrass", &[("half", "upper")]),
             _ => unreachable!(),
         };
         let center = IVec3::new(8, 10, 8);
@@ -62420,11 +62577,30 @@ pub(crate) mod tests {
                 }
             }
             let side = row["side"].as_u64().unwrap();
+            let side_direction = match row["sideDirection"].as_str().unwrap() {
+                "east" => IVec3::X,
+                "west" => IVec3::NEG_X,
+                "north" => IVec3::NEG_Z,
+                "south" => IVec3::Z,
+                "down" => IVec3::NEG_Y,
+                _ => unreachable!(),
+            };
             if side != 0 {
                 let side_block = session.intern_block(block(side));
                 let floor = session.intern_block(block(5));
-                assert!(session.set_with_notify(center + IVec3::X, side_block, false));
-                assert!(session.set_with_notify(center + IVec3::X - IVec3::Y, floor, false));
+                let side_position = center + side_direction;
+                assert!(session.set_with_notify(side_position, side_block, false));
+                if side == 13 {
+                    let upper = session.intern_block(block(14));
+                    assert!(session.set_with_notify(side_position + IVec3::Y, upper, false));
+                }
+                if side == 14 {
+                    let lower = session.intern_block(block(13));
+                    assert!(session.set_with_notify(side_position - IVec3::Y, lower, false));
+                    assert!(session.set_with_notify(side_position - 2 * IVec3::Y, floor, false));
+                } else {
+                    assert!(session.set_with_notify(side_position - IVec3::Y, floor, false));
+                }
             }
             let absolute = session.origin + center;
             session.enqueue_saved_bubble(&[SavedBlockTick {
@@ -62441,16 +62617,46 @@ pub(crate) mod tests {
             session.advance_block_ticks();
             assert!(session.bubble_deferred.is_empty(), "{row}");
             assert!(!session.unresolved_bubble_tick, "{row}");
+            assert!(!session.unresolved_seagrass_shape, "{row}");
             assert_eq!(row["gameEvents"], 0, "{row}");
             if side >= 6 {
-                let side_position = session.origin + center + IVec3::X;
-                assert_eq!(
-                    session
-                        .world
-                        .block(side_position.x, side_position.y, side_position.z),
-                    Some(&block(side)),
-                    "{row}"
-                );
+                let side_position = session.origin + center + side_direction;
+                let actual = session
+                    .world
+                    .block(side_position.x, side_position.y, side_position.z)
+                    .unwrap();
+                assert_eq!(actual, &block(side), "{row}");
+                if side >= 12 {
+                    assert_eq!(
+                        row["plant"].as_str(),
+                        Some(actual.name.as_str()),
+                        "{row}"
+                    );
+                    assert_eq!(
+                        row["half"].as_str(),
+                        actual.properties.get("half").map(String::as_str),
+                        "{row}"
+                    );
+                }
+                if side == 13 || side == 14 {
+                    let pair = side_position
+                        + if side == 13 {
+                            IVec3::Y
+                        } else {
+                            IVec3::NEG_Y
+                        };
+                    let actual = session.world.block(pair.x, pair.y, pair.z).unwrap();
+                    assert_eq!(
+                        row["pair"].as_str(),
+                        Some(actual.name.as_str()),
+                        "{row}"
+                    );
+                    assert_eq!(
+                        row["pairHalf"].as_str(),
+                        actual.properties.get("half").map(String::as_str),
+                        "{row}"
+                    );
+                }
             }
             let states: Vec<_> = (0..3)
                 .map(|i| {

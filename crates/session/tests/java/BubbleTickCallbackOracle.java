@@ -14,6 +14,7 @@ import net.minecraft.world.flag.*;
 import net.minecraft.world.level.*;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
 import net.minecraft.world.level.gameevent.GameEvent;
 import net.minecraft.world.level.levelgen.LegacyRandomSource;
 import net.minecraft.world.level.material.*;
@@ -35,6 +36,9 @@ public class BubbleTickCallbackOracle {
         case 9 -> Blocks.TRAPPED_CHEST.defaultBlockState().setValue(ChestBlock.WATERLOGGED,true);
         case 10 -> Blocks.KELP.defaultBlockState().setValue(GrowingPlantHeadBlock.AGE,17);
         case 11 -> Blocks.KELP_PLANT.defaultBlockState();
+        case 12 -> Blocks.SEAGRASS.defaultBlockState();
+        case 13 -> Blocks.TALL_SEAGRASS.defaultBlockState().setValue(DoublePlantBlock.HALF,DoubleBlockHalf.LOWER);
+        case 14 -> Blocks.TALL_SEAGRASS.defaultBlockState().setValue(DoublePlantBlock.HALF,DoubleBlockHalf.UPPER);
         default -> throw new AssertionError();
     }; }
     static String name(BlockState state) {
@@ -83,18 +87,39 @@ public class BubbleTickCallbackOracle {
         for(int support=0;support<4;support++) for(boolean waterTagged:new boolean[]{false,true}) {
             BuiltInRegistries.BLOCK.prepareTagReload(new TagLoader.LoadResult<>(Registries.BLOCK, Map.of(
                 BlockTags.ENABLES_BUBBLE_COLUMN_DRAG_DOWN, (support==1||support==3)?List.of(Blocks.STONE.builtInRegistryHolder()):List.of(),
-                BlockTags.ENABLES_BUBBLE_COLUMN_PUSH_UP, (support==2||support==3)?List.of(Blocks.STONE.builtInRegistryHolder()):List.of()))).apply();
+                BlockTags.ENABLES_BUBBLE_COLUMN_PUSH_UP, (support==2||support==3)?List.of(Blocks.STONE.builtInRegistryHolder()):List.of(),
+                BlockTags.CANNOT_SUPPORT_SEAGRASS, List.of()))).apply();
             BuiltInRegistries.FLUID.prepareTagReload(new TagLoader.LoadResult<>(Registries.FLUID, Map.of(
                 FluidTags.WATER,List.of(Fluids.WATER.builtInRegistryHolder(),Fluids.FLOWING_WATER.builtInRegistryHolder()),
                 FluidTags.BUBBLE_COLUMN_CAN_OCCUPY,waterTagged?List.of(Fluids.WATER.builtInRegistryHolder()):List.of()))).apply();
-            for(int root:new int[]{1,3,4}) for(int above=0;above<6;above++) for(int top=0;top<6;top++) for(int side=0;side<12;side++) {
+            for(int root:new int[]{1,3,4}) for(int above=0;above<6;above++) for(int top=0;top<6;top++) for(int selected=0;selected<26;selected++) {
+                int side=selected<12?selected:selected<24?12+(selected-12)%3:selected==24?12:14;
+                var direction=selected<12?Direction.EAST:selected>=24?Direction.DOWN:switch((selected-12)/3) {
+                    case 0 -> Direction.EAST; case 1 -> Direction.WEST; case 2 -> Direction.NORTH; default -> Direction.SOUTH;
+                };
+                var sidePos=CENTER.relative(direction);
                 world.blocks=new HashMap<>(); world.random=new LegacyRandomSource(1); world.updater=new CollectingNeighborUpdater(world,100000);
                 world.blockTicks=new JsonArray(); world.fluidTicks=new JsonArray(); world.pending=new HashSet<>(); world.gameEvents=0;
                 world.blocks.put(CENTER.below(),cell(5)); world.blocks.put(CENTER,cell(root)); world.blocks.put(CENTER.above(),cell(above)); world.blocks.put(CENTER.above(2),cell(top));
-                if(side!=0) { world.blocks.put(CENTER.east(),cell(side)); world.blocks.put(CENTER.east().below(),cell(5)); }
+                if(side!=0) {
+                    world.blocks.put(sidePos,cell(side));
+                    if(side==13) world.blocks.put(sidePos.above(),cell(14));
+                    if(side==14) { world.blocks.put(sidePos.below(),cell(13)); world.blocks.put(sidePos.below(2),cell(5)); }
+                    else world.blocks.put(sidePos.below(),cell(5));
+                }
                 (root==1?waterTick:bubbleTick).invoke(root==1?Blocks.WATER:Blocks.BUBBLE_COLUMN,cell(root),world,CENTER,world.random);
                 var states=new JsonArray(); for(int i=0;i<3;i++) states.add(name(world.getBlockState(CENTER.above(i))));
-                var row=new JsonObject(); row.addProperty("support",support); row.addProperty("water",waterTagged); row.addProperty("root",root); row.addProperty("above",above); row.addProperty("top",top); row.addProperty("side",side);
+                var row=new JsonObject(); row.addProperty("support",support); row.addProperty("water",waterTagged); row.addProperty("root",root); row.addProperty("above",above); row.addProperty("top",top); row.addProperty("side",side); row.addProperty("sideDirection",direction.getName());
+                if(side>=12) {
+                    var plant=world.getBlockState(sidePos);
+                    row.addProperty("plant",BuiltInRegistries.BLOCK.getKey(plant.getBlock()).toString());
+                    if(plant.is(Blocks.TALL_SEAGRASS)) row.addProperty("half",plant.getValue(DoublePlantBlock.HALF).getSerializedName());
+                    if(side==13 || side==14) {
+                        var pair=world.getBlockState(side==13?sidePos.above():sidePos.below());
+                        row.addProperty("pair",BuiltInRegistries.BLOCK.getKey(pair.getBlock()).toString());
+                        if(pair.is(Blocks.TALL_SEAGRASS)) row.addProperty("pairHalf",pair.getValue(DoublePlantBlock.HALF).getSerializedName());
+                    }
+                }
                 row.add("states",states); row.add("blockTicks",world.blockTicks); row.add("fluidTicks",world.fluidTicks); row.addProperty("gameEvents",world.gameEvents); rows.add(row);
             }
         }

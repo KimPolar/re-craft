@@ -625,6 +625,182 @@ fn bubble_shape_update_across_chunk_boundary_preserves_both_chunks_ticks() {
     }
 }
 
+#[test]
+fn bubble_tick_saves_adjacent_seagrass_water_tick_across_chunk_boundary() {
+    let (mut session, home, home_source) = shape_fixture();
+    let neighbor = ChunkPos {
+        x: home.x + 1,
+        z: home.z,
+    };
+    let clean = super::tests::session();
+    let mut neighbor_chunk = (**clean.world.chunks.get(&home).unwrap()).clone();
+    neighbor_chunk.position = neighbor;
+    let world = Arc::make_mut(&mut session.world);
+    world.chunks.insert(neighbor, Arc::new(neighbor_chunk));
+    world.saved_block_ticks.insert(neighbor, Vec::new());
+    world.saved_fluid_ticks.insert(neighbor, Vec::new());
+    session.fluid_chunks_seen.insert(neighbor);
+
+    let center = session.origin + IVec3::new(15, 5, 8);
+    let plant = center + IVec3::X;
+    let water = state("minecraft:water", &[("level", "0")]);
+    let column = state("minecraft:bubble_column", &[("drag", "true")]);
+    let mut home_changes = Vec::new();
+    let mut neighbor_changes = Vec::new();
+    for (position, next, is_neighbor) in [
+        (
+            center - IVec3::Y,
+            state("minecraft:magma_block", &[]),
+            false,
+        ),
+        (center, water.clone(), false),
+        (plant - IVec3::Y, state("minecraft:stone", &[]), true),
+        (plant, state("minecraft:seagrass", &[]), true),
+    ] {
+        let old = session
+            .world
+            .block(position.x, position.y, position.z)
+            .unwrap()
+            .clone();
+        let id = session.intern_block(next.clone());
+        Arc::make_mut(&mut session.world)
+            .set_block_id(position.x, position.y, position.z, id)
+            .unwrap();
+        let change = BlockChange {
+            x: position.x,
+            y: position.y,
+            z: position.z,
+            expected: saved(&old),
+            replacement: saved(&next),
+        };
+        if is_neighbor {
+            neighbor_changes.push(change);
+        } else {
+            home_changes.push(change);
+        }
+    }
+    let original_tick = SavedBlockTick {
+        block: "minecraft:water".into(),
+        position: center.to_array(),
+        delay: 0,
+        priority: 0,
+    };
+    let mut source_home = native_persistence::edit::draft_chunk_blocks(
+        &home_source,
+        native_persistence::world::ChunkPos {
+            x: home.x,
+            z: home.z,
+        },
+        &home_changes,
+    )
+    .unwrap();
+    source_home
+        .replace_block_ticks(std::slice::from_ref(&original_tick))
+        .unwrap();
+    let source_home = source_home.document().clone();
+    let source_neighbor = native_persistence::edit::draft_chunk_blocks(
+        &fixture_chunk_document(neighbor),
+        native_persistence::world::ChunkPos {
+            x: neighbor.x,
+            z: neighbor.z,
+        },
+        &neighbor_changes,
+    )
+    .unwrap()
+    .document()
+    .clone();
+    Arc::make_mut(&mut session.world)
+        .saved_block_ticks
+        .insert(home, vec![original_tick.clone()]);
+    session.enqueue_saved_bubble(&[original_tick]);
+    session.advance_block_ticks();
+
+    assert!(!session.unresolved_bubble_tick);
+    assert_eq!(
+        session.world.block(center.x, center.y, center.z),
+        Some(&column)
+    );
+    let neighbor_fluids = session.draft_fluid_ticks(neighbor).unwrap();
+    assert_eq!(
+        neighbor_fluids,
+        vec![SavedFluidTick {
+            fluid: "minecraft:water".into(),
+            position: plant.to_array(),
+            delay: 5,
+            priority: 0,
+        }]
+    );
+    let tags = bubble_heightmap_tags();
+    let actual_home = session
+        .draft_dirty_chunk_with_heightmaps_and_simulated_ticks(
+            home,
+            &source_home,
+            &tags,
+            bubble_air_and_fluid,
+        )
+        .unwrap();
+    let actual_neighbor = session
+        .draft_dirty_chunk_with_heightmaps_and_simulated_ticks(
+            neighbor,
+            &source_neighbor,
+            &tags,
+            bubble_air_and_fluid,
+        )
+        .unwrap();
+    let mut expected_home = native_persistence::edit::draft_chunk_blocks(
+        &source_home,
+        native_persistence::world::ChunkPos {
+            x: home.x,
+            z: home.z,
+        },
+        &[BlockChange {
+            x: center.x,
+            y: center.y,
+            z: center.z,
+            expected: saved(&water),
+            replacement: saved(&column),
+        }],
+    )
+    .unwrap();
+    expected_home
+        .replace_block_ticks(&session.draft_block_ticks(home).unwrap())
+        .unwrap();
+    expected_home
+        .replace_fluid_ticks(&session.draft_fluid_ticks(home).unwrap())
+        .unwrap();
+    let mut expected_neighbor = native_persistence::edit::draft_chunk_blocks(
+        &source_neighbor,
+        native_persistence::world::ChunkPos {
+            x: neighbor.x,
+            z: neighbor.z,
+        },
+        &[],
+    )
+    .unwrap();
+    expected_neighbor.replace_block_ticks(&[]).unwrap();
+    expected_neighbor
+        .replace_fluid_ticks(&neighbor_fluids)
+        .unwrap();
+    for (actual, expected, source) in [
+        (&actual_home, &expected_home, &source_home),
+        (&actual_neighbor, &expected_neighbor, &source_neighbor),
+    ] {
+        for field in [
+            "sections",
+            "block_ticks",
+            "fluid_ticks",
+            "unknown_chunk_data",
+        ] {
+            assert_eq!(
+                actual.document().value.get(field),
+                expected.document().value.get(field),
+                "{field}"
+            );
+        }
+        assert!(actual.matches_source(source).unwrap());
+    }
+}
+
 fn active_fluid_fixture() -> (LoadedSession, ChunkPos, NamedTag) {
     use native_persistence::nbt::{Tag, TagType};
 

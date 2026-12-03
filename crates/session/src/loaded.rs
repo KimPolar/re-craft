@@ -21031,7 +21031,43 @@ impl LoadedSession {
         self.level_random = random;
         match result? {
             SaplingTick::Unchanged => Ok(()),
-            SaplingTick::GrowTree => anyhow::bail!("sapling tree growth is not yet supported"),
+            SaplingTick::GrowTree => {
+                if !crate::sapling_random_tick::large_only_grower(
+                    &state.name,
+                    &mut self.level_random,
+                ) {
+                    anyhow::bail!("sapling tree growth is not yet supported");
+                }
+                let checked_cell = |offset: IVec3| -> anyhow::Result<BlockStateId> {
+                    let pos = add(relative, offset).context("sapling search position overflow")?;
+                    match cell(&self.world, self.origin, self.bounds, pos, self.states[0]) {
+                        Cell::State(id) => Ok(id),
+                        Cell::Missing => anyhow::bail!("sapling search chunk is unavailable"),
+                    }
+                };
+                let has_square = crate::sapling_random_tick::has_large_sapling_square(|dx, dz| {
+                    let id = checked_cell(IVec3::new(dx, 0, dz))?;
+                    Ok(self
+                        .world
+                        .state(id)
+                        .context("invalid sapling search state")?
+                        .name
+                        == state.name)
+                })?;
+                ensure!(!has_square, "sapling tree growth is not yet supported");
+
+                // The flower scan runs even though both single-tree lists are
+                // empty. Require its entire area to be loaded before certifying
+                // that the otherwise unobservable lookup has no loading effects.
+                for y in -1..=1 {
+                    for z in -2..=2 {
+                        for x in -2..=2 {
+                            checked_cell(IVec3::new(x, y, z))?;
+                        }
+                    }
+                }
+                Ok(())
+            }
             SaplingTick::AdvanceStage => {
                 // UPDATE_NONE still performs shape callbacks. Until the other
                 // neighbor classes are verified, accept only callbacks proven
@@ -36148,6 +36184,79 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn lone_large_saplings_consume_java_random_without_changing_world() {
+        for name in ["minecraft:dark_oak_sapling", "minecraft:pale_oak_sapling"] {
+            for case in ["lone", "different", "square"] {
+                let (mut session, pos, _) = sapling_test_session("1", Some(15.0));
+                let sapling = state(name, &[("stage", "1")]);
+                let first_stage = state(name, &[("stage", "0")]);
+                let id = session.intern_block(sapling.clone());
+                let first = session.intern_block(first_stage);
+                let different =
+                    session.intern_block(state("minecraft:birch_sapling", &[("stage", "1")]));
+                Arc::make_mut(&mut session.world)
+                    .set_block_id(pos.x, pos.y, pos.z, id)
+                    .unwrap();
+                if case != "lone" {
+                    for (dx, dz, value) in [
+                        (1, 0, first),
+                        (0, 1, id),
+                        (1, 1, if case == "square" { first } else { different }),
+                    ] {
+                        Arc::make_mut(&mut session.world)
+                            .set_block_id(pos.x + dx, pos.y, pos.z + dz, value)
+                            .unwrap();
+                    }
+                }
+                let edits: Vec<_> = session.world.block_edits().cloned().collect();
+                let revision = session.revision;
+                let seed = sapling_random_seed(true);
+                session.level_random = native_core::random::LegacyRandom::new(seed);
+                let result = session.random_tick_sapling(&sapling, pos);
+                assert_eq!(
+                    result.is_ok(),
+                    case != "square",
+                    "{name} {case}: {result:?}"
+                );
+                assert_eq!(session.world.block(pos.x, pos.y, pos.z).unwrap(), &sapling);
+                assert_eq!(session.revision, revision);
+                assert_eq!(
+                    session.world.block_edits().cloned().collect::<Vec<_>>(),
+                    edits
+                );
+                let mut expected = native_core::random::LegacyRandom::new(seed);
+                assert_eq!(expected.next_int_bound(7), Some(0));
+                assert_eq!(expected.next_int_bound(1), Some(0));
+                assert_eq!(
+                    session.level_random.next_int(),
+                    expected.next_int(),
+                    "{name} {case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn large_sapling_does_not_certify_an_unloaded_search_area() {
+        let (mut session, original, _) = sapling_test_session("1", Some(15.0));
+        let sapling = state("minecraft:dark_oak_sapling", &[("stage", "1")]);
+        let id = session.intern_block(sapling.clone());
+        let pos = IVec3::new(session.origin.x, original.y, original.z);
+        Arc::make_mut(&mut session.world)
+            .set_block_id(pos.x, pos.y, pos.z, id)
+            .unwrap();
+        let seed = sapling_random_seed(true);
+        session.level_random = native_core::random::LegacyRandom::new(seed);
+        let error = session.random_tick_sapling(&sapling, pos).unwrap_err();
+        assert!(format!("{error:#}").contains("search chunk is unavailable"));
+        assert_eq!(session.world.block(pos.x, pos.y, pos.z).unwrap(), &sapling);
+        let mut expected = native_core::random::LegacyRandom::new(seed);
+        expected.next_int_bound(7);
+        expected.next_int_bound(1);
+        assert_eq!(session.level_random.next_int(), expected.next_int());
+    }
+
+    #[test]
     fn sapling_stage_respects_active_snow_tag_on_soil_below() {
         for (tagged, snowy, allowed) in [
             (false, false, true),
@@ -36217,6 +36326,37 @@ pub(crate) mod tests {
                         .contains("tree growth")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sampled_lone_large_sapling_does_not_block_save() {
+        let position_seed = (0_i32..100_000)
+            .map(|seed| seed.wrapping_mul(1_000_003))
+            .find(|&seed| {
+                native_core::random::BlockRandomPosition::new(seed).next_section_offset()
+                    == [8, 8, 8]
+            })
+            .unwrap();
+        for name in ["minecraft:dark_oak_sapling", "minecraft:pale_oak_sapling"] {
+            let (mut session, pos, _) = sapling_test_session("1", Some(15.0));
+            let sapling = state(name, &[("stage", "1")]);
+            let id = session.intern_block(sapling.clone());
+            Arc::make_mut(&mut session.world)
+                .set_block_id(pos.x, pos.y, pos.z, id)
+                .unwrap();
+            session.random_block_position =
+                native_core::random::BlockRandomPosition::new(position_seed);
+            let seed = sapling_random_seed(true);
+            session.level_random = native_core::random::LegacyRandom::new(seed);
+            session.set_random_tick_speed(1);
+            session.advance_random_block_ticks();
+            assert_eq!(session.world.block(pos.x, pos.y, pos.z).unwrap(), &sapling);
+            assert!(!session.unresolved_other_random_tick, "{name}");
+            let mut expected = native_core::random::LegacyRandom::new(seed);
+            expected.next_int_bound(7);
+            expected.next_int_bound(1);
+            assert_eq!(session.level_random.next_int(), expected.next_int(), "{name}");
         }
     }
 

@@ -26,6 +26,39 @@ pub(crate) fn is_sapling(name: &str) -> bool {
     )
 }
 
+/// These growers have a large-tree candidate but no single-tree candidate,
+/// even when flowers are present. The large candidate is selected before
+/// checking for a 2x2 square, and its one-entry list still consumes nextInt(1).
+pub(crate) fn large_only_grower(name: &str, random: &mut LegacyRandom) -> bool {
+    if !matches!(
+        name,
+        "minecraft:dark_oak_sapling" | "minecraft:pale_oak_sapling"
+    ) {
+        return false;
+    }
+    random.next_int_bound(1).expect("positive weight");
+    true
+}
+
+/// Query each candidate square in Java's X, Z and within-square order. Stage
+/// does not matter: Java checks whether the four states have the same block.
+pub(crate) fn has_large_sapling_square(
+    mut is_same_block: impl FnMut(i32, i32) -> Result<bool>,
+) -> Result<bool> {
+    for x in [0, -1] {
+        for z in [0, -1] {
+            let mut same = true;
+            for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                same &= is_same_block(x + dx, z + dz)?;
+            }
+            if same {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Return true only for neighbor states whose Java shape callback is known
 /// to leave the world, scheduled ticks, and level RNG unchanged.
 pub(crate) fn shape_neighbor_unchanged(
@@ -122,6 +155,48 @@ mod tests {
         assert!(shape_neighbor_unchanged(&grass, false, None));
     }
 
+    #[test]
+    fn large_tree_square_checks_order_and_propagates_missing_cells() {
+        let mut visited = Vec::new();
+        assert!(
+            !has_large_sapling_square(|x, z| {
+                visited.push((x, z));
+                Ok(x == 0 && z == 0)
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            visited,
+            [
+                (0, 0),
+                (1, 0),
+                (0, 1),
+                (1, 1),
+                (0, -1),
+                (1, -1),
+                (0, 0),
+                (1, 0),
+                (-1, 0),
+                (0, 0),
+                (-1, 1),
+                (0, 1),
+                (-1, -1),
+                (0, -1),
+                (-1, 0),
+                (0, 0),
+            ]
+        );
+        assert!(
+            has_large_sapling_square(|x, z| {
+                if (x, z) == (1, 1) {
+                    anyhow::bail!("missing chunk")
+                }
+                Ok(true)
+            })
+            .is_err()
+        );
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
@@ -160,6 +235,7 @@ mod tests {
             .join("bin");
         let source = temp.path().join("SaplingRandomTickOracle.java");
         let shape_source = temp.path().join("SaplingShapeOracle.java");
+        let grower_source = temp.path().join("LargeSaplingGrowerOracle.java");
         std::fs::write(
             &source,
             include_str!("../tests/java/SaplingRandomTickOracle.java"),
@@ -168,11 +244,16 @@ mod tests {
             &shape_source,
             include_str!("../tests/java/SaplingShapeOracle.java"),
         )?;
+        std::fs::write(
+            &grower_source,
+            include_str!("../tests/java/LargeSaplingGrowerOracle.java"),
+        )?;
         let compile = Command::new(java.join("javac.exe"))
             .arg("-cp")
             .arg(&classpath)
             .arg(source)
             .arg(shape_source)
+            .arg(grower_source)
             .output()?;
         ensure!(
             compile.status.success(),
@@ -267,6 +348,60 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 11 * 6 * 2);
+
+        let growers = Command::new(java.join("java.exe"))
+            .arg("-cp")
+            .arg(&classpath)
+            .arg("LargeSaplingGrowerOracle")
+            .output()?;
+        ensure!(
+            growers.status.success(),
+            "Java grower oracle: {}\n{}",
+            String::from_utf8_lossy(&growers.stderr),
+            String::from_utf8_lossy(&growers.stdout)
+        );
+        let offsets = [
+            (-1, -1),
+            (-1, 0),
+            (-1, 1),
+            (0, -1),
+            (0, 1),
+            (1, -1),
+            (1, 0),
+            (1, 1),
+        ];
+        let mut count = 0;
+        let mut results = [0, 0];
+        for line in std::str::from_utf8(&growers.stdout)?
+            .lines()
+            .filter_map(|line| line.strip_prefix("M "))
+        {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            ensure!(fields.len() == 6, "bad Java grower result: {line}");
+            let name = match fields[0] {
+                "0" => "minecraft:dark_oak_sapling",
+                "1" => "minecraft:pale_oak_sapling",
+                _ => anyhow::bail!("unknown Java sapling: {line}"),
+            };
+            let mask: u8 = fields[1].parse()?;
+            let seed: i64 = fields[3].parse()?;
+            let expected: bool = fields[4].parse()?;
+            let mut random = LegacyRandom::new(seed);
+            assert!(large_only_grower(name, &mut random));
+            let actual = has_large_sapling_square(|x, z| {
+                Ok((x == 0 && z == 0)
+                    || offsets
+                        .iter()
+                        .position(|p| *p == (x, z))
+                        .is_some_and(|bit| mask & (1 << bit) != 0))
+            })?;
+            assert_eq!(actual, expected, "{line}");
+            assert_eq!(random.next_int(), fields[5].parse::<i32>()?, "{line}");
+            results[usize::from(actual)] += 1;
+            count += 1;
+        }
+        assert_eq!(count, 2 * 256 * 2 * 4);
+        assert!(results.into_iter().all(|count| count > 0));
         Ok(())
     }
 }

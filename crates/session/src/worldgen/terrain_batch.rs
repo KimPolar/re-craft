@@ -512,6 +512,7 @@ struct GeneratedSessionContent {
     tools: [Arc<native_resources::transforms::BlockTransformers>; 3],
     enchantments: Arc<native_resources::enchantments::OxygenEnchantments>,
     items: Option<Arc<native_resources::item_registry::ItemRegistry>>,
+    sapling_growth: Option<Arc<crate::sapling_growth::SaplingGrowthResources>>,
 }
 
 /// Optional session data is resolved once from the same frozen stack used by
@@ -1396,6 +1397,22 @@ impl FreshTerrainBatch {
                 None
             }
         };
+        let sapling_growth = match (&self.decoration, &self.light_registry) {
+            (Some(config), Some(registry)) => {
+                match crate::sapling_growth::SaplingGrowthResources::load(
+                    provider,
+                    &config.block_registry,
+                    registry,
+                ) {
+                    Ok(growth) => Some(Arc::new(growth)),
+                    Err(error) => {
+                        eprintln!("Sapling growth resources are unavailable: {error:#}");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         for warning in recipes.warnings.iter().take(20) {
             eprintln!("recipe issue: {warning}");
         }
@@ -1409,6 +1426,7 @@ impl FreshTerrainBatch {
             tools,
             enchantments: Arc::new(enchantments),
             items,
+            sapling_growth,
         });
         Ok(())
     }
@@ -1482,6 +1500,9 @@ impl FreshTerrainBatch {
         }
         session.set_crafting_recipes(Arc::clone(&content.recipes));
         session.set_block_loot(Arc::clone(&content.block_loot));
+        if let Some(growth) = &content.sapling_growth {
+            session.set_sapling_growth_resources(Arc::clone(growth));
+        }
         if let Some(loot) = &content.chest_loot {
             session.set_chest_loot(Arc::clone(loot));
         }

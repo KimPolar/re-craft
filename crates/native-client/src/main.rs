@@ -748,13 +748,19 @@ fn initial_spawn_chunk_positions(
     Ok(chunks)
 }
 
+fn vanilla_world_block_registry(
+    resources: &mut ResourceStack,
+) -> Result<native_resources::block_registry::GeneratedBlockRegistry> {
+    resources
+        .vanilla_generated_block_registry()
+        .context("cannot load vanilla block state defaults")
+}
+
+#[cfg(test)]
 fn vanilla_world_block_defaults(
     resources: &mut ResourceStack,
 ) -> Result<native_resources::block_registry::DefaultProperties> {
-    Ok(resources
-        .vanilla_generated_block_registry()
-        .context("cannot load vanilla block state defaults")?
-        .default_states())
+    Ok(vanilla_world_block_registry(resources)?.default_states())
 }
 
 /// All disk reads and CPU scene preparation are independent of the window
@@ -902,13 +908,17 @@ fn prepare_world_with_session(
         bail!("no saved chunks found in the selected area");
     }
     let mut resources = ResourceStack::open(minecraft_dir)?;
+    let mut generated_block_registry = None;
     let defaults = if let Some(directory) = block_report {
         let defaults = native_resources::block_registry::load(minecraft_dir, directory)
             .context("cannot load block registry report")?;
         println!("Loaded default states for {} blocks", defaults.len());
         defaults
     } else {
-        vanilla_world_block_defaults(&mut resources)?
+        let registry = vanilla_world_block_registry(&mut resources)?;
+        let defaults = registry.default_states();
+        generated_block_registry = Some(registry);
+        defaults
     };
     let mut world = area.materialize_with_defaults(reader.dimension(), &defaults)?;
     let world_seed = match reader.saved_world_seed() {
@@ -1627,6 +1637,20 @@ fn prepare_world_with_session(
         match resources.vanilla_block_ids() {
             Ok(registry) => {
                 session.set_vanilla_block_ids(Arc::new(registry.clone()));
+                match generated_block_registry
+                    .take()
+                    .map(Ok)
+                    .unwrap_or_else(|| resources.vanilla_generated_block_registry())
+                    .and_then(|states| {
+                        native_session::sapling_growth::SaplingGrowthResources::load(
+                            &mut resources,
+                            &registry,
+                            &states,
+                        )
+                    }) {
+                    Ok(growth) => session.set_sapling_growth_resources(Arc::new(growth)),
+                    Err(error) => eprintln!("Sapling growth resources are unavailable: {error:#}"),
+                }
                 match native_resources::respawn_tags::load_climbable_tag(&mut resources, &registry)
                 {
                     Ok(tag) => session.set_movement_climbable_tag(Arc::new(tag)),

@@ -1,6 +1,9 @@
 //! Experimental in-memory play session over loaded saved chunks.
 //! No edits are written to disk. Unimplemented collision states act as barriers.
 
+#[path = "sapling_tree_draft.rs"]
+mod sapling_tree_draft;
+
 #[cfg(test)]
 #[path = "loaded_trapdoor_mining_tests.rs"]
 mod trapdoor_mining_tests;
@@ -2052,6 +2055,7 @@ pub struct LoadedSession {
     biome_climates: Option<Arc<BTreeMap<String, native_resources::biome_climate::BiomeClimate>>>,
     generator_sea_level: Option<i32>,
     vanilla_block_ids: Option<Arc<BTreeSet<String>>>,
+    sapling_growth: Option<Arc<crate::sapling_growth::SaplingGrowthResources>>,
     lava_fire_spread_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     sugar_cane_support: Option<Arc<crate::sugar_cane::SugarCaneSupportTags>>,
     cactus_support: Option<Arc<crate::cactus::CactusSupportTags>>,
@@ -10397,6 +10401,13 @@ impl LoadedSession {
         self.snowy_tag = Some(tag);
     }
 
+    pub fn set_sapling_growth_resources(
+        &mut self,
+        resources: Arc<crate::sapling_growth::SaplingGrowthResources>,
+    ) {
+        self.sapling_growth = Some(resources);
+    }
+
     pub fn set_leaf_support_tags(
         &mut self,
         tags: Arc<native_resources::ore_feature::OreBlockTags>,
@@ -11506,6 +11517,7 @@ impl LoadedSession {
             biome_climates: None,
             generator_sea_level: None,
             vanilla_block_ids: None,
+            sapling_growth: None,
             lava_fire_spread_tags: None,
             sugar_cane_support: None,
             cactus_support: None,
@@ -21032,6 +21044,52 @@ impl LoadedSession {
         match result? {
             SaplingTick::Unchanged => Ok(()),
             SaplingTick::GrowTree => {
+                if let Some(resources) = self.sapling_growth.clone() {
+                    let grower =
+                        native_resources::sapling_grower::TreeGrower::for_block(&state.name)
+                            .context("sapling grower is unavailable")?;
+                    let mut random = self.level_random.clone();
+                    let selection = grower.select(
+                        &mut SessionSaplingSelection {
+                            session: self,
+                            resources: &resources,
+                            relative,
+                            sapling: &state.name,
+                        },
+                        &mut random,
+                    );
+                    self.level_random = random;
+                    let Some(selection) = selection? else {
+                        return Ok(());
+                    };
+                    return match resources.feature(selection.feature) {
+                        Some(crate::sapling_growth::SaplingFeature::Unsupported(reason)) => {
+                            anyhow::bail!(
+                                "sapling feature {} is unsupported: {reason}",
+                                selection.feature
+                            )
+                        }
+                        Some(crate::sapling_growth::SaplingFeature::Tree { feature, tags }) => {
+                            let registry = resources
+                                .registry()
+                                .context("tree block registry is unavailable")?;
+                            let mut random = self.level_random.clone();
+                            let draft = sapling_tree_draft::prepare(
+                                self,
+                                registry,
+                                tags,
+                                feature,
+                                selection,
+                                state,
+                                absolute,
+                                &mut random,
+                            );
+                            self.level_random = random;
+                            sapling_tree_draft::publish(self, draft?)
+                        }
+                        None => anyhow::bail!("selected sapling feature is unavailable"),
+                    };
+                }
                 if !crate::sapling_random_tick::large_only_grower(
                     &state.name,
                     &mut self.level_random,
@@ -23307,7 +23365,7 @@ impl LoadedSession {
         notify: bool,
         checked: BlockSetCheck,
     ) -> bool {
-        self.apply_block_set_inner(relative, id, notify, checked, false, false)
+        self.apply_block_set_inner(relative, id, notify, checked, false, false, false)
     }
 
     /// Replay an already validated postprocessing write. Its neighbor and
@@ -23319,7 +23377,7 @@ impl LoadedSession {
         id: BlockStateId,
         checked: BlockSetCheck,
     ) {
-        self.apply_block_set_inner(relative, id, false, checked, true, false);
+        self.apply_block_set_inner(relative, id, false, checked, true, false, false);
     }
 
     fn apply_block_set_inner(
@@ -23330,6 +23388,7 @@ impl LoadedSession {
         checked: BlockSetCheck,
         postprocessed: bool,
         checked_seagrass_removal: bool,
+        defer_light: bool,
     ) -> bool {
         let BlockSetCheck {
             pos,
@@ -23507,14 +23566,15 @@ impl LoadedSession {
                 y: pos.y,
                 z: pos.z,
             };
-            let overlaps_pending = self.pending_light.iter().any(|(&other, pending)| {
-                light_regions_touch(
-                    position,
-                    light_change.radius(),
-                    other,
-                    pending.change.radius(),
-                )
-            });
+            let overlaps_pending = !defer_light
+                && self.pending_light.iter().any(|(&other, pending)| {
+                    light_regions_touch(
+                        position,
+                        light_change.radius(),
+                        other,
+                        pending.change.radius(),
+                    )
+                });
             self.pending_light
                 .entry(position)
                 .and_modify(|pending| {
@@ -23525,7 +23585,7 @@ impl LoadedSession {
                     change: light_change,
                     last_attempt: None,
                 });
-            if !postprocessed && !overlaps_pending {
+            if !postprocessed && !defer_light && !overlaps_pending {
                 self.try_pending_light(position);
             }
         }
@@ -28308,7 +28368,9 @@ impl LoadedSession {
                     self.block_drops,
                     &mut self.level_random,
                 );
-                assert!(self.apply_block_set_inner(position, water, true, checked, false, true));
+                assert!(
+                    self.apply_block_set_inner(position, water, true, checked, false, true, false)
+                );
                 self.dispatch_vibration(
                     "minecraft:block_destroy",
                     absolute.as_dvec3() + DVec3::splat(0.5),
@@ -32300,6 +32362,58 @@ impl GameSession for LoadedSession {
     }
 }
 
+struct SessionSaplingSelection<'a> {
+    session: &'a LoadedSession,
+    resources: &'a crate::sapling_growth::SaplingGrowthResources,
+    relative: IVec3,
+    sapling: &'a str,
+}
+
+impl SessionSaplingSelection<'_> {
+    fn state(&self, offset: IVec3) -> anyhow::Result<&BlockState> {
+        use anyhow::Context;
+        let pos = add(self.relative, offset).context("sapling search position overflow")?;
+        let Cell::State(id) = cell(
+            &self.session.world,
+            self.session.origin,
+            self.session.bounds,
+            pos,
+            self.session.states[0],
+        ) else {
+            anyhow::bail!("sapling search chunk is unavailable");
+        };
+        self.session
+            .world
+            .state(id)
+            .context("invalid sapling search state")
+    }
+}
+
+impl native_resources::sapling_grower::GrowerWorld for SessionSaplingSelection<'_> {
+    fn has_feature(&mut self, id: &str) -> anyhow::Result<bool> {
+        Ok(self.resources.has_feature(id))
+    }
+
+    fn same_sapling(&mut self, x: i32, z: i32) -> anyhow::Result<bool> {
+        Ok(self.state(IVec3::new(x, 0, z))?.name == self.sapling)
+    }
+
+    fn has_flowers(&mut self) -> anyhow::Result<bool> {
+        let mut found = false;
+        // Require the full scan area to be loaded, even when Java can stop
+        // early, so this read-only selection cannot hide chunk-load effects.
+        for y in -1..=1 {
+            for z in -2..=2 {
+                for x in -2..=2 {
+                    let state = self.state(IVec3::new(x, y, z))?;
+                    found |= self.resources.is_flower(&state.name)?;
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+
 fn add(a: IVec3, b: IVec3) -> Option<IVec3> {
     Some(IVec3::new(
         a.x.checked_add(b.x)?,
@@ -36254,6 +36368,408 @@ pub(crate) mod tests {
         expected.next_int_bound(7);
         expected.next_int_bound(1);
         assert_eq!(session.level_random.next_int(), expected.next_int());
+    }
+
+    #[test]
+    fn sapling_selection_uses_active_flower_tag_and_missing_features() {
+        let seed = (0..100_000)
+            .find(|&seed| {
+                let mut random = native_core::random::LegacyRandom::new(seed);
+                random.next_int_bound(7) == Some(0) && random.next_int_bound(10) == Some(0)
+            })
+            .unwrap();
+        for tagged in [false, true] {
+            let (mut session, pos, sapling) = sapling_test_session("1", Some(15.0));
+            let stone = session.intern_block(state("minecraft:stone", &[]));
+            Arc::make_mut(&mut session.world)
+                .set_block_id(pos.x + 2, pos.y + 1, pos.z + 2, stone)
+                .unwrap();
+            let flowers: &[&str] = if tagged { &["minecraft:stone"] } else { &[] };
+            let resources = crate::sapling_growth::SaplingGrowthResources::test_catalog(
+                session.vanilla_block_ids.as_ref().unwrap(),
+                flowers,
+                &["minecraft:oak"],
+            )
+            .unwrap();
+            session.set_sapling_growth_resources(Arc::new(resources));
+            let before: Vec<_> = session.world.block_edits().cloned().collect();
+            session.level_random = native_core::random::LegacyRandom::new(seed);
+            let result = session.random_tick_sapling(&sapling, pos);
+            assert_eq!(result.is_ok(), tagged, "tagged={tagged}: {result:?}");
+            if !tagged {
+                assert!(format!("{:#}", result.unwrap_err()).contains("test feature"));
+            }
+            assert_eq!(
+                session.world.block_edits().cloned().collect::<Vec<_>>(),
+                before
+            );
+            let mut expected = native_core::random::LegacyRandom::new(seed);
+            expected.next_int_bound(7);
+            expected.next_int_bound(10);
+            assert_eq!(session.level_random.next_int(), expected.next_int());
+        }
+    }
+
+    #[test]
+    fn missing_mega_feature_falls_back_to_normal_tree() {
+        let (mut session, pos, _) = sapling_test_session("1", Some(15.0));
+        let sapling = state("minecraft:spruce_sapling", &[("stage", "1")]);
+        let mut ids = session.vanilla_block_ids.as_ref().unwrap().as_ref().clone();
+        ids.insert(sapling.name.clone());
+        session.set_vanilla_block_ids(Arc::new(ids.clone()));
+        let id = session.intern_block(sapling.clone());
+        for (x, z) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            Arc::make_mut(&mut session.world)
+                .set_block_id(pos.x + x, pos.y, pos.z + z, id)
+                .unwrap();
+        }
+        let resources = crate::sapling_growth::SaplingGrowthResources::test_catalog(
+            &ids,
+            &[],
+            &["minecraft:spruce"],
+        )
+        .unwrap();
+        session.set_sapling_growth_resources(Arc::new(resources));
+        let seed = sapling_random_seed(true);
+        session.level_random = native_core::random::LegacyRandom::new(seed);
+        let error = session.random_tick_sapling(&sapling, pos).unwrap_err();
+        assert!(format!("{error:#}").contains("minecraft:spruce"));
+        let mut expected = native_core::random::LegacyRandom::new(seed);
+        expected.next_int_bound(7);
+        expected.next_int_bound(2);
+        expected.next_int_bound(1);
+        assert_eq!(session.level_random.next_int(), expected.next_int());
+    }
+
+    #[test]
+    fn tree_publication_rejects_stale_writes_without_partial_changes() {
+        use sapling_tree_draft::{Operation, PreparedTree};
+        let (mut session, pos, sapling) = sapling_test_session("1", Some(15.0));
+        let neighbor = pos + IVec3::X;
+        let before_edits: Vec<_> = session.world.block_edits().cloned().collect();
+        let before_revision = session.revision;
+        let before_sub_tick = session.next_sub_tick;
+        let tree = PreparedTree {
+            operations: vec![
+                Operation::Write {
+                    position: pos.to_array(),
+                    before: sapling.clone(),
+                    after: state("minecraft:air", &[]),
+                    flags: 818,
+                },
+                Operation::LeafTick {
+                    position: pos.to_array(),
+                    kind: LeafKind::from_id("minecraft:oak_leaves").unwrap(),
+                },
+                Operation::Write {
+                    position: neighbor.to_array(),
+                    before: state("minecraft:stone", &[]),
+                    after: state("minecraft:dirt", &[]),
+                    flags: 19,
+                },
+            ],
+        };
+        let error = sapling_tree_draft::publish(&mut session, tree).unwrap_err();
+        assert!(format!("{error:#}").contains("tree source changed"));
+        assert_eq!(session.world.block(pos.x, pos.y, pos.z), Some(&sapling));
+        assert_eq!(
+            session.world.block_edits().cloned().collect::<Vec<_>>(),
+            before_edits
+        );
+        assert_eq!(session.revision, before_revision);
+        assert_eq!(session.next_sub_tick, before_sub_tick);
+        assert!(session.leaf_ticks.is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn staged_sapling_trees_match_java_writes_and_tick_order() -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        use native_resources::packs::ResourceStack;
+        use std::{path::PathBuf, process::Command};
+
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let version = game.join("versions/26.3");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(version.join("26.3.json"))?)?;
+        ensure!(manifest["id"] == "26.3", "wrong Minecraft version");
+        let temp = tempfile::tempdir()?;
+        let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+        for library in manifest["libraries"]
+            .as_array()
+            .context("missing libraries")?
+        {
+            if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+                let path = game.join("libraries").join(path);
+                if path.is_file() {
+                    paths.push(path);
+                }
+            }
+        }
+        let classpath = std::env::join_paths(paths)?;
+        let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+            .or_else(|| std::env::var_os("JAVA_HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
+                "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon",
+            ))
+            .join("bin");
+        let source = temp.path().join("SaplingTreePlacementOracle.java");
+        std::fs::write(
+            &source,
+            include_str!("../tests/java/SaplingTreePlacementOracle.java"),
+        )?;
+        let compile = Command::new(java.join("javac.exe"))
+            .arg("-cp")
+            .arg(&classpath)
+            .arg(source)
+            .output()?;
+        ensure!(
+            compile.status.success(),
+            "Java compile: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let output = Command::new(java.join("java.exe"))
+            .arg("-cp")
+            .arg(&classpath)
+            .arg("SaplingTreePlacementOracle")
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "Java oracle: {}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+
+        let mut stack = ResourceStack::open(&game)?;
+        let blocks = stack.vanilla_block_ids()?;
+        let registry = stack.vanilla_generated_block_registry()?;
+        let resources = Arc::new(crate::sapling_growth::SaplingGrowthResources::load(
+            &mut stack, &blocks, &registry,
+        )?);
+        let candidates = [
+            ("minecraft:oak", "minecraft:oak_sapling", false),
+            ("minecraft:fancy_oak", "minecraft:oak_sapling", false),
+            ("minecraft:birch", "minecraft:birch_sapling", false),
+            ("minecraft:dark_oak", "minecraft:dark_oak_sapling", true),
+        ];
+        let mut cases = 0;
+        for line in std::str::from_utf8(&output.stdout)?
+            .lines()
+            .filter_map(|line| line.strip_prefix("C "))
+        {
+            let fields: Vec<_> = line.splitn(5, ' ').collect();
+            ensure!(fields.len() == 5, "invalid Java tree result: {line}");
+            let index: usize = fields[0].parse()?;
+            let seed: i64 = fields[1].parse()?;
+            ensure!(fields[2] == "true", "Java tree did not grow: {line}");
+            let (feature_id, name, large) = candidates[index];
+            let Some(crate::sapling_growth::SaplingFeature::Tree { feature, tags }) =
+                resources.feature(feature_id)
+            else {
+                anyhow::bail!("installed tree feature is unsupported: {feature_id}");
+            };
+            let (mut session, pos, _) = sapling_test_session("1", Some(15.0));
+            let sapling = state(name, &[("stage", "1")]);
+            let id = session.intern_block(sapling.clone());
+            let offsets: &[(i32, i32)] = if large {
+                &[(0, 0), (1, 0), (0, 1), (1, 1)]
+            } else {
+                &[(0, 0)]
+            };
+            for &(x, z) in offsets {
+                Arc::make_mut(&mut session.world).set_block_id(pos.x + x, pos.y, pos.z + z, id)?;
+            }
+            let before: Vec<_> = session.world.block_edits().cloned().collect();
+            let mut random = native_core::random::LegacyRandom::new(seed);
+            let selection = native_resources::sapling_grower::TreeSelection {
+                feature: feature_id,
+                offset: [0, 0],
+                large,
+            };
+            let draft = sapling_tree_draft::prepare(
+                &session,
+                &registry,
+                tags,
+                feature,
+                selection,
+                &sapling,
+                pos,
+                &mut random,
+            )
+            .with_context(|| format!("staging {feature_id} seed {seed}"))?;
+            assert_eq!(
+                session.world.block_edits().cloned().collect::<Vec<_>>(),
+                before,
+                "draft changed the live world"
+            );
+            assert_eq!(
+                random.next_int(),
+                fields[3].parse::<i32>()?,
+                "{feature_id} {seed}"
+            );
+            let mut operations = Vec::new();
+            let mut final_blocks = BTreeMap::new();
+            let mut leaf_ticks = BTreeSet::new();
+            let before_sub_tick = session.next_sub_tick;
+            let mut tick_calls = 0;
+            for operation in draft.operations.iter().cloned() {
+                match operation {
+                    sapling_tree_draft::Operation::Write {
+                        position,
+                        after,
+                        flags,
+                        ..
+                    } => {
+                        let props = after
+                            .properties
+                            .iter()
+                            .map(|(key, value)| format!("{key}={value}"))
+                            .collect::<Vec<_>>()
+                            .join("|");
+                        operations.push(format!(
+                            "W,{},{},{},{flags},{}[{props}]",
+                            position[0] - session.origin.x,
+                            position[1],
+                            position[2] - session.origin.z,
+                            after.name
+                        ));
+                        final_blocks.insert(position, after);
+                    }
+                    sapling_tree_draft::Operation::LeafTick { position, kind } => {
+                        operations.push(format!(
+                            "T,{},{},{},{},1",
+                            position[0] - session.origin.x,
+                            position[1],
+                            position[2] - session.origin.z,
+                            kind.id()
+                        ));
+                        tick_calls += 1;
+                        leaf_ticks.insert(LeafTickKey {
+                            x: position[0],
+                            y: position[1],
+                            z: position[2],
+                            kind,
+                        });
+                    }
+                }
+            }
+            let expected: Vec<_> = fields[4].split(';').collect();
+            assert_eq!(operations.len(), expected.len(), "{feature_id} {seed}");
+            for (step, (actual, expected)) in operations.iter().zip(expected).enumerate() {
+                assert_eq!(
+                    actual, expected,
+                    "{feature_id} seed {seed}, operation {step}"
+                );
+            }
+            sapling_tree_draft::publish(&mut session, draft)
+                .with_context(|| format!("publishing {feature_id} seed {seed}"))?;
+            for (position, expected) in final_blocks {
+                assert_eq!(
+                    session.world.block(position[0], position[1], position[2]),
+                    Some(&expected),
+                    "{feature_id} {seed} {position:?}"
+                );
+            }
+            assert_eq!(session.leaf_pending, leaf_ticks, "{feature_id} {seed}");
+            assert_eq!(
+                session.next_sub_tick,
+                before_sub_tick + tick_calls,
+                "{feature_id} {seed}"
+            );
+            cases += 1;
+        }
+        assert_eq!(cases, 20);
+
+        // Exercise the actual random-tick entry point as well as the staged
+        // feature used above, including its level-random consumption.
+        let seed = (0..100_000)
+            .find(|&seed| {
+                let mut random = native_core::random::LegacyRandom::new(seed);
+                random.next_int_bound(7) == Some(0)
+                    && random.next_int_bound(10).is_some_and(|value| value < 9)
+            })
+            .context("no oak growth seed found")?;
+        let (mut actual, pos, sapling) = sapling_test_session("1", Some(15.0));
+        let (mut expected, expected_pos, _) = sapling_test_session("1", Some(15.0));
+        assert_eq!(pos, expected_pos);
+        let Some(crate::sapling_growth::SaplingFeature::Tree { feature, tags }) =
+            resources.feature("minecraft:oak")
+        else {
+            anyhow::bail!("oak tree feature is unavailable");
+        };
+        let mut random = native_core::random::LegacyRandom::new(seed);
+        assert_eq!(random.next_int_bound(7), Some(0));
+        assert!(random.next_int_bound(10).is_some_and(|value| value < 9));
+        let selection = native_resources::sapling_grower::TreeSelection {
+            feature: "minecraft:oak",
+            offset: [0, 0],
+            large: false,
+        };
+        let draft = sapling_tree_draft::prepare(
+            &expected,
+            &registry,
+            tags,
+            feature,
+            selection,
+            &sapling,
+            pos,
+            &mut random,
+        )?;
+        sapling_tree_draft::publish(&mut expected, draft)?;
+        actual.set_sapling_growth_resources(Arc::clone(&resources));
+        actual.level_random = native_core::random::LegacyRandom::new(seed);
+        actual.random_tick_sapling(&sapling, pos)?;
+        assert_eq!(
+            actual.world.block_edits().cloned().collect::<Vec<_>>(),
+            expected.world.block_edits().cloned().collect::<Vec<_>>()
+        );
+        assert_eq!(actual.leaf_pending, expected.leaf_pending);
+        assert_eq!(actual.next_sub_tick, expected.next_sub_tick);
+        assert_eq!(actual.level_random.next_int(), random.next_int());
+
+        // A neighbor with unsupported callbacks must leave the live world
+        // untouched even when the tree has already staged earlier operations.
+        let (mut blocked, blocked_pos, blocked_sapling) = sapling_test_session("1", Some(15.0));
+        let water = blocked.intern_block(state("minecraft:water", &[("level", "0")]));
+        Arc::make_mut(&mut blocked.world).set_block_id(
+            blocked_pos.x + 1,
+            blocked_pos.y,
+            blocked_pos.z,
+            water,
+        )?;
+        let before = blocked.world.block_edits().cloned().collect::<Vec<_>>();
+        let mut random = native_core::random::LegacyRandom::new(seed);
+        random.next_int_bound(7);
+        random.next_int_bound(10);
+        assert!(
+            sapling_tree_draft::prepare(
+                &blocked,
+                &registry,
+                tags,
+                feature,
+                selection,
+                &blocked_sapling,
+                blocked_pos,
+                &mut random,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            blocked.world.block_edits().cloned().collect::<Vec<_>>(),
+            before
+        );
+        assert_eq!(
+            blocked
+                .world
+                .block(blocked_pos.x, blocked_pos.y, blocked_pos.z),
+            Some(&blocked_sapling)
+        );
+        assert!(blocked.leaf_ticks.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -58201,6 +58717,85 @@ pub(crate) mod tests {
             }
             assert!(unaffected > 10_000);
             assert!(changed > 0);
+        }
+    }
+
+    #[test]
+    fn batched_block_light_matches_sequential_edits() {
+        fn fixture_with_light() -> LoadedSession {
+            let mut session = session();
+            let air = session.states[0];
+            let origin_chunk = BlockPosition {
+                x: session.origin.x,
+                y: 0,
+                z: session.origin.z,
+            }
+            .chunk();
+            for x in 0..=1 {
+                for z in 0..=1 {
+                    let pos = ChunkPos {
+                        x: origin_chunk.x + x,
+                        z: origin_chunk.z + z,
+                    };
+                    let sections = (0..=1)
+                        .map(|y| {
+                            (
+                                y,
+                                Arc::new(Section {
+                                    blocks: Some(Box::new([air; BLOCK_COUNT])),
+                                    biomes: None,
+                                    block_light: None,
+                                    sky_light: None,
+                                }),
+                            )
+                        })
+                        .collect();
+                    Arc::make_mut(&mut session.world).chunks.insert(
+                        pos,
+                        Arc::new(Chunk {
+                            position: pos,
+                            status: Some("minecraft:full".into()),
+                            block_light_correct: true,
+                            sections,
+                        }),
+                    );
+                }
+            }
+            session
+        }
+        let mut sequential = fixture_with_light();
+        let mut batched = fixture_with_light();
+        for (session, defer) in [(&mut sequential, false), (&mut batched, true)] {
+            let torch = session.intern_block(state("minecraft:torch", &[]));
+            let stone = session.intern_block(state("minecraft:stone", &[]));
+            let air = session.states[0];
+            for (position, id) in [
+                (IVec3::new(14, 15, 15), torch),
+                (IVec3::new(15, 15, 15), torch),
+                (IVec3::new(14, 15, 15), air),
+                (IVec3::new(15, 15, 15), stone),
+            ] {
+                let checked = session.check_block_set(position, id, false, false).unwrap();
+                assert!(
+                    session
+                        .apply_block_set_inner(position, id, false, checked, false, false, defer)
+                );
+            }
+        }
+        batched.retry_pending_light();
+        assert!(sequential.pending_light.is_empty());
+        assert!(batched.pending_light.is_empty());
+        for x in 0..32 {
+            for z in 0..32 {
+                for y in 0..32 {
+                    let pos = sequential.origin + IVec3::new(x, y, z);
+                    assert_eq!(
+                        sequential.world.light(pos.x, pos.y, pos.z, false),
+                        batched.world.light(pos.x, pos.y, pos.z, false),
+                        "{pos:?}"
+                    );
+                }
+            }
         }
     }
 

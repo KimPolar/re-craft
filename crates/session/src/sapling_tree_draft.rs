@@ -203,7 +203,29 @@ impl Draft<'_> {
                 [0, -1, 0],
                 [0, 1, 0],
             ] {
-                let neighbor = self.read(offset(position, direction)?)?;
+                let neighbor_pos = offset(position, direction)?;
+                let neighbor = self.read(neighbor_pos)?;
+                // A previously restored adjacent sapling receives a shape
+                // update on every later restoration. Its callback is inert
+                // only while its own support has the active vegetation tag.
+                if direction[1] == 0
+                    && neighbor.name == after.name
+                    && matches!(
+                        after.name.as_str(),
+                        "minecraft:oak_sapling"
+                            | "minecraft:birch_sapling"
+                            | "minecraft:dark_oak_sapling"
+                    )
+                    && inert_state(&neighbor)
+                {
+                    let support = self.read(offset(neighbor_pos, [0, -1, 0])?)?;
+                    ensure!(
+                        self.tags
+                            .contains(vegetation_support_tag(), &support.name)?,
+                        "restored sapling support is not verified"
+                    );
+                    continue;
+                }
                 ensure!(
                     crate::sapling_random_tick::shape_neighbor_unchanged(
                         &neighbor,
@@ -360,6 +382,11 @@ fn snow_tag() -> &'static ResourceId {
     TAG.get_or_init(|| ResourceId::parse("minecraft:snow").unwrap())
 }
 
+fn vegetation_support_tag() -> &'static ResourceId {
+    static TAG: OnceLock<ResourceId> = OnceLock::new();
+    TAG.get_or_init(|| ResourceId::parse("minecraft:supports_vegetation").unwrap())
+}
+
 impl LeafUpdateWorld for Draft<'_> {
     fn optional_leaf_distance(&mut self, pos: Pos) -> Result<Option<u8>> {
         let state = self.read(pos)?;
@@ -493,11 +520,12 @@ pub(super) fn prepare(
     let leaves = std::mem::take(&mut draft.leaves);
     if !placed {
         ensure!(
-            !selection.large && logs.is_empty() && leaves.is_empty() && draft.operations.len() == 1,
-            "large or partially placed tree restoration is not yet supported"
+            logs.is_empty() && leaves.is_empty() && draft.operations.len() == removed.len(),
+            "partially placed tree restoration is not yet supported"
         );
-        let (position, original) = &removed[0];
-        draft.write(*position, original, 260)?;
+        for (position, original) in &removed {
+            draft.write(*position, original, 260)?;
+        }
         return Ok(PreparedTree {
             operations: draft.operations,
         });

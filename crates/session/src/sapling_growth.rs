@@ -68,6 +68,7 @@ impl SaplingGrowthResources {
                     let mut required = feature.required_tags();
                     required.insert(ResourceId::parse("minecraft:prevents_nearby_leaf_decay")?);
                     required.insert(ResourceId::parse("minecraft:snow")?);
+                    required.insert(ResourceId::parse("minecraft:supports_vegetation")?);
                     let tags = tag_sets.entry(required.clone()).or_insert_with(|| {
                         OreBlockTags::load(provider, blocks, &required)
                             .map(Arc::new)

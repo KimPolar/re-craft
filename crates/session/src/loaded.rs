@@ -36820,6 +36820,269 @@ pub(crate) mod tests {
         }
         assert_eq!(failed_cases, 20);
 
+        fn blocked_dark_square(
+            stage: u8,
+            corner: usize,
+        ) -> (LoadedSession, IVec3, IVec3, Vec<(IVec3, BlockState)>) {
+            let offsets = [(0, 0), (1, 0), (0, 1), (1, 1)];
+            let (mut session, base, _) = sapling_test_session("1", Some(15.0));
+            let mut originals = Vec::new();
+            for (index, (x, z)) in offsets.into_iter().enumerate() {
+                let position = base + IVec3::new(x, 0, z);
+                let value = ((stage + index as u8) % 2).to_string();
+                let sapling = state("minecraft:dark_oak_sapling", &[("stage", &value)]);
+                let id = session.intern_block(sapling.clone());
+                Arc::make_mut(&mut session.world)
+                    .set_block_id(position.x, position.y, position.z, id)
+                    .unwrap();
+                originals.push((position, sapling));
+            }
+            let stone = session.intern_block(state("minecraft:stone", &[]));
+            Arc::make_mut(&mut session.world)
+                .set_block_id(base.x, base.y + 2, base.z, stone)
+                .unwrap();
+            let trigger = originals[corner].0;
+            (session, base, trigger, originals)
+        }
+
+        let mut large_cases = 0;
+        for line in std::str::from_utf8(&output.stdout)?
+            .lines()
+            .filter_map(|line| line.strip_prefix("L "))
+        {
+            let fields: Vec<_> = line.splitn(6, ' ').collect();
+            ensure!(fields.len() == 6, "invalid Java large tree result: {line}");
+            let stage: u8 = fields[0].parse()?;
+            let corner: usize = fields[1].parse()?;
+            let seed: i64 = fields[2].parse()?;
+            ensure!(
+                fields[3] == "false" && stage <= 1 && corner < 4,
+                "invalid large tree result"
+            );
+            let (mut session, _, trigger, originals) = blocked_dark_square(stage, corner);
+            let source = originals[corner].1.clone();
+            let before = session.world.block_edits().cloned().collect::<Vec<_>>();
+            let mut random = native_core::random::LegacyRandom::new(seed);
+            let relative =
+                subtract(trigger, session.origin).context("sapling position overflow")?;
+            let selection = native_resources::sapling_grower::TreeGrower::for_block(&source.name)
+                .context("missing grower")?
+                .select(
+                    &mut SessionSaplingSelection {
+                        session: &session,
+                        resources: &resources,
+                        relative,
+                        sapling: &source.name,
+                    },
+                    &mut random,
+                )?
+                .context("missing large-tree feature")?;
+            ensure!(selection.large, "large tree was not selected");
+            let Some(crate::sapling_growth::SaplingFeature::Tree { feature, tags }) =
+                resources.feature(selection.feature)
+            else {
+                anyhow::bail!("large-tree feature is unavailable: {}", selection.feature);
+            };
+            let draft = sapling_tree_draft::prepare(
+                &session,
+                &registry,
+                tags,
+                feature,
+                selection,
+                &source,
+                trigger,
+                &mut random,
+            )?;
+            assert_eq!(
+                session.world.block_edits().cloned().collect::<Vec<_>>(),
+                before
+            );
+            assert_eq!(random.next_int(), fields[4].parse::<i32>()?, "{line}");
+            let mut operations = Vec::new();
+            for operation in &draft.operations {
+                match operation {
+                    sapling_tree_draft::Operation::Write {
+                        position,
+                        after,
+                        flags,
+                        ..
+                    } => {
+                        let props = after
+                            .properties
+                            .iter()
+                            .map(|(key, value)| format!("{key}={value}"))
+                            .collect::<Vec<_>>()
+                            .join("|");
+                        operations.push(format!(
+                            "W,{},{},{},{flags},{}[{props}]",
+                            position[0] - session.origin.x,
+                            position[1],
+                            position[2] - session.origin.z,
+                            after.name
+                        ));
+                    }
+                    sapling_tree_draft::Operation::LeafTick { .. } => {
+                        anyhow::bail!("unexpected large-tree leaf tick")
+                    }
+                }
+            }
+            assert_eq!(operations.join(";"), fields[5], "{line}");
+            let before_sub_tick = session.next_sub_tick;
+            sapling_tree_draft::publish(&mut session, draft)?;
+            for (position, original) in originals {
+                assert_eq!(
+                    session.world.block(position.x, position.y, position.z),
+                    Some(&original)
+                );
+            }
+            assert_eq!(session.next_sub_tick, before_sub_tick);
+            assert!(session.leaf_ticks.is_empty());
+            large_cases += 1;
+        }
+        assert_eq!(large_cases, 40);
+
+        let mut shape_cases = 0;
+        for line in std::str::from_utf8(&output.stdout)?
+            .lines()
+            .filter_map(|line| line.strip_prefix("S "))
+        {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            ensure!(fields.len() == 5, "invalid sibling shape result: {line}");
+            let supported: bool = fields[0].parse()?;
+            let unchanged: bool = fields[3].parse()?;
+            assert_eq!(unchanged, supported, "{line}");
+            assert_eq!(
+                native_core::random::LegacyRandom::new(42).next_int(),
+                fields[4].parse::<i32>()?
+            );
+            shape_cases += 1;
+        }
+        assert_eq!(shape_cases, 24);
+
+        // A pack can remove dirt from supports_vegetation. Java would then
+        // break a neighboring restored sapling; this unsupported side effect
+        // must be rejected before publishing any of the staged removals.
+        struct WithoutVegetationSupport<'a>(&'a mut ResourceStack);
+        impl native_resources::packs::ResourceProvider for WithoutVegetationSupport<'_> {
+            fn read_asset(&mut self, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+                self.0.read_asset(path)
+            }
+            fn read_data(&mut self, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+                self.0.read_data(path)
+            }
+            fn read_data_stack(&mut self, path: &str) -> anyhow::Result<Vec<Vec<u8>>> {
+                if path == "data/minecraft/tags/block/supports_vegetation.json" {
+                    Ok(vec![br#"{"replace":true,"values":[]}"#.to_vec()])
+                } else {
+                    self.0.read_data_stack(path)
+                }
+            }
+        }
+        let mut custom_stack = ResourceStack::open(&game)?;
+        let custom = crate::sapling_growth::SaplingGrowthResources::load(
+            &mut WithoutVegetationSupport(&mut custom_stack),
+            &blocks,
+            &registry,
+        )?;
+        let Some(crate::sapling_growth::SaplingFeature::Tree { feature, tags }) =
+            custom.feature("minecraft:dark_oak")
+        else {
+            anyhow::bail!("custom large-tree feature is unavailable");
+        };
+        let (blocked, _, trigger, originals) = blocked_dark_square(0, 0);
+        let before = blocked.world.block_edits().cloned().collect::<Vec<_>>();
+        let selection = native_resources::sapling_grower::TreeSelection {
+            feature: "minecraft:dark_oak",
+            offset: [0, 0],
+            large: true,
+        };
+        let mut random = native_core::random::LegacyRandom::new(0);
+        let error = sapling_tree_draft::prepare(
+            &blocked,
+            &registry,
+            tags,
+            feature,
+            selection,
+            &originals[0].1,
+            trigger,
+            &mut random,
+        )
+        .err()
+        .context("unsupported vegetation tag unexpectedly succeeded")?;
+        assert!(format!("{error:#}").contains("restored sapling support is not verified"));
+        assert_eq!(
+            blocked.world.block_edits().cloned().collect::<Vec<_>>(),
+            before
+        );
+        for (position, original) in originals {
+            assert_eq!(
+                blocked.world.block(position.x, position.y, position.z),
+                Some(&original)
+            );
+        }
+
+        // A sampled large sapling tick must restore each original stage and
+        // leave the session eligible for saving after a verified failure.
+        let position_seed = (0_i32..100_000)
+            .map(|candidate| candidate.wrapping_mul(1_000_003))
+            .find(|&candidate| {
+                native_core::random::BlockRandomPosition::new(candidate).next_section_offset()
+                    == [8, 8, 8]
+            })
+            .context("no sapling sample seed found")?;
+        let seed = sapling_random_seed(true);
+        let (mut ticked_large, _, trigger, originals) = blocked_dark_square(1, 0);
+        let source = originals[0].1.clone();
+        let mut expected_random = native_core::random::LegacyRandom::new(seed);
+        assert_eq!(expected_random.next_int_bound(7), Some(0));
+        let relative =
+            subtract(trigger, ticked_large.origin).context("sapling position overflow")?;
+        let selection = native_resources::sapling_grower::TreeGrower::for_block(&source.name)
+            .context("missing grower")?
+            .select(
+                &mut SessionSaplingSelection {
+                    session: &ticked_large,
+                    resources: &resources,
+                    relative,
+                    sapling: &source.name,
+                },
+                &mut expected_random,
+            )?
+            .context("missing large-tree feature")?;
+        let Some(crate::sapling_growth::SaplingFeature::Tree { feature, tags }) =
+            resources.feature(selection.feature)
+        else {
+            anyhow::bail!("large-tree feature is unavailable: {}", selection.feature);
+        };
+        let expected = sapling_tree_draft::prepare(
+            &ticked_large,
+            &registry,
+            tags,
+            feature,
+            selection,
+            &source,
+            trigger,
+            &mut expected_random,
+        )?;
+        assert_eq!(expected.operations.len(), 8);
+        ticked_large.set_sapling_growth_resources(Arc::clone(&resources));
+        ticked_large.level_random = native_core::random::LegacyRandom::new(seed);
+        ticked_large.random_block_position =
+            native_core::random::BlockRandomPosition::new(position_seed);
+        ticked_large.set_random_tick_speed(1);
+        ticked_large.advance_random_block_ticks();
+        for (position, original) in originals {
+            assert_eq!(
+                ticked_large.world.block(position.x, position.y, position.z),
+                Some(&original)
+            );
+        }
+        assert!(!ticked_large.unresolved_other_random_tick);
+        assert_eq!(
+            ticked_large.level_random.next_int(),
+            expected_random.next_int()
+        );
+
         // The sampled random-tick path must accept a verified failed growth
         // without marking the session unsafe to save.
         let position_seed = (0_i32..100_000)

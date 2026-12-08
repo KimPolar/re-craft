@@ -5,6 +5,7 @@ import java.util.function.Predicate;
 import com.mojang.serialization.Lifecycle;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
 import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.RegistryAccess;
@@ -17,6 +18,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.WorldGenLevel;
+import net.minecraft.world.level.ScheduledTickAccess;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.SaplingBlock;
@@ -64,6 +66,18 @@ public class SaplingTreePlacementOracle {
             if (old == next) return false;
             blocks.put(pos.immutable(), next);
             operations.add("W," + pos(pos) + "," + flags + "," + state(next));
+            if (flags == 260) {
+                for (var direction : List.of(Direction.WEST, Direction.EAST, Direction.NORTH,
+                        Direction.SOUTH, Direction.DOWN, Direction.UP)) {
+                    var neighborPos = pos.relative(direction);
+                    var neighbor = getBlockState(neighborPos);
+                    if (neighbor.is(Blocks.DARK_OAK_SAPLING)) {
+                        var updated = neighbor.updateShape(this, this, neighborPos,
+                                direction.getOpposite(), pos, next, random);
+                        if (updated != neighbor) throw new AssertionError("unsupported sibling effect");
+                    }
+                }
+            }
             return true;
         }
         @Override public BlockMatcher findBlocksIn(BlockPos min, BlockPos max) {
@@ -93,7 +107,8 @@ public class SaplingTreePlacementOracle {
         // Real vanilla dirt is protected by the soil-beneath-tree provider.
         // Omitting this tag would incorrectly add dirt to the trunk set and
         // change the order of subsequent leaf-distance updates.
-        bind.invoke(Blocks.DIRT.builtInRegistryHolder(), List.of(BlockTags.DIRT, BlockTags.CANNOT_REPLACE_BELOW_TREE_TRUNK));
+        bind.invoke(Blocks.DIRT.builtInRegistryHolder(), List.of(BlockTags.DIRT,
+                BlockTags.CANNOT_REPLACE_BELOW_TREE_TRUNK, BlockTags.SUPPORTS_VEGETATION));
         var lookup = VanillaRegistries.createWorldLookup().lookupOrThrow(Registries.FEATURE);
         var keys = List.of(TreeFeatures.OAK, TreeFeatures.FANCY_OAK, TreeFeatures.BIRCH, TreeFeatures.DARK_OAK);
         var saplings = List.of(Blocks.OAK_SAPLING, Blocks.OAK_SAPLING, Blocks.BIRCH_SAPLING, Blocks.DARK_OAK_SAPLING);
@@ -142,7 +157,7 @@ public class SaplingTreePlacementOracle {
         }
 
         var features = new MappedRegistry<Feature>(Registries.FEATURE, Lifecycle.stable());
-        for (var key : List.of(TreeFeatures.OAK, TreeFeatures.FANCY_OAK, TreeFeatures.BIRCH))
+        for (var key : List.of(TreeFeatures.OAK, TreeFeatures.FANCY_OAK, TreeFeatures.BIRCH, TreeFeatures.DARK_OAK))
             features.register(key, lookup.getOrThrow(key).value(), net.minecraft.core.RegistrationInfo.BUILT_IN);
         var access = new RegistryAccess.ImmutableRegistryAccess(List.of(features.freeze()));
         var unsafeField = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
@@ -167,5 +182,47 @@ public class SaplingTreePlacementOracle {
                 if (placed || world.getBlockState(origin) != source) throw new AssertionError("sapling was not restored");
                 out.printf("F %d %d %d %s %d %s%n", type, stage, seed, placed, random.nextInt(), String.join(";", world.operations));
             }
+
+        var offsets = List.of(new int[]{0,0}, new int[]{1,0}, new int[]{0,1}, new int[]{1,1});
+        for (int stage=0; stage<2; stage++) for (int corner=0; corner<4; corner++)
+            for (long seed : new long[]{0,1,-1,42,987654321}) {
+                world.blocks = new HashMap<>();
+                world.operations = new ArrayList<>();
+                world.access = access;
+                var origin = new BlockPos(OX+8,8,OZ+8);
+                for (int x=7; x<=10; x++) for (int z=7; z<=10; z++)
+                    world.blocks.put(new BlockPos(OX+x,7,OZ+z), Blocks.DIRT.defaultBlockState());
+                var originals = new HashMap<BlockPos, BlockState>();
+                for (int i=0; i<offsets.size(); i++) {
+                    var delta=offsets.get(i); var pos=origin.offset(delta[0],0,delta[1]);
+                    var source=Blocks.DARK_OAK_SAPLING.defaultBlockState().setValue(SaplingBlock.STAGE, (stage+i)%2);
+                    world.blocks.put(pos, source); originals.put(pos, source);
+                }
+                var delta=offsets.get(corner); var trigger=origin.offset(delta[0],0,delta[1]);
+                world.blocks.put(origin.above(2), Blocks.STONE.defaultBlockState());
+                var random=RandomSource.create(seed); world.random=random;
+                boolean placed=TreeGrower.DARK_OAK.growTree(world,null,trigger,world.getBlockState(trigger),random);
+                if (placed) throw new AssertionError("large tree unexpectedly grew");
+                for (var entry : originals.entrySet())
+                    if (world.getBlockState(entry.getKey()) != entry.getValue()) throw new AssertionError("large sapling was not restored");
+                out.printf("L %d %d %d %s %d %s%n", stage, corner, seed, placed, random.nextInt(), String.join(";",world.operations));
+            }
+
+        var ticks = (ScheduledTickAccess) Proxy.newProxyInstance(ScheduledTickAccess.class.getClassLoader(),
+                new Class[]{ScheduledTickAccess.class}, (proxy, method, arguments) -> { throw new AssertionError("unexpected tick"); });
+        for (boolean supported : new boolean[]{false,true}) {
+            var tags = new ArrayList<>(List.of(BlockTags.DIRT, BlockTags.CANNOT_REPLACE_BELOW_TREE_TRUNK));
+            if (supported) tags.add(BlockTags.SUPPORTS_VEGETATION);
+            bind.invoke(Blocks.DIRT.builtInRegistryHolder(), tags);
+            for (int stage=0; stage<2; stage++) for (var direction : Direction.values()) {
+                world.blocks = new HashMap<>();
+                var changed = new BlockPos(OX+8,8,OZ+8); var neighbor = changed.relative(direction);
+                world.blocks.put(neighbor.below(), Blocks.DIRT.defaultBlockState());
+                var sapling = Blocks.DARK_OAK_SAPLING.defaultBlockState().setValue(SaplingBlock.STAGE, stage);
+                var random = RandomSource.create(42);
+                var updated = sapling.updateShape(world, ticks, neighbor, direction.getOpposite(), changed, sapling, random);
+                out.printf("S %s %d %s %s %d%n", supported, stage, direction, updated == sapling, random.nextInt());
+            }
+        }
     }
 }

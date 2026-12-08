@@ -21,6 +21,7 @@ import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.ScheduledTickAccess;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.SaplingBlock;
 import net.minecraft.world.level.block.grower.TreeGrower;
 import net.minecraft.world.level.block.state.BlockState;
@@ -46,6 +47,7 @@ public class SaplingTreePlacementOracle {
         List<String> operations;
         RegistryAccess access;
         RandomSource random;
+        ScheduledTickAccess leafTicks;
         FailedWorld() { super(null, null, null, null, null, null, false, 0, List.of(), false); }
         @Override public RegistryAccess registryAccess() { return access; }
         @Override public int getMinY() { return 0; }
@@ -75,6 +77,10 @@ public class SaplingTreePlacementOracle {
                         var updated = neighbor.updateShape(this, this, neighborPos,
                                 direction.getOpposite(), pos, next, random);
                         if (updated != neighbor) throw new AssertionError("unsupported sibling effect");
+                    } else if (neighbor.is(Blocks.OAK_LEAVES)) {
+                        var updated = neighbor.updateShape(this, leafTicks, neighborPos,
+                                direction.getOpposite(), pos, next, random);
+                        if (updated != neighbor) throw new AssertionError("unexpected leaf change");
                     }
                 }
             }
@@ -224,5 +230,62 @@ public class SaplingTreePlacementOracle {
                 out.printf("S %s %d %s %s %d%n", supported, stage, direction, updated == sapling, random.nextInt());
             }
         }
+
+        for (boolean tagged : new boolean[]{false,true}) {
+            bind.invoke(Blocks.OAK_SAPLING.builtInRegistryHolder(),
+                    tagged ? List.of(BlockTags.PREVENTS_NEARBY_LEAF_DECAY) : List.of());
+            for (int distance=1; distance<=7; distance++) for (boolean persistent : new boolean[]{false,true})
+                for (var direction : Direction.values()) {
+                    world.blocks = new HashMap<>();
+                    world.operations = new ArrayList<>();
+                    world.access = access;
+                    var origin = new BlockPos(OX+8,8,OZ+8);
+                    for (int x=7; x<=9; x++) for (int z=7; z<=9; z++)
+                        world.blocks.put(new BlockPos(OX+x,7,OZ+z), Blocks.DIRT.defaultBlockState());
+                    var source = Blocks.OAK_SAPLING.defaultBlockState().setValue(SaplingBlock.STAGE,1);
+                    var leaf = Blocks.OAK_LEAVES.defaultBlockState().setValue(LeavesBlock.DISTANCE,distance)
+                            .setValue(LeavesBlock.PERSISTENT,persistent).setValue(LeavesBlock.WATERLOGGED,false);
+                    world.blocks.put(origin,source);
+                    world.blocks.put(origin.relative(direction),leaf);
+                    world.blocks.put(origin.above(2),Blocks.STONE.defaultBlockState());
+                    world.leafTicks = (ScheduledTickAccess) Proxy.newProxyInstance(ScheduledTickAccess.class.getClassLoader(),
+                            new Class[]{ScheduledTickAccess.class}, (proxy, method, arguments) -> {
+                                if (!method.getName().equals("scheduleTick") || !(arguments[1] instanceof Block block))
+                                    throw new AssertionError("unexpected leaf tick: " + method);
+                                world.operations.add("T,"+pos((BlockPos)arguments[0])+","+BuiltInRegistries.BLOCK.getKey(block)+","+arguments[2]);
+                                return null;
+                            });
+                    var random=RandomSource.create(42); world.random=random;
+                    boolean placed=TreeGrower.OAK.growTree(world,null,origin,source,random);
+                    if (placed || world.getBlockState(origin) != source) throw new AssertionError("leaf test sapling was not restored");
+                    out.printf("V %s %d %s %s %s %d %s%n", tagged,distance,persistent,direction,placed,random.nextInt(),String.join(";",world.operations));
+                }
+        }
+
+        bind.invoke(Blocks.OAK_SAPLING.builtInRegistryHolder(), List.of());
+        world.blocks = new HashMap<>();
+        world.operations = new ArrayList<>();
+        world.access = access;
+        var origin = new BlockPos(OX+8,8,OZ+8);
+        for (int x=7; x<=9; x++) for (int z=7; z<=9; z++)
+            world.blocks.put(new BlockPos(OX+x,7,OZ+z), Blocks.DIRT.defaultBlockState());
+        var source = Blocks.OAK_SAPLING.defaultBlockState().setValue(SaplingBlock.STAGE,1);
+        var leaf = Blocks.OAK_LEAVES.defaultBlockState().setValue(LeavesBlock.DISTANCE,7)
+                .setValue(LeavesBlock.PERSISTENT,false).setValue(LeavesBlock.WATERLOGGED,false);
+        world.blocks.put(origin,source);
+        for (var direction : List.of(Direction.WEST,Direction.EAST,Direction.NORTH,Direction.SOUTH))
+            world.blocks.put(origin.relative(direction),leaf);
+        world.blocks.put(origin.above(2),Blocks.STONE.defaultBlockState());
+        world.leafTicks = (ScheduledTickAccess) Proxy.newProxyInstance(ScheduledTickAccess.class.getClassLoader(),
+                new Class[]{ScheduledTickAccess.class}, (proxy, method, arguments) -> {
+                    if (!method.getName().equals("scheduleTick") || !(arguments[1] instanceof Block block))
+                        throw new AssertionError("unexpected leaf tick: " + method);
+                    world.operations.add("T,"+pos((BlockPos)arguments[0])+","+BuiltInRegistries.BLOCK.getKey(block)+","+arguments[2]);
+                    return null;
+                });
+        var random=RandomSource.create(42); world.random=random;
+        boolean placed=TreeGrower.OAK.growTree(world,null,origin,source,random);
+        if (placed || world.getBlockState(origin) != source) throw new AssertionError("multi-leaf sapling was not restored");
+        out.printf("M %s %d %s%n",placed,random.nextInt(),String.join(";",world.operations));
     }
 }

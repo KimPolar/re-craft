@@ -36959,6 +36959,222 @@ pub(crate) mod tests {
         }
         assert_eq!(shape_cases, 24);
 
+        // Compare failed growth with neighboring leaves against the real
+        // LeavesBlock callback, including a data pack that tags the sapling.
+        struct WithSaplingDecayTag<'a>(&'a mut ResourceStack);
+        impl native_resources::packs::ResourceProvider for WithSaplingDecayTag<'_> {
+            fn read_asset(&mut self, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+                self.0.read_asset(path)
+            }
+            fn read_data(&mut self, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+                self.0.read_data(path)
+            }
+            fn read_data_stack(&mut self, path: &str) -> anyhow::Result<Vec<Vec<u8>>> {
+                let mut layers = self.0.read_data_stack(path)?;
+                if path == "data/minecraft/tags/block/prevents_nearby_leaf_decay.json" {
+                    layers
+                        .push(br#"{"replace":false,"values":["minecraft:oak_sapling"]}"#.to_vec());
+                }
+                Ok(layers)
+            }
+        }
+        let mut tagged_stack = ResourceStack::open(&game)?;
+        let tagged = crate::sapling_growth::SaplingGrowthResources::load(
+            &mut WithSaplingDecayTag(&mut tagged_stack),
+            &blocks,
+            &registry,
+        )?;
+        let check_leaf_case = |active: &crate::sapling_growth::SaplingGrowthResources,
+                               leaves: &[(IVec3, BlockState)],
+                               expected_random: i32,
+                               expected_operations: &str|
+         -> anyhow::Result<()> {
+            let (mut session, pos, sapling) = sapling_test_session("1", Some(15.0));
+            for (direction, leaf) in leaves {
+                let id = session.intern_block(leaf.clone());
+                let at = pos + *direction;
+                Arc::make_mut(&mut session.world).set_block_id(at.x, at.y, at.z, id)?;
+            }
+            let stone = session.intern_block(state("minecraft:stone", &[]));
+            Arc::make_mut(&mut session.world).set_block_id(pos.x, pos.y + 2, pos.z, stone)?;
+            let before = session.world.block_edits().cloned().collect::<Vec<_>>();
+            let mut random = native_core::random::LegacyRandom::new(42);
+            let relative = subtract(pos, session.origin).context("sapling position overflow")?;
+            let selection = native_resources::sapling_grower::TreeGrower::for_block(&sapling.name)
+                .context("missing grower")?
+                .select(
+                    &mut SessionSaplingSelection {
+                        session: &session,
+                        resources: active,
+                        relative,
+                        sapling: &sapling.name,
+                    },
+                    &mut random,
+                )?
+                .context("missing selected feature")?;
+            let Some(crate::sapling_growth::SaplingFeature::Tree { feature, tags }) =
+                active.feature(selection.feature)
+            else {
+                anyhow::bail!("failed-tree feature is unavailable: {}", selection.feature);
+            };
+            let draft = sapling_tree_draft::prepare(
+                &session,
+                &registry,
+                tags,
+                feature,
+                selection,
+                &sapling,
+                pos,
+                &mut random,
+            )?;
+            assert_eq!(
+                session.world.block_edits().cloned().collect::<Vec<_>>(),
+                before
+            );
+            assert_eq!(random.next_int(), expected_random);
+            let mut operations = Vec::new();
+            let mut expected_ticks = Vec::new();
+            for operation in &draft.operations {
+                match operation {
+                    sapling_tree_draft::Operation::Write {
+                        position,
+                        after,
+                        flags,
+                        ..
+                    } => {
+                        let props = after
+                            .properties
+                            .iter()
+                            .map(|(key, value)| format!("{key}={value}"))
+                            .collect::<Vec<_>>()
+                            .join("|");
+                        operations.push(format!(
+                            "W,{},{},{},{flags},{}[{props}]",
+                            position[0] - session.origin.x,
+                            position[1],
+                            position[2] - session.origin.z,
+                            after.name
+                        ));
+                    }
+                    sapling_tree_draft::Operation::LeafTick { position, kind } => {
+                        operations.push(format!(
+                            "T,{},{},{},{},1",
+                            position[0] - session.origin.x,
+                            position[1],
+                            position[2] - session.origin.z,
+                            kind.id()
+                        ));
+                        expected_ticks.push(LeafTickKey {
+                            x: position[0],
+                            y: position[1],
+                            z: position[2],
+                            kind: *kind,
+                        });
+                    }
+                }
+            }
+            assert_eq!(operations.join(";"), expected_operations);
+            let before_sub_tick = session.next_sub_tick;
+            sapling_tree_draft::publish(&mut session, draft)?;
+            assert_eq!(session.world.block(pos.x, pos.y, pos.z), Some(&sapling));
+            for (direction, leaf) in leaves {
+                let at = pos + *direction;
+                assert_eq!(session.world.block(at.x, at.y, at.z), Some(leaf));
+            }
+            assert_eq!(
+                session.next_sub_tick,
+                before_sub_tick + expected_ticks.len() as i64
+            );
+            assert_eq!(
+                session.leaf_ticks.values().copied().collect::<Vec<_>>(),
+                expected_ticks
+            );
+            assert_eq!(session.leaf_pending, expected_ticks.into_iter().collect());
+            Ok(())
+        };
+
+        let mut leaf_cases = 0;
+        for line in std::str::from_utf8(&output.stdout)?
+            .lines()
+            .filter_map(|line| line.strip_prefix("V "))
+        {
+            let fields: Vec<_> = line.splitn(7, ' ').collect();
+            ensure!(
+                fields.len() == 7 && fields[4] == "false",
+                "invalid leaf result: {line}"
+            );
+            let active = if fields[0].parse::<bool>()? {
+                &tagged
+            } else {
+                &resources
+            };
+            let direction = match fields[3] {
+                "down" => IVec3::NEG_Y,
+                "up" => IVec3::Y,
+                "north" => IVec3::NEG_Z,
+                "south" => IVec3::Z,
+                "west" => IVec3::NEG_X,
+                "east" => IVec3::X,
+                _ => anyhow::bail!("unknown leaf direction: {line}"),
+            };
+            let mut leaf = test_leaf_state("minecraft:oak_leaves", fields[1].parse()?, false);
+            leaf.properties
+                .insert("persistent".into(), fields[2].parse::<bool>()?.to_string());
+            check_leaf_case(active, &[(direction, leaf)], fields[5].parse()?, fields[6])
+                .with_context(|| format!("leaf restoration case: {line}"))?;
+            leaf_cases += 1;
+        }
+        assert_eq!(leaf_cases, 168);
+
+        let multi = std::str::from_utf8(&output.stdout)?
+            .lines()
+            .find_map(|line| line.strip_prefix("M "))
+            .context("missing Java multi-leaf case")?;
+        let fields: Vec<_> = multi.splitn(3, ' ').collect();
+        ensure!(
+            fields.len() == 3 && fields[0] == "false",
+            "invalid multi-leaf case"
+        );
+        let leaves: Vec<_> = [IVec3::NEG_X, IVec3::X, IVec3::NEG_Z, IVec3::Z]
+            .into_iter()
+            .map(|direction| (direction, test_leaf_state("minecraft:oak_leaves", 7, false)))
+            .collect();
+        check_leaf_case(&resources, &leaves, fields[1].parse()?, fields[2])?;
+
+        // A wet leaf needs a fluid tick, which this staged path does not yet
+        // support. It must leave the live world and scheduled ticks untouched.
+        let (mut wet, pos, sapling) = sapling_test_session("1", Some(15.0));
+        let leaf = wet.intern_block(test_leaf_state("minecraft:oak_leaves", 7, true));
+        let stone = wet.intern_block(state("minecraft:stone", &[]));
+        Arc::make_mut(&mut wet.world).set_block_id(pos.x + 1, pos.y, pos.z, leaf)?;
+        Arc::make_mut(&mut wet.world).set_block_id(pos.x, pos.y + 2, pos.z, stone)?;
+        let before = wet.world.block_edits().cloned().collect::<Vec<_>>();
+        let selection = native_resources::sapling_grower::TreeSelection {
+            feature: "minecraft:oak",
+            offset: [0, 0],
+            large: false,
+        };
+        let Some(crate::sapling_growth::SaplingFeature::Tree { feature, tags }) =
+            resources.feature(selection.feature)
+        else {
+            anyhow::bail!("oak tree feature is unavailable");
+        };
+        let error = sapling_tree_draft::prepare(
+            &wet,
+            &registry,
+            tags,
+            feature,
+            selection,
+            &sapling,
+            pos,
+            &mut native_core::random::LegacyRandom::new(42),
+        )
+        .err()
+        .context("wet restoration unexpectedly succeeded")?;
+        assert!(format!("{error:#}").contains("unsupported sapling restoration neighbor"));
+        assert_eq!(wet.world.block_edits().cloned().collect::<Vec<_>>(), before);
+        assert!(wet.leaf_ticks.is_empty());
+
         // A pack can remove dirt from supports_vegetation. Java would then
         // break a neighboring restored sapling; this unsupported side effect
         // must be rejected before publishing any of the staged removals.

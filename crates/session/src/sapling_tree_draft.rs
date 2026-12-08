@@ -170,6 +170,7 @@ impl Draft<'_> {
         if before == *after {
             return Ok(false);
         }
+        let mut leaf_ticks = Vec::new();
         if flags == 19 {
             for direction in [
                 [0, -1, 0],
@@ -193,8 +194,8 @@ impl Draft<'_> {
             );
             let snowy = self.tags.contains(snow_tag(), &after.name)?;
             // UPDATE_CLIENTS is absent, but Java still runs neighboring shape
-            // callbacks in this order. Until their effects are staged, accept
-            // only the callbacks proven to leave blocks, ticks and RNG intact.
+            // callbacks in this order. Stage verified leaf ticks and accept
+            // other callbacks only when their effects are known to be inert.
             for direction in [
                 [-1, 0, 0],
                 [1, 0, 0],
@@ -205,6 +206,15 @@ impl Draft<'_> {
             ] {
                 let neighbor_pos = offset(position, direction)?;
                 let neighbor = self.read(neighbor_pos)?;
+                if is_dry_leaf(&neighbor) {
+                    if let Some(kind) = self.leaf_shape_tick(&neighbor, after)? {
+                        leaf_ticks.push(Operation::LeafTick {
+                            position: neighbor_pos,
+                            kind,
+                        });
+                    }
+                    continue;
+                }
                 // A previously restored adjacent sapling receives a shape
                 // update on every later restoration. Its callback is inert
                 // only while its own support has the active vegetation tag.
@@ -244,7 +254,29 @@ impl Draft<'_> {
             after: after.clone(),
             flags,
         });
+        self.operations.extend(leaf_ticks);
         Ok(true)
+    }
+
+    fn leaf_shape_tick(
+        &self,
+        state: &BlockState,
+        neighbor: &BlockState,
+    ) -> Result<Option<LeafKind>> {
+        ensure!(is_dry_leaf(state), "waterlogged tree edge is not supported");
+        let own = leaf_state_distance(state).context("invalid tree leaf distance")?;
+        let nearby = if self.tags.contains(decay_tag(), &neighbor.name)? {
+            0
+        } else {
+            leaf_state_distance(neighbor).unwrap_or(7)
+        };
+        if nearby + 1 != 1 || own != 1 {
+            Ok(Some(
+                LeafKind::from_id(&state.name).context("unknown tree leaf")?,
+            ))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -437,17 +469,11 @@ impl ShapeEdgeWorld for Draft<'_> {
             inert_state(state) && inert_state(neighbor),
             "unsupported tree edge state"
         );
-        if let Some(own) = leaf_state_distance(state) {
-            ensure!(is_dry_leaf(state), "waterlogged tree edge is not supported");
-            let nearby = if self.tags.contains(decay_tag(), &neighbor.name)? {
-                0
-            } else {
-                leaf_state_distance(neighbor).unwrap_or(7)
-            };
-            if nearby + 1 != 1 || own != 1 {
+        if leaf_state_distance(state).is_some() {
+            if let Some(kind) = self.leaf_shape_tick(state, neighbor)? {
                 self.operations.push(Operation::LeafTick {
                     position: pos,
-                    kind: LeafKind::from_id(&state.name).context("unknown tree leaf")?,
+                    kind,
                 });
             }
         } else if is_snowy_soil(state) && direction == [0, 1, 0] {

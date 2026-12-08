@@ -151,7 +151,7 @@ impl Draft<'_> {
 
     fn write(&mut self, position: Pos, after: &BlockState, flags: i32) -> Result<bool> {
         ensure!(
-            matches!(flags, 19 | 818),
+            matches!(flags, 19 | 260 | 818),
             "unsupported tree write flags {flags}"
         );
         ensure!(
@@ -183,6 +183,34 @@ impl Draft<'_> {
                 ensure!(
                     inert_state(&neighbor),
                     "unsupported tree neighbor effects for {}",
+                    neighbor.name
+                );
+            }
+        } else if flags == 260 {
+            ensure!(
+                is_air(&before) && crate::sapling_random_tick::is_sapling(&after.name),
+                "unsupported sapling restoration"
+            );
+            let snowy = self.tags.contains(snow_tag(), &after.name)?;
+            // UPDATE_CLIENTS is absent, but Java still runs neighboring shape
+            // callbacks in this order. Until their effects are staged, accept
+            // only the callbacks proven to leave blocks, ticks and RNG intact.
+            for direction in [
+                [-1, 0, 0],
+                [1, 0, 0],
+                [0, 0, -1],
+                [0, 0, 1],
+                [0, -1, 0],
+                [0, 1, 0],
+            ] {
+                let neighbor = self.read(offset(position, direction)?)?;
+                ensure!(
+                    crate::sapling_random_tick::shape_neighbor_unchanged(
+                        &neighbor,
+                        direction == [0, -1, 0],
+                        Some(snowy),
+                    ),
+                    "unsupported sapling restoration neighbor {}",
                     neighbor.name
                 );
             }
@@ -327,6 +355,11 @@ fn decay_tag() -> &'static ResourceId {
     TAG.get_or_init(|| ResourceId::parse("minecraft:prevents_nearby_leaf_decay").unwrap())
 }
 
+fn snow_tag() -> &'static ResourceId {
+    static TAG: OnceLock<ResourceId> = OnceLock::new();
+    TAG.get_or_init(|| ResourceId::parse("minecraft:snow").unwrap())
+}
+
 impl LeafUpdateWorld for Draft<'_> {
     fn optional_leaf_distance(&mut self, pos: Pos) -> Result<Option<u8>> {
         let state = self.read(pos)?;
@@ -391,11 +424,7 @@ impl ShapeEdgeWorld for Draft<'_> {
                 });
             }
         } else if is_snowy_soil(state) && direction == [0, 1, 0] {
-            static SNOW: OnceLock<ResourceId> = OnceLock::new();
-            let snowy = self.tags.contains(
-                SNOW.get_or_init(|| ResourceId::parse("minecraft:snow").unwrap()),
-                &neighbor.name,
-            )?;
+            let snowy = self.tags.contains(snow_tag(), &neighbor.name)?;
             ensure!(
                 state.properties["snowy"] == snowy.to_string(),
                 "tree edge soil shape would change"
@@ -448,6 +477,7 @@ pub(super) fn prepare(
         name: "minecraft:air".into(),
         properties: BTreeMap::new(),
     };
+    let mut removed = Vec::with_capacity(positions.len());
     for &(x, z) in positions {
         let pos = offset(origin, [x, 0, z])?;
         let current = draft.read(pos)?;
@@ -456,13 +486,25 @@ pub(super) fn prepare(
             "tree sapling changed before growth"
         );
         draft.write(pos, &air, 818)?;
+        removed.push((pos, current));
     }
     let placed = feature.place_components(&mut draft, random, origin)?;
     let logs = std::mem::take(&mut draft.logs);
     let leaves = std::mem::take(&mut draft.leaves);
+    if !placed {
+        ensure!(
+            !selection.large && logs.is_empty() && leaves.is_empty() && draft.operations.len() == 1,
+            "large or partially placed tree restoration is not yet supported"
+        );
+        let (position, original) = &removed[0];
+        draft.write(*position, original, 260)?;
+        return Ok(PreparedTree {
+            operations: draft.operations,
+        });
+    }
     ensure!(
-        placed && (!logs.is_empty() || !leaves.is_empty()),
-        "failed tree placement restoration is not yet supported"
+        !logs.is_empty() || !leaves.is_empty(),
+        "partially placed tree restoration is not yet supported"
     );
     feature.place_decorators(&mut draft, random, &logs, &leaves)?;
     ensure!(
@@ -509,7 +551,10 @@ pub(super) fn publish(session: &mut LoadedSession, tree: PreparedTree) -> Result
                 after,
                 flags,
             } => {
-                ensure!(matches!(flags, 19 | 818), "unsupported tree write flags");
+                ensure!(
+                    matches!(flags, 19 | 260 | 818),
+                    "unsupported tree write flags"
+                );
                 let relative = subtract(IVec3::from_array(position), session.origin)
                     .context("tree write position overflow")?;
                 let id = session.intern_block(after);

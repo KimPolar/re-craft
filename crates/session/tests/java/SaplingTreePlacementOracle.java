@@ -1,21 +1,29 @@
 import java.lang.reflect.Proxy;
 import java.util.*;
+import java.util.function.BiConsumer;
 import java.util.function.Predicate;
+import com.mojang.serialization.Lifecycle;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
+import net.minecraft.core.MappedRegistry;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.data.worldgen.features.TreeFeatures;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.SaplingBlock;
+import net.minecraft.world.level.block.grower.TreeGrower;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.blockscan.BlockMatcher;
+import net.minecraft.world.level.blockscan.BlockStateConsumer;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.level.levelgen.feature.Feature;
@@ -30,6 +38,46 @@ public class SaplingTreePlacementOracle {
         var values = new ArrayList<String>();
         properties.forEach((key, value) -> values.add(key+"="+value));
         return BuiltInRegistries.BLOCK.getKey(state.getBlock()) + "[" + String.join("|", values) + "]";
+    }
+    static final class FailedWorld extends ServerLevel {
+        Map<BlockPos, BlockState> blocks;
+        List<String> operations;
+        RegistryAccess access;
+        RandomSource random;
+        FailedWorld() { super(null, null, null, null, null, null, false, 0, List.of(), false); }
+        @Override public RegistryAccess registryAccess() { return access; }
+        @Override public int getMinY() { return 0; }
+        @Override public int getMaxY() { return 31; }
+        @Override public RandomSource getRandom() { return random; }
+        @Override public BlockState getBlockState(BlockPos pos) {
+            return blocks.getOrDefault(pos, Blocks.AIR.defaultBlockState());
+        }
+        @Override public FluidState getFluidState(BlockPos pos) { return Fluids.EMPTY.defaultFluidState(); }
+        @Override public boolean isStateAtPosition(BlockPos pos, Predicate<BlockState> predicate) {
+            return predicate.test(getBlockState(pos));
+        }
+        @Override public boolean isFluidAtPosition(BlockPos pos, Predicate<FluidState> predicate) {
+            return predicate.test(getFluidState(pos));
+        }
+        @Override public boolean setBlock(BlockPos pos, BlockState next, int flags, int depth) {
+            var old = getBlockState(pos);
+            if (old == next) return false;
+            blocks.put(pos.immutable(), next);
+            operations.add("W," + pos(pos) + "," + flags + "," + state(next));
+            return true;
+        }
+        @Override public BlockMatcher findBlocksIn(BlockPos min, BlockPos max) {
+            return new BlockMatcher(this) {
+                protected boolean anyMatched(Predicate<BlockState> predicate) {
+                    for (var pos : BlockPos.betweenClosed(min, max))
+                        if (predicate.test(getBlockState(pos))) return true;
+                    return false;
+                }
+                public boolean atLeastMatched(int count) { throw new AssertionError(); }
+                public void forEach(BiConsumer<BlockPos, BlockState> consumer) { throw new AssertionError(); }
+                public boolean forEachUntil(BlockStateConsumer consumer) { throw new AssertionError(); }
+            };
+        }
     }
     @SuppressWarnings("unchecked")
     public static void main(String[] args) throws Exception {
@@ -92,5 +140,32 @@ public class SaplingTreePlacementOracle {
             boolean placed=feature.place(world,null,random,origin);
             out.printf("C %d %d %s %d %s%n", type, seed, placed, random.nextInt(), String.join(";",operations));
         }
+
+        var features = new MappedRegistry<Feature>(Registries.FEATURE, Lifecycle.stable());
+        for (var key : List.of(TreeFeatures.OAK, TreeFeatures.FANCY_OAK, TreeFeatures.BIRCH))
+            features.register(key, lookup.getOrThrow(key).value(), net.minecraft.core.RegistrationInfo.BUILT_IN);
+        var access = new RegistryAccess.ImmutableRegistryAccess(List.of(features.freeze()));
+        var unsafeField = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+        unsafeField.setAccessible(true);
+        var world = (FailedWorld)((sun.misc.Unsafe)unsafeField.get(null)).allocateInstance(FailedWorld.class);
+        var growers = List.of(TreeGrower.OAK, TreeGrower.BIRCH);
+        var smallSaplings = List.of(Blocks.OAK_SAPLING, Blocks.BIRCH_SAPLING);
+        for (int type=0; type<growers.size(); type++) for (int stage=0; stage<2; stage++)
+            for (long seed : new long[]{0,1,-1,42,987654321}) {
+                world.blocks = new HashMap<>();
+                world.operations = new ArrayList<>();
+                world.access = access;
+                var origin = new BlockPos(OX+8,8,OZ+8);
+                var source = smallSaplings.get(type).defaultBlockState().setValue(SaplingBlock.STAGE, stage);
+                world.blocks.put(origin, source);
+                for (int x=7; x<=9; x++) for (int z=7; z<=9; z++)
+                    world.blocks.put(new BlockPos(OX+x,7,OZ+z), Blocks.DIRT.defaultBlockState());
+                world.blocks.put(origin.above(2), Blocks.STONE.defaultBlockState());
+                var random = RandomSource.create(seed);
+                world.random = random;
+                boolean placed = growers.get(type).growTree(world, null, origin, source, random);
+                if (placed || world.getBlockState(origin) != source) throw new AssertionError("sapling was not restored");
+                out.printf("F %d %d %d %s %d %s%n", type, stage, seed, placed, random.nextInt(), String.join(";", world.operations));
+            }
     }
 }

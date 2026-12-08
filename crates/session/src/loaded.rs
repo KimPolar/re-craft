@@ -36481,6 +36481,39 @@ pub(crate) mod tests {
         assert!(session.leaf_ticks.is_empty());
     }
 
+    #[test]
+    fn sapling_restoration_replays_removal_and_original_state() {
+        use sapling_tree_draft::{Operation, PreparedTree};
+        let (mut session, pos, sapling) = sapling_test_session("1", Some(15.0));
+        let before = session.world.block_edits().cloned().collect::<Vec<_>>();
+        let before_sub_tick = session.next_sub_tick;
+        let air = state("minecraft:air", &[]);
+        let tree = PreparedTree {
+            operations: vec![
+                Operation::Write {
+                    position: pos.to_array(),
+                    before: sapling.clone(),
+                    after: air.clone(),
+                    flags: 818,
+                },
+                Operation::Write {
+                    position: pos.to_array(),
+                    before: air,
+                    after: sapling.clone(),
+                    flags: 260,
+                },
+            ],
+        };
+        sapling_tree_draft::publish(&mut session, tree).unwrap();
+        assert_eq!(session.world.block(pos.x, pos.y, pos.z), Some(&sapling));
+        assert_eq!(
+            session.world.block_edits().cloned().collect::<Vec<_>>(),
+            before
+        );
+        assert_eq!(session.next_sub_tick, before_sub_tick);
+        assert!(session.leaf_ticks.is_empty());
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
@@ -36684,6 +36717,162 @@ pub(crate) mod tests {
         }
         assert_eq!(cases, 20);
 
+        let mut failed_cases = 0;
+        for line in std::str::from_utf8(&output.stdout)?
+            .lines()
+            .filter_map(|line| line.strip_prefix("F "))
+        {
+            let fields: Vec<_> = line.splitn(6, ' ').collect();
+            ensure!(fields.len() == 6, "invalid Java failed tree result: {line}");
+            let name = match fields[0] {
+                "0" => "minecraft:oak_sapling",
+                "1" => "minecraft:birch_sapling",
+                _ => anyhow::bail!("unknown failed tree species"),
+            };
+            let stage = fields[1];
+            let seed: i64 = fields[2].parse()?;
+            ensure!(fields[3] == "false", "Java tree unexpectedly grew");
+            let (mut session, pos, _) = sapling_test_session(stage, Some(15.0));
+            let sapling = state(name, &[("stage", stage)]);
+            let sapling_id = session.intern_block(sapling.clone());
+            let stone = session.intern_block(state("minecraft:stone", &[]));
+            let world = Arc::make_mut(&mut session.world);
+            world.set_block_id(pos.x, pos.y, pos.z, sapling_id)?;
+            world.set_block_id(pos.x, pos.y + 2, pos.z, stone)?;
+            let before = session.world.block_edits().cloned().collect::<Vec<_>>();
+            let mut random = native_core::random::LegacyRandom::new(seed);
+            let relative = subtract(pos, session.origin).context("sapling position overflow")?;
+            let selection = native_resources::sapling_grower::TreeGrower::for_block(name)
+                .context("missing grower")?
+                .select(
+                    &mut SessionSaplingSelection {
+                        session: &session,
+                        resources: &resources,
+                        relative,
+                        sapling: name,
+                    },
+                    &mut random,
+                )?
+                .context("missing selected feature")?;
+            let Some(crate::sapling_growth::SaplingFeature::Tree { feature, tags }) =
+                resources.feature(selection.feature)
+            else {
+                anyhow::bail!("failed-tree feature is unavailable: {}", selection.feature);
+            };
+            let draft = sapling_tree_draft::prepare(
+                &session,
+                &registry,
+                tags,
+                feature,
+                selection,
+                &sapling,
+                pos,
+                &mut random,
+            )?;
+            assert_eq!(
+                session.world.block_edits().cloned().collect::<Vec<_>>(),
+                before
+            );
+            assert_eq!(
+                random.next_int(),
+                fields[4].parse::<i32>()?,
+                "{name} {stage} {seed}"
+            );
+            let mut operations = Vec::new();
+            for operation in &draft.operations {
+                match operation {
+                    sapling_tree_draft::Operation::Write {
+                        position,
+                        after,
+                        flags,
+                        ..
+                    } => {
+                        let props = after
+                            .properties
+                            .iter()
+                            .map(|(key, value)| format!("{key}={value}"))
+                            .collect::<Vec<_>>()
+                            .join("|");
+                        operations.push(format!(
+                            "W,{},{},{},{flags},{}[{props}]",
+                            position[0] - session.origin.x,
+                            position[1],
+                            position[2] - session.origin.z,
+                            after.name
+                        ));
+                    }
+                    sapling_tree_draft::Operation::LeafTick { .. } => {
+                        anyhow::bail!("unexpected failed-tree leaf tick")
+                    }
+                }
+            }
+            assert_eq!(operations.join(";"), fields[5], "{name} {stage} {seed}");
+            let before_sub_tick = session.next_sub_tick;
+            sapling_tree_draft::publish(&mut session, draft)?;
+            assert_eq!(session.world.block(pos.x, pos.y, pos.z), Some(&sapling));
+            assert_eq!(
+                session.world.block(pos.x, pos.y + 2, pos.z),
+                Some(&state("minecraft:stone", &[]))
+            );
+            assert!(session.leaf_ticks.is_empty());
+            assert_eq!(session.next_sub_tick, before_sub_tick);
+            failed_cases += 1;
+        }
+        assert_eq!(failed_cases, 20);
+
+        // The sampled random-tick path must accept a verified failed growth
+        // without marking the session unsafe to save.
+        let position_seed = (0_i32..100_000)
+            .map(|candidate| candidate.wrapping_mul(1_000_003))
+            .find(|&candidate| {
+                native_core::random::BlockRandomPosition::new(candidate).next_section_offset()
+                    == [8, 8, 8]
+            })
+            .context("no sapling sample seed found")?;
+        let seed = sapling_random_seed(true);
+        let (mut ticked, pos, sapling) = sapling_test_session("1", Some(15.0));
+        let stone = ticked.intern_block(state("minecraft:stone", &[]));
+        Arc::make_mut(&mut ticked.world).set_block_id(pos.x, pos.y + 2, pos.z, stone)?;
+        let mut expected_random = native_core::random::LegacyRandom::new(seed);
+        assert_eq!(expected_random.next_int_bound(7), Some(0));
+        let relative = subtract(pos, ticked.origin).context("sapling position overflow")?;
+        let selection = native_resources::sapling_grower::TreeGrower::for_block(&sapling.name)
+            .context("missing grower")?
+            .select(
+                &mut SessionSaplingSelection {
+                    session: &ticked,
+                    resources: &resources,
+                    relative,
+                    sapling: &sapling.name,
+                },
+                &mut expected_random,
+            )?
+            .context("missing selected feature")?;
+        let Some(crate::sapling_growth::SaplingFeature::Tree { feature, tags }) =
+            resources.feature(selection.feature)
+        else {
+            anyhow::bail!("failed-tree feature is unavailable: {}", selection.feature);
+        };
+        let expected = sapling_tree_draft::prepare(
+            &ticked,
+            &registry,
+            tags,
+            feature,
+            selection,
+            &sapling,
+            pos,
+            &mut expected_random,
+        )?;
+        assert_eq!(expected.operations.len(), 2);
+        ticked.set_sapling_growth_resources(Arc::clone(&resources));
+        ticked.level_random = native_core::random::LegacyRandom::new(seed);
+        ticked.random_block_position = native_core::random::BlockRandomPosition::new(position_seed);
+        ticked.set_random_tick_speed(1);
+        ticked.advance_random_block_ticks();
+        assert_eq!(ticked.world.block(pos.x, pos.y, pos.z), Some(&sapling));
+        assert!(!ticked.unresolved_other_random_tick);
+        assert_eq!(ticked.level_random.next_int(), expected_random.next_int());
+
         // Exercise the actual random-tick entry point as well as the staged
         // feature used above, including its level-random consumption.
         let seed = (0..100_000)
@@ -36758,6 +36947,42 @@ pub(crate) mod tests {
             )
             .is_err()
         );
+        assert_eq!(
+            blocked.world.block_edits().cloned().collect::<Vec<_>>(),
+            before
+        );
+        assert_eq!(
+            blocked
+                .world
+                .block(blocked_pos.x, blocked_pos.y, blocked_pos.z),
+            Some(&blocked_sapling)
+        );
+        assert!(blocked.leaf_ticks.is_empty());
+
+        let stone = blocked.intern_block(state("minecraft:stone", &[]));
+        Arc::make_mut(&mut blocked.world).set_block_id(
+            blocked_pos.x,
+            blocked_pos.y + 2,
+            blocked_pos.z,
+            stone,
+        )?;
+        let before = blocked.world.block_edits().cloned().collect::<Vec<_>>();
+        let mut random = native_core::random::LegacyRandom::new(seed);
+        random.next_int_bound(7);
+        random.next_int_bound(10);
+        let error = sapling_tree_draft::prepare(
+            &blocked,
+            &registry,
+            tags,
+            feature,
+            selection,
+            &blocked_sapling,
+            blocked_pos,
+            &mut random,
+        )
+        .err()
+        .context("unsupported restoration unexpectedly succeeded")?;
+        assert!(format!("{error:#}").contains("unsupported sapling restoration neighbor"));
         assert_eq!(
             blocked.world.block_edits().cloned().collect::<Vec<_>>(),
             before

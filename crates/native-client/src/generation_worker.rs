@@ -4216,15 +4216,28 @@ fn same_spawn_blocks(
     if Arc::ptr_eq(before, after) {
         return true;
     }
-    if before.position != after.position || before.sections.len() != after.sections.len() {
+    if before.position != after.position {
         return false;
     }
-    before.sections.iter().all(|(y, old)| {
-        after
-            .sections
-            .get(y)
-            .is_some_and(|new| Arc::ptr_eq(old, new) || old.blocks == new.blocks)
-    })
+    // A light-only section and an absent section both have no block data.
+    // Compare the ordered block-bearing sections without treating light layer
+    // creation/removal as a change to the spawn search's inputs.
+    let mut previous = before
+        .sections
+        .iter()
+        .filter(|(_, section)| section.blocks.is_some());
+    let mut current = after
+        .sections
+        .iter()
+        .filter(|(_, section)| section.blocks.is_some());
+    loop {
+        match (previous.next(), current.next()) {
+            (None, None) => return true,
+            (Some((old_y, old)), Some((new_y, new)))
+                if old_y == new_y && (Arc::ptr_eq(old, new) || old.blocks == new.blocks) => {}
+            _ => return false,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7565,6 +7578,46 @@ mod tests {
         )
         .block_light = Some(Box::new([15; 2048]));
         assert!(checkpoint.matches_snapshot(&light_only, same)?);
+        let extra_light = Arc::new(Section {
+            blocks: None,
+            biomes: None,
+            block_light: Some(Box::new([15; 2048])),
+            sky_light: None,
+        });
+        Arc::make_mut(light_only.chunks.get_mut(&pos).unwrap())
+            .sections
+            .insert(-1, extra_light);
+        assert_eq!(world.block_id(0, -1, 0), light_only.block_id(0, -1, 0));
+        assert!(checkpoint.matches_snapshot(&light_only, same)?);
+        let with_light_checkpoint = InitialSearchCheckpoint {
+            world: Arc::new(light_only.clone()),
+            heightmaps: BTreeMap::from([(pos, Some(heights.clone()))]),
+        };
+        assert!(with_light_checkpoint.matches_snapshot(&world, same)?);
+        let mut added_blocks = light_only.clone();
+        Arc::make_mut(
+            Arc::make_mut(added_blocks.chunks.get_mut(&pos).unwrap())
+                .sections
+                .get_mut(&-1)
+                .unwrap(),
+        )
+        .blocks = Some(Box::new([air; BLOCK_COUNT]));
+        assert!(!checkpoint.matches_snapshot(&added_blocks, same)?);
+        assert!(!with_light_checkpoint.matches_snapshot(&added_blocks, same)?);
+        let mut removed_blocks = world.clone();
+        Arc::make_mut(
+            Arc::make_mut(removed_blocks.chunks.get_mut(&pos).unwrap())
+                .sections
+                .get_mut(&0)
+                .unwrap(),
+        )
+        .blocks = None;
+        assert!(!checkpoint.matches_snapshot(&removed_blocks, same)?);
+        let mut moved_blocks = world.clone();
+        let sections = &mut Arc::make_mut(moved_blocks.chunks.get_mut(&pos).unwrap()).sections;
+        let blocks = sections.remove(&0).unwrap();
+        sections.insert(1, blocks);
+        assert!(!checkpoint.matches_snapshot(&moved_blocks, same)?);
         let mut changed = world.clone();
         Arc::make_mut(
             Arc::make_mut(changed.chunks.get_mut(&pos).unwrap())

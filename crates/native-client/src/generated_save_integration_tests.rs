@@ -1203,20 +1203,20 @@ fn save_private_play_session(
 
 /// Keep this private test world separate from the user's actual saves.
 #[test]
-#[ignore = "requires Minecraft Java Edition 26.3 and long-running world generation"]
+#[ignore = "requires Minecraft 26.3, Java 25 and long-running world generation"]
 fn generated_portal_world_preserves_remote_chunks_after_play_save() -> Result<()> {
     verify_generated_portal_play_save(0, false)
 }
 
 #[test]
-#[ignore = "requires Minecraft Java Edition 26.3 and long-running world generation"]
+#[ignore = "requires Minecraft 26.3, Java 25 and long-running world generation"]
 fn generated_portal_world_saves_after_forty_ticks_without_random_ticks() -> Result<()> {
     verify_generated_portal_play_save(40, false)
 }
 
 #[cfg(debug_assertions)]
 #[test]
-#[ignore = "requires Minecraft Java Edition 26.3 and long-running world generation"]
+#[ignore = "requires Minecraft 26.3, Java 25 and long-running world generation"]
 fn generated_portal_world_saves_after_forty_ticks_with_random_ticks() -> Result<()> {
     verify_generated_portal_play_save_inner(40, false, false, false, Some((42, 1234)))
 }
@@ -2376,7 +2376,7 @@ fn verify_played_edits_with_java(
 }
 
 #[test]
-#[ignore = "requires a private generated 26.3 test world"]
+#[ignore = "requires a private generated 26.3 test world and Java 25"]
 fn saved_play_preserves_fixture_on_success_or_rejection() -> Result<()> {
     let fixture = private_play_save_world()?;
     let fixture_before = private_world_files(&fixture)?;
@@ -8120,7 +8120,7 @@ fn verify_portal_play_save_scenario(
             edit.replacement == resolve(&change.replacement)?,
             "saved block changed"
         );
-        written_edits.push((pos, edit.replacement));
+        written_edits.push(edit);
         Ok(())
     })?;
     ensure!(edits.is_empty(), "saved plan omitted block edits");
@@ -8144,7 +8144,8 @@ fn verify_portal_play_save_scenario(
         );
     }
     let mut edited_chunks = std::collections::BTreeMap::new();
-    for (position, expected_state) in &written_edits {
+    for edit in &written_edits {
+        let position = &edit.position;
         let pos = ChunkPos {
             x: position.x.div_euclid(16),
             z: position.z.div_euclid(16),
@@ -8160,11 +8161,14 @@ fn verify_portal_play_save_scenario(
             .block(position.x, position.y, position.z)
             .context("saved edited block missing")?;
         ensure!(
-            resolve(actual)? == *expected_state,
+            resolve(actual)? == edit.replacement,
             "saved block differs at {position:?}"
         );
     }
     eprintln!("reopened {} edited blocks", written_edits.len());
+    if !written_edits.is_empty() {
+        verify_played_edits_with_java(game, &edited_chunks, &written_edits)?;
+    }
     let player = reader.read_player()?.context("saved player missing")?;
     if mining != MiningScenario::None {
         let actual = native_session::player_data::read_saved_player(&player)?;

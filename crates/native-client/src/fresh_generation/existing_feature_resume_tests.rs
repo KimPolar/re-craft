@@ -163,6 +163,9 @@ pub(super) fn check_interrupted_features(
         position: converted,
         spawn_mobs: false,
         source: Some(Arc::clone(source)),
+        structures: unique_root_field(source, "structures")?
+            .cloned()
+            .map(Arc::new),
         heightmaps: maps.clone(),
         other_fields: Vec::new(),
     };

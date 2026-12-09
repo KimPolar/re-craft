@@ -63,6 +63,14 @@ fn entity_records_start_with(records: &[Tag], expected: &[Tag]) -> bool {
         && records.iter().zip(expected).all(|(a, b)| a.exact_eq(b))
 }
 
+fn optional_tags_match(left: Option<&Tag>, right: Option<&Tag>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.exact_eq(right),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Borrow the protochunk entity list without copying its potentially large NBT.
 fn proto_entity_records(document: Option<&NamedTag>) -> Result<&[Tag]> {
     use native_persistence::nbt::TagType;
@@ -1798,11 +1806,16 @@ pub(crate) struct CapturedConvertedHeightmaps {
     position: native_world::loaded::ChunkPos,
     spawn_mobs: bool,
     source: Option<Arc<NamedTag>>,
+    structures: Option<Arc<Tag>>,
     heightmaps: native_persistence::heightmap::FullHeightmaps,
     other_fields: Vec<(native_persistence::nbt::JavaString, Tag)>,
 }
 
 impl CapturedConvertedHeightmaps {
+    fn structures(&self) -> Option<&Tag> {
+        self.structures.as_deref()
+    }
+
     pub fn heightmaps(&self) -> &native_persistence::heightmap::FullHeightmaps {
         &self.heightmaps
     }
@@ -2222,6 +2235,13 @@ impl CapturedPostprocessingProof {
         match self {
             Self::Empty(proof) => proof.heightmaps(),
             Self::Planned(proof) => proof.heightmaps(),
+        }
+    }
+
+    fn structures(&self) -> Option<&Tag> {
+        match self {
+            Self::Empty(proof) => proof.structures(),
+            Self::Planned(proof) => proof.proof.structures(),
         }
     }
 
@@ -4938,12 +4958,12 @@ impl PreparedExistingGenerator {
             "light belongs to another terrain revision"
         );
         ensure!(
-            !self.generate_structures,
-            "new structure data is not prepared"
+            self.generate_structures || batch.generated_starts.is_empty(),
+            "generated structure starts conflict with disabled generation"
         );
         ensure!(
-            batch.generated_starts.is_empty(),
-            "generated structure starts are not prepared for saving"
+            !batch.generated_starts.contains_key(&key),
+            "generated structure starts conflict with saved terrain"
         );
         ensure!(
             light.activated.contains(&key)
@@ -4965,7 +4985,11 @@ impl PreparedExistingGenerator {
             .terrain
             .as_ref()
             .context("saved terrain source missing")?;
-        validate_empty_preterrain_target(saved, true)?;
+        let saved_stage = validate_empty_preterrain_target(saved, true)?;
+        ensure!(
+            !self.generate_structures || saved_stage >= GenerationStage::StructureReferences,
+            "earlier saved stages require generated structure references"
+        );
         reject_saved_lighting(saved)?;
         let source = Arc::clone(&saved.document);
         ensure!(
@@ -4977,8 +5001,18 @@ impl PreparedExistingGenerator {
             .as_ref()
             .map(|value| Arc::clone(&value.document));
         let source_nbt = native_persistence::nbt::write(&source)?;
+        let document = if batch
+            .treasure_starts
+            .keys()
+            .chain(batch.shipwreck_starts.keys())
+            .any(|(_, source)| *source == key)
+        {
+            self.draft_captured_structure_starts(batch, position)?.document
+        } else {
+            (*source).clone()
+        };
         let mut document =
-            self.populate_saved_feature_document(&batch.terrain, key, &source, (*source).clone())?;
+            self.populate_saved_feature_document(&batch.terrain, key, &source, document)?;
         if let Some(references) = batch.generated_references.get(&key) {
             merge_generated_structure_references(&mut document, references)?;
         }
@@ -5198,7 +5232,13 @@ impl PreparedExistingGenerator {
             spawn.matches_source(source.as_deref())?,
             "spawn source differs"
         );
-        self.convert_spawn_heightmaps(batch, light, spawn.position, spawn.spawn_mobs)
+        self.convert_spawn_heightmaps(
+            batch,
+            light,
+            spawn.position,
+            spawn.spawn_mobs,
+            spawn.document(),
+        )
     }
 
     /// Convert heightmaps for a spawn containing planned creatures, retaining
@@ -5228,7 +5268,13 @@ impl PreparedExistingGenerator {
             "spawn source differs"
         );
         Ok(CapturedPlannedConvertedHeightmaps {
-            proof: self.convert_spawn_heightmaps(batch, light, spawn.position, true)?,
+            proof: self.convert_spawn_heightmaps(
+                batch,
+                light,
+                spawn.position,
+                true,
+                spawn.document(),
+            )?,
             completion: Arc::clone(&spawn.completion),
             clock_proof: spawn.clock_proof.clone(),
             border: spawn.border,
@@ -5241,6 +5287,7 @@ impl PreparedExistingGenerator {
         light: &CapturedStagedLight,
         spawn_position: native_world::loaded::ChunkPos,
         spawn_mobs: bool,
+        spawn_document: &NamedTag,
     ) -> Result<CapturedConvertedHeightmaps> {
         let position = native_persistence::world::ChunkPos {
             x: spawn_position.x,
@@ -5277,6 +5324,9 @@ impl PreparedExistingGenerator {
             position: spawn_position,
             spawn_mobs,
             source,
+            structures: unique_root_field(spawn_document, "structures")?
+                .cloned()
+                .map(Arc::new),
             heightmaps,
             other_fields,
         })
@@ -5310,6 +5360,13 @@ impl PreparedExistingGenerator {
         ensure!(
             proof.matches_source(source.as_deref())? && spawn.matches_source(source.as_deref())?,
             "postprocessing source differs"
+        );
+        ensure!(
+            optional_tags_match(
+                proof.structures(),
+                unique_root_field(spawn.document(), "structures")?,
+            ),
+            "postprocessing structure data differs from spawn"
         );
         let converted = self.convert_spawn_postprocessing(batch, position, spawn.document())?;
         Ok(CapturedConvertedPostprocessing { proof, converted })
@@ -5345,6 +5402,13 @@ impl PreparedExistingGenerator {
         ensure!(
             proof.matches_source(source.as_deref())? && spawn.matches_source(source.as_deref())?,
             "postprocessing source differs"
+        );
+        ensure!(
+            optional_tags_match(
+                proof.proof.structures(),
+                unique_root_field(spawn.document(), "structures")?,
+            ),
+            "postprocessing structure data differs from spawn"
         );
         let converted =
             self.convert_spawn_postprocessing(batch, spawn.position, spawn.document())?;
@@ -6073,6 +6137,84 @@ impl PreparedExistingGenerator {
         )
     }
 
+    /// Preserve generated starts as well as references in the postprocessed
+    /// result. New chunks must still match the structure data validated at
+    /// spawn; this does not authorize a live-world write.
+    fn captured_postprocessing_structure_data(
+        &self,
+        batch: &CapturedTerrainBatch,
+        position: native_world::loaded::ChunkPos,
+        source: Option<&NamedTag>,
+        updated: Option<ResumedStructureDraft>,
+        spawn_structures: Option<&Tag>,
+    ) -> Result<Option<Tag>> {
+        ensure!(
+            self.generate_structures || batch.generated_starts.is_empty(),
+            "generated structure starts conflict with disabled generation"
+        );
+        let references = batch.generated_references.get(&position);
+        if source.is_none() && self.generate_structures {
+            ensure!(
+                updated.is_none(),
+                "generated chunk has a saved structure update"
+            );
+            let references = references.context("generated structure references are missing")?;
+            ensure!(
+                references.original.is_none(),
+                "new chunk has saved structure references"
+            );
+            let starts = batch
+                .generated_starts
+                .get(&position)
+                .context("generated structure starts are missing")?;
+            ensure!(
+                starts.position() == position,
+                "generated structure source differs"
+            );
+            let structures = starts.structure_data(&references.references)?;
+            ensure!(
+                optional_tags_match(Some(&structures), spawn_structures),
+                "generated structure data changed after spawn"
+            );
+            return Ok(Some(structures));
+        }
+        if source.is_some() {
+            ensure!(
+                !batch.generated_starts.contains_key(&position),
+                "generated structure starts conflict with saved terrain"
+            );
+        }
+        let mut document = if let Some(draft) = updated {
+            let source = source.context("saved structure source is missing")?;
+            ensure!(
+                draft.matches_source(source)?,
+                "saved structure source differs"
+            );
+            draft.document
+        } else {
+            source.cloned().unwrap_or_else(|| NamedTag {
+                name: "".into(),
+                value: Tag::Compound(vec![]),
+            })
+        };
+        if let Some(references) = references {
+            merge_generated_structure_references(&mut document, references)?;
+        } else {
+            ensure!(
+                source.is_some(),
+                "generated structure references are missing"
+            );
+        }
+        let structures = unique_root_field(&document, "structures")?.cloned();
+        if source.is_none() {
+            ensure!(
+                optional_tags_match(structures.as_ref(), spawn_structures),
+                "generated structure data changed after spawn"
+            );
+        }
+        Ok(structures)
+    }
+
     fn assemble_captured_mixed_components(
         &self,
         batch: &CapturedTerrainBatch,
@@ -6135,23 +6277,16 @@ impl PreparedExistingGenerator {
                 },
                 "captured entity terrain source differs"
             );
-            let mut document = if let Some(draft) = updated_sources.remove(&pos) {
-                draft.document
-            } else {
-                source.as_deref().cloned().unwrap_or_else(|| NamedTag {
-                    name: "".into(),
-                    value: Tag::Compound(vec![]),
-                })
-            };
-            if let Some(references) = batch.generated_references.get(&pos) {
-                merge_generated_structure_references(&mut document, references)?;
-            } else {
-                ensure!(
-                    source.is_some(),
-                    "generated structure references are missing"
-                );
-            }
-            structures.insert(pos, unique_root_field(&document, "structures")?.cloned());
+            structures.insert(
+                pos,
+                self.captured_postprocessing_structure_data(
+                    batch,
+                    pos,
+                    source.as_deref(),
+                    updated_sources.remove(&pos),
+                    proof.structures(),
+                )?,
+            );
             let heightmaps =
                 merge_captured_postprocessed_heightmaps(proof.other_fields(), data.heightmaps)?;
             // Block drops and their listener effects require a separate validated
@@ -7138,23 +7273,16 @@ impl PreparedExistingGenerator {
             )? {
                 generated_empty_entities.insert(pos);
             }
-            let mut document = if let Some(draft) = updated_sources.remove(&pos) {
-                draft.document
-            } else {
-                source.as_deref().cloned().unwrap_or_else(|| NamedTag {
-                    name: "".into(),
-                    value: Tag::Compound(vec![]),
-                })
-            };
-            if let Some(references) = batch.generated_references.get(&pos) {
-                merge_generated_structure_references(&mut document, references)?;
-            } else {
-                ensure!(
-                    source.is_some(),
-                    "generated structure references are missing"
-                );
-            }
-            structures.insert(pos, unique_root_field(&document, "structures")?.cloned());
+            structures.insert(
+                pos,
+                self.captured_postprocessing_structure_data(
+                    batch,
+                    pos,
+                    source.as_deref(),
+                    updated_sources.remove(&pos),
+                    proof.structures(),
+                )?,
+            );
             let heightmaps =
                 merge_captured_postprocessed_heightmaps(&proof.other_fields, data.heightmaps)?;
             chunks.insert(
@@ -15978,6 +16106,7 @@ mod tests {
             position,
             spawn_mobs: false,
             source: Some(Arc::clone(&source)),
+            structures: None,
             heightmaps: FullHeightmaps::from_converted(
                 HeightBounds {
                     min_y: 0,
@@ -17585,7 +17714,7 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    #[ignore = "requires installed Minecraft Java Edition 26.3"]
+    #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
     fn captured_missing_chunks_generate_structures_before_terrain() -> Result<()> {
         use flate2::{Compression, write::GzEncoder};
         use native_persistence::worldgen_settings::{
@@ -18016,6 +18145,103 @@ mod tests {
             matches!(spawn.document().value.get("Status"), Some(Tag::String(status)) if status.matches("minecraft:spawn"))
         );
         assert_eq!(spawn.document().value.get("structures"), Some(structures));
+        let proof = actual.convert_captured_heightmaps(&batch, &staged_light, &spawn)?;
+        let postprocessed_structures = actual
+            .captured_postprocessing_structure_data(&batch, target, None, None, proof.structures())?
+            .context("generated structure data missing")?;
+        assert!(postprocessed_structures.exact_eq(structures));
+        let field = |name| -> Result<Tag> {
+            Ok(unique_root_field(spawn.document(), name)?
+                .context("generated spawn field missing")?
+                .clone())
+        };
+        let parts = native_session::worldgen::PostprocessedChunkComponents {
+            sections: field("sections")?,
+            heightmaps: proof.heightmaps().to_tag()?,
+            block_ticks: field("block_ticks")?,
+            fluid_ticks: field("fluid_ticks")?,
+            block_entities: field("block_entities")?,
+            // This only checks the structure serialization, not entity completeness.
+            entity_records: Some(Arc::new(Vec::new())),
+        };
+        let (full, _) = assemble_captured_mixed_full_chunk(
+            target,
+            actual.lighting.min_y,
+            actual.lighting.height,
+            42,
+            None,
+            Some(&postprocessed_structures),
+            &parts,
+            None,
+        )?;
+        assert!(
+            unique_root_field(&full, "structures")?.is_some_and(|data| data.exact_eq(structures))
+        );
+        let oracle = tempfile::tempdir()?;
+        let version = game.join("versions/26.3");
+        let metadata: Value = serde_json::from_slice(&std::fs::read(version.join("26.3.json"))?)?;
+        let mut paths = vec![version.join("26.3.jar"), oracle.path().to_path_buf()];
+        for library in metadata["libraries"].as_array().context("libraries missing")? {
+            if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+                let path = game.join("libraries").join(path);
+                if path.is_file() {
+                    paths.push(path);
+                }
+            }
+        }
+        let classpath = std::env::join_paths(paths)?;
+        let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+            .or_else(|| std::env::var_os("JAVA_HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
+                    "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon",
+                )
+            })
+            .join("bin");
+        let source = oracle.path().join("CapturedTreasureStructuresOracle.java");
+        std::fs::write(
+            &source,
+            include_str!("../../tests/java/CapturedTreasureStructuresOracle.java"),
+        )?;
+        let compiled = std::process::Command::new(java.join("javac.exe"))
+            .arg("-cp")
+            .arg(&classpath)
+            .arg(&source)
+            .output()?;
+        ensure!(
+            compiled.status.success(),
+            "Java oracle compilation failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let input = oracle.path().join("captured-full.nbt");
+        let output = oracle.path().join("java-full.nbt");
+        std::fs::write(&input, native_persistence::nbt::write(&full)?)?;
+        let checked = std::process::Command::new(java.join("java.exe"))
+            .arg("-cp")
+            .arg(&classpath)
+            .arg("CapturedTreasureStructuresOracle")
+            .arg(&input)
+            .arg(target.x.to_string())
+            .arg(target.z.to_string())
+            .args(chest_bounds.min.map(|coordinate| coordinate.to_string()))
+            .arg(&output)
+            .output()?;
+        ensure!(
+            checked.status.success(),
+            "Java structure round trip failed: {} {}",
+            String::from_utf8_lossy(&checked.stdout),
+            String::from_utf8_lossy(&checked.stderr)
+        );
+        let java_chunk = native_persistence::nbt::read(&std::fs::read(output)?)?;
+        assert!(unique_root_field(&java_chunk, "structures")?.is_some());
+        let mut changed_proof = proof.clone();
+        changed_proof.structures = Some(Arc::new(Tag::Compound(vec![])));
+        assert!(
+            actual
+                .begin_captured_postprocessing(&batch, &staged_light, &spawn, changed_proof)
+                .is_err()
+        );
 
         let starts = batch
             .generated_starts
@@ -18024,6 +18250,17 @@ mod tests {
         assert!(
             actual
                 .draft_captured_new_lit_chunk(&batch, &staged_light, saved_pos, 42)
+                .is_err()
+        );
+        assert!(
+            actual
+                .captured_postprocessing_structure_data(
+                    &batch,
+                    target,
+                    None,
+                    None,
+                    proof.structures()
+                )
                 .is_err()
         );
         batch.generated_starts.insert(target, starts);
@@ -18038,6 +18275,17 @@ mod tests {
         assert!(
             actual
                 .draft_captured_new_lit_chunk(&batch, &staged_light, saved_pos, 42)
+                .is_err()
+        );
+        assert!(
+            actual
+                .captured_postprocessing_structure_data(
+                    &batch,
+                    target,
+                    None,
+                    None,
+                    proof.structures()
+                )
                 .is_err()
         );
         batch.generated_references.insert(target, references);
@@ -23870,6 +24118,90 @@ mod tests {
         );
         let saved_draft = actual.draft_captured_saved_lit_chunk(&batch, &staged, saved_second)?;
         let early_draft = actual.draft_captured_saved_lit_chunk(&batch, &staged, saved_third)?;
+        let treasure_id = ResourceId::parse("minecraft:buried_treasure")?;
+        let source = Arc::clone(
+            batch.sources[&saved_second]
+                .as_ref()
+                .context("saved structure source missing")?,
+        );
+        let original = source
+            .value
+            .get("structures")
+            .and_then(|value| value.get("starts"))
+            .and_then(|value| value.get("minecraft:buried_treasure"))
+            .context("saved treasure start missing")?
+            .clone();
+        let updated_y = lighting.min_y + 9;
+        let point = [-33, updated_y, 35];
+        let treasure_key = (treasure_id, second);
+        assert!(
+            batch
+                .treasure_starts
+                .insert(
+                    treasure_key.clone(),
+                    ResumedTreasureStart {
+                        source: Arc::clone(&source),
+                        original: original.clone(),
+                        references: 0,
+                        placement: native_resources::structure_start::SimpleStructureStart {
+                            kind: native_resources::structure_start::SimpleStructureKind::BuriedTreasure,
+                            chunk: [second.x, second.z],
+                            generation_point: point,
+                            orientation: None,
+                            bounds: native_core::beardifier::BoundingBox::new(point, point)
+                                .map_err(anyhow::Error::msg)?,
+                            terrain_adjustment: native_core::beardifier::TerrainAdjustment::None,
+                        },
+                    },
+                )
+                .is_none()
+        );
+        actual.generate_structures = true;
+        let revised = actual.draft_captured_saved_lit_chunk(&batch, &staged, saved_second)?;
+        assert!(revised.matches_state(&batch, &staged));
+        assert!(revised.matches_source(&source)?);
+        let revised_start = revised
+            .document()
+            .value
+            .get("structures")
+            .and_then(|value| value.get("starts"))
+            .and_then(|value| value.get("minecraft:buried_treasure"))
+            .context("revised treasure start missing")?;
+        let Some(Tag::List { values, .. }) = revised_start.get("Children") else {
+            bail!("revised treasure pieces missing")
+        };
+        assert_eq!(
+            values[0].get("BB"),
+            Some(&Tag::IntArray(point.into_iter().chain(point).collect()))
+        );
+        let revised_spawn =
+            actual.draft_captured_empty_spawn(&batch, &staged, saved_second, false, 42)?;
+        assert!(optional_tags_match(
+            unique_root_field(revised.document(), "structures")?,
+            unique_root_field(revised_spawn.document(), "structures")?,
+        ));
+        assert!(
+            CapturedPostprocessingSpawn::Empty(&revised_spawn)
+                .entity_candidates(&batch, true)?
+                .is_none()
+        );
+        let changed = batch.treasure_starts.get_mut(&treasure_key).unwrap();
+        changed.source = Arc::new((*source).clone());
+        assert!(
+            actual
+                .draft_captured_saved_lit_chunk(&batch, &staged, saved_second)
+                .is_err()
+        );
+        batch.treasure_starts.remove(&treasure_key);
+        actual.generate_structures = false;
+        assert!(
+            source
+                .value
+                .get("structures")
+                .and_then(|value| value.get("starts"))
+                .and_then(|value| value.get("minecraft:buried_treasure"))
+                .is_some_and(|value| value.exact_eq(&original))
+        );
         assert!(early_draft.matches_state(&batch, &staged));
         assert!(early_draft.matches_source(&early_saved)?);
         assert_eq!(

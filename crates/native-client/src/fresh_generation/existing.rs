@@ -483,6 +483,49 @@ struct ResumedOceanStart {
     placement: native_session::worldgen::ocean_ruin::PreparedStart,
 }
 
+/// Retain the captured start until its height change can be saved safely.
+#[derive(Clone)]
+struct ResumedShipwreckStart {
+    source: Arc<NamedTag>,
+    original: Tag,
+    references: i32,
+    placement: native_session::worldgen::shipwreck::PreparedStart,
+    changed: bool,
+}
+
+fn validate_shipwreck_update(
+    key: &SavedStructureKey,
+    before: &ResumedShipwreckStart,
+    after: &native_session::worldgen::shipwreck::PreparedStart,
+) -> Result<()> {
+    let current = &before.placement;
+    ensure!(
+        current.chunk == after.chunk
+            && current.generation_point == after.generation_point
+            && current.terrain_adjustment == after.terrain_adjustment
+            && Arc::ptr_eq(&current.template, &after.template),
+        "saved shipwreck source or template changed"
+    );
+    if current.height_adjusted == after.height_adjusted
+        && current.piece == after.piece
+        && current.bounds == after.bounds
+    {
+        return Ok(());
+    }
+    ensure!(
+        !shipwreck_height_is_stable(current) && after.height_adjusted,
+        "saved shipwreck height changed unexpectedly"
+    );
+    native_session::worldgen::saved_structure_starts::draft_saved_shipwreck_start(
+        &before.original,
+        &key.0,
+        key.1,
+        before.references,
+        after,
+    )?;
+    Ok(())
+}
+
 fn resume_saved_ocean(
     resources: &mut impl ResourceProvider,
     source: Arc<NamedTag>,
@@ -561,7 +604,7 @@ struct SavedStructurePlan {
     mineshafts: BTreeMap<SavedStructureKey, ResumedMineshaftStart>,
     ocean_ruins: BTreeMap<SavedStructureKey, ResumedOceanStart>,
     portals: BTreeMap<SavedStructureKey, native_session::worldgen::ruined_portal::PreparedStart>,
-    shipwrecks: BTreeMap<SavedStructureKey, native_session::worldgen::shipwreck::PreparedStart>,
+    shipwrecks: BTreeMap<SavedStructureKey, ResumedShipwreckStart>,
     generated: BTreeMap<SavedStructureKey, native_session::worldgen::PreparedStructureStart>,
     order: Vec<(ResourceId, Vec<SavedStructureKey>)>,
 }
@@ -832,7 +875,7 @@ impl SavedStructurePlan {
                         starts.push(PlannedStructureStart::RuinedPortal(start));
                     }
                     (None, None, None, None, Some(start)) => {
-                        starts.push(PlannedStructureStart::Shipwreck(start));
+                        starts.push(PlannedStructureStart::Shipwreck(&start.placement));
                     }
                     (None, None, None, None, None) => {
                         bail!("planned saved structure start is missing")
@@ -868,6 +911,14 @@ impl SavedStructurePlan {
                     );
                     continue;
                 }
+                if let PreparedStructureStart::Shipwreck(updated) = value {
+                    let original = self
+                        .shipwrecks
+                        .get(key)
+                        .context("shipwreck update is missing")?;
+                    validate_shipwreck_update(key, original, updated)?;
+                    continue;
+                }
                 ensure!(
                     matches!(value, PreparedStructureStart::Simple(_))
                         && self.starts.contains_key(key)
@@ -881,16 +932,6 @@ impl SavedStructurePlan {
                                     && original.point == updated.point
                                     && original.terrain_adjustment == updated.terrain_adjustment
                                     && original.piece == updated.piece
-                                    && Arc::ptr_eq(&original.template, &updated.template)))
-                        || matches!(value, PreparedStructureStart::Shipwreck(updated)
-                            if self.shipwrecks.get(key).is_some_and(|original|
-                                shipwreck_height_is_stable(original)
-                                    && original.height_adjusted == updated.height_adjusted
-                                    && original.chunk == updated.chunk
-                                    && original.generation_point == updated.generation_point
-                                    && original.terrain_adjustment == updated.terrain_adjustment
-                                    && original.piece == updated.piece
-                                    && original.bounds == updated.bounds
                                     && Arc::ptr_eq(&original.template, &updated.template))),
                     "structure update type differs"
                 );
@@ -921,9 +962,12 @@ impl SavedStructurePlan {
                     // Portal pieces do not mutate while being placed. They
                     // are reconstructed from the captured source on retry.
                     PreparedStructureStart::RuinedPortal(_) => {}
-                    // Stable shipwrecks retain their original piece state
-                    // when placement reaches another chunk.
-                    PreparedStructureStart::Shipwreck(_) => {}
+                    PreparedStructureStart::Shipwreck(placement) => {
+                        let start = self.shipwrecks.get_mut(key).expect("validated start");
+                        start.changed |=
+                            !start.placement.height_adjusted && placement.height_adjusted;
+                        start.placement = placement;
+                    }
                     _ => unreachable!("validated structure update"),
                 }
             }
@@ -1138,6 +1182,7 @@ pub(crate) struct CapturedTerrainBatch {
     generated_references: BTreeMap<native_world::loaded::ChunkPos, CapturedGeneratedReferences>,
     generated_starts: CapturedGeneratedStarts,
     treasure_starts: BTreeMap<SavedStructureKey, ResumedTreasureStart>,
+    shipwreck_starts: BTreeMap<SavedStructureKey, ResumedShipwreckStart>,
     feature_entity_sources: ResumedFeatureEntitySources,
     revision: Arc<()>,
 }
@@ -6435,7 +6480,7 @@ impl PreparedExistingGenerator {
         let mut plan = WorldSavePlan::new();
         plan.add_generation_context(&self.context)?;
         plan.add_captured_generated_chunks(sources.dimension().clone(), &chunks)?;
-        self.stage_captured_external_treasure_sources(
+        self.stage_captured_external_structure_sources(
             batch,
             &components.external_structure_sources,
             &mut plan,
@@ -6580,17 +6625,20 @@ impl PreparedExistingGenerator {
         })
     }
 
-    /// Bind external saved treasure starts to the same generation capture as
+    /// Bind external saved structure starts to the same generation capture as
     /// the FULL drafts. The persistence layer reconstructs and validates every
     /// move before adding any of these sources to the isolated plan.
-    fn stage_captured_external_treasure_sources(
+    fn stage_captured_external_structure_sources(
         &self,
         batch: &CapturedTerrainBatch,
         drafts: &BTreeMap<native_world::loaded::ChunkPos, ResumedStructureDraft>,
         plan: &mut native_persistence::save::WorldSavePlan,
         region_timestamp_seconds: u32,
     ) -> Result<()> {
-        use native_persistence::save::{SavedTreasureMove, SavedTreasureSource};
+        use native_persistence::{
+            save::{SavedStructureSource, SavedTreasureMove},
+            shipwreck_source::SavedShipwreckMove,
+        };
 
         ensure!(
             Arc::ptr_eq(&self.identity, &batch.identity),
@@ -6599,13 +6647,30 @@ impl PreparedExistingGenerator {
         if drafts.is_empty() {
             return Ok(());
         }
-        let mut moves = BTreeMap::<_, Vec<_>>::new();
+        let mut treasure_moves = BTreeMap::<_, Vec<_>>::new();
         for ((id, position), start) in &batch.treasure_starts {
             if drafts.contains_key(position) {
-                moves.entry(*position).or_default().push(SavedTreasureMove {
-                    structure_id: id.clone(),
-                    new_y: start.placement.bounds.min[1],
-                });
+                treasure_moves
+                    .entry(*position)
+                    .or_default()
+                    .push(SavedTreasureMove {
+                        structure_id: id.clone(),
+                        new_y: start.placement.bounds.min[1],
+                    });
+            }
+        }
+        let mut shipwreck_moves = BTreeMap::<_, Vec<_>>::new();
+        for ((id, position), start) in &batch.shipwreck_starts {
+            if drafts.contains_key(position) {
+                ensure!(start.changed, "unchanged shipwreck cannot be staged");
+                shipwreck_moves
+                    .entry(*position)
+                    .or_default()
+                    .push(SavedShipwreckMove {
+                        structure_id: id.clone(),
+                        template_size: start.placement.template.size,
+                        new_y: start.placement.piece.position[1],
+                    });
             }
         }
         let captured = self.context.inputs().sources();
@@ -6619,29 +6684,31 @@ impl PreparedExistingGenerator {
                 .chunks()
                 .get(&position)
                 .and_then(|chunk| chunk.terrain.as_ref())
-                .context("external treasure source was not captured")?
+                .context("external structure source was not captured")?
                 .document
                 .as_ref();
             ensure!(
                 draft.matches_source(source)?,
-                "external treasure source differs"
+                "external structure source differs"
             );
             let live_position = native_world::loaded::ChunkPos {
                 x: position.x,
                 z: position.z,
             };
-            let moves = moves
-                .get(&live_position)
-                .context("external treasure moves are missing")?;
-            sources.push(SavedTreasureSource {
+            sources.push(SavedStructureSource {
                 position,
                 source,
-                moves,
+                treasure_moves: treasure_moves
+                    .get(&live_position)
+                    .map_or(&[], Vec::as_slice),
+                shipwreck_moves: shipwreck_moves
+                    .get(&live_position)
+                    .map_or(&[], Vec::as_slice),
                 expected: draft.document(),
                 region_timestamp_seconds,
             });
         }
-        plan.add_captured_treasure_sources(captured.dimension().clone(), &sources)
+        plan.add_captured_structure_sources(captured.dimension().clone(), &sources)
     }
 
     /// Prepare an isolated converted region in the caller's registration
@@ -8460,7 +8527,7 @@ impl PreparedExistingGenerator {
         };
         let references = self.restore_saved_structure_references(target)?;
         validate_saved_decoration_references(&references)?;
-        self.creature_structures_at(&references.references, &world.treasure_starts, position)
+        self.creature_structures_at(&references.references, &world.treasure_starts, None, position)
     }
 
     fn captured_structures_at(
@@ -8473,7 +8540,12 @@ impl PreparedExistingGenerator {
             z: position[2].div_euclid(16),
         };
         if let Some(generated) = batch.generated_references.get(&target) {
-            self.creature_structures_at(&generated.references, &batch.treasure_starts, position)
+            self.creature_structures_at(
+                &generated.references,
+                &batch.treasure_starts,
+                Some(&batch.shipwreck_starts),
+                position,
+            )
         } else {
             let saved = native_persistence::world::ChunkPos {
                 x: target.x,
@@ -8485,7 +8557,12 @@ impl PreparedExistingGenerator {
             );
             let references = self.restore_saved_structure_references(saved)?;
             validate_saved_decoration_references(&references)?;
-            self.creature_structures_at(&references.references, &batch.treasure_starts, position)
+            self.creature_structures_at(
+                &references.references,
+                &batch.treasure_starts,
+                Some(&batch.shipwreck_starts),
+                position,
+            )
         }
     }
 
@@ -8543,6 +8620,7 @@ impl PreparedExistingGenerator {
                 let treasure = batch.treasure_starts.get(&key);
                 let mine = mineshafts.get(&key);
                 let ocean = oceans.get(&key);
+                let shipwreck = batch.shipwreck_starts.get(&key);
                 let generated = batch
                     .generated_starts
                     .get(&source)
@@ -8551,6 +8629,7 @@ impl PreparedExistingGenerator {
                     usize::from(treasure.is_some())
                         + usize::from(mine.is_some())
                         + usize::from(ocean.is_some())
+                        + usize::from(shipwreck.is_some())
                         + usize::from(generated.is_some())
                         <= 1,
                     "ruin spawn structure source is ambiguous"
@@ -8584,6 +8663,12 @@ impl PreparedExistingGenerator {
                         .iter()
                         .map(|piece| piece.bounds)
                         .collect()
+                } else if let Some(value) = shipwreck {
+                    ensure!(
+                        saved_source.is_some_and(|source| Arc::ptr_eq(source, &value.source)),
+                        "ruin spawn shipwreck source differs"
+                    );
+                    vec![value.placement.bounds]
                 } else if let Some(value) = generated {
                     ensure!(
                         saved_source.is_none() && value.position() == source,
@@ -8630,6 +8715,7 @@ impl PreparedExistingGenerator {
         &mut self,
         references: &native_session::worldgen::structure_references::OrderedStructureReferences,
         treasure_starts: &BTreeMap<SavedStructureKey, ResumedTreasureStart>,
+        shipwreck_starts: Option<&BTreeMap<SavedStructureKey, ResumedShipwreckStart>>,
         position: [i32; 3],
     ) -> Result<BTreeSet<ResourceId>> {
         use native_session::worldgen::saved_structure_starts::RestoredStructureStart;
@@ -8658,6 +8744,22 @@ impl PreparedExistingGenerator {
                     .and_then(|chunk| chunk.terrain.as_ref())
                     .context("structure source missing")?;
                 let key = (id.clone(), source);
+                let shipwreck = shipwreck_starts.and_then(|starts| starts.get(&key));
+                ensure!(
+                    shipwreck.is_none() || !treasure_starts.contains_key(&key),
+                    "structure source has conflicting types"
+                );
+                if let Some(shipwreck) = shipwreck {
+                    ensure!(
+                        Arc::ptr_eq(&shipwreck.source, &captured.document),
+                        "shipwreck source differs"
+                    );
+                    if contains(shipwreck.placement.bounds) {
+                        matches.insert(id.clone());
+                        break;
+                    }
+                    continue;
+                }
                 if let Some(treasure) = treasure_starts.get(&key) {
                     ensure!(
                         Arc::ptr_eq(&treasure.source, &captured.document),
@@ -9808,6 +9910,7 @@ impl PreparedExistingGenerator {
                 &batch.treasure_starts,
                 Some(&features.mineshaft_starts),
                 Some(&features.ocean_starts),
+                Some(&batch.shipwreck_starts),
                 &references,
                 key,
                 Some(&batch.generated_starts),
@@ -10060,7 +10163,7 @@ impl PreparedExistingGenerator {
             Arc::ptr_eq(&self.identity, &batch.identity),
             "structure belongs to another generation capture"
         );
-        self.draft_saved_treasure_starts(&batch.treasure_starts, position)
+        self.draft_saved_structure_starts(&batch.treasure_starts, &batch.shipwreck_starts, position)
     }
 
     fn draft_captured_structure_sources(
@@ -10072,7 +10175,11 @@ impl PreparedExistingGenerator {
             "structure belongs to another generation capture"
         );
         let mut drafts = BTreeMap::new();
-        for (_, position) in batch.treasure_starts.keys() {
+        for (_, position) in batch
+            .treasure_starts
+            .keys()
+            .chain(batch.shipwreck_starts.keys())
+        {
             if !drafts.contains_key(position) {
                 let saved_pos = native_persistence::world::ChunkPos {
                     x: position.x,
@@ -10080,7 +10187,11 @@ impl PreparedExistingGenerator {
                 };
                 drafts.insert(
                     *position,
-                    self.draft_saved_treasure_starts(&batch.treasure_starts, saved_pos)?,
+                    self.draft_saved_structure_starts(
+                        &batch.treasure_starts,
+                        &batch.shipwreck_starts,
+                        saved_pos,
+                    )?,
                 );
             }
         }
@@ -10090,6 +10201,15 @@ impl PreparedExistingGenerator {
     fn draft_saved_treasure_starts(
         &self,
         treasure_starts: &BTreeMap<SavedStructureKey, ResumedTreasureStart>,
+        position: native_persistence::world::ChunkPos,
+    ) -> Result<ResumedStructureDraft> {
+        self.draft_saved_structure_starts(treasure_starts, &BTreeMap::new(), position)
+    }
+
+    fn draft_saved_structure_starts(
+        &self,
+        treasure_starts: &BTreeMap<SavedStructureKey, ResumedTreasureStart>,
+        shipwreck_starts: &BTreeMap<SavedStructureKey, ResumedShipwreckStart>,
         position: native_persistence::world::ChunkPos,
     ) -> Result<ResumedStructureDraft> {
         let source = self
@@ -10108,8 +10228,12 @@ impl PreparedExistingGenerator {
             .iter()
             .filter(|((_, pos), _)| *pos == source_pos)
             .collect();
+        let wreck_updates: Vec<_> = shipwreck_starts
+            .iter()
+            .filter(|((_, pos), _)| *pos == source_pos)
+            .collect();
         ensure!(
-            !updates.is_empty(),
+            !updates.is_empty() || !wreck_updates.is_empty(),
             "no resumed structure starts for source chunk"
         );
         let source_nbt = native_persistence::nbt::write(&source.document)?;
@@ -10124,10 +10248,31 @@ impl PreparedExistingGenerator {
             let name = format!("{}:{}", id.namespace, id.path);
             let start = unique_compound_field_mut(starts, &name)?;
             ensure!(
-                *start == saved.original,
+                start.exact_eq(&saved.original),
                 "saved structure start differs from captured source"
             );
             *start = native_session::worldgen::saved_structure_starts::draft_saved_treasure_start(
+                &saved.original,
+                id,
+                source_pos,
+                saved.references,
+                &saved.placement,
+            )?;
+        }
+        for ((id, _), saved) in wreck_updates {
+            ensure!(
+                saved.changed
+                    && Arc::ptr_eq(&saved.source, &source.document)
+                    && !treasure_starts.contains_key(&(id.clone(), source_pos)),
+                "saved shipwreck source or type differs"
+            );
+            let name = format!("{}:{}", id.namespace, id.path);
+            let start = unique_compound_field_mut(starts, &name)?;
+            ensure!(
+                start.exact_eq(&saved.original),
+                "saved shipwreck start differs from captured source"
+            );
+            *start = native_session::worldgen::saved_structure_starts::draft_saved_shipwreck_start(
                 &saved.original,
                 id,
                 source_pos,
@@ -10439,6 +10584,7 @@ impl PreparedExistingGenerator {
             previous,
             previous_mineshafts,
             previous_oceans,
+            None,
             references,
             target,
             None,
@@ -10452,6 +10598,7 @@ impl PreparedExistingGenerator {
         previous: &BTreeMap<SavedStructureKey, ResumedTreasureStart>,
         previous_mineshafts: Option<&BTreeMap<SavedStructureKey, ResumedMineshaftStart>>,
         previous_oceans: Option<&BTreeMap<SavedStructureKey, ResumedOceanStart>>,
+        previous_shipwrecks: Option<&BTreeMap<SavedStructureKey, ResumedShipwreckStart>>,
         references: &native_session::worldgen::structure_references::OrderedStructureReferences,
         target: native_persistence::world::ChunkPos,
         generated_sources: Option<&CapturedGeneratedStarts>,
@@ -10538,7 +10685,8 @@ impl PreparedExistingGenerator {
                     ensure!(
                         !previous.contains_key(&key)
                             && !previous_mineshafts.is_some_and(|saved| saved.contains_key(&key))
-                            && !previous_oceans.is_some_and(|saved| saved.contains_key(&key)),
+                            && !previous_oceans.is_some_and(|saved| saved.contains_key(&key))
+                            && !previous_shipwrecks.is_some_and(|saved| saved.contains_key(&key)),
                         "generated structure conflicts with a saved start"
                     );
                     let start = source_starts
@@ -10558,6 +10706,21 @@ impl PreparedExistingGenerator {
                     "generated structure overlaps saved terrain"
                 );
                 let captured = Arc::clone(&saved_terrain.document);
+                if let Some(value) = previous_shipwrecks.and_then(|saved| saved.get(&key)) {
+                    ensure!(
+                        Arc::ptr_eq(&value.source, &captured)
+                            && !previous.contains_key(&key)
+                            && !previous_mineshafts.is_some_and(|saved| saved.contains_key(&key))
+                            && !previous_oceans.is_some_and(|saved| saved.contains_key(&key)),
+                        "saved shipwreck source or type differs"
+                    );
+                    ensure!(
+                        shipwrecks.insert(key.clone(), value.clone()).is_none(),
+                        "duplicate saved shipwreck reference"
+                    );
+                    keys.push(key);
+                    continue;
+                }
                 if let Some(value) = previous_oceans.and_then(|saved| saved.get(&key)) {
                     ensure!(
                         Arc::ptr_eq(&value.source, &captured),
@@ -10717,11 +10880,18 @@ impl PreparedExistingGenerator {
                                 piece,
                             )?;
                         ensure!(
-                            shipwreck_height_is_stable(&placement),
+                            previous_shipwrecks.is_some() || shipwreck_height_is_stable(&placement),
                             "saved shipwreck requires height adjustment state retention"
                         );
+                        let value = ResumedShipwreckStart {
+                            source: captured,
+                            original: original.clone(),
+                            references: *references,
+                            placement,
+                            changed: false,
+                        };
                         ensure!(
-                            shipwrecks.insert(key.clone(), placement).is_none(),
+                            shipwrecks.insert(key.clone(), value).is_none(),
                             "duplicate saved shipwreck reference"
                         );
                         keys.push(key);
@@ -11571,6 +11741,7 @@ impl PreparedExistingGenerator {
                 &batch.batch.treasure_starts,
                 Some(&batch.mineshaft_starts),
                 Some(&batch.ocean_starts),
+                Some(&batch.batch.shipwreck_starts),
                 &references,
                 context.position,
                 Some(&batch.batch.generated_starts),
@@ -11929,6 +12100,7 @@ impl PreparedExistingGenerator {
                 &batch.treasure_starts,
                 previous_mineshafts.as_deref(),
                 previous_oceans.as_deref(),
+                Some(&batch.shipwreck_starts),
                 &references,
                 context.position,
                 Some(&batch.generated_starts),
@@ -12233,6 +12405,8 @@ impl PreparedExistingGenerator {
                 }
             };
             batch.treasure_starts.append(&mut structures.starts);
+            structures.shipwrecks.retain(|_, start| start.changed);
+            batch.shipwreck_starts.append(&mut structures.shipwrecks);
             if let Some(previous) = previous_mineshafts.as_deref_mut() {
                 previous.append(&mut structures.mineshafts);
             }
@@ -13136,6 +13310,7 @@ impl PreparedExistingGenerator {
             generated_references,
             generated_starts,
             treasure_starts: BTreeMap::new(),
+            shipwreck_starts: BTreeMap::new(),
             feature_entity_sources: ResumedFeatureEntitySources::default(),
             revision: Arc::new(()),
         })
@@ -15716,6 +15891,7 @@ mod tests {
             generated_references: BTreeMap::new(),
             generated_starts: CapturedGeneratedStarts::default(),
             treasure_starts: BTreeMap::new(),
+            shipwreck_starts: BTreeMap::new(),
             feature_entity_sources: ResumedFeatureEntitySources::default(),
             revision: Arc::clone(&revision),
         };
@@ -15960,6 +16136,7 @@ mod tests {
             generated_references: BTreeMap::new(),
             generated_starts: BTreeMap::new(),
             treasure_starts: BTreeMap::new(),
+            shipwreck_starts: BTreeMap::new(),
             feature_entity_sources: ResumedFeatureEntitySources::default(),
             revision: Arc::new(()),
         };
@@ -17484,6 +17661,7 @@ mod tests {
         assert!(references.references.membership().contains_key(&treasure));
         let planned = actual.prepare_captured_structure_plan_with_generated(
             &BTreeMap::new(),
+            None,
             None,
             None,
             &references.references,
@@ -19949,6 +20127,7 @@ mod tests {
                 )]),
                 generated_starts: batch.generated_starts.clone(),
                 treasure_starts: batch.treasure_starts.clone(),
+                shipwreck_starts: batch.shipwreck_starts.clone(),
                 feature_entity_sources: ResumedFeatureEntitySources::default(),
                 revision: Arc::clone(&batch.revision),
             };
@@ -20062,6 +20241,13 @@ mod tests {
                 target,
                 second,
                 lighting.min_y + lighting.height - 40,
+            )?;
+            super::saved_shipwreck_tests::exercise_captured_shipwreck_execution(
+                &mut actual,
+                &batch,
+                &mine_context,
+                target,
+                second,
             )?;
 
             // Resume a saved ocean start against the same captured terrain.
@@ -20196,6 +20382,7 @@ mod tests {
                 )]),
                 generated_starts: batch.generated_starts.clone(),
                 treasure_starts: batch.treasure_starts.clone(),
+                shipwreck_starts: batch.shipwreck_starts.clone(),
                 feature_entity_sources: ResumedFeatureEntitySources::default(),
                 revision: Arc::clone(&batch.revision),
             };
@@ -20354,6 +20541,7 @@ mod tests {
                     )]),
                     generated_starts: batch.generated_starts.clone(),
                     treasure_starts: batch.treasure_starts.clone(),
+                    shipwreck_starts: batch.shipwreck_starts.clone(),
                     feature_entity_sources: ResumedFeatureEntitySources::default(),
                     revision: Arc::clone(&batch.revision),
                 },
@@ -20494,6 +20682,7 @@ mod tests {
                     )]),
                     generated_starts: batch.generated_starts.clone(),
                     treasure_starts: batch.treasure_starts.clone(),
+                    shipwreck_starts: batch.shipwreck_starts.clone(),
                     feature_entity_sources: ResumedFeatureEntitySources::default(),
                     revision: Arc::clone(&batch.revision),
                 },
@@ -20592,6 +20781,7 @@ mod tests {
                 generated_references: BTreeMap::new(),
                 generated_starts: batch.generated_starts.clone(),
                 treasure_starts: batch.treasure_starts.clone(),
+                shipwreck_starts: batch.shipwreck_starts.clone(),
                 feature_entity_sources: ResumedFeatureEntitySources::default(),
                 revision: Arc::clone(&batch.revision),
             };
@@ -28033,6 +28223,7 @@ mod tests {
             generated_references: BTreeMap::new(),
             generated_starts: BTreeMap::new(),
             treasure_starts: BTreeMap::new(),
+            shipwreck_starts: BTreeMap::new(),
             feature_entity_sources: ResumedFeatureEntitySources::default(),
             revision: Arc::new(()),
         };
@@ -28381,6 +28572,7 @@ mod tests {
             generated_references: BTreeMap::new(),
             generated_starts: BTreeMap::new(),
             treasure_starts: BTreeMap::new(),
+            shipwreck_starts: BTreeMap::new(),
             feature_entity_sources: ResumedFeatureEntitySources::default(),
             revision: Arc::new(()),
         };
@@ -28451,7 +28643,7 @@ mod tests {
         assert!(captured_sources[&center].matches_source(&treasure.source)?);
         let mut source_plan = native_persistence::save::WorldSavePlan::new();
         source_plan.add_generation_context(&restored.context)?;
-        restored.stage_captured_external_treasure_sources(
+        restored.stage_captured_external_structure_sources(
             &captured,
             &captured_sources,
             &mut source_plan,
@@ -28460,7 +28652,7 @@ mod tests {
         assert_eq!(source_plan.chunk_count(), 1);
         assert!(
             restored
-                .stage_captured_external_treasure_sources(
+                .stage_captured_external_structure_sources(
                     &captured,
                     &captured_sources,
                     &mut source_plan,
@@ -28482,7 +28674,7 @@ mod tests {
         rejected_plan.add_generation_context(&restored.context)?;
         assert!(
             restored
-                .stage_captured_external_treasure_sources(
+                .stage_captured_external_structure_sources(
                     &captured,
                     &incorrect,
                     &mut rejected_plan,

@@ -44,6 +44,20 @@ fn saved_piece(x: i32, z: i32, rotation: Rotation) -> Result<RestoredStructurePi
     ))
 }
 
+fn resumed_shipwreck(placement: PreparedStart) -> Result<ResumedShipwreckStart> {
+    let original = placement.to_tag(&ResourceId::parse("minecraft:shipwreck")?)?;
+    Ok(ResumedShipwreckStart {
+        source: Arc::new(NamedTag {
+            name: "".into(),
+            value: Tag::Compound(Vec::new()),
+        }),
+        original,
+        references: 0,
+        placement,
+        changed: false,
+    })
+}
+
 #[test]
 fn saved_shipwreck_filter_handles_boundaries_and_unknown_pieces() -> Result<()> {
     let target = ChunkPos { x: -1, z: 2 };
@@ -92,7 +106,7 @@ fn saved_shipwreck_plan_preserves_aligned_state_and_rejects_mutations() -> Resul
         mineshafts: BTreeMap::new(),
         ocean_ruins: BTreeMap::new(),
         portals: BTreeMap::new(),
-        shipwrecks: BTreeMap::from([(key.clone(), original.clone())]),
+        shipwrecks: BTreeMap::from([(key.clone(), resumed_shipwreck(original.clone())?)]),
         generated: BTreeMap::new(),
         order: vec![(id, vec![key.clone()])],
     };
@@ -108,7 +122,7 @@ fn saved_shipwreck_plan_preserves_aligned_state_and_rejects_mutations() -> Resul
         plan.apply_mixed_updates(vec![vec![PreparedStructureStart::Shipwreck(changed)]])
             .is_err()
     );
-    assert_eq!(plan.shipwrecks[&key].piece, original.piece);
+    assert_eq!(plan.shipwrecks[&key].placement.piece, original.piece);
     let mut changed = original.clone();
     changed.height_adjusted = false;
     assert!(
@@ -119,7 +133,7 @@ fn saved_shipwreck_plan_preserves_aligned_state_and_rejects_mutations() -> Resul
         original.clone(),
     )]])?;
     assert!(Arc::ptr_eq(
-        &plan.shipwrecks[&key].template,
+        &plan.shipwrecks[&key].placement.template,
         &original.template
     ));
     let mut oversized = original.clone();
@@ -127,7 +141,8 @@ fn saved_shipwreck_plan_preserves_aligned_state_and_rejects_mutations() -> Resul
     oversized.bounds = oversized.piece.bounds(oversized.template.size)?;
     oversized.height_adjusted = false;
     assert!(shipwreck_height_is_stable(&oversized));
-    plan.shipwrecks.insert(key.clone(), oversized.clone());
+    plan.shipwrecks
+        .insert(key.clone(), resumed_shipwreck(oversized.clone())?);
     plan.apply_mixed_updates(vec![vec![PreparedStructureStart::Shipwreck(
         oversized.clone(),
     )]])?;
@@ -140,11 +155,223 @@ fn saved_shipwreck_plan_preserves_aligned_state_and_rejects_mutations() -> Resul
     let mut unaligned = original;
     unaligned.height_adjusted = false;
     assert!(!shipwreck_height_is_stable(&unaligned));
-    plan.shipwrecks.insert(key, unaligned.clone());
+    plan.shipwrecks
+        .insert(key.clone(), resumed_shipwreck(unaligned.clone())?);
+    plan.apply_mixed_updates(vec![vec![PreparedStructureStart::Shipwreck(
+        unaligned.clone(),
+    )]])?;
+    assert!(!plan.shipwrecks[&key].changed);
+    let mut aligned = unaligned.clone();
+    aligned.height_adjusted = true;
+    aligned.piece.position[1] = 48;
+    aligned.bounds = aligned.piece.bounds(aligned.template.size)?;
+    let mut wrong = aligned.clone();
+    wrong.piece.position[0] += 1;
+    wrong.bounds = wrong.piece.bounds(wrong.template.size)?;
     assert!(
-        plan.apply_mixed_updates(vec![vec![PreparedStructureStart::Shipwreck(unaligned)]])
+        plan.apply_mixed_updates(vec![vec![PreparedStructureStart::Shipwreck(wrong)]])
             .is_err()
     );
+    assert!(!plan.shipwrecks[&key].changed);
+    plan.apply_mixed_updates(vec![vec![PreparedStructureStart::Shipwreck(
+        aligned.clone(),
+    )]])?;
+    assert!(plan.shipwrecks[&key].changed);
+    plan.apply_mixed_updates(vec![vec![PreparedStructureStart::Shipwreck(
+        aligned.clone(),
+    )]])?;
+    let mut wrong = aligned.clone();
+    wrong.piece.position[1] += 1;
+    wrong.bounds = wrong.piece.bounds(wrong.template.size)?;
+    assert!(
+        plan.apply_mixed_updates(vec![vec![PreparedStructureStart::Shipwreck(wrong)]])
+            .is_err()
+    );
+    assert_eq!(plan.shipwrecks[&key].placement.piece, aligned.piece);
+    Ok(())
+}
+
+/// Exercise two captured feature passes using the installed template. The
+/// original tag here is synthetic; source-bound drafting is checked separately.
+pub(super) fn exercise_captured_shipwreck_execution(
+    generator: &mut PreparedExistingGenerator,
+    batch: &CapturedTerrainBatch,
+    context: &SavedDecorationContext,
+    first: ChunkPos,
+    source: ChunkPos,
+) -> Result<()> {
+    use native_session::worldgen::schedule::GenerationStage;
+
+    let id = ResourceId::parse("minecraft:shipwreck")?;
+    let template = Arc::new(
+        StructureTemplate::load(
+            &mut generator.resources,
+            &ResourceId::parse("minecraft:shipwreck/with_mast")?,
+        )?
+        .context("shipwreck template missing")?,
+    );
+    let piece = Piece {
+        template: "minecraft:shipwreck/with_mast".into(),
+        position: [source.x * 16, 90, source.z * 16],
+        rotation: Rotation::Counterclockwise90,
+        beached: false,
+    };
+    let placement = PreparedStart {
+        chunk: [source.x, source.z],
+        generation_point: piece.position,
+        terrain_adjustment: TerrainAdjustment::None,
+        bounds: piece.bounds(template.size)?,
+        piece,
+        template,
+        height_adjusted: false,
+    };
+    ensure!(
+        placement.bounds.min[0] <= first.x * 16 + 15
+            && placement.bounds.max[0] >= source.x * 16
+            && placement.bounds.min[2] <= first.z * 16 + 15
+            && placement.bounds.max[2] >= first.z * 16,
+        "test shipwreck does not span both feature chunks"
+    );
+    let source_pos = native_persistence::world::ChunkPos {
+        x: source.x,
+        z: source.z,
+    };
+    let source_document = Arc::clone(
+        batch.sources[&source_pos]
+            .as_ref()
+            .context("saved source missing")?,
+    );
+    let start = ResumedShipwreckStart {
+        source: source_document,
+        original: placement.to_tag(&id)?,
+        references: 0,
+        placement,
+        changed: false,
+    };
+    let schedule = Arc::new(
+        native_resources::structure_decoration::StructureDecorationSchedule::load(
+            &mut generator.resources,
+        )?,
+    );
+    let key = (id.clone(), source);
+    let plan = |start: ResumedShipwreckStart| SavedStructurePlan {
+        schedule: Some(Arc::clone(&schedule)),
+        starts: BTreeMap::new(),
+        mineshafts: BTreeMap::new(),
+        ocean_ruins: BTreeMap::new(),
+        portals: BTreeMap::new(),
+        shipwrecks: BTreeMap::from([(key.clone(), start)]),
+        generated: BTreeMap::new(),
+        order: vec![(id.clone(), vec![key.clone()])],
+    };
+    let mut biomes = generator.generator.biome_neighborhood()?;
+    for (pos, _) in batch.schedule.requirements() {
+        if let Some(biome) = batch.biomes.chunk([pos.x, pos.z]) {
+            biomes.insert(Arc::clone(biome))?;
+        }
+    }
+    let mut draft = CapturedTerrainBatch {
+        identity: Arc::clone(&batch.identity),
+        schedule: batch.schedule.clone(),
+        biomes,
+        terrain: batch.terrain.clone(),
+        sources: batch.sources.clone(),
+        saved_stages: batch.saved_stages.clone(),
+        generated_references: batch.generated_references.clone(),
+        generated_starts: batch.generated_starts.clone(),
+        treasure_starts: batch.treasure_starts.clone(),
+        shipwreck_starts: batch.shipwreck_starts.clone(),
+        feature_entity_sources: ResumedFeatureEntitySources::default(),
+        revision: Arc::clone(&batch.revision),
+    };
+    let before = draft.terrain.snapshot();
+    let mut bad = start.clone();
+    bad.original = Tag::Compound(Vec::new());
+    generator.generate_structures = true;
+    let mut unavailable = UnavailableOceanPlacement {
+        region_random: generator.generator.region_random(first),
+    };
+    let error = generator
+        .run_captured_features_with_ocean_inner(
+            &mut draft,
+            context,
+            Some(plan(bad)),
+            None,
+            None,
+            None,
+            None,
+            &mut unavailable,
+        )
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("missing or invalid structure integer references"),
+        "unexpected shipwreck placement failure: {error:#}"
+    );
+    assert!(Arc::ptr_eq(&before, &draft.terrain.snapshot()));
+    assert_eq!(
+        draft.schedule.completed(first),
+        Some(GenerationStage::Terrain)
+    );
+    assert!(draft.shipwreck_starts.is_empty());
+
+    generator.run_captured_features_with_ocean_inner(
+        &mut draft,
+        context,
+        Some(plan(start)),
+        None,
+        None,
+        None,
+        None,
+        &mut unavailable,
+    )?;
+    assert_eq!(
+        draft.schedule.completed(first),
+        Some(GenerationStage::Features)
+    );
+    let aligned = draft.shipwreck_starts[&key].clone();
+    assert!(aligned.changed && aligned.placement.height_adjusted);
+    let height = aligned.placement.piece.position[1];
+    assert_ne!(height, 90);
+    let mut second_biomes = generator.generator.biome_neighborhood()?;
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            let biome = draft
+                .biomes
+                .chunk([source.x + dx, source.z + dz])
+                .context("second feature biome missing")?;
+            second_biomes.insert(Arc::clone(biome))?;
+        }
+    }
+    let second_context = SavedDecorationContext {
+        identity: Arc::clone(&generator.identity),
+        position: source_pos,
+        schedule: Arc::clone(&context.schedule),
+        biomes: second_biomes,
+    };
+    generator.run_captured_features_with_ocean_inner(
+        &mut draft,
+        &second_context,
+        Some(plan(aligned.clone())),
+        None,
+        None,
+        None,
+        None,
+        &mut unavailable,
+    )?;
+    generator.generate_structures = false;
+    assert_eq!(
+        draft.schedule.completed(source),
+        Some(GenerationStage::Features)
+    );
+    assert_eq!(
+        draft.shipwreck_starts[&key].placement.piece.position[1],
+        height
+    );
+    assert_eq!(
+        draft.shipwreck_starts[&key].placement.bounds,
+        aligned.placement.bounds
+    );
+    assert!(draft.shipwreck_starts[&key].changed);
     Ok(())
 }
 
@@ -195,6 +422,7 @@ fn captured_saved_shipwreck_plan_uses_copied_world() -> Result<()> {
     let aligned = ChunkPos { x: 2, z: 20 };
     let unaligned = ChunkPos { x: 3, z: 20 };
     let mut original_starts = BTreeMap::new();
+    let mut original_treasure = None;
     for (source, adjusted) in [(aligned, true), (unaligned, false)] {
         let piece = Piece {
             template: "minecraft:shipwreck/with_mast".into(),
@@ -212,6 +440,32 @@ fn captured_saved_shipwreck_plan_uses_copied_world() -> Result<()> {
             height_adjusted: adjusted,
         };
         let start_tag = start.to_tag(&id)?;
+        let packed = (u64::from(source.x as u32) | (u64::from(source.z as u32) << 32)) as i64;
+        let mut starts = vec![("minecraft:shipwreck".into(), start_tag.clone())];
+        if !adjusted {
+            let x = source.x * 16 + 9;
+            let z = source.z * 16 + 9;
+            let treasure = Tag::Compound(vec![
+                ("id".into(), Tag::String("minecraft:buried_treasure".into())),
+                ("ChunkX".into(), Tag::Int(source.x)),
+                ("ChunkZ".into(), Tag::Int(source.z)),
+                ("references".into(), Tag::Int(0)),
+                (
+                    "Children".into(),
+                    Tag::List {
+                        element_type: TagType::Compound,
+                        values: vec![Tag::Compound(vec![
+                            ("id".into(), Tag::String("minecraft:btp".into())),
+                            ("BB".into(), Tag::IntArray(vec![x, 90, z, x, 90, z])),
+                            ("O".into(), Tag::Int(-1)),
+                            ("GD".into(), Tag::Int(0)),
+                        ])],
+                    },
+                ),
+            ]);
+            starts.push(("minecraft:buried_treasure".into(), treasure.clone()));
+            original_treasure = Some(treasure);
+        }
         let document = NamedTag {
             name: "".into(),
             value: Tag::Compound(vec![
@@ -220,7 +474,7 @@ fn captured_saved_shipwreck_plan_uses_copied_world() -> Result<()> {
                 ("zPos".into(), Tag::Int(source.z)),
                 (
                     "Status".into(),
-                    Tag::String("minecraft:structure_starts".into()),
+                    Tag::String("minecraft:structure_references".into()),
                 ),
                 (
                     "sections".into(),
@@ -232,11 +486,14 @@ fn captured_saved_shipwreck_plan_uses_copied_world() -> Result<()> {
                 (
                     "structures".into(),
                     Tag::Compound(vec![
+                        ("starts".into(), Tag::Compound(starts)),
                         (
-                            "starts".into(),
-                            Tag::Compound(vec![("minecraft:shipwreck".into(), start_tag.clone())]),
+                            "References".into(),
+                            Tag::Compound(vec![(
+                                "minecraft:shipwreck".into(),
+                                Tag::LongArray(vec![packed]),
+                            )]),
                         ),
-                        ("References".into(), Tag::Compound(Vec::new())),
                     ]),
                 ),
                 ("example:retain".into(), Tag::Int(17)),
@@ -292,7 +549,7 @@ fn captured_saved_shipwreck_plan_uses_copied_world() -> Result<()> {
     )?;
     let key = (id.clone(), aligned);
     assert!(plan.needs_shipwreck());
-    assert!(plan.shipwrecks[&key].height_adjusted);
+    assert!(plan.shipwrecks[&key].placement.height_adjusted);
     assert!(matches!(
         plan.planned_mixed()?[0].starts[0],
         PlannedStructureStart::Shipwreck(_)
@@ -338,6 +595,191 @@ fn captured_saved_shipwreck_plan_uses_copied_world() -> Result<()> {
         .err()
         .context("unadjusted shipwreck was accepted")?;
     assert!(format!("{error:#}").contains("height adjustment state retention"));
+    let mut retained = BTreeMap::new();
+    let mut plan = generator.prepare_captured_structure_plan_with_generated(
+        &BTreeMap::new(),
+        None,
+        None,
+        Some(&retained),
+        &references(unaligned, unaligned)?,
+        unaligned_pos,
+        None,
+    )?;
+    let key = (id.clone(), unaligned);
+    let mut adjusted = plan.shipwrecks[&key].placement.clone();
+    adjusted.piece.position[1] = 45;
+    adjusted.bounds = adjusted.piece.bounds(adjusted.template.size)?;
+    adjusted.height_adjusted = true;
+    plan.apply_mixed_updates(vec![vec![
+        native_session::worldgen::PreparedStructureStart::Shipwreck(adjusted.clone()),
+    ]])?;
+    retained.append(&mut plan.shipwrecks);
+    let continued = generator.prepare_captured_structure_plan_with_generated(
+        &BTreeMap::new(),
+        None,
+        None,
+        Some(&retained),
+        &references(unaligned, unaligned)?,
+        unaligned_pos,
+        None,
+    )?;
+    assert_eq!(continued.shipwrecks[&key].placement.piece, adjusted.piece);
+    assert!(continued.shipwrecks[&key].changed);
+    let draft =
+        generator.draft_saved_structure_starts(&BTreeMap::new(), &retained, unaligned_pos)?;
+    let saved = draft
+        .document()
+        .value
+        .get("structures")
+        .unwrap()
+        .get("starts")
+        .unwrap()
+        .get("minecraft:shipwreck")
+        .unwrap();
+    assert_eq!(
+        saved,
+        &native_session::worldgen::saved_structure_starts::draft_saved_shipwreck_start(
+            &original_starts[&unaligned],
+            &id,
+            unaligned,
+            0,
+            &adjusted,
+        )?
+    );
+    let mut stale = retained.clone();
+    stale.get_mut(&key).unwrap().source = Arc::new((*retained[&key].source).clone());
+    assert!(
+        generator
+            .prepare_captured_structure_plan_with_generated(
+                &BTreeMap::new(),
+                None,
+                None,
+                Some(&stale),
+                &references(unaligned, unaligned)?,
+                unaligned_pos,
+                None,
+            )
+            .is_err()
+    );
+    assert!(
+        generator
+            .draft_saved_structure_starts(&BTreeMap::new(), &stale, unaligned_pos)
+            .is_err()
+    );
+    use native_resources::structure_start::{SimpleStructureKind, SimpleStructureStart};
+    use native_session::worldgen::{
+        BiomeNeighborhood, CarvedTerrainWorld, QuartBiomeChunk, materialize_carved_terrain,
+    };
+    let biome = QuartBiomeChunk::from_values(
+        [unaligned.x, unaligned.z],
+        0,
+        0,
+        16,
+        vec![ResourceId::parse("minecraft:plains")?; 64],
+    )?;
+    let terrain = native_resources::surface_pass::SurfaceStageChunk {
+        chunk_position: [unaligned.x, unaligned.z],
+        min_y: 0,
+        height: 16,
+        states: vec![Arc::new(serde_json::json!("minecraft:air")); 4096],
+        fluid_updates: vec![false; 4096],
+        noise_postprocessing: None,
+        surface_postprocessing: None,
+        carver_postprocessing: None,
+    };
+    let terrain = CarvedTerrainWorld::new(materialize_carved_terrain(
+        terrain,
+        &biome,
+        "minecraft:overworld",
+        |_| {
+            Ok(native_world::loaded::BlockState {
+                name: "minecraft:air".into(),
+                properties: BTreeMap::new(),
+            })
+        },
+    )?);
+    let source = Arc::clone(&retained[&key].source);
+    let treasure_id = ResourceId::parse("minecraft:buried_treasure")?;
+    let treasure_pos = [unaligned.x * 16 + 9, 50, unaligned.z * 16 + 9];
+    let treasure_bounds =
+        BoundingBox::new(treasure_pos, treasure_pos).map_err(anyhow::Error::msg)?;
+    let treasure = ResumedTreasureStart {
+        source: Arc::clone(&source),
+        original: original_treasure.context("treasure fixture missing")?,
+        references: 0,
+        placement: SimpleStructureStart {
+            kind: SimpleStructureKind::BuriedTreasure,
+            chunk: [unaligned.x, unaligned.z],
+            generation_point: treasure_pos,
+            orientation: None,
+            bounds: treasure_bounds,
+            terrain_adjustment: TerrainAdjustment::None,
+        },
+    };
+    let batch = CapturedTerrainBatch {
+        identity: Arc::clone(&generator.identity),
+        schedule: GenerationSchedule::new(),
+        biomes: BiomeNeighborhood::new(0, 0, 16)?,
+        terrain,
+        sources: BTreeMap::from([(unaligned_pos, Some(source))]),
+        saved_stages: BTreeMap::new(),
+        generated_references: BTreeMap::new(),
+        generated_starts: BTreeMap::new(),
+        treasure_starts: BTreeMap::from([((treasure_id, unaligned), treasure)]),
+        shipwreck_starts: retained.clone(),
+        feature_entity_sources: ResumedFeatureEntitySources::default(),
+        revision: Arc::new(()),
+    };
+    let point = adjusted.bounds.min;
+    assert!(
+        generator
+            .captured_structures_at(&batch, point)?
+            .contains(&id)
+    );
+    let outside = [point[0], adjusted.bounds.max[1] + 1, point[2]];
+    assert!(
+        !generator
+            .captured_structures_at(&batch, outside)?
+            .contains(&id)
+    );
+    let lookup = generator.capture_ruin_structure_lookup(
+        &batch,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        unaligned,
+    )?;
+    let other = (ResourceId::parse("example:other")?, unaligned);
+    assert!(lookup.resolve(point, &other, &[], &[])?.contains(&id));
+    assert!(!lookup.resolve(outside, &other, &[], &[])?.contains(&id));
+    let drafts = generator.draft_captured_structure_sources(&batch)?;
+    assert_eq!(drafts.len(), 1);
+    let combined = drafts[&unaligned].document();
+    let starts = combined
+        .value
+        .get("structures")
+        .unwrap()
+        .get("starts")
+        .unwrap();
+    assert_eq!(starts.get("minecraft:shipwreck"), Some(saved));
+    let Tag::List { values, .. } = starts
+        .get("minecraft:buried_treasure")
+        .unwrap()
+        .get("Children")
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        values[0].get("BB"),
+        Some(&Tag::IntArray(
+            treasure_pos.into_iter().chain(treasure_pos).collect(),
+        ))
+    );
+    assert_eq!(combined.value.get("example:retain"), Some(&Tag::Int(17)));
+    let mut save = native_persistence::save::WorldSavePlan::new();
+    save.add_generation_context(&generator.context)?;
+    generator.stage_captured_external_structure_sources(&batch, &drafts, &mut save, 42)?;
+    assert_eq!(save.chunk_count(), 1);
     assert_eq!(
         generator.restore_saved_structure_starts(source_pos)?[&id]
             .terrain_pieces()?

@@ -53,6 +53,7 @@ pub(super) fn check_interrupted_features(
         generated_references: original.generated_references.clone(),
         generated_starts: original.generated_starts.clone(),
         treasure_starts: original.treasure_starts.clone(),
+        shipwreck_starts: original.shipwreck_starts.clone(),
         feature_entity_sources: ResumedFeatureEntitySources::default(),
         revision: Arc::clone(&original.revision),
     };

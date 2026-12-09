@@ -140,6 +140,7 @@ pub(super) fn update_twice(
         edits: &mut stage.edits,
         edit_states: &mut stage.edit_states,
         light_checks: &mut stage.light_checks,
+        light_section_statuses: &mut stage.light_section_statuses,
         heightmaps: &mut stage.heightmaps,
         heightmap_tags: stage.heightmap_tags.as_deref(),
         destroyed_plant_during_mark: BTreeSet::new(),

@@ -454,13 +454,31 @@ pub(super) fn extend_postprocessing_light_coverage(
     checks: &[native_world::loaded::BlockPosition],
 ) -> Result<()> {
     for pos in checks {
-        for dz in -2i32..=2 {
-            for dx in -2i32..=2 {
-                covered.insert(ChunkPos {
-                    x: pos.chunk().x.checked_add(dx).context("light X overflow")?,
-                    z: pos.chunk().z.checked_add(dz).context("light Z overflow")?,
-                });
-            }
+        extend_postprocessing_chunk_coverage(covered, pos.chunk())?;
+    }
+    Ok(())
+}
+
+pub(super) fn extend_postprocessing_section_coverage(
+    covered: &mut BTreeSet<ChunkPos>,
+    statuses: &[(ChunkPos, i32, bool)],
+) -> Result<()> {
+    for &(position, _, _) in statuses {
+        extend_postprocessing_chunk_coverage(covered, position)?;
+    }
+    Ok(())
+}
+
+fn extend_postprocessing_chunk_coverage(
+    covered: &mut BTreeSet<ChunkPos>,
+    position: ChunkPos,
+) -> Result<()> {
+    for dz in -2i32..=2 {
+        for dx in -2i32..=2 {
+            covered.insert(ChunkPos {
+                x: position.x.checked_add(dx).context("light X overflow")?,
+                z: position.z.checked_add(dz).context("light Z overflow")?,
+            });
         }
     }
     Ok(())
@@ -3503,14 +3521,25 @@ impl FreshTerrainBatch {
             .light_checks
             .get(drained..)
             .context("invalid postprocessing light checkpoint")?;
-        if pending.is_empty() {
+        let drained_statuses = checkpoint.map_or(0, |saved| saved.drained_statuses);
+        let pending_statuses = stage
+            .light_section_statuses
+            .get(drained_statuses..)
+            .context("invalid section light checkpoint")?;
+        if pending.is_empty() && pending_statuses.is_empty() {
             return Ok(false);
         }
         let mut covered = stage.light_input_positions();
         extend_postprocessing_light_coverage(&mut covered, pending)?;
+        extend_postprocessing_section_coverage(&mut covered, pending_statuses)?;
         let before = self.postprocessing_light_input(checkpoint, covered)?;
         stage.validate_light_input(&before)?;
-        stage.drain_recorded_light(before, &engine.active, &engine.fresh.sky_sources)
+        stage.drain_recorded_light_with_sections(
+            before,
+            &engine.active,
+            &engine.fresh.sky_sources,
+            super::CapturedGenerationLightView::postprocessing_section_context(engine),
+        )
     }
 
     fn postprocessing_light_input(
@@ -3527,7 +3556,10 @@ impl FreshTerrainBatch {
             .filter(|pos| before.complete_column(*pos).is_none())
             .collect();
         if !missing.is_empty() {
-            let fresh = self.light_snapshot(missing.iter().copied())?;
+            let fresh = match &checkpoint.queued {
+                Some(queued) => queued.snapshot().clone(),
+                None => self.light_snapshot(missing.iter().copied())?,
+            };
             for pos in missing {
                 let column = fresh
                     .complete_column(pos)
@@ -3659,6 +3691,10 @@ impl FreshTerrainBatch {
         ensure!(
             processed.light_checkpoint.is_none(),
             "postprocessing with a drained light checkpoint cannot yet be rebased"
+        );
+        ensure!(
+            processed.light_section_statuses.is_empty(),
+            "postprocessing section light changes cannot yet be rebased"
         );
         let engine = self
             .light_engine
@@ -3843,7 +3879,13 @@ impl FreshTerrainBatch {
             .sealed_checks
             .get(drained..)
             .context("invalid postprocessing light checkpoint")?;
+        let drained_statuses = checkpoint.map_or(0, |saved| saved.drained_statuses);
+        let pending_statuses = processed
+            .light_section_statuses
+            .get(drained_statuses..)
+            .context("invalid section light checkpoint")?;
         extend_postprocessing_light_coverage(&mut covered, pending)?;
+        extend_postprocessing_section_coverage(&mut covered, pending_statuses)?;
         let checks: Vec<_> = pending.iter().map(|pos| [pos.x, pos.y, pos.z]).collect();
         let before = self.postprocessing_light_input(checkpoint, covered)?;
         processed.validate_observed_light(&before)?;
@@ -3862,14 +3904,21 @@ impl FreshTerrainBatch {
         } else {
             None
         };
-        super::postprocessing_world::drain_postprocessing_light(
-            &processed.world,
-            bounds,
-            &before,
-            &engine.active,
-            updated_sources.as_ref().unwrap_or(previous_sources),
-            &checks,
-        )
+        let (visible, _, _) =
+            super::postprocessing_world::drain_postprocessing_light_with_sections(
+                &processed.world,
+                bounds,
+                &before,
+                &engine.active,
+                updated_sources.as_ref().unwrap_or(previous_sources),
+                &engine.fresh.sky_sources,
+                &checks,
+                &processed.light_section_statuses,
+                checkpoint,
+                super::CapturedGenerationLightView::postprocessing_section_context(engine),
+                false,
+            )?;
+        Ok(visible)
     }
 
     /// Encode postprocessed blocks and drained light for a set of chunks.

@@ -345,9 +345,21 @@ fn floor_torch_rejects_invalid_or_unregistered_support() -> Result<()> {
 }
 
 #[test]
-fn last_torch_removal_preserves_state_until_section_lighting_is_supported() -> Result<()> {
+fn last_torch_removal_records_section_and_light_changes() -> Result<()> {
     for name in ["torch", "soul_torch", "wall_torch", "soul_wall_torch"] {
         let (mut stage, _, chunk) = super::tests::fixture(false);
+        let registry = [
+            "stone",
+            "air",
+            "oak_planks",
+            "stone_slab",
+            "stone_brick_wall",
+            "oak_fence",
+        ]
+        .into_iter()
+        .map(|name| format!("minecraft:{name}"))
+        .collect();
+        stage.heightmap_tags = Some(Arc::new(HeightmapTags::load(&mut Tags, &registry)?));
         let world = Arc::make_mut(&mut stage.world);
         let air = world.intern_state(BlockState {
             name: "minecraft:air".into(),
@@ -380,15 +392,320 @@ fn last_torch_removal_preserves_state_until_section_lighting_is_supported() -> R
             crate::worldgen::postprocessing::PostprocessingTask::new(Arc::new(marks), chunk),
         );
         let before = Arc::clone(&stage.world);
-        let ticks = stage.region.ticks.activated_snapshot();
-        let error = stage.try_poll(chunk, 1).unwrap_err();
-        assert!(format!("{error:#}").contains("light section allocation update"));
-        assert!(Arc::ptr_eq(&stage.world, &before), "{name}");
-        assert_eq!(stage.region.ticks.activated_snapshot(), ticks, "{name}");
-        assert!(
-            stage.edits.is_empty() && stage.light_checks.is_empty(),
+        stage.try_poll(chunk, 1)?;
+        assert_eq!(
+            stage.world.block(8, 8, 8).unwrap().name,
+            "minecraft:air",
             "{name}"
         );
+        assert_eq!(
+            before.block(8, 8, 8).unwrap().name,
+            format!("minecraft:{name}")
+        );
+        assert_eq!(stage.light_section_statuses, [(chunk, 0, false)], "{name}");
+        assert_eq!(
+            stage.light_checks,
+            [BlockPosition { x: 8, y: 8, z: 8 }],
+            "{name}"
+        );
+        assert!(
+            stage
+                .drain_recorded_light(
+                    VisibleLightSnapshot::new(true, false),
+                    &BTreeSet::new(),
+                    &BTreeMap::new(),
+                )
+                .is_err(),
+            "{name}"
+        );
+        assert!(stage.light_checkpoint.is_none(), "{name}");
+    }
+    Ok(())
+}
+
+fn visible_light_rows(
+    light: &VisibleLightSnapshot,
+    queued: Option<&native_world::generation_light::QueuedSectionLightTracker>,
+    stage: &str,
+    sky: bool,
+) -> Vec<String> {
+    use std::fmt::Write;
+    let mut rows = vec![format!("H {stage}")];
+    for channel in if sky { &['B', 'S'][..] } else { &['B'][..] } {
+        for x in -2..=2 {
+            for z in -2..=2 {
+                let column = light.complete_column(ChunkPos { x, z }).unwrap();
+                let layers = if *channel == 'B' {
+                    column.block_layers()
+                } else {
+                    column.sky_layers()
+                };
+                for y in -1..=1 {
+                    for source in ['V', 'D'] {
+                        let bytes = if source == 'D' {
+                            if let Some(queued) = queued {
+                                let channel = if *channel == 'B' {
+                                    native_world::generation_light::LightChannel::Block
+                                } else {
+                                    native_world::generation_light::LightChannel::Sky
+                                };
+                                queued
+                                    .data_layer(channel, ChunkPos { x, z }, y)
+                                    .unwrap()
+                                    .map(|layer| Arc::clone(layer.bytes()))
+                            } else {
+                                layers.get(&y).cloned()
+                            }
+                        } else {
+                            layers.get(&y).cloned()
+                        };
+                        let mut row = format!("L {source} {channel} {x} {y} {z} ");
+                        if let Some(bytes) = bytes {
+                            for byte in bytes.iter() {
+                                write!(row, "{byte:02x}").unwrap();
+                            }
+                        } else {
+                            row.push('-');
+                        }
+                        rows.push(row);
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+#[test]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn last_torch_section_light_and_saved_queue_match_java() -> Result<()> {
+    use native_world::{
+        block_light::LightBounds,
+        generation_light::{LightChannel, QueuedLightEvent, QueuedSectionLightTracker},
+        loaded::{BLOCK_COUNT, Chunk, LIGHT_BYTES, Section},
+    };
+    let center = ChunkPos { x: 0, z: 0 };
+    let position = BlockPosition { x: 8, y: 8, z: 8 };
+    for sky in [false, true] {
+        for saved in [false, true] {
+            let mut args = Vec::new();
+            if !sky {
+                args.push("no-sky");
+            }
+            if saved {
+                args.push("saved");
+            }
+            let java = super::tests::java_results_with_args(
+                "GeneratedTorchSectionLightOracle",
+                include_str!("../../tests/java/GeneratedTorchSectionLightOracle.java"),
+                &args,
+            );
+            let (mut original, _, _) = super::tests::fixture(false);
+            let mut world = World::new("minecraft:overworld");
+            let air = world.intern_state(BlockState {
+                name: "minecraft:air".into(),
+                properties: BTreeMap::new(),
+            });
+            let torch = world.intern_state(BlockState {
+                name: "minecraft:torch".into(),
+                properties: BTreeMap::new(),
+            });
+            for x in -3..=3 {
+                for z in -3..=3 {
+                    let chunk = ChunkPos { x, z };
+                    world.chunks.insert(
+                        chunk,
+                        Arc::new(Chunk {
+                            position: chunk,
+                            status: Some("minecraft:full".into()),
+                            block_light_correct: true,
+                            sections: BTreeMap::from([(
+                                0,
+                                Arc::new(Section {
+                                    blocks: Some(Box::new([air; BLOCK_COUNT])),
+                                    biomes: None,
+                                    block_light: None,
+                                    sky_light: None,
+                                }),
+                            )]),
+                        }),
+                    );
+                }
+            }
+            world.set_block_id(8, 8, 8, torch)?;
+            original.world = Arc::new(world);
+            original.source = Arc::clone(&original.world);
+            let registry = [
+                "stone",
+                "air",
+                "oak_planks",
+                "stone_slab",
+                "stone_brick_wall",
+                "oak_fence",
+            ]
+            .into_iter()
+            .map(|name| format!("minecraft:{name}"))
+            .collect();
+            original.heightmap_tags = Some(Arc::new(HeightmapTags::load(&mut Tags, &registry)?));
+            let mut marks = PostProcessing::new(0, 16).context("invalid postprocessing bounds")?;
+            marks.mark(8, 8, 8);
+            original.region.tasks.insert(
+                center,
+                crate::worldgen::postprocessing::PostprocessingTask::new(Arc::new(marks), center),
+            );
+            let bounds = LightBounds::new(0, 16).unwrap();
+            let mut sources = BTreeMap::new();
+            if sky {
+                for &chunk in original.world.chunks.keys() {
+                    let heights = native_world::sky_light::generated_chunk_sky_sources(
+                        &original.world,
+                        bounds,
+                        chunk,
+                    )
+                    .context("initial sky sources unavailable")?;
+                    sources.insert(chunk, Arc::from(heights));
+                }
+            }
+            let covered = (-2..=2).flat_map(|x| (-2..=2).map(move |z| ChunkPos { x, z }));
+            let mut tracker = QueuedSectionLightTracker::fresh(true, sky, covered).unwrap();
+            let mut events = Vec::new();
+            if saved {
+                events.push(QueuedLightEvent::Retain {
+                    position: center,
+                    retain: true,
+                });
+                let mut block = [0; LIGHT_BYTES];
+                let mut sky_data = [0; LIGHT_BYTES];
+                for index in 0..LIGHT_BYTES {
+                    block[index] = (index as u8).wrapping_mul(17).wrapping_add(41);
+                    sky_data[index] = (index as u8).wrapping_mul(29).wrapping_add(7);
+                }
+                events.push(QueuedLightEvent::Queue {
+                    channel: LightChannel::Block,
+                    position: center,
+                    section_y: 0,
+                    bytes: Some(Arc::new(block)),
+                });
+                if sky {
+                    events.push(QueuedLightEvent::Queue {
+                        channel: LightChannel::Sky,
+                        position: center,
+                        section_y: 0,
+                        bytes: Some(Arc::new(sky_data)),
+                    });
+                }
+            }
+            events.push(QueuedLightEvent::SectionStatus {
+                position: center,
+                section_y: 0,
+                nonempty: true,
+            });
+            tracker
+                .apply_events(&events)
+                .context("initial section registration failed")?;
+            tracker
+                .propagate_chunk(&original.world, bounds, center, &sources)
+                .context("initial torch light propagation failed")?;
+            let registered = original.world.chunks.clone();
+            for &queue in if saved {
+                &[true][..]
+            } else {
+                &[false, true][..]
+            } {
+                let context = super::super::PostprocessingSectionLightContext {
+                    registered: &registered,
+                    data_sections: tracker.data_sections(),
+                    queued: queue.then_some(&tracker),
+                };
+                let mut stage = original.clone();
+                let mut rows =
+                    visible_light_rows(tracker.snapshot(), Some(&tracker), "before", sky);
+                stage.try_poll(center, 1)?;
+                assert_eq!(stage.light_section_statuses, [(center, 0, false)]);
+                assert!(stage.drain_recorded_light_with_sections(
+                    tracker.snapshot().clone(),
+                    tracker.active_chunks(),
+                    &sources,
+                    Some(context),
+                )?);
+                rows.extend(visible_light_rows(
+                    &stage.light_checkpoint.as_ref().unwrap().visible,
+                    stage.light_checkpoint.as_ref().unwrap().queued.as_deref(),
+                    "after",
+                    sky,
+                ));
+                for (name, nonempty, check, label) in [
+                    ("glass", true, false, "glass"),
+                    ("air", false, false, "empty"),
+                    ("torch", true, true, "torch"),
+                ] {
+                    let before = stage.light_checkpoint.as_ref().unwrap().visible.clone();
+                    let world = Arc::make_mut(&mut stage.world);
+                    let next = world.intern_state(BlockState {
+                        name: format!("minecraft:{name}"),
+                        properties: BTreeMap::new(),
+                    });
+                    world.set_block_id(position.x, position.y, position.z, next)?;
+                    stage.light_section_statuses.push((center, 0, nonempty));
+                    if check {
+                        stage.light_checks.push(position);
+                    }
+                    assert!(stage.drain_recorded_light_with_sections(
+                        before,
+                        tracker.active_chunks(),
+                        &sources,
+                        Some(context),
+                    )?);
+                    rows.extend(visible_light_rows(
+                        &stage.light_checkpoint.as_ref().unwrap().visible,
+                        stage.light_checkpoint.as_ref().unwrap().queued.as_deref(),
+                        label,
+                        sky,
+                    ));
+                }
+                assert_eq!(rows.len(), java.len());
+                for (index, (actual, expected)) in rows.iter().zip(&java).enumerate() {
+                    assert!(
+                        actual == expected,
+                        "sky={sky} saved={saved} queue={queue} row={index}: {} != {}",
+                        &actual[..actual.len().min(80)],
+                        &expected[..expected.len().min(80)],
+                    );
+                }
+                if queue {
+                    let checkpoint = stage.light_checkpoint.as_ref().unwrap().clone();
+                    let mut changed = tracker.clone();
+                    changed
+                        .apply_events(&[QueuedLightEvent::Queue {
+                            channel: LightChannel::Block,
+                            position: center,
+                            section_y: 3,
+                            bytes: Some(Arc::new([0x42; LIGHT_BYTES])),
+                        }])
+                        .context("cannot update saved queue")?;
+                    let stale = super::super::PostprocessingSectionLightContext {
+                        registered: &registered,
+                        data_sections: changed.data_sections(),
+                        queued: Some(&changed),
+                    };
+                    stage.light_checks.push(position);
+                    let error = stage
+                        .drain_recorded_light_with_sections(
+                            checkpoint.visible.clone(),
+                            tracker.active_chunks(),
+                            &sources,
+                            Some(stale),
+                        )
+                        .unwrap_err();
+                    assert!(format!("{error:#}").contains("light history changed"));
+                    assert_eq!(
+                        stage.light_checkpoint.as_ref().unwrap().drained_checks,
+                        checkpoint.drained_checks
+                    );
+                    assert!(stage.light_checkpoint.as_ref().unwrap().visible == checkpoint.visible);
+                }
+            }
+        }
     }
     Ok(())
 }

@@ -5719,6 +5719,9 @@ fn prepared_postprocessing_features_use_observed_brightness_atomically() -> Resu
         visible: bright.tracker().snapshot().clone(),
         sky_sources: Default::default(),
         drained_checks: 0,
+        drained_statuses: 0,
+        origin: None,
+        queued: None,
     });
     let mut drained_input = terrain.captured_postprocessing_feature_input(&drained_stage)?;
     assert!(

@@ -1035,6 +1035,15 @@ pub struct QueuedGenerationLightEngine {
     feature_context: Option<QueuedFeatureLightContext>,
 }
 
+/// Section registration and saved-layer history from one drained engine.
+#[derive(Clone, Copy)]
+pub struct PostprocessingSectionLightContext<'a> {
+    pub(super) registered:
+        &'a BTreeMap<native_world::loaded::ChunkPos, Arc<native_world::loaded::Chunk>>,
+    pub(super) data_sections: &'a BTreeSet<(native_world::loaded::ChunkPos, i32)>,
+    pub(super) queued: Option<&'a native_world::generation_light::QueuedSectionLightTracker>,
+}
+
 /// Read a detached generation-light revision without inventing missing columns.
 /// A view does not prove the live event order or authorize publication.
 pub trait CapturedGenerationLightView {
@@ -1048,6 +1057,11 @@ pub trait CapturedGenerationLightView {
     fn active_chunks(&self) -> &BTreeSet<native_world::loaded::ChunkPos>;
 
     fn sky_source_columns(&self) -> &BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>>;
+
+    /// Return complete section and queue history when available.
+    fn postprocessing_section_context(&self) -> Option<PostprocessingSectionLightContext<'_>> {
+        None
+    }
 }
 
 /// Keep either fresh generation light or an observed engine, including its
@@ -1085,6 +1099,14 @@ impl CapturedGenerationLightView for StagedGenerationLightEngine {
     fn sky_source_columns(&self) -> &BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>> {
         &self.fresh.sky_sources
     }
+
+    fn postprocessing_section_context(&self) -> Option<PostprocessingSectionLightContext<'_>> {
+        Some(PostprocessingSectionLightContext {
+            registered: &self.fresh.registered,
+            data_sections: &self.fresh.data_sections,
+            queued: None,
+        })
+    }
 }
 
 impl CapturedGenerationLightView for QueuedGenerationLightEngine {
@@ -1103,6 +1125,14 @@ impl CapturedGenerationLightView for QueuedGenerationLightEngine {
 
     fn sky_source_columns(&self) -> &BTreeMap<native_world::loaded::ChunkPos, Arc<[i32; 256]>> {
         &self.sky_sources
+    }
+
+    fn postprocessing_section_context(&self) -> Option<PostprocessingSectionLightContext<'_>> {
+        Some(PostprocessingSectionLightContext {
+            registered: &self.registered,
+            data_sections: self.tracker.data_sections(),
+            queued: Some(&self.tracker),
+        })
     }
 }
 
@@ -1130,6 +1160,13 @@ impl CapturedGenerationLightView for CapturedGenerationLightEngine {
         match self {
             Self::Fresh(engine) => engine.sky_source_columns(),
             Self::Observed(engine) => engine.sky_source_columns(),
+        }
+    }
+
+    fn postprocessing_section_context(&self) -> Option<PostprocessingSectionLightContext<'_>> {
+        match self {
+            Self::Fresh(engine) => engine.postprocessing_section_context(),
+            Self::Observed(engine) => engine.postprocessing_section_context(),
         }
     }
 }

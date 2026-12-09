@@ -190,7 +190,7 @@ pub struct VisibleLightSnapshot {
 /// engine as the visible snapshot. Queued saved layers, pending light checks,
 /// concurrent chunk loading and unpublished status changes require separate
 /// reconciliation before this tracker can be used.
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct SectionLightTracker {
     visible: VisibleLightSnapshot,
     data_sections: BTreeSet<(ChunkPos, i32)>,
@@ -595,6 +595,11 @@ impl VisibleLightSnapshot {
     /// Inspect a covered column without cloning its layer maps.
     pub fn column(&self, pos: ChunkPos) -> Option<&VisibleLightColumn> {
         self.columns.get(&pos)
+    }
+
+    /// Columns present in this immutable engine revision.
+    pub fn covered_chunks(&self) -> impl Iterator<Item = ChunkPos> + '_ {
+        self.columns.keys().copied()
     }
 
     /// Compare complete visible storage, including allocated zero layers,

@@ -766,7 +766,16 @@ impl CarvedTerrainWorld {
             .sealed_checks
             .get(drained..)
             .context("invalid postprocessing light checkpoint")?;
+        let drained_statuses = checkpoint.map_or(0, |saved| saved.drained_statuses);
+        let pending_statuses = completed
+            .light_section_statuses
+            .get(drained_statuses..)
+            .context("invalid section light checkpoint")?;
         super::terrain_batch::extend_postprocessing_light_coverage(&mut covered, pending)?;
+        super::terrain_batch::extend_postprocessing_section_coverage(
+            &mut covered,
+            pending_statuses,
+        )?;
         let before =
             self.captured_postprocessing_light_input(engine, registry, checkpoint, covered)?;
         completed.validate_observed_light(&before)?;
@@ -786,14 +795,21 @@ impl CarvedTerrainWorld {
             None
         };
         let checks: Vec<_> = pending.iter().map(|pos| [pos.x, pos.y, pos.z]).collect();
-        super::postprocessing_world::drain_postprocessing_light(
-            &completed.world,
-            bounds,
-            &before,
-            engine.active_chunks(),
-            updated_sources.as_ref().unwrap_or(previous_sources),
-            &checks,
-        )
+        let (visible, _, _) =
+            super::postprocessing_world::drain_postprocessing_light_with_sections(
+                &completed.world,
+                bounds,
+                &before,
+                engine.active_chunks(),
+                updated_sources.as_ref().unwrap_or(previous_sources),
+                engine.sky_source_columns(),
+                &checks,
+                &completed.light_section_statuses,
+                checkpoint,
+                engine.postprocessing_section_context(),
+                false,
+            )?;
+        Ok(visible)
     }
 
     /// Add a validated, deferred neighbor after an isolated attempt reported
@@ -880,15 +896,29 @@ impl CarvedTerrainWorld {
             .light_checks
             .get(drained..)
             .context("invalid postprocessing light checkpoint")?;
-        if pending.is_empty() {
+        let drained_statuses = checkpoint.map_or(0, |saved| saved.drained_statuses);
+        let pending_statuses = stage
+            .light_section_statuses
+            .get(drained_statuses..)
+            .context("invalid section light checkpoint")?;
+        if pending.is_empty() && pending_statuses.is_empty() {
             return Ok(false);
         }
         let mut covered = stage.light_input_positions();
         super::terrain_batch::extend_postprocessing_light_coverage(&mut covered, pending)?;
+        super::terrain_batch::extend_postprocessing_section_coverage(
+            &mut covered,
+            pending_statuses,
+        )?;
         let before =
             self.captured_postprocessing_light_input(engine, registry, checkpoint, covered)?;
         stage.validate_light_input(&before)?;
-        stage.drain_recorded_light(before, engine.active_chunks(), engine.sky_source_columns())
+        stage.drain_recorded_light_with_sections(
+            before,
+            engine.active_chunks(),
+            engine.sky_source_columns(),
+            engine.postprocessing_section_context(),
+        )
     }
 
     fn captured_postprocessing_light_input(
@@ -910,7 +940,10 @@ impl CarvedTerrainWorld {
             .filter(|pos| before.complete_column(*pos).is_none())
             .collect();
         if !missing.is_empty() {
-            let fresh = engine.visible_snapshot(self, missing.iter().copied(), registry)?;
+            let fresh = match &checkpoint.queued {
+                Some(queued) => queued.snapshot().clone(),
+                None => engine.visible_snapshot(self, missing.iter().copied(), registry)?,
+            };
             for pos in missing {
                 let column = fresh
                     .complete_column(pos)

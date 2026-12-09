@@ -22,7 +22,7 @@ pub enum LightChannel {
 
 /// One `DataLayer`, including Java's distinction between an unmaterialized
 /// homogeneous value and a byte-backed layer containing the same values.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoredLightLayer {
     bytes: Arc<[u8; LIGHT_BYTES]>,
     homogeneous: Option<u8>,
@@ -76,7 +76,7 @@ type LayerKey = (LightChannel, ChunkPos, i32);
 /// A fresh engine advanced only through the provided, ordered load events.
 /// Callers must include every affected column and reproduce actual drain
 /// boundaries. Light-source propagation is not part of these events.
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct QueuedSectionLightTracker {
     tracker: SectionLightTracker,
     queued: BTreeMap<LayerKey, StoredLightLayer>,

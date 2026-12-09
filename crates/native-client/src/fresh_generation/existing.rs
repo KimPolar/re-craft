@@ -13,6 +13,10 @@ use native_session::worldgen::{
 #[path = "existing_feature_resume_tests.rs"]
 mod feature_resume_tests;
 
+#[cfg(all(test, target_os = "windows"))]
+#[path = "existing_structure_start_resume_tests.rs"]
+mod structure_start_resume_tests;
+
 /// A generator bound to the exact captured inputs from which it was prepared.
 /// Bind the captured inputs with `add_save_dependencies` when saving.
 /// Live state and generation completeness still need independent checks.
@@ -1183,6 +1187,19 @@ type CapturedGeneratedStarts = BTreeMap<
 struct CapturedGeneratedReferences {
     original: Option<Tag>,
     references: native_session::worldgen::structure_references::OrderedStructureReferences,
+}
+
+fn captured_references_match(
+    left: &CapturedGeneratedReferences,
+    right: &CapturedGeneratedReferences,
+) -> bool {
+    optional_tags_match(left.original.as_ref(), right.original.as_ref())
+        && left.references.membership() == right.references.membership()
+        && left
+            .references
+            .membership()
+            .keys()
+            .all(|id| left.references.order(id) == right.references.order(id))
 }
 
 pub(crate) enum CapturedTerrainInput {
@@ -4812,11 +4829,7 @@ impl PreparedExistingGenerator {
             let rebuilt =
                 self.collect_captured_references(&batch.schedule, key, &batch.generated_starts)?;
             ensure!(
-                rebuilt.original.is_none()
-                    && rebuilt.references.membership() == references.references.membership()
-                    && references.references.membership().keys().all(|id| {
-                        rebuilt.references.order(id) == references.references.order(id)
-                    }),
+                captured_references_match(&rebuilt, references),
                 "generated structure references differ from captured starts"
             );
             Some(starts.structure_data(&references.references)?)
@@ -4987,8 +5000,8 @@ impl PreparedExistingGenerator {
             .context("saved terrain source missing")?;
         let saved_stage = validate_empty_preterrain_target(saved, true)?;
         ensure!(
-            !self.generate_structures || saved_stage >= GenerationStage::StructureReferences,
-            "earlier saved stages require generated structure references"
+            !self.generate_structures || saved_stage >= GenerationStage::StructureStarts,
+            "saved chunk has not generated structure starts"
         );
         reject_saved_lighting(saved)?;
         let source = Arc::clone(&saved.document);
@@ -5000,6 +5013,18 @@ impl PreparedExistingGenerator {
             .entities
             .as_ref()
             .map(|value| Arc::clone(&value.document));
+        if self.generate_structures && saved_stage < GenerationStage::StructureReferences {
+            let references = batch
+                .generated_references
+                .get(&key)
+                .context("generated structure references are missing")?;
+            let rebuilt =
+                self.collect_captured_references(&batch.schedule, key, &batch.generated_starts)?;
+            ensure!(
+                captured_references_match(&rebuilt, references),
+                "generated structure references differ from captured starts"
+            );
+        }
         let source_nbt = native_persistence::nbt::write(&source)?;
         let document = if batch
             .treasure_starts
@@ -13167,8 +13192,8 @@ impl PreparedExistingGenerator {
     }
 
     /// Resume a captured protochunk using the schedule's already restored or
-    /// generated biome neighborhood. Stages before saved structure references
-    /// require new structure generation to be disabled. The result is not writable.
+    /// generated biome neighborhood. Earlier reference stages must be rebuilt
+    /// from complete captured starts. The result is not writable.
     pub fn run_captured_saved_terrain(
         &mut self,
         work: &mut CapturedBiomeSchedule,
@@ -13218,10 +13243,25 @@ impl PreparedExistingGenerator {
             .and_then(|source| source.terrain.as_ref())
             .context("saved terrain target is missing")?;
         let saved_stage = validate_empty_preterrain_target(saved, true)?;
+        ensure!(
+            !self.generate_structures || saved_stage >= GenerationStage::StructureStarts,
+            "saved chunk has not generated structure starts"
+        );
         let source_document = Arc::clone(&saved.document);
         let (early_structure, generated_references) =
             if saved_stage < GenerationStage::StructureReferences {
                 if let Some(references) = work.generated_references.get(&position) {
+                    if self.generate_structures {
+                        let rebuilt = self.collect_captured_references(
+                            &work.schedule,
+                            position,
+                            &work.generated_starts,
+                        )?;
+                        ensure!(
+                            captured_references_match(&rebuilt, references),
+                            "generated structure references differ from captured starts"
+                        );
+                    }
                     let mut validation = (*source_document).clone();
                     merge_generated_structure_references(&mut validation, references)?;
                     (
@@ -13970,8 +14010,8 @@ impl PreparedExistingGenerator {
                     .get(&saved_position)
                     .context("structure source was not captured")?
                     .terrain
-                    .is_some();
-                if !saved {
+                    .as_ref();
+                if saved.is_none() {
                     if let Some(generated) = generated_starts.get(&position) {
                         ensure!(
                             generated.position() == position,
@@ -13985,6 +14025,18 @@ impl PreparedExistingGenerator {
                         );
                     }
                     continue;
+                }
+                if self.generate_structures {
+                    let status = saved
+                        .and_then(|saved| saved.status.as_ref())
+                        .context("saved structure source status is missing")?;
+                    let status = String::from_utf16(&status.0)
+                        .context("invalid saved structure source status")?;
+                    ensure!(
+                        GenerationStage::from_id(&status)
+                            .is_some_and(|stage| stage >= GenerationStage::StructureStarts),
+                        "saved chunk has not generated structure starts"
+                    );
                 }
                 if !self.captured_structure_starts.contains_key(&position) {
                     let restored = self.restore_captured_structure_starts(saved_position, true)?;
@@ -14507,7 +14559,9 @@ impl PreparedExistingGenerator {
             .context("saved terrain target is missing")?;
         let saved_stage = validate_empty_preterrain_target(source, allow_pre_biomes)?;
         ensure!(
-            saved_stage >= GenerationStage::StructureReferences || !self.generate_structures,
+            saved_stage >= GenerationStage::StructureReferences
+                || !self.generate_structures
+                || (saved_stage >= GenerationStage::StructureStarts && early_structure.is_some()),
             "earlier saved stages require generated structure references"
         );
         let biome = Arc::clone(
@@ -17855,6 +17909,8 @@ mod tests {
         assert!(starts.starts().contains_key(&treasure));
         let references = &work.generated_references[&target];
         assert!(references.references.membership().contains_key(&treasure));
+        let target_starts = Arc::clone(starts);
+        let target_references = (*references).clone();
         let planned = actual.prepare_captured_structure_plan_with_generated(
             &BTreeMap::new(),
             None,
@@ -17968,6 +18024,19 @@ mod tests {
             work.schedule.completed(target),
             Some(GenerationStage::Terrain)
         );
+        let saved_pos = native_persistence::world::ChunkPos {
+            x: target.x,
+            z: target.z,
+        };
+        super::structure_start_resume_tests::exercise_saved_structure_start_resume(
+            root,
+            &game,
+            target,
+            &target_starts,
+            &target_references,
+            work.new_terrain_chunk(saved_pos)
+                .context("reference terrain missing")?,
+        )?;
         let remaining: Vec<_> = work
             .schedule
             .requirements()
@@ -18177,63 +18246,12 @@ mod tests {
         assert!(
             unique_root_field(&full, "structures")?.is_some_and(|data| data.exact_eq(structures))
         );
-        let oracle = tempfile::tempdir()?;
-        let version = game.join("versions/26.3");
-        let metadata: Value = serde_json::from_slice(&std::fs::read(version.join("26.3.json"))?)?;
-        let mut paths = vec![version.join("26.3.jar"), oracle.path().to_path_buf()];
-        for library in metadata["libraries"].as_array().context("libraries missing")? {
-            if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
-                let path = game.join("libraries").join(path);
-                if path.is_file() {
-                    paths.push(path);
-                }
-            }
-        }
-        let classpath = std::env::join_paths(paths)?;
-        let java = std::env::var_os("MINECRAFT_JAVA_HOME")
-            .or_else(|| std::env::var_os("JAVA_HOME"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
-                    "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon",
-                )
-            })
-            .join("bin");
-        let source = oracle.path().join("CapturedTreasureStructuresOracle.java");
-        std::fs::write(
-            &source,
-            include_str!("../../tests/java/CapturedTreasureStructuresOracle.java"),
+        let java_chunk = super::structure_start_resume_tests::verify_treasure_with_java(
+            &game,
+            &full,
+            target,
+            chest_bounds.min,
         )?;
-        let compiled = std::process::Command::new(java.join("javac.exe"))
-            .arg("-cp")
-            .arg(&classpath)
-            .arg(&source)
-            .output()?;
-        ensure!(
-            compiled.status.success(),
-            "Java oracle compilation failed: {}",
-            String::from_utf8_lossy(&compiled.stderr)
-        );
-        let input = oracle.path().join("captured-full.nbt");
-        let output = oracle.path().join("java-full.nbt");
-        std::fs::write(&input, native_persistence::nbt::write(&full)?)?;
-        let checked = std::process::Command::new(java.join("java.exe"))
-            .arg("-cp")
-            .arg(&classpath)
-            .arg("CapturedTreasureStructuresOracle")
-            .arg(&input)
-            .arg(target.x.to_string())
-            .arg(target.z.to_string())
-            .args(chest_bounds.min.map(|coordinate| coordinate.to_string()))
-            .arg(&output)
-            .output()?;
-        ensure!(
-            checked.status.success(),
-            "Java structure round trip failed: {} {}",
-            String::from_utf8_lossy(&checked.stdout),
-            String::from_utf8_lossy(&checked.stderr)
-        );
-        let java_chunk = native_persistence::nbt::read(&std::fs::read(output)?)?;
         assert!(unique_root_field(&java_chunk, "structures")?.is_some());
         let mut changed_proof = proof.clone();
         changed_proof.structures = Some(Arc::new(Tag::Compound(vec![])));

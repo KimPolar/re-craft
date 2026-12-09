@@ -3943,9 +3943,11 @@ pub(super) fn drain_postprocessing_light_with_sections(
                         }
                     })
                     .collect();
-                tracker
-                    .apply_changes(world, bounds, &events, checks, sources)
-                    .context("queued postprocessing light inputs are incomplete or unsupported")?;
+                if !events.is_empty() || !checks.is_empty() {
+                    tracker
+                        .apply_changes(world, bounds, &events, checks, sources)
+                        .context("queued postprocessing light inputs are incomplete or unsupported")?;
+                }
                 let snapshot = tracker.snapshot();
                 let mut visible = VisibleLightSnapshot::new(
                     snapshot.has_block_channel(),

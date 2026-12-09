@@ -10,16 +10,26 @@ use native_resources::{
     block_registry::GeneratedBlockRegistry,
     packs::{ResourceId, ResourceProvider},
 };
-use native_world::{generation_light::VisibleLightSnapshot, loaded::ChunkPos};
+use native_world::{
+    generation_light::{QueuedSectionLightTracker, VisibleLightSnapshot},
+    loaded::{BlockState, ChunkPos},
+};
 
 use super::{
     CapturedGenerationLightView, CarvedTerrainWorld, GeneratedPostprocessing,
+    PostprocessingSectionLightContext, QueuedGenerationLightEngine,
     chunk_ticks::{ConvertedChunkTicks, SavedTick},
     postprocessing::{
         ConvertedChunkPostprocessing, ConvertedPostprocessingRegion, PostprocessingTask,
     },
     postprocessing_world::{ConvertedBlockEntities, PostprocessingLightCheckpoint},
 };
+
+type CapturedLightDrain = (
+    VisibleLightSnapshot,
+    Option<Arc<QueuedSectionLightTracker>>,
+    Option<BTreeMap<ChunkPos, Arc<[i32; 256]>>>,
+);
 
 #[cfg(test)]
 use super::StagedGenerationLightEngine;
@@ -717,6 +727,66 @@ impl CarvedTerrainWorld {
         self.captured_converted_light_snapshot_inner(completed, engine, registry, positions, false)
     }
 
+    /// Continue the same observed engine through a completed postprocessing
+    /// pass, retaining its queued and retained saved-light data. The caller
+    /// must supply the actual drain boundaries and revalidate the original
+    /// live observation before using the result. This does not install chunks,
+    /// publish light arrays, or establish entity and save safety.
+    pub fn captured_postprocessed_observed_light_engine(
+        &self,
+        completed: &super::PostprocessedGeneratedRegion,
+        engine: &QueuedGenerationLightEngine,
+        registry: &GeneratedBlockRegistry,
+    ) -> Result<QueuedGenerationLightEngine> {
+        self.captured_postprocessed_observed_light_engine_using(completed, engine, |state| {
+            super::generated_state_is_air(registry, state)
+        })
+    }
+
+    pub(super) fn captured_postprocessed_observed_light_engine_using(
+        &self,
+        completed: &super::PostprocessedGeneratedRegion,
+        engine: &QueuedGenerationLightEngine,
+        is_air: impl FnMut(&BlockState) -> Option<bool>,
+    ) -> Result<QueuedGenerationLightEngine> {
+        // Check the sealed ordered block transitions as well as their source
+        // before rebinding the engine to the processed terrain.
+        self.validate_captured_postprocessing(completed)?;
+        completed.ordered_block_changes()?;
+        let (_, queued, updated_sources) = self.captured_converted_light_drain_inner(
+            completed,
+            completed.chunks.iter().copied(),
+            false,
+            engine.tracker().active_chunks(),
+            engine.sky_sources(),
+            engine.postprocessing_section_context(),
+            |positions| engine.snapshot(self, positions),
+            true,
+        )?;
+        let tracker =
+            Arc::unwrap_or_clone(queued.context("queued postprocessing light is missing")?);
+        let previous_sources = completed
+            .light_checkpoint
+            .as_ref()
+            .map_or(engine.sky_sources(), |saved| &saved.sky_sources);
+        let sources = updated_sources.unwrap_or_else(|| previous_sources.clone());
+        let mut result = QueuedGenerationLightEngine::new_from_world(
+            Arc::clone(&completed.world),
+            self.seed,
+            crate::loaded::BuildBounds {
+                min_y: completed.min_y,
+                max_y: completed.max_y,
+            },
+            tracker,
+            engine.registered_positions(),
+            sources,
+            engine.tracker().snapshot().has_sky_channel(),
+            is_air,
+        )?;
+        result.feature_context = engine.feature_context.clone();
+        Ok(result)
+    }
+
     /// Drain light for a preview that also contains deferred converted chunks.
     /// The original captured pass is checked again; this is not a live light
     /// engine update or permission to publish the preview.
@@ -746,6 +816,31 @@ impl CarvedTerrainWorld {
         positions: impl IntoIterator<Item = ChunkPos>,
         include_deferred: bool,
     ) -> Result<VisibleLightSnapshot> {
+        let (visible, _, _) = self.captured_converted_light_drain_inner(
+            completed,
+            positions,
+            include_deferred,
+            engine.active_chunks(),
+            engine.sky_source_columns(),
+            engine.postprocessing_section_context(),
+            |positions| engine.visible_snapshot(self, positions, registry),
+            false,
+        )?;
+        Ok(visible)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn captured_converted_light_drain_inner(
+        &self,
+        completed: &super::PostprocessedGeneratedRegion,
+        positions: impl IntoIterator<Item = ChunkPos>,
+        include_deferred: bool,
+        active: &BTreeSet<ChunkPos>,
+        initial_sources: &BTreeMap<ChunkPos, Arc<[i32; 256]>>,
+        context: Option<PostprocessingSectionLightContext<'_>>,
+        snapshot: impl FnMut(BTreeSet<ChunkPos>) -> Result<VisibleLightSnapshot>,
+        capture_queue: bool,
+    ) -> Result<CapturedLightDrain> {
         self.validate_captured_postprocessing(completed)?;
         let mut covered = BTreeSet::new();
         for pos in positions {
@@ -777,12 +872,11 @@ impl CarvedTerrainWorld {
             pending_statuses,
         )?;
         let before =
-            self.captured_postprocessing_light_input(engine, registry, checkpoint, covered)?;
+            self.captured_postprocessing_light_input_with(checkpoint, covered, snapshot)?;
         completed.validate_observed_light(&before)?;
         let previous_world =
             checkpoint.map_or(completed.source.as_ref(), |saved| saved.world.as_ref());
-        let previous_sources =
-            checkpoint.map_or(engine.sky_source_columns(), |saved| &saved.sky_sources);
+        let previous_sources = checkpoint.map_or(initial_sources, |saved| &saved.sky_sources);
         let updated_sources = if before.has_sky_channel() {
             super::terrain_batch::updated_postprocessing_sky_sources(
                 previous_world,
@@ -795,21 +889,21 @@ impl CarvedTerrainWorld {
             None
         };
         let checks: Vec<_> = pending.iter().map(|pos| [pos.x, pos.y, pos.z]).collect();
-        let (visible, _, _) =
+        let (visible, _, queued) =
             super::postprocessing_world::drain_postprocessing_light_with_sections(
                 &completed.world,
                 bounds,
                 &before,
-                engine.active_chunks(),
+                active,
                 updated_sources.as_ref().unwrap_or(previous_sources),
-                engine.sky_source_columns(),
+                initial_sources,
                 &checks,
                 &completed.light_section_statuses,
                 checkpoint,
-                engine.postprocessing_section_context(),
-                false,
+                context,
+                capture_queue,
             )?;
-        Ok(visible)
+        Ok((visible, queued, updated_sources))
     }
 
     /// Add a validated, deferred neighbor after an isolated attempt reported
@@ -928,12 +1022,23 @@ impl CarvedTerrainWorld {
         checkpoint: Option<&PostprocessingLightCheckpoint>,
         covered: BTreeSet<ChunkPos>,
     ) -> Result<VisibleLightSnapshot> {
+        self.captured_postprocessing_light_input_with(checkpoint, covered, |positions| {
+            engine.visible_snapshot(self, positions, registry)
+        })
+    }
+
+    fn captured_postprocessing_light_input_with(
+        &self,
+        checkpoint: Option<&PostprocessingLightCheckpoint>,
+        covered: BTreeSet<ChunkPos>,
+        mut snapshot: impl FnMut(BTreeSet<ChunkPos>) -> Result<VisibleLightSnapshot>,
+    ) -> Result<VisibleLightSnapshot> {
         let Some(checkpoint) = checkpoint else {
-            return engine.visible_snapshot(self, covered, registry);
+            return snapshot(covered);
         };
         // Validate the engine against this terrain even when every requested
         // column is already present in the checkpoint.
-        engine.visible_snapshot(self, std::iter::empty(), registry)?;
+        snapshot(BTreeSet::new())?;
         let mut before = checkpoint.visible.clone();
         let missing: BTreeSet<_> = covered
             .into_iter()
@@ -942,7 +1047,7 @@ impl CarvedTerrainWorld {
         if !missing.is_empty() {
             let fresh = match &checkpoint.queued {
                 Some(queued) => queued.snapshot().clone(),
-                None => engine.visible_snapshot(self, missing.iter().copied(), registry)?,
+                None => snapshot(missing.clone())?,
             };
             for pos in missing {
                 let column = fresh

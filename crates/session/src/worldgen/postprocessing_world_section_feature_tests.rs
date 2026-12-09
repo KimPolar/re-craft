@@ -793,6 +793,81 @@ fn feature_reads_observed_light_across_postprocessing_drains() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn completed_postprocessing_continues_observed_light_history() -> Result<()> {
+    let center = ChunkPos { x: 0, z: 0 };
+    for sky in [false, true] {
+        for saved in [false, true] {
+            for already_drained in [false, true] {
+                let (terrain, mut stage, engine) = fixture(sky, saved, false, true)?;
+                let original = engine.tracker().clone();
+                assert!(matches!(
+                    stage.try_poll(center, 1)?,
+                    PostprocessingAttempt::Progress { .. }
+                ));
+                if already_drained {
+                    assert!(drain(&terrain, &mut stage, &engine, None)?);
+                }
+                while !stage.completed.contains(&center) {
+                    stage.poll(center, 64)?;
+                }
+                let completed = stage.clone().finish()?;
+                let mut expected = stage;
+                if !already_drained {
+                    assert!(drain(&terrain, &mut expected, &engine, None)?);
+                }
+                let checkpoint = expected.light_checkpoint.as_ref().unwrap();
+                let continued = terrain.captured_postprocessed_observed_light_engine_using(
+                    &completed,
+                    &engine,
+                    |state| classify(state).map(|(air, _)| air),
+                )?;
+                assert!(continued.tracker() == checkpoint.queued.as_deref().unwrap());
+                assert_eq!(continued.sky_sources(), &checkpoint.sky_sources);
+                continued.verify_world(&completed.world)?;
+                engine.verify_terrain(&terrain)?;
+                assert!(engine.tracker() == &original);
+
+                if already_drained {
+                    let mut stale = engine.clone();
+                    stale
+                        .tracker
+                        .apply_events(&[QueuedLightEvent::Queue {
+                            channel: LightChannel::Block,
+                            position: center,
+                            section_y: 3,
+                            bytes: Some(Arc::new([0x42; LIGHT_BYTES])),
+                        }])
+                        .context("cannot change saved light queue")?;
+                    assert!(
+                        terrain
+                            .captured_postprocessed_observed_light_engine_using(
+                                &completed,
+                                &stale,
+                                |state| classify(state).map(|(air, _)| air),
+                            )
+                            .is_err()
+                    );
+                    assert!(engine.tracker() == &original);
+                }
+
+                let mut changed = completed;
+                changed.edits.clear();
+                assert!(
+                    terrain
+                        .captured_postprocessed_observed_light_engine_using(
+                            &changed,
+                            &engine,
+                            |state| classify(state).map(|(air, _)| air),
+                        )
+                        .is_err()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn section_mushroom_write_trace(
     sky: bool,
     saved: bool,

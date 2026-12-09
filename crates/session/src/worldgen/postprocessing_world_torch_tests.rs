@@ -660,6 +660,15 @@ fn last_torch_section_light_and_saved_queue_match_java() -> Result<()> {
                         completed_stage.poll(center, 64)?;
                     }
                     let completed = completed_stage.finish()?;
+                    let continued = terrain.captured_postprocessed_observed_light_engine(
+                        &completed,
+                        &engine,
+                        &block_registry,
+                    )?;
+                    let checkpoint = stage.light_checkpoint.as_ref().unwrap();
+                    assert!(continued.tracker() == checkpoint.queued.as_deref().unwrap());
+                    assert_eq!(continued.sky_sources(), &checkpoint.sky_sources);
+                    continued.verify_world(&completed.world)?;
                     let preview = terrain.captured_postprocessed_light_snapshot(
                         &completed,
                         &engine,

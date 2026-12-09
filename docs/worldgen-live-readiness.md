@@ -855,6 +855,11 @@ Java의 비동기 처리 순서를 자동으로 관측하는 기능은 아직 �
 지정한 처리 경계에서 유리 설치와 제거를 비동기로 재생한 결과는 Java 26.3과
 일치했다. 이는 실제 플레이의 모든 처리 순서에 대한 비교는 아니다.
 
+생성 청크의 `Installed` 이벤트는 아직 이 조명 재생기에 반영하지 않는다.
+다음 단계에서는 생성 결과를 세션 블록 ID로 옮긴 뒤 원본 관찰 이력과 이어받은
+엔진을 검증하고, 기존 이웃의 변경된 조명 배열까지 같은 경계에서 반영해야 한다.
+예약 틱, 엔티티와 청크 홀더도 함께 조정하기 전에는 설치나 저장을 허용하지 않는다.
+
 분리된 장식 작업은 저장 청크와 새로 생성한 청크의 구조물 시작점을 같은 참조
 순서로 사용할 수 있다. 새 시작점의 장식 결과는 원래 참조 경계를 유지한 채
 다음 작업에 전달하며, 출처나 종류가 다르거나 상태를 보존할 수 없는 변경은
@@ -1020,8 +1025,16 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin nativ
 ```
 
 후처리 섹션 변경 전후의 특징 밝기와 저장 조명 대기열은 다음 검사로 비교한다.
+완료된 후처리에서 관찰된 조명 엔진을 이어갈 때 섹션 등록, 하늘광 높이와
+저장 조명 대기열을 함께 보존한다. 횃불이 마지막으로 남은 섹션에서는
+하늘광과 저장 조명 유무를 달리해 이어받은 대기열을 Java 26.3의 처리와
+비교했다. 이 결과는 실제 세션에 청크와 조명을 게시하거나 저장하는 검증이
+아니다. 청크 섹션을 검사하므로 작업 스레드에서 실행해야 하며, 사용 전 원래
+세션 관찰의 유효성과 실제 조명 처리 순서도 확인해야 한다.
 
 ```powershell
+cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib completed_postprocessing_continues_observed_light_history
+cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib last_torch_section_light_and_saved_queue_match_java -- --ignored
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib section_postprocessing_feature_light_matches_java -- --ignored
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib converted_mushroom_writes_match_java -- --ignored
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib proto_mushroom_tests::unlit_proto_mushroom_ -- --ignored

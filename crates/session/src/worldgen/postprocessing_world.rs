@@ -4764,6 +4764,7 @@ enum DryBlock {
     Vegetation,
     Snowy,
     WallTorch,
+    FloorTorch,
 }
 
 // Full cubes whose block states have no properties and whose Java shape
@@ -5062,6 +5063,13 @@ fn supported_postprocessing_block(state: &BlockState) -> Result<DryBlock> {
         );
         return Ok(DryBlock::WallTorch);
     }
+    if matches!(
+        state.name.as_str(),
+        "minecraft:torch" | "minecraft:soul_torch"
+    ) {
+        ensure!(state.properties.is_empty(), "invalid floor torch state");
+        return Ok(DryBlock::FloorTorch);
+    }
     if leaf_distance(state)?.is_some() {
         return Ok(DryBlock::Leaves);
     }
@@ -5099,6 +5107,99 @@ fn wall_torch_facing(state: &BlockState) -> Option<[i32; 3]> {
         "east" => [1, 0, 0],
         _ => return None,
     })
+}
+
+/// Java's upward CENTER support differs from a full sturdy face. Do not
+/// infer unknown support shapes from collision geometry alone.
+fn floor_torch_support(
+    state: &BlockState,
+    registry: Option<&native_resources::heightmap_tags::HeightmapTags>,
+) -> Result<bool> {
+    use native_world::{collision, wall};
+
+    if let Some(wall) = wall::Wall::from_state(state) {
+        return Ok(wall.shape.up
+            || wall
+                .shape
+                .sides
+                .iter()
+                .any(|side| *side != wall::Side::None));
+    }
+    if collision::fence_waterlogged(state).is_some() || collision::pane_waterlogged(state).is_some()
+    {
+        return Ok(true);
+    }
+    if collision::slab_stair_solid(state).is_some() {
+        // The shape helper accepts a name suffix; require the active block
+        // registry to confirm that the identifier is a real block.
+        registry
+            .context("floor torch support registry is unavailable")?
+            .for_block(&state.name)?;
+        return collision::button_support_face(state, glam::IVec3::Y)
+            .context("floor torch slab or stair support is unavailable");
+    }
+    if let Some((open, _)) = collision::trapdoor_state(state) {
+        return Ok(!open
+            && state
+                .properties
+                .get("half")
+                .is_some_and(|half| half == "top"));
+    }
+    if state.name == "minecraft:iron_chain" {
+        collision::block_shape(state).context("invalid floor torch chain support")?;
+        return Ok(state.properties.get("axis").is_some_and(|axis| axis == "y"));
+    }
+    if leaf_distance(state)?.is_some() || liquid_state(state)?.is_some() {
+        return Ok(false);
+    }
+    if matches!(
+        state.name.as_str(),
+        "minecraft:air"
+            | "minecraft:cave_air"
+            | "minecraft:void_air"
+            | "minecraft:dirt_path"
+            | "minecraft:cobweb"
+    ) {
+        ensure!(
+            state.properties.is_empty(),
+            "invalid floor torch support state"
+        );
+        return Ok(false);
+    }
+    if state.name == "minecraft:farmland" {
+        let moisture = state
+            .properties
+            .get("moisture")
+            .context("farmland moisture missing")?;
+        ensure!(
+            state.properties.len() == 1
+                && moisture
+                    .parse::<u8>()
+                    .is_ok_and(|value| value <= 7 && value.to_string() == *moisture),
+            "invalid farmland support state"
+        );
+        return Ok(false);
+    }
+    if matches!(
+        state.name.as_str(),
+        "minecraft:lantern" | "minecraft:soul_lantern"
+    ) {
+        ensure!(
+            collision::button_support_face(state, glam::IVec3::Y) == Some(false),
+            "invalid floor torch lantern support"
+        );
+        return Ok(false);
+    }
+    ensure!(
+        native_world::block_light::same_light_behavior(state, state) == Some(true),
+        "unknown floor torch support state: {state:?}"
+    );
+    if collision::button_support_face(state, glam::IVec3::Y) == Some(true)
+        || super::ore::generation_face_sturdy(state, [0, 1, 0])?
+    {
+        return Ok(true);
+    }
+    bail!("unsupported floor torch center support: {state:?}")
 }
 
 fn ladder_state(state: &BlockState) -> Option<(glam::IVec3, bool)> {
@@ -7758,10 +7859,48 @@ impl GeneratedBlockView<'_> {
             flags == 276 && next.name == "minecraft:air" && next.properties.is_empty(),
             "unsupported generated postprocessing write"
         );
-        if wall_torch_facing(&old).is_some() {
+        if wall_torch_facing(&old).is_some()
+            || matches!(
+                supported_postprocessing_block(&old),
+                Ok(DryBlock::FloorTorch)
+            )
+        {
             ensure!(
                 native_world::sky_light::same_sky_behavior(&old, next) == Some(true),
-                "wall torch removal changes direct sky sources"
+                "torch removal changes direct sky sources"
+            );
+            let chunk = ChunkPos {
+                x: pos[0].div_euclid(16),
+                z: pos[2].div_euclid(16),
+            };
+            let section =
+                i8::try_from(pos[1].div_euclid(16)).context("torch section out of range")?;
+            let blocks = self
+                .world
+                .chunks
+                .get(&chunk)
+                .and_then(|chunk| chunk.sections.get(&section))
+                .and_then(|section| section.blocks.as_ref())
+                .context("torch section unavailable")?;
+            let mut nonempty = 0;
+            for id in blocks.iter() {
+                let state = self
+                    .world
+                    .state(*id)
+                    .context("torch section state missing")?;
+                if !matches!(
+                    state.name.as_str(),
+                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                ) {
+                    nonempty += 1;
+                    if nonempty == 2 {
+                        break;
+                    }
+                }
+            }
+            ensure!(
+                nonempty >= 2,
+                "torch removal requires light section allocation update"
             );
             return self.write_postprocessed_state(pos, &old, next);
         }
@@ -8609,6 +8748,17 @@ impl ShapeEdgeWorld for GeneratedBlockView<'_> {
                     }
                 }
             }
+            DryBlock::FloorTorch => {
+                if direction == [0, -1, 0] {
+                    let support = self.read([pos[0], pos[1].wrapping_sub(1), pos[2]])?;
+                    if !floor_torch_support(&support, self.heightmap_tags)? {
+                        return Ok(BlockState {
+                            name: "minecraft:air".into(),
+                            properties: Default::default(),
+                        });
+                    }
+                }
+            }
             DryBlock::Plain | DryBlock::Mushroom | DryBlock::Vegetation => {}
         }
         Ok(state.clone())
@@ -8942,21 +9092,7 @@ impl native_resources::bonus_chest::BonusChestWorld for GeneratedBlockView<'_> {
 
     fn torch_can_survive(&mut self, pos: [i32; 3]) -> Result<bool> {
         let below = self.read([pos[0], pos[1].wrapping_sub(1), pos[2]])?;
-        if matches!(
-            below.name.as_str(),
-            "minecraft:air"
-                | "minecraft:cave_air"
-                | "minecraft:void_air"
-                | "minecraft:water"
-                | "minecraft:lava"
-        ) {
-            return Ok(false);
-        }
-        ensure!(
-            native_world::collision::button_support_face(&below, glam::IVec3::Y) == Some(true),
-            "bonus torch center support is unavailable"
-        );
-        Ok(true)
+        floor_torch_support(&below, self.heightmap_tags)
     }
 
     fn set_torch(&mut self, pos: [i32; 3]) -> Result<()> {

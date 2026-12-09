@@ -1,0 +1,259 @@
+import com.mojang.serialization.Lifecycle;
+import java.lang.reflect.*;
+import java.nio.file.Path;
+import java.util.*;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.*;
+import net.minecraft.core.registries.*;
+import net.minecraft.data.registries.VanillaRegistries;
+import net.minecraft.resources.*;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.packs.PackType;
+import net.minecraft.server.packs.resources.MultiPackResourceManager;
+import net.minecraft.server.packs.repository.ServerPacksSource;
+import net.minecraft.tags.TagLoader;
+import net.minecraft.world.level.validation.DirectoryValidator;
+import net.minecraft.world.flag.FeatureFlags;
+import net.minecraft.world.level.*;
+import net.minecraft.world.level.biome.*;
+import net.minecraft.world.level.block.*;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.*;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.dimension.LevelStem;
+import net.minecraft.world.level.levelgen.*;
+import net.minecraft.world.level.levelgen.blending.Blender;
+import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+import net.minecraft.world.level.levelgen.presets.WorldPresets;
+import net.minecraft.world.level.DataPackConfig;
+import net.minecraft.world.level.material.Fluid;
+import net.minecraft.world.ticks.WorldGenTickAccess;
+
+/** Run one vanilla FEATURES step over independently generated protochunks.
+ * The proxy deliberately rejects unsupported world callbacks; this fixture
+ * does not start a server, place structures, or claim complete world support.
+ */
+public class IndependentDecorationOracle {
+    static final IdentityHashMap<BlockState, Integer> palette = new IdentityHashMap<>();
+    // These inherited implementations only derive height, block, or tick
+    // operations from the explicitly handled world callbacks below.
+    static final Set<String> supportedDefaults = Set.of(
+            "getMinSectionY", "getMaxSectionY", "getSectionIndex", "getSectionIndexFromSectionY",
+            "getSectionsCount", "getMaxY", "isOutsideBuildHeight", "isEmptyBlock",
+            "setBlockAndUpdate", "getHeightmapPos", "scheduleTick", "createTick");
+    static java.io.PrintStream output;
+
+    static Method method(String name) {
+        var method = Arrays.stream(NoiseBasedChunkGenerator.class.getDeclaredMethods())
+                .filter(candidate -> candidate.getName().equals(name)).findFirst().orElseThrow();
+        method.setAccessible(true);
+        return method;
+    }
+    static <T> Registry<T> copyRegistry(HolderLookup.Provider lookup, ResourceKey<? extends Registry<T>> key) {
+        var result = new MappedRegistry<T>(key, Lifecycle.stable());
+        lookup.lookupOrThrow(key).listElements().forEach(h -> result.register(h.key(), h.value(), RegistrationInfo.BUILT_IN));
+        return result.freeze();
+    }
+    static <T> void loadTags(MultiPackResourceManager manager, Registry<T> registry,
+                             ResourceKey<? extends Registry<T>> key) {
+        TagLoader.ElementLookup<Holder<T>> elements = (id, required) ->
+                registry.get(ResourceKey.create(key, id)).map(holder -> (Holder<T>) holder);
+        var tags = TagLoader.loadTagsForRegistry(manager, key, elements);
+        ((MappedRegistry<T>) registry).prepareTagReload(new TagLoader.LoadResult<>(key, tags)).apply();
+    }
+
+    static ChunkPos chunk(BlockPos pos) {
+        return new ChunkPos(Math.floorDiv(pos.getX(), 16), Math.floorDiv(pos.getZ(), 16));
+    }
+
+    static String key(BlockState state) {
+        var values = new TreeMap<String, String>();
+        state.getValues().forEach(value -> values.put(value.property().getName(), value.valueName()));
+        var result = new StringBuilder(BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString()).append('|');
+        values.forEach((name, value) -> result.append(name).append('=').append(value).append(';'));
+        return result.toString();
+    }
+
+    static int index(BlockState state) {
+        var known = palette.get(state);
+        if (known != null) return known;
+        int next = palette.size();
+        palette.put(state, next);
+        output.println("L " + next + " " + key(state));
+        return next;
+    }
+
+    static void dump(String phase, Map<ChunkPos, ProtoChunk> chunks, int min, int height) {
+        var pos = new BlockPos.MutableBlockPos();
+        for (var c : chunks.values()) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) {
+            var values = new StringBuilder();
+            for (int y = min; y < min + height; y++) {
+                var state = c.getBlockState(pos.set(c.getPos().getBlockX(x), y, c.getPos().getBlockZ(z)));
+                if (y > min) values.append(',');
+                values.append(index(state));
+            }
+            output.println("P " + phase + " " + c.getPos().x() + " " + c.getPos().z() + " " + x + " " + z + " " + values);
+        }
+        for (var c : chunks.values()) {
+            for (int z = 0; z < 4; z++) for (int x = 0; x < 4; x++) {
+                var biomes = new StringBuilder();
+                for (int y = min; y < min + height; y += 4) {
+                    var biome = c.getNoiseBiome(c.getPos().x() * 4 + x, Math.floorDiv(y, 4), c.getPos().z() * 4 + z);
+                    if (y > min) biomes.append(',');
+                    biomes.append(biome.unwrapKey().orElseThrow().identifier());
+                }
+                output.println("Q " + phase + " " + c.getPos().x() + " " + c.getPos().z() + " " + x + " " + z + " " + biomes);
+            }
+            var marks = c.getPostProcessing();
+            for (int section = 0; section < marks.length; section++) {
+                var line = new StringBuilder("M ").append(phase).append(' ').append(c.getPos().x()).append(' ')
+                        .append(c.getPos().z()).append(' ').append(section);
+                if (marks[section] != null) for (short mark : marks[section]) line.append(' ').append(mark);
+                output.println(line);
+            }
+            var ticks = c.getTicksForSerialization(0);
+            for (var tick : ticks.blocks()) {
+                var p = tick.pos();
+                output.printf("T %s %d %d B %s %d %d %d %d %d%n", phase, c.getPos().x(), c.getPos().z(),
+                        BuiltInRegistries.BLOCK.getKey(tick.type()), p.getX(), p.getY(), p.getZ(), tick.delay(), tick.priority().getValue());
+            }
+            for (var tick : ticks.fluids()) {
+                var p = tick.pos();
+                output.printf("T %s %d %d F %s %d %d %d %d %d%n", phase, c.getPos().x(), c.getPos().z(),
+                        BuiltInRegistries.FLUID.getKey(tick.type()), p.getX(), p.getY(), p.getZ(), tick.delay(), tick.priority().getValue());
+            }
+        }
+    }
+    public static void main(String[] args) throws Exception {
+        output = System.out;
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        long seed = Long.parseLong(args[1]);
+        int cx = Integer.parseInt(args[2]), cz = Integer.parseInt(args[3]);
+        var repo = ServerPacksSource.createPackRepository(Path.of(args[0]), new DirectoryValidator(path -> false));
+        MinecraftServer.configurePackRepository(repo,
+                new WorldDataConfiguration(new DataPackConfig(List.of("vanilla"), List.of()), FeatureFlags.DEFAULT_FLAGS),
+                false, false);
+        try (var packs = new MultiPackResourceManager(PackType.SERVER_DATA, repo.openAllSelected())) {
+            loadTags(packs, BuiltInRegistries.BLOCK, Registries.BLOCK);
+            loadTags(packs, BuiltInRegistries.FLUID, Registries.FLUID);
+            var lookup = VanillaRegistries.createWorldLookup();
+            var access = new RegistryAccess.ImmutableRegistryAccess(List.of(
+                    BuiltInRegistries.BLOCK, BuiltInRegistries.FLUID,
+                    copyRegistry(lookup, Registries.STRUCTURE), copyRegistry(lookup, Registries.PLACED_FEATURE)));
+            var stem = WorldPresets.createNormalWorldDimensions(lookup).get(LevelStem.OVERWORLD).orElseThrow();
+            var generator = (NoiseBasedChunkGenerator) stem.generator();
+            var settings = generator.generatorSettings().value();
+            var random = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), seed, settings);
+            var resolver = generator.getBiomeSource().createUncachedResolver(random);
+            var biomeManager = new BiomeManager(resolver, BiomeManager.obfuscateSeed(seed));
+            var plains = lookup.lookupOrThrow(Registries.BIOME).getOrThrow(Biomes.PLAINS);
+            var ids = new IdMapper<Holder<Biome>>();
+            lookup.lookupOrThrow(Registries.BIOME).listElements().forEach(ids::add);
+            var factory = new PalettedContainerFactory(Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),
+                    Blocks.AIR.defaultBlockState(), null, Strategy.createForBiomes(ids), plains, null);
+            var dim = stem.type().value();
+            var height = LevelHeightAccessor.create(dim.minY(), dim.height());
+            var ns = settings.noiseSettings().clampToHeightAccessor(height);
+            var picker = (Aquifer.FluidPicker) (x, y, z) -> y < Math.min(-54, settings.seaLevel())
+                    ? new Aquifer.FluidStatus(-54, Blocks.LAVA.defaultBlockState())
+                    : new Aquifer.FluidStatus(settings.seaLevel(), settings.defaultFluid());
+            var chunks = new HashMap<ChunkPos, ProtoChunk>();
+            for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) {
+                var pos = new ChunkPos(cx + dx, cz + dz);
+                var c = new ProtoChunk(pos, UpgradeData.EMPTY, height, factory, null);
+                chunks.put(pos, c);
+                c.fillBiomesFromNoise(resolver);
+                var volume = new DensityVolume(16, ns.height(), 16, pos.x() * 16, ns.minY(), pos.z() * 16);
+                try (var noise = new NoiseChunk(random, null, settings, picker, Blender.empty(), volume)) {
+                    method("doFill").invoke(generator, noise, c);
+                    method("buildSurface").invoke(generator, c, noise, random, biomeManager,
+                            generator.getBiomeSource().possibleBiomes(), settings.materialRule().value());
+                    method("generateCarvers").invoke(generator, c, Blender.empty(), noise, random,
+                            biomeManager, null, settings.materialRule().value());
+                }
+                c.setPersistedStatus(ChunkStatus.TERRAIN);
+            }
+            var center = new ChunkPos(cx, cz);
+            // Match WorldGenRegion's positional RNG and per-region tick counter.
+            var regionRandom = random.getOrCreateRandomFactory(Identifier.withDefaultNamespace("worldgen_region_random"))
+                    .at(center.getWorldPosition());
+            var subTicks = new java.util.concurrent.atomic.AtomicLong();
+            var blockTicks = new WorldGenTickAccess<Block>(pos -> Objects.requireNonNull(chunks.get(chunk(pos))).getBlockTicks());
+            var fluidTicks = new WorldGenTickAccess<Fluid>(pos -> Objects.requireNonNull(chunks.get(chunk(pos))).getFluidTicks());
+            var world = (WorldGenLevel) Proxy.newProxyInstance(WorldGenLevel.class.getClassLoader(),
+                    new Class<?>[]{WorldGenLevel.class}, (p, m, a) -> {
+                switch (m.getName()) {
+                    case "getSeed": return seed;
+                    case "getSeaLevel": return settings.seaLevel();
+                    case "getRandom": return regionRandom;
+                    case "getGameTime": return 0L;
+                    case "nextSubTickCount": return subTicks.getAndIncrement();
+                    case "getBlockTicks": return blockTicks;
+                    case "getFluidTicks": return fluidTicks;
+                    case "registryAccess": return access;
+                    case "getMinY": return dim.minY();
+                    case "getHeight":
+                        if (a == null || a.length == 0) return dim.height();
+                        int x = (int) a[1], z = (int) a[2];
+                        var ch = chunks.get(new ChunkPos(Math.floorDiv(x, 16), Math.floorDiv(z, 16)));
+                        if (ch == null) throw new AssertionError("missing height chunk " + x + "," + z);
+                        return ch.getHeight((Heightmap.Types) a[0], x & 15, z & 15) + 1;
+                    case "getChunk":
+                        ChunkPos cp;
+                        if (a[0] instanceof BlockPos b) cp = chunk(b);
+                        else cp = new ChunkPos((int) a[0], (int) a[1]);
+                        var found = chunks.get(cp);
+                        if (found == null) throw new AssertionError("missing chunk " + cp);
+                        return found;
+                    case "getBiome": return biomeManager.getBiome((BlockPos) a[0]);
+                    case "isStateAtPosition":
+                    case "isFluidAtPosition":
+                        var atTest = (BlockPos) a[0];
+                        var testChunk = chunks.get(chunk(atTest));
+                        if (testChunk == null) throw new AssertionError("missing predicate chunk " + atTest);
+                        var predicate = (java.util.function.Predicate<Object>) a[1];
+                        return predicate.test(m.getName().equals("isStateAtPosition")
+                                ? testChunk.getBlockState(atTest) : testChunk.getFluidState(atTest));
+                    case "getBlockState":
+                    case "getFluidState":
+                        var at = (BlockPos) a[0];
+                        var source = chunks.get(chunk(at));
+                        if (source == null) throw new AssertionError("missing block chunk " + at);
+                        return m.getName().equals("getBlockState") ? source.getBlockState(at) : source.getFluidState(at);
+                    case "ensureCanWrite":
+                        var q = (BlockPos) a[0];
+                        var qp = chunk(q);
+                        return Math.abs(qp.x() - cx) <= 1 && Math.abs(qp.z() - cz) <= 1
+                                && q.getY() >= dim.minY() && q.getY() < dim.minY() + dim.height();
+                    case "setBlock":
+                        var pos = (BlockPos) a[0];
+                        var target = chunks.get(chunk(pos));
+                        if (target == null || pos.getY() < dim.minY() || pos.getY() >= dim.minY() + dim.height()) return false;
+                        var state = (BlockState) a[1];
+                        int flags = (int) a[2];
+                        if (state.hasBlockEntity()) throw new UnsupportedOperationException("block entity write " + pos);
+                        target.setBlockState(pos, state, flags);
+                        if ((flags & 16) == 0) {
+                            var post = state.getPostProcessPos((BlockGetter) p, pos);
+                            if (post != null) Objects.requireNonNull(chunks.get(chunk(post))).markPosForPostProcessing(post);
+                        }
+                        return true;
+                    case "setCurrentlyGenerating": return null;
+                    case "isClientSide": return false;
+                    default:
+                        if (m.isDefault() && supportedDefaults.contains(m.getName()))
+                            return InvocationHandler.invokeDefault(p, m, a);
+                        throw new UnsupportedOperationException(m.toString());
+                }
+            });
+            var structures = new StructureManager(world, new WorldOptions(seed, false, false), null);
+            output.println("RESULT_BEGIN");
+            dump("before", chunks, dim.minY(), dim.height());
+            generator.applyBiomeDecoration(world, chunks.get(center), structures);
+            dump("after", chunks, dim.minY(), dim.height());
+            output.println("RESULT_END");
+        }
+    }
+}

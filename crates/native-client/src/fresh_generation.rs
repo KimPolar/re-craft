@@ -1071,6 +1071,10 @@ pub(crate) fn prepare_with_structures_and_difficulty(
 #[path = "natural_portal_oracle_tests.rs"]
 mod natural_portal_oracle_tests;
 
+#[cfg(all(test, target_os = "windows", debug_assertions))]
+#[path = "independent_decoration_oracle_tests.rs"]
+mod independent_decoration_oracle_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

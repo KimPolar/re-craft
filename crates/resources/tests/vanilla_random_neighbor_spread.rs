@@ -89,8 +89,12 @@ impl OreWorld for World {
     fn block_is(&mut self, state: &String, id: &ResourceId) -> Result<bool> {
         Ok(*state == format!("{}:{}", id.namespace, id.path))
     }
-    fn in_tag(&mut self, _: &String, _: &ResourceId) -> Result<bool> {
-        unreachable!()
+    fn in_tag(&mut self, state: &String, tag: &ResourceId) -> Result<bool> {
+        anyhow::ensure!(
+            tag == &ResourceId::parse("test:neighbors")?,
+            "unexpected tag"
+        );
+        Ok(state == "minecraft:glowstone")
     }
     fn is_air(&mut self, state: &String) -> Result<bool> {
         Ok(state == "minecraft:air")
@@ -121,6 +125,44 @@ impl NeighborSpreadWorld for World {
         }
         Ok(!self.restricted)
     }
+}
+
+#[test]
+fn spread_resolves_accepted_neighbor_tag_at_runtime() {
+    let direct = RandomNeighborSpread::decode(
+        &mut NoResources,
+        &config(json!("minecraft:glowstone")),
+        &mut resolve,
+    )
+    .unwrap();
+    let tagged = RandomNeighborSpread::decode(
+        &mut NoResources,
+        &config(json!("#test:neighbors")),
+        &mut resolve,
+    )
+    .unwrap();
+    let mut direct_world = World {
+        profile: 2,
+        restricted: false,
+        changes: BTreeMap::new(),
+        writes: Vec::new(),
+    };
+    let mut tag_world = World {
+        profile: 2,
+        restricted: false,
+        changes: BTreeMap::new(),
+        writes: Vec::new(),
+    };
+    let mut direct_random = DecorationRandom::new(42);
+    let mut tag_random = DecorationRandom::new(42);
+    direct
+        .place(&mut direct_world, &mut direct_random, [0, 0, 0])
+        .unwrap();
+    tagged
+        .place(&mut tag_world, &mut tag_random, [0, 0, 0])
+        .unwrap();
+    assert_eq!(tag_world.writes, direct_world.writes);
+    assert_eq!(tag_random.next_long(), direct_random.next_long());
 }
 fn run(command: &mut Command) -> String {
     let output = command.output().unwrap();
@@ -180,7 +222,11 @@ fn random_neighbor_spread_matches_java() {
         .arg("-classpath")
         .arg(&cp)
         .arg("RandomNeighborSpreadOracle"));
-    assert!(output.lines().any(|line| line == "E true false false null"));
+    assert!(
+        output.lines().any(|line| {
+            line == "E true false false null net.minecraft.world.level.block.Block"
+        })
+    );
     let mut cases: Vec<Case> = Vec::new();
     for line in output.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();

@@ -28,7 +28,8 @@ public class RandomNeighborSpreadOracle {
     Bootstrap.bootStrap();
     var glowstone = Blocks.GLOWSTONE.defaultBlockState();
     out.println("E " + glowstone.isSolid() + " " + glowstone.hasBlockEntity() + " "
-      + PoiTypes.hasPoi(glowstone) + " " + glowstone.getPostProcessPos(null,BlockPos.ZERO));
+      + PoiTypes.hasPoi(glowstone) + " " + glowstone.getPostProcessPos(null,BlockPos.ZERO)
+      + " " + Blocks.GLOWSTONE.getClass().getName());
     int index = 0;
     for (int profile=0; profile<3; profile++)
       for (int kind=0; kind<2; kind++)

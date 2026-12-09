@@ -24,7 +24,7 @@ use native_resources::{
     multiface_growth::{BlockSet as MultifaceBlockSet, Face as MultifaceFace, MultifaceGrowth},
     ore_feature::{ConfiguredOre, OreBlockTags, OreVein, OreVeinWorld, OreWorld},
     packs::{ResourceId, ResourceProvider},
-    placed_feature::{PlacedFeature, PlacementEnvironment},
+    placed_feature::{LayerBlock, PlacedFeature, PlacementEnvironment},
     random_neighbor_spread::{NeighborSpreadWorld, RandomNeighborSpread},
     root_system_feature::{RootSystemFeature, RootSystemWorld},
     simple_block_feature::{SimpleBlockFeature, SimpleBlockWorld},
@@ -5117,6 +5117,16 @@ struct PlannedDecorationEnvironment<'a, 'b, F> {
 struct NestedDecorationEnvironment<'a, 'b> {
     region: &'a mut DecorationRegion<'b>,
 }
+fn generation_layer_block(region: &mut DecorationRegion<'_>, pos: [i32; 3]) -> Result<LayerBlock> {
+    let state = OreWorld::block(region, pos)?;
+    Ok(if is_air(&state) || matches!(state.name.as_str(), "minecraft:water" | "minecraft:lava") {
+        LayerBlock::Empty
+    } else if state.name == "minecraft:bedrock" {
+        LayerBlock::Bedrock
+    } else {
+        LayerBlock::Other
+    })
+}
 impl PlacementEnvironment for NestedDecorationEnvironment<'_, '_> {
     fn min_y(&self) -> i32 {
         self.region.target.min_y
@@ -5137,6 +5147,9 @@ impl PlacementEnvironment for NestedDecorationEnvironment<'_, '_> {
     }
     fn biome_allows(&mut self, _: [i32; 3]) -> Result<bool> {
         bail!("nested placed feature has no top-level biome feature")
+    }
+    fn layer_block(&mut self, pos: [i32; 3]) -> Result<LayerBlock> {
+        generation_layer_block(self.region, pos)
     }
     fn block_predicate(&mut self, predicate: &BlockPredicate, pos: [i32; 3]) -> Result<bool> {
         predicate.test(self.region, pos)
@@ -5165,6 +5178,9 @@ impl<F: FnMut(&FeatureKey, &ResourceId) -> Result<bool>> PlacementEnvironment
     fn biome_allows(&mut self, pos: [i32; 3]) -> Result<bool> {
         let biome = self.plan.biomes.biome_at_block(pos[0], pos[1], pos[2])?;
         (self.biome_allows)(self.key, biome)
+    }
+    fn layer_block(&mut self, pos: [i32; 3]) -> Result<LayerBlock> {
+        generation_layer_block(self.region, pos)
     }
     fn block_predicate(&mut self, predicate: &BlockPredicate, pos: [i32; 3]) -> Result<bool> {
         predicate.test(self.region, pos)
@@ -10007,6 +10023,8 @@ impl OreVeinWorld for DecorationRegion<'_> {
 
 #[cfg(test)]
 mod disk_tests;
+#[cfg(test)]
+mod layer_tests;
 #[cfg(test)]
 mod pending_chest_tests;
 #[cfg(test)]

@@ -29,17 +29,19 @@
 `minecraft:weeping_vines` 상태 정의가 없어 중단됐다. 이후 수양·뒤틀린 덩굴의
 머리와 몸통 상태, 머리의 나이 0~25, 조명 특성을 Java와 비교하고 지원했다.
 같은 지점을 다시 준비했을 때는 균류의 `count_on_every_layer` 배치 수정자에서
-중단됐다. 다음에는 이 수정자, 덩굴이 사용하는 네더 사마귀 블록 확산,
-덩굴의 배치 효과와 거대 균류를 구현하고 붉은 숲을 독립 생성해 비교한다.
-그 후 조명 엔진과 인접
+중단됐다. 이 수정자를 추가한 뒤 같은 조건은 다음 단계인 `huge_fungus`에서
+중단됐다. 다음에는 거대 균류, 덩굴이 사용하는 네더 사마귀 블록 확산과 덩굴의
+배치 효과를 구현하고 붉은 숲을 독립 생성해 비교한다. 그 후 조명 엔진과 인접
 청크의 작업 순서가 결과에 미치는 영향을 검증한다. 다른 바이옴의 전체 장식과
 실제 게임에서의 저장·재열기도 아직 검증되지 않았다.
 
 `count_on_every_layer`는 `MOTION_BLOCKING` 높이부터 아래로 내려가 공기·물·용암
 아래의 비어 있지 않은 바닥을 찾으며 기반암은 제외한다. 각 시도의 반복 조건에서
 개수 공급자를 다시 표본하고, 찾은 위치는 즉시 다음 배치 단계에 전달한다. 한
-층에서 위치를 하나도 찾지 못하면 탐색을 끝내므로, 난수 소비와 이전 배치의
-블록 변경이 다음 위치 탐색에 반영되도록 Java와 비교해야 한다.
+층에서 위치를 하나도 찾지 못하면 탐색을 끝낸다. 세 지형, 네 개수 공급자,
+세 시드와 배치 중 블록 변경 여부를 조합한 72개 합성 조건에서 Java의 위치
+순서와 난수 상태가 일치했다. 실제 생성 영역에서 높이맵을 읽어 블록을 배치하는
+통합 검사도 통과했다.
 
 2026-12-10에는 구조물을 끈 오버월드에서 Java 26.3과 Rust가 각각 지형을 생성한 뒤,
 가운데 청크의 `FEATURES` 단계를 한 번 실행해 비교했다. 시드 `42`의 `(0, 0)`,
@@ -58,6 +60,7 @@ Java 측은 설치된 클라이언트의 기본 태그와 실제 지형·장식 
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_terrain_and_single_decoration_match_java -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_neighbor_decoration_matches_java -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_nether_decoration_matches_java -j 2 -- --ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_count_on_every_layer -j 2 -- --ignored --nocapture
 ```
 
 기존 Java 지형 검사에서는 표면 규칙의 바이옴을 미캐시 기후 검색으로 직접

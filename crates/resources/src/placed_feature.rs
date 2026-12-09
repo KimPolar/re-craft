@@ -397,6 +397,7 @@ impl HeightProvider {
 #[derive(Clone, Debug)]
 enum Modifier {
     Count(IntProvider),
+    CountOnEveryLayer(IntProvider),
     NoiseThreshold {
         level: f64,
         below: i32,
@@ -542,6 +543,15 @@ impl PlacedFeature {
                     ensure!(min >= 0 && max <= 4096, "unsupported count range");
                     Modifier::Count(p)
                 }
+                "count_on_every_layer" => {
+                    let p = IntProvider::parse(entry.get("count").context("missing count")?, 0)?;
+                    let (min, max) = p.bounds();
+                    ensure!(
+                        min >= 0 && min <= max && max <= 256,
+                        "invalid layer count range"
+                    );
+                    Modifier::CountOnEveryLayer(p)
+                }
                 "noise_threshold_count" => Modifier::NoiseThreshold {
                     level: entry
                         .get("noise_level")
@@ -658,11 +668,20 @@ impl PlacedFeature {
             stack: vec![Frame {
                 position: origin,
                 remaining: None,
+                layer: None,
             }],
             done: false,
             failed: false,
         })
     }
+}
+
+/// The three block categories used by Java's layered placement scan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LayerBlock {
+    Empty,
+    Bedrock,
+    Other,
 }
 
 /// Missing or unsupported world data must return an error, never a guessed height or biome.
@@ -676,6 +695,10 @@ pub trait PlacementEnvironment {
     fn heightmap(&mut self, kind: &str, x: i32, z: i32) -> Result<i32>;
     /// The environment checks the top-level placed feature at this position.
     fn biome_allows(&mut self, position: [i32; 3]) -> Result<bool>;
+    /// Classify air, water, lava, bedrock and other blocks at the current revision.
+    fn layer_block(&mut self, _position: [i32; 3]) -> Result<LayerBlock> {
+        bail!("layered placement block state is unavailable")
+    }
     /// Evaluate against current world blocks, including earlier placements.
     fn block_predicate(
         &mut self,
@@ -688,6 +711,14 @@ pub trait PlacementEnvironment {
 struct Frame {
     position: [i32; 3],
     remaining: Option<i32>,
+    layer: Option<LayerFrame>,
+}
+
+#[derive(Default)]
+struct LayerFrame {
+    index: i32,
+    attempt: i32,
+    found: bool,
 }
 /// A depth-first cursor matching Java's nested placement callbacks. The caller
 /// executes each feature before requesting the next position, using the same RNG.
@@ -742,6 +773,51 @@ impl PlacementPositions<'_> {
             };
             let position = frame.position;
             let output = match &self.feature.modifiers[depth] {
+                Modifier::CountOnEveryLayer(provider) => {
+                    let layer = frame.layer.get_or_insert_with(LayerFrame::default);
+                    loop {
+                        // Java samples the provider at every loop condition,
+                        // including the condition that ends a layer.
+                        if layer.attempt >= provider.sample(random) {
+                            if !layer.found {
+                                break None;
+                            }
+                            layer.index = layer
+                                .index
+                                .checked_add(1)
+                                .context("layer index overflow")?;
+                            layer.attempt = 0;
+                            layer.found = false;
+                            continue;
+                        }
+                        layer.attempt += 1;
+                        let x = position[0].wrapping_add(random.next_int_bound(16).unwrap());
+                        let z = position[2].wrapping_add(random.next_int_bound(16).unwrap());
+                        let mut y = env.heightmap("MOTION_BLOCKING", x, z)?;
+                        let mut above = env.layer_block([x, y, z])?;
+                        let mut found = 0;
+                        let mut result = None;
+                        while y > env.min_y() {
+                            y -= 1;
+                            let below = env.layer_block([x, y, z])?;
+                            if below != LayerBlock::Empty
+                                && above == LayerBlock::Empty
+                                && below != LayerBlock::Bedrock
+                            {
+                                if found == layer.index {
+                                    result = Some([x, y + 1, z]);
+                                    break;
+                                }
+                                found += 1;
+                            }
+                            above = below;
+                        }
+                        if let Some(result) = result {
+                            layer.found = true;
+                            break Some(result);
+                        }
+                    }
+                }
                 modifier @ (Modifier::Count(_)
                 | Modifier::NoiseThreshold { .. }
                 | Modifier::NoiseBased { .. }) => {
@@ -853,6 +929,7 @@ impl PlacementPositions<'_> {
                                 position[2].wrapping_add(z.sample(random)),
                             ]),
                             Modifier::Count(_)
+                            | Modifier::CountOnEveryLayer(_)
                             | Modifier::NoiseThreshold { .. }
                             | Modifier::NoiseBased { .. } => unreachable!(),
                         }
@@ -866,6 +943,7 @@ impl PlacementPositions<'_> {
                 self.stack.push(Frame {
                     position,
                     remaining: None,
+                    layer: None,
                 });
             } else {
                 self.stack.pop();

@@ -6783,41 +6783,6 @@ impl GeneratedBlockView<'_> {
                 self.validate_lava_neighbors(p)?;
             }
         }
-        if old_air != next.is_none() {
-            let chunk = ChunkPos {
-                x: target.x.div_euclid(16),
-                z: target.z.div_euclid(16),
-            };
-            let section_y =
-                i8::try_from(target.y.div_euclid(16)).context("lava section out of range")?;
-            let blocks = self
-                .world
-                .chunks
-                .get(&chunk)
-                .and_then(|c| c.sections.get(&section_y))
-                .and_then(|s| s.blocks.as_ref())
-                .context("lava section unavailable")?;
-            let mut count = 0;
-            for id in blocks.iter() {
-                let state = self
-                    .world
-                    .state(*id)
-                    .context("lava section state missing")?;
-                if !matches!(
-                    state.name.as_str(),
-                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                ) {
-                    count += 1;
-                    if count >= if old_air { 1 } else { 2 } {
-                        break;
-                    }
-                }
-            }
-            ensure!(
-                count >= if old_air { 1 } else { 2 },
-                "lava change requires light section allocation update"
-            );
-        }
         self.write_postprocessed_state(target.to_array(), &old, &next_state)?;
         if let Some(fluid) = next {
             if !self.react_generated_lava(target, delay, 512)? {
@@ -6943,38 +6908,6 @@ impl GeneratedBlockView<'_> {
             // No neighboring lava can be scheduled, so its unknown delay is unused.
             return self.apply_lava_change(glam::IVec3::from_array(pos), None, 0);
         }
-        let chunk = ChunkPos {
-            x: pos[0].div_euclid(16),
-            z: pos[2].div_euclid(16),
-        };
-        let section_y = i8::try_from(pos[1].div_euclid(16)).context("lava section out of range")?;
-        let blocks = self
-            .world
-            .chunks
-            .get(&chunk)
-            .and_then(|chunk| chunk.sections.get(&section_y))
-            .and_then(|section| section.blocks.as_ref())
-            .context("lava section unavailable")?;
-        let mut nonempty = 0;
-        for id in blocks.iter() {
-            let state = self
-                .world
-                .state(*id)
-                .context("lava section state missing")?;
-            if !matches!(
-                state.name.as_str(),
-                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-            ) {
-                nonempty += 1;
-                if nonempty >= 2 {
-                    break;
-                }
-            }
-        }
-        ensure!(
-            nonempty >= 2,
-            "lava removal requires light section allocation update"
-        );
         let air = BlockState {
             name: "minecraft:air".into(),
             properties: BTreeMap::new(),
@@ -7241,42 +7174,6 @@ impl GeneratedBlockView<'_> {
                     && next_fluid.is_some_and(|fluid| fluid.source)),
             "unsupported original water state"
         );
-        let next_air = next.name == "minecraft:air";
-        let chunk_pos = ChunkPos {
-            x: target.x.div_euclid(16),
-            z: target.z.div_euclid(16),
-        };
-        let section_y =
-            i8::try_from(target.y.div_euclid(16)).context("water section out of range")?;
-        let blocks = self
-            .world
-            .chunks
-            .get(&chunk_pos)
-            .and_then(|chunk| chunk.sections.get(&section_y))
-            .and_then(|section| section.blocks.as_ref())
-            .context("water section unavailable")?;
-        if old_air != next_air {
-            let mut nonempty_count = 0;
-            for id in blocks.iter() {
-                let state = self
-                    .world
-                    .state(*id)
-                    .context("water section state missing")?;
-                if !matches!(
-                    state.name.as_str(),
-                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                ) {
-                    nonempty_count += 1;
-                    if nonempty_count >= if old_air { 1 } else { 2 } {
-                        break;
-                    }
-                }
-            }
-            ensure!(
-                nonempty_count >= if old_air { 1 } else { 2 },
-                "water change requires light section allocation update"
-            );
-        }
         let directions = [
             [-1, 0, 0],
             [1, 0, 0],
@@ -7910,39 +7807,6 @@ impl GeneratedBlockView<'_> {
                 fluid.kind == native_world::fluid::FluidKind::Water && fluid.source
             })
         {
-            let chunk = ChunkPos {
-                x: pos[0].div_euclid(16),
-                z: pos[2].div_euclid(16),
-            };
-            let section =
-                i8::try_from(pos[1].div_euclid(16)).context("water section out of range")?;
-            let blocks = self
-                .world
-                .chunks
-                .get(&chunk)
-                .and_then(|chunk| chunk.sections.get(&section))
-                .and_then(|section| section.blocks.as_ref())
-                .context("water section unavailable")?;
-            let mut nonempty = 0;
-            for id in blocks.iter() {
-                let state = self
-                    .world
-                    .state(*id)
-                    .context("water section state missing")?;
-                if !matches!(
-                    state.name.as_str(),
-                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                ) {
-                    nonempty += 1;
-                    if nonempty == 2 {
-                        break;
-                    }
-                }
-            }
-            ensure!(
-                nonempty >= 2,
-                "water removal requires light section allocation update"
-            );
             return self.write_postprocessed_state(pos, &old, next);
         }
         if super::ore::valid_generated_kelp(&old) && super::ore::valid_generated_kelp(next) {
@@ -7953,39 +7817,6 @@ impl GeneratedBlockView<'_> {
             ensure!(
                 flags == 276 && next.name == "minecraft:air" && next.properties.is_empty(),
                 "unsupported generated ladder shape write"
-            );
-            let chunk = ChunkPos {
-                x: pos[0].div_euclid(16),
-                z: pos[2].div_euclid(16),
-            };
-            let section =
-                i8::try_from(pos[1].div_euclid(16)).context("ladder section out of range")?;
-            let blocks = self
-                .world
-                .chunks
-                .get(&chunk)
-                .and_then(|chunk| chunk.sections.get(&section))
-                .and_then(|section| section.blocks.as_ref())
-                .context("ladder section unavailable")?;
-            let mut nonempty = 0;
-            for id in blocks.iter() {
-                let state = self
-                    .world
-                    .state(*id)
-                    .context("ladder section state missing")?;
-                if !matches!(
-                    state.name.as_str(),
-                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                ) {
-                    nonempty += 1;
-                    if nonempty == 2 {
-                        break;
-                    }
-                }
-            }
-            ensure!(
-                nonempty >= 2,
-                "ladder removal requires light section allocation update"
             );
             return self.write_postprocessed_state(pos, &old, next);
         }
@@ -8008,41 +7839,6 @@ impl GeneratedBlockView<'_> {
                 next.name == "minecraft:air" && next.properties.is_empty()
             };
             ensure!(flags == 276 && valid, "unsupported generated lichen write");
-            if next.name == "minecraft:air" {
-                let chunk = ChunkPos {
-                    x: pos[0].div_euclid(16),
-                    z: pos[2].div_euclid(16),
-                };
-                let section =
-                    i8::try_from(pos[1].div_euclid(16)).context("lichen section out of range")?;
-                let blocks = self
-                    .world
-                    .chunks
-                    .get(&chunk)
-                    .and_then(|chunk| chunk.sections.get(&section))
-                    .and_then(|section| section.blocks.as_ref())
-                    .context("lichen section unavailable")?;
-                let mut nonempty = 0;
-                for id in blocks.iter() {
-                    let state = self
-                        .world
-                        .state(*id)
-                        .context("lichen section state missing")?;
-                    if !matches!(
-                        state.name.as_str(),
-                        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                    ) {
-                        nonempty += 1;
-                        if nonempty == 2 {
-                            break;
-                        }
-                    }
-                }
-                ensure!(
-                    nonempty >= 2,
-                    "lichen removal requires light section allocation update"
-                );
-            }
             return self.write_postprocessed_state(pos, &old, next);
         }
         if native_world::wall::Wall::from_state(&old).is_some()
@@ -8124,33 +7920,6 @@ impl GeneratedBlockView<'_> {
                     && native_world::sky_light::same_sky_behavior(&old, next) == Some(true),
                 "plant removal changes light behavior"
             );
-            let chunk = ChunkPos {
-                x: pos[0].div_euclid(16),
-                z: pos[2].div_euclid(16),
-            };
-            let section = i8::try_from(pos[1].div_euclid(16))
-                .context("plant section out of range")?;
-            let blocks = self
-                .world
-                .chunks
-                .get(&chunk)
-                .and_then(|chunk| chunk.sections.get(&section))
-                .and_then(|section| section.blocks.as_ref())
-                .context("plant section unavailable")?;
-            let mut nonempty = 0;
-            for id in blocks.iter() {
-                let block = self.world.state(*id).context("plant section state missing")?;
-                if !matches!(
-                    block.name.as_str(),
-                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                ) {
-                    nonempty += 1;
-                    if nonempty == 2 {
-                        break;
-                    }
-                }
-            }
-            ensure!(nonempty >= 2, "plant removal requires light section allocation update");
             return self.write_postprocessed_state(pos, &old, next);
         }
         ensure!(
@@ -11123,6 +10892,14 @@ pub(crate) mod tests {
         ));
         let world = Arc::make_mut(&mut stage.world);
         let stone = world.block_id(0, 0, 0).unwrap();
+        let fill = if mode.starts_with("isolated_") {
+            world.intern_state(BlockState {
+                name: "minecraft:air".into(),
+                properties: BTreeMap::new(),
+            })
+        } else {
+            stone
+        };
         Arc::make_mut(
             Arc::make_mut(world.chunks.get_mut(&chunk).unwrap())
                 .sections
@@ -11132,7 +10909,7 @@ pub(crate) mod tests {
         .blocks
         .as_mut()
         .unwrap()
-        .fill(stone);
+        .fill(fill);
         let faces = ["down", "up", "north", "south", "west", "east"];
         let mut lichen = BlockState {
             name: "minecraft:glow_lichen".into(),
@@ -11141,7 +10918,10 @@ pub(crate) mod tests {
         for face in faces {
             let present = mode == "all"
                 || mode.starts_with("lose_")
-                || (face == "west" && mode != "empty" && !mode.starts_with("slab_"))
+                || (face == "west"
+                    && mode != "empty"
+                    && mode != "isolated_empty"
+                    && !mode.starts_with("slab_"))
                 || (face == "up" && mode == "slab_above")
                 || (face == "down" && mode == "slab_below")
                 || (face == "east" && mode == "lost_one");
@@ -11187,6 +10967,10 @@ pub(crate) mod tests {
             world.set_block_id(pos[0], pos[1], pos[2], air).unwrap();
         }
         stage.source = Arc::clone(&stage.world);
+        let original = Arc::clone(&stage.source);
+        if mode.starts_with("isolated_") {
+            stage.heightmaps.insert(chunk, fixture_maps(9));
+        }
         let mut marks = PostProcessing::new(0, 16).unwrap();
         marks.mark(8, 8, 8);
         stage
@@ -11207,6 +10991,11 @@ pub(crate) mod tests {
         .unwrap();
         while !stage.poll(chunk, 1).unwrap() {}
         let result = stage.finish().unwrap();
+        if mode.starts_with("isolated_") {
+            assert_eq!(original.block(8, 8, 8).unwrap().name, "minecraft:glow_lichen");
+            assert_eq!(result.light_section_statuses, vec![(chunk, 0, false)]);
+            assert_eq!(result.heightmaps[&chunk].first_available_heights(8, 8), [0; 4]);
+        }
         let block = result.world.block(8, 8, 8).unwrap();
         let mask = if block.name == "minecraft:glow_lichen" {
             faces
@@ -11225,7 +11014,7 @@ pub(crate) mod tests {
         let ticks = result.ticks.chunk(chunk).unwrap();
         let blocks = ticks.blocks.pack(100);
         let fluids = ticks.fluids.pack(100);
-        format!(
+        let trace = format!(
             "L {mode} {} {mask} {} {} {} {} {} {}",
             block.name,
             blocks.len(),
@@ -11234,7 +11023,12 @@ pub(crate) mod tests {
             result.ticks.activated_snapshot().next_sub_tick,
             result.edits.len(),
             result.light_checks.len()
-        )
+        );
+        if mode.starts_with("isolated_") {
+            format!("{trace} section false")
+        } else {
+            trace
+        }
     }
 
     #[test]
@@ -11285,56 +11079,30 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn lichen_removal_rejects_unhandled_light_section_deallocation() {
-        let (mut stage, _, chunk) = fixture(false);
-        let world = Arc::make_mut(&mut stage.world);
-        let air = world.intern_state(BlockState {
-            name: "minecraft:air".into(),
-            properties: BTreeMap::new(),
-        });
-        Arc::make_mut(
-            Arc::make_mut(world.chunks.get_mut(&chunk).unwrap())
-                .sections
-                .get_mut(&0)
-                .unwrap(),
-        )
-        .blocks
-        .as_mut()
-        .unwrap()
-        .fill(air);
-        let mut lichen = BlockState {
-            name: "minecraft:glow_lichen".into(),
-            properties: BTreeMap::new(),
-        };
-        for face in [
-            "down",
-            "up",
-            "north",
-            "south",
-            "west",
-            "east",
-            "waterlogged",
-        ] {
-            lichen
-                .properties
-                .insert(face.into(), (face == "west").to_string());
-        }
-        let lichen = world.intern_state(lichen);
-        world.set_block_id(8, 8, 8, lichen).unwrap();
-        stage.source = Arc::clone(&stage.world);
-        let mut marks = PostProcessing::new(0, 16).unwrap();
-        marks.mark(8, 8, 8);
-        stage
-            .region
-            .tasks
-            .insert(chunk, PostprocessingTask::new(Arc::new(marks), chunk));
-        let before = Arc::clone(&stage.world);
-        let ticks = stage.region.ticks.activated_snapshot();
-        let error = stage.try_poll(chunk, 1).unwrap_err();
-        assert!(format!("{error:#}").contains("light section allocation update"));
-        assert!(Arc::ptr_eq(&stage.world, &before));
-        assert_eq!(stage.region.ticks.activated_snapshot(), ticks);
-        assert!(stage.edits.is_empty() && stage.light_checks.is_empty());
+    fn lichen_removal_records_section_deallocation() {
+        assert_eq!(
+            lichen_postprocessing_trace("isolated_west"),
+            "L isolated_west minecraft:air - 0 0 -1 0 1 1 section false"
+        );
+        assert_eq!(
+            lichen_postprocessing_trace("isolated_empty"),
+            "L isolated_empty minecraft:air - 0 0 -1 0 1 0 section false"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn isolated_lichen_section_status_matches_java() {
+        let actual = java_results_with_args(
+            "GeneratedLichenPostprocessingOracle",
+            include_str!("../../tests/java/GeneratedLichenPostprocessingOracle.java"),
+            &["section"],
+        );
+        let expected: Vec<_> = ["isolated_west", "isolated_empty"]
+            .into_iter()
+            .map(lichen_postprocessing_trace)
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]
@@ -14200,16 +13968,53 @@ pub(crate) mod tests {
         .blocks
         .as_mut()
         .unwrap()
-        .fill(stone);
+        .fill(if case.starts_with("section_") { air } else { stone });
         let origin_x = if case.starts_with("edge") { 15 } else { 8 };
         let east_chunk = ChunkPos { x: 1, z: 0 };
         if case.starts_with("edge") {
             let mut east = world.chunks[&chunk].as_ref().clone();
             east.position = east_chunk;
+            if case.starts_with("edge_section_") {
+                Arc::make_mut(east.sections.get_mut(&0).unwrap())
+                    .blocks
+                    .as_mut()
+                    .unwrap()
+                    .fill(air);
+            }
             world.chunks.insert(east_chunk, Arc::new(east));
         }
         world.set_block_id(origin_x, 8, 8, water).unwrap();
         match case {
+            "section_water_drain" | "section_lava_drain" => {
+                let fluid = world.intern_state(BlockState {
+                    name: if case == "section_water_drain" {
+                        "minecraft:water"
+                    } else {
+                        "minecraft:lava"
+                    }
+                    .into(),
+                    properties: BTreeMap::from([("level".into(), "1".into())]),
+                });
+                world.set_block_id(origin_x, 8, 8, fluid).unwrap();
+            }
+            "section_ladder" => {
+                let ladder = world.intern_state(BlockState {
+                    name: "minecraft:ladder".into(),
+                    properties: BTreeMap::from([
+                        ("facing".into(), "east".into()),
+                        ("waterlogged".into(), "false".into()),
+                    ]),
+                });
+                world.set_block_id(origin_x, 8, 8, ladder).unwrap();
+            }
+            "edge_section_water" => {}
+            "edge_section_lava" => {
+                let lava = world.intern_state(BlockState {
+                    name: "minecraft:lava".into(),
+                    properties: BTreeMap::from([("level".into(), "0".into())]),
+                });
+                world.set_block_id(origin_x, 8, 8, lava).unwrap();
+            }
             case if case.starts_with("lava_down_")
                 || case.starts_with("lava_sides_")
                 || case.starts_with("lava_rise_")
@@ -15654,9 +15459,20 @@ pub(crate) mod tests {
                 .unwrap(),
             )));
         }
-        stage.heightmaps.insert(chunk, fixture_maps(16));
+        let mut initial_maps = fixture_maps(if case.starts_with("section_") { 9 } else { 16 });
+        if matches!(case, "section_water_drain" | "section_lava_drain") {
+            let mut heights = [[0; 256]; 4];
+            for kind in [0, 2, 3] {
+                heights[kind][8 + 8 * 16] = 9;
+            }
+            initial_maps.replace_first_available(&heights).unwrap();
+        }
+        stage.heightmaps.insert(chunk, initial_maps);
         if case.starts_with("edge") {
-            stage.heightmaps.insert(east_chunk, fixture_maps(16));
+            stage.heightmaps.insert(
+                east_chunk,
+                fixture_maps(if case.starts_with("edge_section_") { 0 } else { 16 }),
+            );
         }
         stage.set_bubble_tags(Some(Arc::new(
             native_resources::fluid_tags::BubbleColumnTags::new(
@@ -15711,6 +15527,8 @@ pub(crate) mod tests {
             || case.starts_with("lava_dry_")
             || case.starts_with("lava_drain_liquid_")
             || case.starts_with("water_touch_lava_")
+            || case == "section_lava_drain"
+            || case == "edge_section_lava"
         {
             let mut water =
                 BTreeSet::from(["minecraft:water".into(), "minecraft:flowing_water".into()]);
@@ -16122,7 +15940,7 @@ pub(crate) mod tests {
             .poll(chunk, 1)
             .unwrap_or_else(|error| panic!("{case}: {error:#}"))
         {}
-        if case == "edge" {
+        if case == "edge" || case.starts_with("edge_section_") {
             while !stage.poll(east_chunk, 1).unwrap() {}
         }
         let result = stage.finish().unwrap();
@@ -16579,6 +16397,8 @@ pub(crate) mod tests {
             || case.starts_with("marked_lichen_destroy_")
             || case.starts_with("lava_")
             || case.starts_with("water_touch_lava_")
+            || case.starts_with("section_")
+            || case.starts_with("edge_section_")
         {
             for check in &result.light_checks {
                 trace.push(format!("light {},{},{}", check.x, check.y, check.z));
@@ -16643,6 +16463,21 @@ pub(crate) mod tests {
             }
         }
         trace.push(format!("counter {}", result.ticks.next_sub_tick()));
+        if case.starts_with("section_") || case.starts_with("edge_section_") {
+            let watched = if case.starts_with("edge_") { east_chunk } else { chunk };
+            let expected = (watched, 0, case.starts_with("edge_"));
+            assert_eq!(result.light_section_statuses, vec![expected]);
+            let changed_x = if case.starts_with("edge_") { 16 } else { origin_x };
+            assert_ne!(source.block(changed_x, 8, 8), result.world.block(changed_x, 8, 8));
+            let expected_heights = if case.starts_with("edge_") { [9, 0, 9, 9] } else { [0; 4] };
+            assert_eq!(
+                result.heightmaps[&watched].first_available_heights(changed_x, 8),
+                expected_heights,
+            );
+            for (pos, y, nonempty) in &result.light_section_statuses {
+                trace.push(format!("section {},{y},{} {nonempty}", pos.x, pos.z));
+            }
+        }
         if case.starts_with("lava_rise_")
             || case.starts_with("lava_convert_")
             || case.starts_with("kelp_live_")
@@ -17801,7 +17636,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn flowing_water_rejects_unavailable_rules_and_section_deallocation() {
+    fn flowing_water_rejects_unavailable_rules() {
         let (mut stage, _, chunk) = fixture(false);
         let world = Arc::make_mut(&mut stage.world);
         let stone = world.block_id(0, 0, 0).unwrap();
@@ -17832,39 +17667,46 @@ pub(crate) mod tests {
         assert!(stage.finish().is_err());
         assert_eq!(original.block(8, 8, 8).unwrap().properties["level"], "4");
 
-        let (mut stage, _, chunk) = fixture(false);
-        let world = Arc::make_mut(&mut stage.world);
-        let air = world.intern_state(BlockState {
-            name: "minecraft:air".into(),
-            properties: BTreeMap::new(),
-        });
-        let flowing = world.intern_state(BlockState {
-            name: "minecraft:water".into(),
-            properties: BTreeMap::from([("level".into(), "1".into())]),
-        });
-        Arc::make_mut(
-            Arc::make_mut(world.chunks.get_mut(&chunk).unwrap())
-                .sections
-                .get_mut(&0)
-                .unwrap(),
-        )
-        .blocks
-        .as_mut()
-        .unwrap()
-        .fill(air);
-        world.set_block_id(8, 8, 8, flowing).unwrap();
-        let original = Arc::clone(&stage.world);
-        stage.set_fluid_tags(
-            Some(Arc::new(BTreeSet::from([
-                "minecraft:air".into(),
-                "minecraft:water".into(),
-            ]))),
-            Some(Arc::new(BTreeSet::from(["minecraft:lava".into()]))),
+    }
+
+    #[test]
+    fn fluid_and_ladder_postprocessing_records_section_transitions() {
+        for case in [
+            "section_water_drain",
+            "section_lava_drain",
+            "section_ladder",
+            "edge_section_water",
+            "edge_section_lava",
+        ] {
+            let trace = water_spread_trace(case);
+            let status = if case.starts_with("edge_") {
+                "section 1,0,0 true"
+            } else {
+                "section 0,0,0 false"
+            };
+            assert!(trace.iter().any(|line| line == status), "{case}: {trace:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn fluid_and_ladder_section_transitions_match_java() {
+        let actual = java_results_with_args(
+            "GeneratedWaterSpreadPostprocessingOracle",
+            include_str!("../../tests/java/GeneratedWaterSpreadPostprocessingOracle.java"),
+            &["section"],
         );
-        let error = stage.poll(chunk, 1).unwrap_err();
-        assert!(format!("{error:#}").contains("light section allocation update"));
-        assert!(stage.finish().is_err());
-        assert_eq!(original.block(8, 8, 8).unwrap().properties["level"], "1");
+        let expected: Vec<_> = [
+            "section_water_drain",
+            "section_lava_drain",
+            "section_ladder",
+            "edge_section_water",
+            "edge_section_lava",
+        ]
+        .into_iter()
+        .flat_map(water_spread_trace)
+        .collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]

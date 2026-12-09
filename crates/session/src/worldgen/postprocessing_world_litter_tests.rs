@@ -100,9 +100,10 @@ fn setup(
     world.set_block_id(8, 8, 8, source).unwrap();
     world.set_block_id(8, 7, 8, support).unwrap();
     stage.source = Arc::clone(&stage.world);
-    stage
-        .heightmaps
-        .insert(chunk, super::tests::fixture_maps(16));
+    stage.heightmaps.insert(
+        chunk,
+        super::tests::fixture_maps(if isolated { 9 } else { 16 }),
+    );
     let registry = [
         "air",
         "cave_air",
@@ -178,15 +179,82 @@ fn marked_litter_preserves_supported_state_and_removes_unsupported_state() -> Re
     assert!(litter_case("south", 1, 1)?.contains("minecraft:air 1 276"));
     assert!(supported_postprocessing_block(&litter("up", 1)).is_err());
     assert!(supported_postprocessing_block(&litter("south", 5)).is_err());
-    for (support_index, isolated) in [(12, false), (1, true)] {
-        let (mut stage, chunk) = setup("south", 1, support_index, isolated)?;
+    for missing_heightmap in [false, true] {
+        let (mut stage, chunk) = if missing_heightmap {
+            setup("south", 1, 1, true)?
+        } else {
+            setup("south", 1, 12, false)?
+        };
+        if missing_heightmap {
+            stage.heightmap_tags = None;
+        }
         let before = Arc::clone(&stage.world);
         let ticks = stage.region.ticks.clone();
-        assert!(stage.poll(chunk, 1).is_err());
+        assert!(stage.try_poll(chunk, 1).is_err());
         assert!(Arc::ptr_eq(&before, &stage.world));
         assert!(stage.region.ticks == ticks);
-        assert!(stage.finish().is_err());
+        assert!(stage.edits.is_empty());
+        assert!(stage.light_checks.is_empty());
+        assert!(stage.light_section_statuses.is_empty());
     }
+    Ok(())
+}
+
+fn isolated_litter_case(facing: &str, amount: u8) -> Result<String> {
+    let (mut stage, chunk) = setup(facing, amount, 1, true)?;
+    let original = Arc::clone(&stage.source);
+    let ticks = stage.region.ticks.clone();
+    loop {
+        match stage.try_poll(chunk, 1)? {
+            PostprocessingAttempt::Progress { complete: true } => break,
+            PostprocessingAttempt::Progress { complete: false } => {}
+            PostprocessingAttempt::NeedsChunk(pos) => panic!("unexpected missing chunk {pos:?}"),
+        }
+    }
+    let result = stage.finish()?;
+    assert_eq!(result.world.block(8, 8, 8), Some(&support(1)));
+    assert_eq!(original.block(8, 8, 8), Some(&litter(facing, amount)));
+    assert_eq!(result.light_section_statuses, vec![(chunk, 0, false)]);
+    assert!(result.light_checks.is_empty());
+    assert_eq!(
+        result.heightmaps[&chunk].first_available_heights(8, 8),
+        [0; 4]
+    );
+    assert!(result.ticks == ticks);
+    Ok(format!(
+        "S {facing} {amount} minecraft:air {} 276 {} false 0 0 0 {}",
+        result.edits.len(),
+        result.light_checks.len(),
+        LegacyRandom::new(-17).next_int()
+    ))
+}
+
+#[test]
+fn isolated_litter_removal_records_empty_section_without_a_light_check() -> Result<()> {
+    for facing in ["north", "south", "west", "east"] {
+        for amount in 1..=4 {
+            isolated_litter_case(facing, amount)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn isolated_litter_section_status_matches_java() -> Result<()> {
+    let actual = super::tests::java_results_with_args(
+        "GeneratedLeafLitterPostprocessingOracle",
+        include_str!("../../tests/java/GeneratedLeafLitterPostprocessingOracle.java"),
+        &["section"],
+    );
+    let mut expected = Vec::new();
+    for facing in ["north", "south", "west", "east"] {
+        for amount in 1..=4 {
+            expected.push(isolated_litter_case(facing, amount)?);
+        }
+    }
+    assert_eq!(actual, expected);
     Ok(())
 }
 

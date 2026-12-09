@@ -10,6 +10,7 @@ import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LightChunk;
@@ -59,6 +60,15 @@ public class GeneratedTorchSectionLightOracle implements LightChunkGetter, Block
 
     static void drain(LevelLightEngine engine) {
         while (engine.hasLightWork()) engine.runLightUpdates();
+    }
+
+    static void edit(GeneratedTorchSectionLightOracle world, LevelLightEngine engine,
+                     BlockPos pos, BlockState state, Boolean nonempty, boolean check) {
+        if (state == null) world.blocks.remove(pos); else world.blocks.put(pos, state);
+        var chunk = world.chunks.get(new ChunkPos(0, 0));
+        chunk.sources.update(chunk, pos.getX(), pos.getY(), pos.getZ());
+        if (nonempty != null) engine.updateSectionStatus(SectionPos.of(pos), !nonempty);
+        if (check) engine.checkBlock(pos);
     }
 
     static void capture(LevelLightEngine engine, String stage, boolean sky) throws Exception {
@@ -139,6 +149,24 @@ public class GeneratedTorchSectionLightOracle implements LightChunkGetter, Block
         engine.checkBlock(pos);
         drain(engine);
         capture(engine, "torch", sky);
+        var water = Blocks.WATER.defaultBlockState().setValue(LiquidBlock.LEVEL, 1);
+        edit(world, engine, pos, water, null, true);
+        drain(engine);
+        capture(engine, "water", sky);
+        edit(world, engine, pos, null, false, true);
+        drain(engine);
+        capture(engine, "dry", sky);
+        edit(world, engine, pos, Blocks.LAVA.defaultBlockState(), true, true);
+        drain(engine);
+        capture(engine, "lava", sky);
+        edit(world, engine, pos, null, false, true);
+        edit(world, engine, pos, water, true, true);
+        drain(engine);
+        capture(engine, "batched_water", sky);
+        edit(world, engine, pos, null, false, true);
+        edit(world, engine, pos, Blocks.GLASS.defaultBlockState(), true, false);
+        drain(engine);
+        capture(engine, "batched_glass", sky);
         OUT.println("END_RESULT");
     }
 }

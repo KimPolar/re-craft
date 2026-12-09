@@ -45,6 +45,9 @@ public class GeneratedWaterSpreadPostprocessingOracle {
     static CollectingNeighborUpdater updater;
     static GameRules rules;
     static EnvironmentAttributeSystem attributes;
+    static int airChunk = Integer.MIN_VALUE, watchedChunk = Integer.MIN_VALUE;
+    static LevelChunkSection watchedSection;
+    static final List<String> sectionStatuses = new ArrayList<>();
     static void set(Object object,String name,Object value)throws Exception {
         for(Class<?> type=object.getClass();type!=null;type=type.getSuperclass()) {
             try {var field=type.getDeclaredField(name);field.setAccessible(true);field.set(object,value);return;}
@@ -52,7 +55,10 @@ public class GeneratedWaterSpreadPostprocessingOracle {
         }
         throw new NoSuchFieldException(name);
     }
-    static BlockState get(BlockPos p) {return blocks.getOrDefault(p,Blocks.STONE.defaultBlockState());}
+    static BlockState get(BlockPos p) {
+        return blocks.getOrDefault(p,(p.getX()>>4)==airChunk && p.getY()>=0 && p.getY()<16
+            ?Blocks.AIR.defaultBlockState():Blocks.STONE.defaultBlockState());
+    }
     static String sulfurState(BlockState state) {
         if(state.is(Blocks.SULFUR_SPIKE) || state.is(Blocks.POINTED_DRIPSTONE))return
             (state.is(Blocks.POINTED_DRIPSTONE)?"pointed:":"")+state.getValue(SpeleothemBlock.TIP_DIRECTION).getName()
@@ -89,6 +95,12 @@ public class GeneratedWaterSpreadPostprocessingOracle {
         }
         @Override public boolean setBlock(BlockPos p,BlockState state,int flags,int depth){
             var old=get(p);if(old==state)return false;blocks.put(p.immutable(),state);
+            if(watchedSection!=null && (p.getX()>>4)==watchedChunk && (p.getZ()>>4)==0 && p.getY()>=0 && p.getY()<16){
+                boolean before=watchedSection.hasOnlyAir();
+                watchedSection.setBlockState(p.getX()&15,p.getY()&15,p.getZ()&15,state);
+                boolean after=watchedSection.hasOnlyAir();
+                if(before!=after)sectionStatuses.add("section "+watchedChunk+",0,0 "+!after);
+            }
             if(LightEngine.hasDifferentLightProperties(old,state))lightChecks.add(p.immutable());
             if((flags&512)==0)state.onPlace(this,p,old,false);
             if((flags&1)!=0)updater.updateNeighborsAtExceptFromFacing(p,old.getBlock(),null,null);
@@ -447,7 +459,12 @@ public class GeneratedWaterSpreadPostprocessingOracle {
                 for(var initial:List.of(false,true)) for(var tagged:List.of(false,true))
                     scenarios.add("snow_"+kind+"_"+name+"_"+initial+"_"+tagged);
         }
+        if(args.length>0 && args[0].equals("section")){
+            scenarios.clear();scenarios.addAll(List.of("section_water_drain","section_lava_drain","section_ladder","edge_section_water","edge_section_lava"));
+        }
         for(String scenario:scenarios) {
+            airChunk=scenario.startsWith("section_")?0:scenario.startsWith("edge_section_")?1:Integer.MIN_VALUE;
+            watchedChunk=airChunk;watchedSection=null;sectionStatuses.clear();
             bind.invoke(Blocks.STONE.builtInRegistryHolder(),scenario.endsWith("_tagged")?List.of(scenario.startsWith("kelp_live_")?BlockTags.CANNOT_SUPPORT_KELP:BlockTags.CANNOT_SUPPORT_SEAGRASS):List.of());
             bind.invoke(Fluids.WATER.builtInRegistryHolder(),scenario.endsWith("_untagged")?List.of(FluidTags.BUBBLE_COLUMN_CAN_OCCUPY):List.of(FluidTags.WATER,FluidTags.BUBBLE_COLUMN_CAN_OCCUPY));
             bind.invoke(Fluids.LAVA.builtInRegistryHolder(),scenario.equals("lava_touch_basalt_flowing_tag")?List.of():List.of(FluidTags.LAVA));
@@ -464,6 +481,10 @@ public class GeneratedWaterSpreadPostprocessingOracle {
             rules.set(GameRules.WATER_SOURCE_CONVERSION,!scenario.equals("dry_lichen_off")&&!scenario.equals("convert_off")&&!scenario.equals("origin_source_off")&&!scenario.equals("slab_bottom_off")&&!scenario.equals("stair_bottom_off")&&!scenario.equals("fence_off")&&!scenario.equals("wall_off")&&!scenario.equals("ladder_off")&&!scenario.equals("ladder_down_source_off")&&!(scenario.startsWith("down_container_")&&scenario.endsWith("_false")),null);
             rules.set(GameRules.LAVA_SOURCE_CONVERSION,scenario.equals("lava_convert_on")||scenario.equals("lava_convert_on_water"),null);
             blocks.clear();lightChecks.clear();fizzEvents.clear();blocks.put(pos,Blocks.WATER.defaultBlockState());
+            if(scenario.equals("section_water_drain"))blocks.put(pos,Blocks.WATER.defaultBlockState().setValue(LiquidBlock.LEVEL,1));
+            if(scenario.equals("section_lava_drain"))blocks.put(pos,Blocks.LAVA.defaultBlockState().setValue(LiquidBlock.LEVEL,1));
+            if(scenario.equals("section_ladder"))blocks.put(pos,Blocks.LADDER.defaultBlockState().setValue(LadderBlock.FACING,Direction.EAST));
+            if(scenario.equals("edge_section_lava"))blocks.put(pos,Blocks.LAVA.defaultBlockState());
             if(scenario.startsWith("lava_wet_")||scenario.startsWith("lava_dry_")){
                 blocks.put(pos,Blocks.LAVA.defaultBlockState().setValue(LiquidBlock.LEVEL,scenario.endsWith("_drain")?4:0));blocks.put(pos.east(),Blocks.AIR.defaultBlockState());
                 BlockState wet=switch(scenario.replace("lava_dry_","lava_wet_").replace("_target","").replace("_drain","")){
@@ -780,6 +801,16 @@ public class GeneratedWaterSpreadPostprocessingOracle {
                 blocks.put(p,plant);
                 if(!scenario.contains("_orphan"))blocks.put(lower?p.above():p.below(),plant.setValue(DoublePlantBlock.HALF,lower?DoubleBlockHalf.UPPER:DoubleBlockHalf.LOWER));
             }
+            if(watchedChunk!=Integer.MIN_VALUE){
+                watchedSection=new LevelChunkSection(new PalettedContainer<>(Blocks.AIR.defaultBlockState(),
+                    Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY)),null);
+                for(var entry:blocks.entrySet()){
+                    var p=entry.getKey();
+                    if((p.getX()>>4)==watchedChunk && (p.getZ()>>4)==0 && p.getY()>=0 && p.getY()<16)
+                        watchedSection.setBlockState(p.getX()&15,p.getY()&15,p.getZ()&15,entry.getValue());
+                }
+                if(watchedSection.hasOnlyAir()!=scenario.startsWith("edge_"))throw new AssertionError("initial section occupancy");
+            }
             ShortList[] marks={new ShortArrayList()};marks[0].add(ProtoChunk.packOffsetCoordinates(pos));
             set(chunk,"postProcessing",marks);set(chunk,"pendingBlockEntities",new HashMap<BlockPos,CompoundTag>());
             var bt=new LevelChunkTicks<Block>(List.of());var ft=new LevelChunkTicks<Fluid>(List.of());
@@ -832,7 +863,7 @@ public class GeneratedWaterSpreadPostprocessingOracle {
                 var s=get(scenario.equals("wall_on_neighbor")?pos.east(2):pos.above());
                 out.printf("wall_neighbor %s %s %s %s %s %s%n",s.getValue(WallBlock.NORTH),s.getValue(WallBlock.EAST),s.getValue(WallBlock.SOUTH),s.getValue(WallBlock.WEST),s.getValue(WallBlock.UP),s.getValue(WallBlock.WATERLOGGED));
             }
-            if(scenario.startsWith("bubble_")||scenario.startsWith("marked_stair_corner_")||scenario.equals("fence_on_neighbor")||scenario.startsWith("marked_lichen_destroy_")||scenario.startsWith("lava_")||scenario.startsWith("water_touch_lava_"))for(var p:lightChecks)out.printf("light %d,%d,%d%n",p.getX(),p.getY(),p.getZ());
+            if(scenario.startsWith("bubble_")||scenario.startsWith("marked_stair_corner_")||scenario.equals("fence_on_neighbor")||scenario.startsWith("marked_lichen_destroy_")||scenario.startsWith("lava_")||scenario.startsWith("water_touch_lava_")||scenario.startsWith("section_")||scenario.startsWith("edge_section_"))for(var p:lightChecks)out.printf("light %d,%d,%d%n",p.getX(),p.getY(),p.getZ());
             for(var p:fizzEvents)out.printf("fizz %d,%d,%d%n",p.getX(),p.getY(),p.getZ());
             if(scenario.startsWith("water_touch_lava_"))out.printf("reaction 9,7,8 %s%n",BuiltInRegistries.BLOCK.getKey(get(pos.below().east()).getBlock()));
             if(scenario.equals("water_touch_lava_cascade"))out.printf("reaction 7,7,8 %s%n",BuiltInRegistries.BLOCK.getKey(get(pos.below().west()).getBlock()));
@@ -848,6 +879,7 @@ public class GeneratedWaterSpreadPostprocessingOracle {
             for(var tick:ft.pack(100)){var p=tick.pos();out.printf("fluid %s %d,%d,%d %d%n",BuiltInRegistries.FLUID.getKey(tick.type()),p.getX(),p.getY(),p.getZ(),tick.delay());}
             for(var tick:eastFt.pack(100)){var p=tick.pos();out.printf("fluid %s %d,%d,%d %d%n",BuiltInRegistries.FLUID.getKey(tick.type()),p.getX(),p.getY(),p.getZ(),tick.delay());}
             out.println("counter "+counter);
+            for(var status:sectionStatuses)out.println(status);
             if(scenario.startsWith("lava_rise_") || scenario.startsWith("lava_convert_") || scenario.startsWith("kelp_live_"))out.println("random "+nextRandom);
         }
         out.println("END_RESULT");

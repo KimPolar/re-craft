@@ -25,7 +25,9 @@ public class GeneratedLichenPostprocessingOracle {
     static LevelTicks<Block> blockTicks; static LevelTicks<Fluid> fluidTicks;
     static RandomSource random; static int writes,lights; static long counter;
     static GameRules rules; static EnvironmentAttributeSystem attributes;
-    static BlockState get(BlockPos p){return blocks.getOrDefault(p,Blocks.STONE.defaultBlockState());}
+    static boolean isolated; static LevelChunkSection watchedSection;
+    static final List<Boolean> statuses = new ArrayList<>();
+    static BlockState get(BlockPos p){return blocks.getOrDefault(p,isolated?Blocks.AIR.defaultBlockState():Blocks.STONE.defaultBlockState());}
     static void set(Object obj,String name,Object value)throws Exception{
         for(var c=obj.getClass();c!=null;c=c.getSuperclass())try{var f=c.getDeclaredField(name);f.setAccessible(true);f.set(obj,value);return;}catch(NoSuchFieldException ignored){}
         throw new NoSuchFieldException(name);
@@ -44,6 +46,11 @@ public class GeneratedLichenPostprocessingOracle {
         @Override public long nextSubTickCount(){return counter++;}
         @Override public boolean setBlock(BlockPos p,BlockState s,int flags,int depth){
             var old=get(p); if(old==s)return false; if(flags!=276)throw new AssertionError("unexpected flags "+flags);
+            if(watchedSection!=null){
+                boolean before=watchedSection.hasOnlyAir();
+                watchedSection.setBlockState(p.getX()&15,p.getY()&15,p.getZ()&15,s);
+                boolean after=watchedSection.hasOnlyAir();if(before!=after)statuses.add(!after);
+            }
             writes++; if(LightEngine.hasDifferentLightProperties(old,s))lights++; blocks.put(p.immutable(),s); return true;
         }
     }
@@ -66,10 +73,12 @@ public class GeneratedLichenPostprocessingOracle {
         BuiltInRegistries.FLUID.prepareTagReload(new TagLoader.LoadResult<>(Registries.FLUID,Map.of(
             FluidTags.WATER,List.of(Fluids.WATER.builtInRegistryHolder(),Fluids.FLOWING_WATER.builtInRegistryHolder()),
             FluidTags.LAVA,List.of(Fluids.LAVA.builtInRegistryHolder(),Fluids.FLOWING_LAVA.builtInRegistryHolder())))).apply();
+        isolated=args.length>0 && args[0].equals("section");
         out.println("BEGIN_RESULT");
-        for(var mode:List.of("supported","lost_west","lost_one","empty","wet","all","lose_down","lose_up","lose_north","lose_south","lose_west","lose_east","slab_above","slab_below")) {
+        var modes=isolated?List.of("isolated_west","isolated_empty"):List.of("supported","lost_west","lost_one","empty","wet","all","lose_down","lose_up","lose_north","lose_south","lose_west","lose_east","slab_above","slab_below");
+        for(var mode:modes) {
             blocks.clear(); var state=Blocks.GLOW_LICHEN.defaultBlockState();
-            if(!mode.equals("empty") && !mode.startsWith("slab_")) state=state.setValue(MultifaceBlock.getFaceProperty(Direction.WEST),true);
+            if(!mode.equals("empty") && !mode.equals("isolated_empty") && !mode.startsWith("slab_")) state=state.setValue(MultifaceBlock.getFaceProperty(Direction.WEST),true);
             if(mode.equals("slab_above")) state=state.setValue(MultifaceBlock.getFaceProperty(Direction.UP),true);
             if(mode.equals("slab_below")) state=state.setValue(MultifaceBlock.getFaceProperty(Direction.DOWN),true);
             if(mode.equals("lost_one") || mode.equals("all")) state=state.setValue(MultifaceBlock.getFaceProperty(Direction.EAST),true);
@@ -80,6 +89,13 @@ public class GeneratedLichenPostprocessingOracle {
             if(mode.equals("slab_below"))blocks.put(POS.below(),Blocks.STONE_SLAB.defaultBlockState());
             if(mode.startsWith("lost_"))blocks.put(POS.west(),Blocks.AIR.defaultBlockState());
             if(mode.startsWith("lose_"))blocks.put(POS.relative(Direction.byName(mode.substring(5))),Blocks.AIR.defaultBlockState());
+            statuses.clear();watchedSection=null;
+            if(isolated){
+                watchedSection=new LevelChunkSection(new PalettedContainer<>(Blocks.AIR.defaultBlockState(),
+                    Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY)),null);
+                watchedSection.setBlockState(POS.getX(),POS.getY(),POS.getZ(),state);
+                if(watchedSection.hasOnlyAir())throw new AssertionError("initial section is empty");
+            }
             ShortList[] marks={new ShortArrayList()}; marks[0].add(ProtoChunk.packOffsetCoordinates(POS));
             set(chunk,"postProcessing",marks);set(chunk,"pendingBlockEntities",new HashMap<BlockPos,CompoundTag>());
             blockTicks=new LevelTicks<>(p->true);fluidTicks=new LevelTicks<>(p->true);
@@ -88,8 +104,11 @@ public class GeneratedLichenPostprocessingOracle {
             random=RandomSource.create(42);counter=0;writes=0;lights=0;chunk.postProcessGeneration(level);
             state=get(POS); var saved=fs.pack(100); String mask="-";
             if(state.is(Blocks.GLOW_LICHEN)) { var b=new StringBuilder(); for(var dir:new Direction[]{Direction.DOWN,Direction.UP,Direction.NORTH,Direction.SOUTH,Direction.WEST,Direction.EAST}) b.append(state.getValue(MultifaceBlock.getFaceProperty(dir))?'1':'0'); mask=b.toString(); }
-            out.printf("L %s %s %s %d %d %d %d %d %d%n",mode,BuiltInRegistries.BLOCK.getKey(state.getBlock()),mask,
-                bs.pack(100).size(),saved.size(),saved.isEmpty()?-1:saved.get(0).delay(),counter,writes,lights);
+            if(isolated && (!statuses.equals(List.of(false)) || !watchedSection.hasOnlyAir()))
+                throw new AssertionError("section status differs: "+statuses);
+            out.printf("L %s %s %s %d %d %d %d %d %d%s%n",mode,BuiltInRegistries.BLOCK.getKey(state.getBlock()),mask,
+                bs.pack(100).size(),saved.size(),saved.isEmpty()?-1:saved.get(0).delay(),counter,writes,lights,
+                isolated?" section "+statuses.getFirst():"");
         }
         out.println("END_RESULT");
     }

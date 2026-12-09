@@ -82,9 +82,10 @@ fn setup(
     world.set_block_id(8, 8, 8, grass)?;
     world.set_block_id(8, 7, 8, support_state)?;
     stage.source = Arc::clone(&stage.world);
-    stage
-        .heightmaps
-        .insert(chunk, super::tests::fixture_maps(16));
+    stage.heightmaps.insert(
+        chunk,
+        super::tests::fixture_maps(if isolated { 9 } else { 16 }),
+    );
     let registry: BTreeSet<_> = [
         "air",
         "cave_air",
@@ -170,18 +171,76 @@ fn marked_vegetation_uses_active_support_tag_and_guards_missing_inputs() -> Resu
         invalid.properties.insert("extra".into(), "true".into());
         assert!(supported_postprocessing_block(&invalid).is_err());
     }
-    for missing_tag in [false, true] {
+    for missing_heightmap in [false, true] {
         let (mut stage, chunk) = setup("short_grass", "air", false, true)?;
-        if missing_tag {
+        if missing_heightmap {
+            stage.heightmap_tags = None;
+        } else {
             stage.set_vegetation_tags(None);
         }
         let before = Arc::clone(&stage.world);
         let ticks = stage.region.ticks.clone();
-        assert!(stage.poll(chunk, 1).is_err());
+        assert!(stage.try_poll(chunk, 1).is_err());
         assert!(Arc::ptr_eq(&before, &stage.world));
         assert!(stage.region.ticks == ticks);
-        assert!(stage.finish().is_err());
+        assert!(stage.edits.is_empty());
+        assert!(stage.light_checks.is_empty());
+        assert!(stage.light_section_statuses.is_empty());
     }
+    Ok(())
+}
+
+fn isolated_grass_case(plant: &'static str) -> Result<String> {
+    let (mut stage, chunk) = setup(plant, "air", false, true)?;
+    let original = Arc::clone(&stage.source);
+    let ticks = stage.region.ticks.clone();
+    loop {
+        match stage.try_poll(chunk, 1)? {
+            PostprocessingAttempt::Progress { complete: true } => break,
+            PostprocessingAttempt::Progress { complete: false } => {}
+            PostprocessingAttempt::NeedsChunk(pos) => panic!("unexpected missing chunk {pos:?}"),
+        }
+    }
+    let result = stage.finish()?;
+    assert_eq!(result.world.block(8, 8, 8), Some(&state("air")));
+    assert_eq!(original.block(8, 8, 8), Some(&state(plant)));
+    assert_eq!(result.light_section_statuses, vec![(chunk, 0, false)]);
+    assert!(result.light_checks.is_empty());
+    assert_eq!(
+        result.heightmaps[&chunk].first_available_heights(8, 8),
+        [0; 4]
+    );
+    assert!(result.ticks == ticks);
+    Ok(format!(
+        "S {plant} air {} 276 {} false 0 0 0 {}",
+        result.edits.len(),
+        result.light_checks.len(),
+        LegacyRandom::new(-17).next_int()
+    ))
+}
+
+#[test]
+fn isolated_vegetation_removal_records_empty_section_without_a_light_check() -> Result<()> {
+    for plant in ["short_grass", "fern", "dandelion", "poppy"] {
+        isolated_grass_case(plant)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn isolated_vegetation_section_status_matches_java() -> Result<()> {
+    let actual = super::tests::java_results_with_args(
+        "GeneratedShortGrassPostprocessingOracle",
+        include_str!("../../tests/java/GeneratedShortGrassPostprocessingOracle.java"),
+        &["section"],
+    );
+    let expected: Result<Vec<_>> = ["short_grass", "fern", "dandelion", "poppy"]
+        .into_iter()
+        .map(isolated_grass_case)
+        .collect();
+    assert_eq!(actual, expected?);
     Ok(())
 }
 

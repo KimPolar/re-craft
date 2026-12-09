@@ -724,6 +724,59 @@ fn last_torch_section_light_and_saved_queue_match_java() -> Result<()> {
                         sky,
                     ));
                 }
+                for (label, edits) in [
+                    ("water", vec![("water", None, true)]),
+                    ("dry", vec![("air", Some(false), true)]),
+                    ("lava", vec![("lava", Some(true), true)]),
+                    (
+                        "batched_water",
+                        vec![("air", Some(false), true), ("water", Some(true), true)],
+                    ),
+                    (
+                        "batched_glass",
+                        vec![("air", Some(false), true), ("glass", Some(true), false)],
+                    ),
+                ] {
+                    let before = stage.light_checkpoint.as_ref().unwrap().visible.clone();
+                    for (name, status, check) in edits {
+                        let world = Arc::make_mut(&mut stage.world);
+                        let next = world.intern_state(BlockState {
+                            name: format!("minecraft:{name}"),
+                            properties: match name {
+                                "water" => BTreeMap::from([("level".into(), "1".into())]),
+                                "lava" => BTreeMap::from([("level".into(), "0".into())]),
+                                _ => BTreeMap::new(),
+                            },
+                        });
+                        world.set_block_id(position.x, position.y, position.z, next)?;
+                        if let Some(nonempty) = status {
+                            stage.light_section_statuses.push((center, 0, nonempty));
+                        }
+                        if check {
+                            stage.light_checks.push(position);
+                        }
+                    }
+                    if queue {
+                        assert!(terrain.drain_captured_postprocessing_light(
+                            &mut stage,
+                            &engine,
+                            &block_registry,
+                        )?);
+                    } else {
+                        assert!(stage.drain_recorded_light_with_sections(
+                            before,
+                            tracker.active_chunks(),
+                            &sources,
+                            Some(context),
+                        )?);
+                    }
+                    rows.extend(visible_light_rows(
+                        &stage.light_checkpoint.as_ref().unwrap().visible,
+                        stage.light_checkpoint.as_ref().unwrap().queued.as_deref(),
+                        label,
+                        sky,
+                    ));
+                }
                 assert_eq!(rows.len(), java.len());
                 for (index, (actual, expected)) in rows.iter().zip(&java).enumerate() {
                     assert!(

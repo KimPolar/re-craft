@@ -25,7 +25,14 @@ public class GeneratedShortGrassPostprocessingOracle {
     static LevelTicks<Block> blocks;
     static LevelTicks<Fluid> fluids;
     static RandomSource random;
-    static int writes, flags, tickAttempts;
+    static int writes, flags, tickAttempts, lights;
+    static boolean isolated;
+    static LevelChunkSection watchedSection;
+    static final List<Boolean> statuses = new ArrayList<>();
+
+    static BlockState get(BlockPos pos) {
+        return states.getOrDefault(pos, isolated ? Blocks.AIR.defaultBlockState() : Blocks.STONE.defaultBlockState());
+    }
 
     static void set(Object object, String name, Object value) throws Exception {
         for (Class<?> type = object.getClass(); type != null; type = type.getSuperclass()) {
@@ -41,7 +48,7 @@ public class GeneratedShortGrassPostprocessingOracle {
     static class FakeLevel extends ServerLevel {
         FakeLevel() { super(null, null, null, null, null, null, false, 0L, List.of(), false); }
         @Override public BlockState getBlockState(BlockPos pos) {
-            return states.getOrDefault(pos, Blocks.STONE.defaultBlockState());
+            return get(pos);
         }
         @Override public RandomSource getRandom() { return random; }
         @Override public LevelTicks<Block> getBlockTicks() { return blocks; }
@@ -49,6 +56,15 @@ public class GeneratedShortGrassPostprocessingOracle {
         @Override public long getGameTime() { return 100; }
         @Override public long nextSubTickCount() { return tickAttempts++; }
         @Override public boolean setBlock(BlockPos pos, BlockState state, int updateFlags, int depth) {
+            var old = get(pos);
+            if (old == state) return false;
+            if (watchedSection != null) {
+                boolean wasEmpty = watchedSection.hasOnlyAir();
+                watchedSection.setBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15, state);
+                boolean isEmpty = watchedSection.hasOnlyAir();
+                if (wasEmpty != isEmpty) statuses.add(!isEmpty);
+            }
+            if (LightEngine.hasDifferentLightProperties(old, state)) lights++;
             writes++; flags = updateFlags; states.put(pos.immutable(), state); return true;
         }
     }
@@ -58,7 +74,7 @@ public class GeneratedShortGrassPostprocessingOracle {
         @Override public int getMinY() { return 0; }
         @Override public int getHeight() { return 16; }
         @Override public BlockState getBlockState(BlockPos pos) {
-            return states.getOrDefault(pos, Blocks.STONE.defaultBlockState());
+            return get(pos);
         }
     }
     static class FakeUpgrade extends UpgradeData {
@@ -78,6 +94,8 @@ public class GeneratedShortGrassPostprocessingOracle {
         bind.setAccessible(true);
         var supports = List.of(Blocks.STONE, Blocks.AIR, Blocks.DIRT, Blocks.GRASS_BLOCK,
                 Blocks.FARMLAND, Blocks.OAK_LEAVES, Blocks.WATER, Blocks.OAK_SLAB);
+        isolated = args.length > 0 && args[0].equals("section");
+        if (isolated) supports = List.of(Blocks.AIR);
         out.println("BEGIN_RESULT");
         for (var plant : List.of(Blocks.SHORT_GRASS, Blocks.FERN, Blocks.DANDELION, Blocks.POPPY)) {
         var grass = plant.defaultBlockState();
@@ -88,9 +106,17 @@ public class GeneratedShortGrassPostprocessingOracle {
             throw new AssertionError("unsupported vegetation side effects: " + grass);
         }
         for (var support : supports) for (boolean tagged : List.of(false, true)) {
+            if (isolated && tagged) continue;
             bind.invoke(support.builtInRegistryHolder(), tagged ? List.of(BlockTags.SUPPORTS_VEGETATION) : List.of());
             states.clear(); states.put(POS, grass); states.put(POS.below(), support.defaultBlockState());
-            writes = 0; flags = -1; tickAttempts = 0; random = RandomSource.create(-17L);
+            writes = 0; flags = -1; tickAttempts = 0; lights = 0; random = RandomSource.create(-17L);
+            statuses.clear(); watchedSection = null;
+            if (isolated) {
+                watchedSection = new LevelChunkSection(new PalettedContainer<>(Blocks.AIR.defaultBlockState(),
+                    Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY)), null);
+                watchedSection.setBlockState(POS.getX(), POS.getY(), POS.getZ(), grass);
+                if (watchedSection.hasOnlyAir()) throw new AssertionError("initial section is empty");
+            }
             blocks = new LevelTicks<>(p -> true); fluids = new LevelTicks<>(p -> true);
             var blockTicks = new LevelChunkTicks<Block>(); var fluidTicks = new LevelChunkTicks<Fluid>();
             blocks.addContainer(new ChunkPos(0, 0), blockTicks);
@@ -102,6 +128,15 @@ public class GeneratedShortGrassPostprocessingOracle {
             chunk.postProcessGeneration(level);
             var after = states.get(POS);
             if (!after.isAir() && after != grass) throw new AssertionError("short grass state changed");
+            if (isolated) {
+                if (!statuses.equals(List.of(false)) || !watchedSection.hasOnlyAir())
+                    throw new AssertionError("section status differs: " + statuses);
+                out.printf("S %s %s %d %d %d %s %d %d %d %d%n",
+                    BuiltInRegistries.BLOCK.getKey(plant).getPath(), BuiltInRegistries.BLOCK.getKey(after.getBlock()).getPath(),
+                    writes, flags, lights, statuses.getFirst(), tickAttempts, blockTicks.pack(100).size(),
+                    fluidTicks.pack(100).size(), random.nextInt());
+                continue;
+            }
             out.printf("%s %s %s %s %d %d %d %d %d %d%n",
                 BuiltInRegistries.BLOCK.getKey(plant).getPath(), BuiltInRegistries.BLOCK.getKey(support).getPath(), tagged,
                 BuiltInRegistries.BLOCK.getKey(after.getBlock()).getPath(), writes, flags,

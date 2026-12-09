@@ -163,6 +163,16 @@ fn properties(state: &BlockState) -> Option<(u8, u8)> {
             (0, 15)
         }
         "minecraft:soul_fire" if state.properties.is_empty() => (0, 10),
+        "minecraft:weeping_vines" | "minecraft:twisting_vines"
+            if state.properties.len() == 1 && bounded("age", 25).is_some() =>
+        {
+            (0, 0)
+        }
+        "minecraft:weeping_vines_plant" | "minecraft:twisting_vines_plant"
+            if state.properties.is_empty() =>
+        {
+            (0, 0)
+        }
         "minecraft:red_mushroom_block"
         | "minecraft:brown_mushroom_block"
         | "minecraft:mushroom_stem"
@@ -2807,6 +2817,10 @@ mod tests {
         let names = [
             "fire",
             "soul_fire",
+            "weeping_vines",
+            "weeping_vines_plant",
+            "twisting_vines",
+            "twisting_vines_plant",
             "bee_nest",
             "beehive",
             "red_mushroom_block",

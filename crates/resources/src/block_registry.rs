@@ -1235,7 +1235,9 @@ impl GeneratedBlockRegistry {
                 "net/minecraft/world/level/block/CaveVinesBlock" => {
                     Some(StateSchema::CaveVinesHead)
                 }
-                "net/minecraft/world/level/block/KelpBlock" => Some(StateSchema::Age25),
+                "net/minecraft/world/level/block/KelpBlock"
+                | "net/minecraft/world/level/block/WeepingVinesBlock"
+                | "net/minecraft/world/level/block/TwistingVinesBlock" => Some(StateSchema::Age25),
                 "net/minecraft/world/level/block/SmallDripleafBlock" => {
                     Some(StateSchema::SmallDripleaf)
                 }

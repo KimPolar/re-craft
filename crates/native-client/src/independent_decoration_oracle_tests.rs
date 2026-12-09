@@ -50,10 +50,26 @@ fn independent_terrain_and_single_decoration_match_java() -> Result<()> {
 #[ignore = "requires installed Minecraft Java Edition 26.3 and a Java 25 JDK"]
 fn independent_neighbor_decoration_matches_java() -> Result<()> {
     let (game, java, temp, classpath) = prepare_java()?;
-    let seed = 42;
-    let center = ChunkPos { x: 0, z: 0 };
+    for (seed, center) in [
+        (42, ChunkPos { x: 0, z: 0 }),
+        (0, ChunkPos { x: -3, z: 0 }),
+        (-1, ChunkPos { x: 20, z: 19 }),
+    ] {
+        compare_neighbors(&game, &java, temp.path(), &classpath, seed, center)?;
+    }
+    Ok(())
+}
+
+fn compare_neighbors(
+    game: &Path,
+    java: &Path,
+    temp: &Path,
+    classpath: &OsStr,
+    seed: i64,
+    center: ChunkPos,
+) -> Result<()> {
     let (mut batch, mut resources, mut classify, mut resolve) = prepare(FreshGenerationSettings {
-        minecraft_dir: game,
+        minecraft_dir: game.to_path_buf(),
         preset: "minecraft:normal".into(),
         dimension: "minecraft:overworld".into(),
         seed,
@@ -107,15 +123,15 @@ fn independent_neighbor_decoration_matches_java() -> Result<()> {
     // Only the pass order is shared. Java independently generates all 25
     // terrain chunks, biome palettes and decoration inputs.
     let java_output = run_java(
-        &java,
-        temp.path(),
-        &classpath,
+        java,
+        temp,
+        classpath,
         seed,
         center,
         &biome_order,
         &feature_order,
     )
-    .context("Java neighbor decoration")?;
+    .with_context(|| format!("Java neighbor decoration seed {seed} chunk {center:?}"))?;
     compare_baseline_chunk(
         &java_output,
         edge,
@@ -123,7 +139,7 @@ fn independent_neighbor_decoration_matches_java() -> Result<()> {
     )?;
     compare_output(&java_output, center, 2, None, &after, &terrain)?;
     eprintln!(
-        "compared 25 independently generated chunks after 9 feature passes in order {feature_order:?}"
+        "seed {seed} chunk {center:?}: compared 25 independently generated chunks after 9 feature passes in order {feature_order:?}"
     );
     Ok(())
 }

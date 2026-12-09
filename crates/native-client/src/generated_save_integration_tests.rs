@@ -2616,7 +2616,7 @@ fn append_private_terrain_stage(world: &std::path::Path, position: ChunkPos) -> 
     append_private_chunk(world, position, &document)
 }
 
-fn append_private_chunk(
+pub(crate) fn append_private_chunk(
     world: &std::path::Path,
     position: ChunkPos,
     document: &native_persistence::nbt::NamedTag,

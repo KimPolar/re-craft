@@ -1,6 +1,11 @@
 use anyhow::{Context, Result, ensure};
 use native_persistence::nbt::{self, Tag};
+use native_resources::packs::ResourceId;
+use native_session::worldgen::saved_structure_starts::{
+    RestoredStructurePiece, RestoredStructureStart, restore_saved_structure_starts_with_templates,
+};
 use native_session::worldgen::shipwreck::SavedShipwreckPiece;
+use native_world::loaded::ChunkPos;
 use serde_json::Value;
 use std::{path::PathBuf, process::Command};
 
@@ -120,6 +125,60 @@ fn shipwreck_piece_nbt_and_reload_match_java() -> Result<()> {
             &initial,
             if i & 1 != 0 { [33, 8, 13] } else { [7, 4, 5] },
         )?;
+        let id = ResourceId::parse("minecraft:shipwreck")?;
+        let original = Tag::Compound(vec![
+            ("id".into(), Tag::String("minecraft:shipwreck".into())),
+            ("ChunkX".into(), Tag::Int(-4)),
+            ("ChunkZ".into(), Tag::Int(4)),
+            ("references".into(), Tag::Int(2)),
+            (
+                "Children".into(),
+                Tag::List {
+                    element_type: nbt::TagType::Compound,
+                    values: vec![initial.clone()],
+                },
+            ),
+            ("custom".into(), Tag::Int(123)),
+        ]);
+        let starts = Tag::Compound(vec![("minecraft:shipwreck".into(), original.clone())]);
+        let size = if i & 1 != 0 { [33, 8, 13] } else { [7, 4, 5] };
+        let mut reads = 0;
+        let restored = restore_saved_structure_starts_with_templates(
+            ChunkPos { x: -4, z: 4 },
+            Some(&starts),
+            |_| Ok(Some(serde_json::json!({"type":"minecraft:shipwreck"}))),
+            |template| {
+                ensure!(
+                    *template == ResourceId::parse("minecraft:shipwreck/with_mast")?,
+                    "unexpected shipwreck template"
+                );
+                reads += 1;
+                Ok(Some(size))
+            },
+        )?;
+        assert_eq!(reads, 1);
+        let RestoredStructureStart::Present {
+            pieces,
+            original: retained,
+            references,
+            ..
+        } = &restored[&id]
+        else {
+            anyhow::bail!("shipwreck start is missing")
+        };
+        assert_eq!(retained, &original);
+        assert_eq!(*references, 2);
+        let [RestoredStructurePiece::Shipwreck(piece)] = pieces.as_slice() else {
+            anyhow::bail!("shipwreck piece is missing")
+        };
+        assert_eq!(
+            canonical(piece.to_tag()?),
+            canonical(java_loaded.clone()),
+            "restored case {i}"
+        );
+        let terrain = restored[&id].terrain_pieces()?;
+        assert_eq!(terrain.len(), 1);
+        assert_eq!(terrain[0].bounds, piece.bounds);
         std::fs::write(
             temp.path().join(format!("rust-{i}.nbt")),
             nbt::write(&nbt::NamedTag {

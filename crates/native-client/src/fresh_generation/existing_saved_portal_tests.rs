@@ -110,6 +110,7 @@ fn saved_portal_filter_and_updates_preserve_the_original_piece() -> Result<()> {
         ocean_ruins: BTreeMap::new(),
         generated: BTreeMap::new(),
         portals: BTreeMap::from([(key.clone(), original.clone())]),
+        shipwrecks: BTreeMap::new(),
         order: vec![(id, vec![key.clone()])],
     };
     assert!(plan.planned().is_err());
@@ -187,6 +188,7 @@ fn mixed_saved_and_generated_starts_keep_order_and_commit_atomically() -> Result
         mineshafts: BTreeMap::new(),
         ocean_ruins: BTreeMap::new(),
         portals: BTreeMap::new(),
+        shipwrecks: BTreeMap::new(),
         generated: BTreeMap::from([(
             generated_key.clone(),
             PreparedStructureStart::Simple(generated.clone()),
@@ -399,6 +401,7 @@ pub(super) fn exercise_captured_portal_execution(
         ocean_ruins: BTreeMap::new(),
         generated: BTreeMap::new(),
         portals: BTreeMap::from([(key.clone(), portal)]),
+        shipwrecks: BTreeMap::new(),
         order: vec![(id.clone(), vec![key.clone()])],
     };
     let mut biomes = generator.generator.biome_neighborhood()?;

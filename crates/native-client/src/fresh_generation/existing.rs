@@ -438,6 +438,23 @@ fn ruined_portal_may_touch_chunk(
     })
 }
 
+/// Shipwrecks use the base no-op after-place hook. A piece outside this
+/// chunk does not consume placement randomness or mutate its saved state.
+fn shipwreck_may_touch_chunk(
+    target: native_world::loaded::ChunkPos,
+    pieces: &[native_session::worldgen::saved_structure_starts::RestoredStructurePiece],
+) -> Result<bool> {
+    use native_session::worldgen::saved_structure_starts::RestoredStructurePiece;
+    saved_pieces_may_touch_chunk(target, pieces, |piece| match piece {
+        RestoredStructurePiece::Shipwreck(piece) => Ok(piece.bounds),
+        _ => bail!("shipwreck contains another structure piece type"),
+    })
+}
+
+fn shipwreck_height_is_stable(start: &native_session::worldgen::shipwreck::PreparedStart) -> bool {
+    start.height_adjusted || native_resources::shipwreck::too_big_for_region(start.template.size)
+}
+
 #[derive(Clone)]
 struct ResumedTreasureStart {
     source: Arc<NamedTag>,
@@ -544,6 +561,7 @@ struct SavedStructurePlan {
     mineshafts: BTreeMap<SavedStructureKey, ResumedMineshaftStart>,
     ocean_ruins: BTreeMap<SavedStructureKey, ResumedOceanStart>,
     portals: BTreeMap<SavedStructureKey, native_session::worldgen::ruined_portal::PreparedStart>,
+    shipwrecks: BTreeMap<SavedStructureKey, native_session::worldgen::shipwreck::PreparedStart>,
     generated: BTreeMap<SavedStructureKey, native_session::worldgen::PreparedStructureStart>,
     order: Vec<(ResourceId, Vec<SavedStructureKey>)>,
 }
@@ -564,6 +582,7 @@ impl SavedStructurePlan {
             || !self.starts.is_empty()
             || !self.ocean_ruins.is_empty()
             || !self.portals.is_empty()
+            || !self.shipwrecks.is_empty()
             || !self.generated.is_empty()
             || self.schedule.is_none()
         {
@@ -669,12 +688,13 @@ impl SavedStructurePlan {
     }
 
     fn needs_shipwreck(&self) -> bool {
-        self.generated.values().any(|start| {
-            matches!(
-                start,
-                native_session::worldgen::PreparedStructureStart::Shipwreck(_)
-            )
-        })
+        !self.shipwrecks.is_empty()
+            || self.generated.values().any(|start| {
+                matches!(
+                    start,
+                    native_session::worldgen::PreparedStructureStart::Shipwreck(_)
+                )
+            })
     }
 
     /// Prepare complete source revisions before committing any changed start.
@@ -718,6 +738,7 @@ impl SavedStructurePlan {
             self.mineshafts.is_empty()
                 && self.ocean_ruins.is_empty()
                 && self.portals.is_empty()
+                && self.shipwrecks.is_empty()
                 && self.generated.is_empty(),
             "mixed structure plan requires mixed placement"
         );
@@ -784,7 +805,8 @@ impl SavedStructurePlan {
                         !self.starts.contains_key(key)
                             && !self.mineshafts.contains_key(key)
                             && !self.ocean_ruins.contains_key(key)
-                            && !self.portals.contains_key(key),
+                            && !self.portals.contains_key(key)
+                            && !self.shipwrecks.contains_key(key),
                         "generated and saved structure starts conflict"
                     );
                     starts.push(start.planned());
@@ -795,20 +817,26 @@ impl SavedStructurePlan {
                     self.mineshafts.get(key),
                     self.ocean_ruins.get(key),
                     self.portals.get(key),
+                    self.shipwrecks.get(key),
                 ) {
-                    (Some(start), None, None, None) => {
+                    (Some(start), None, None, None, None) => {
                         starts.push(PlannedStructureStart::Simple(&start.placement));
                     }
-                    (None, Some(start), None, None) => {
+                    (None, Some(start), None, None, None) => {
                         starts.push(PlannedStructureStart::Mineshaft(&start.placement));
                     }
-                    (None, None, Some(start), None) => {
+                    (None, None, Some(start), None, None) => {
                         starts.push(PlannedStructureStart::OceanRuin(&start.placement));
                     }
-                    (None, None, None, Some(start)) => {
+                    (None, None, None, Some(start), None) => {
                         starts.push(PlannedStructureStart::RuinedPortal(start));
                     }
-                    (None, None, None, None) => bail!("planned saved structure start is missing"),
+                    (None, None, None, None, Some(start)) => {
+                        starts.push(PlannedStructureStart::Shipwreck(start));
+                    }
+                    (None, None, None, None, None) => {
+                        bail!("planned saved structure start is missing")
+                    }
                     _ => bail!("saved structure start has conflicting types"),
                 }
             }
@@ -853,6 +881,16 @@ impl SavedStructurePlan {
                                     && original.point == updated.point
                                     && original.terrain_adjustment == updated.terrain_adjustment
                                     && original.piece == updated.piece
+                                    && Arc::ptr_eq(&original.template, &updated.template)))
+                        || matches!(value, PreparedStructureStart::Shipwreck(updated)
+                            if self.shipwrecks.get(key).is_some_and(|original|
+                                shipwreck_height_is_stable(original)
+                                    && original.height_adjusted == updated.height_adjusted
+                                    && original.chunk == updated.chunk
+                                    && original.generation_point == updated.generation_point
+                                    && original.terrain_adjustment == updated.terrain_adjustment
+                                    && original.piece == updated.piece
+                                    && original.bounds == updated.bounds
                                     && Arc::ptr_eq(&original.template, &updated.template))),
                     "structure update type differs"
                 );
@@ -883,6 +921,9 @@ impl SavedStructurePlan {
                     // Portal pieces do not mutate while being placed. They
                     // are reconstructed from the captured source on retry.
                     PreparedStructureStart::RuinedPortal(_) => {}
+                    // Stable shipwrecks retain their original piece state
+                    // when placement reaches another chunk.
+                    PreparedStructureStart::Shipwreck(_) => {}
                     _ => unreachable!("validated structure update"),
                 }
             }
@@ -9776,6 +9817,7 @@ impl PreparedExistingGenerator {
                 && plan.mineshafts.is_empty()
                 && plan.ocean_ruins.is_empty()
                 && plan.portals.is_empty()
+                && plan.shipwrecks.is_empty()
                 && plan.generated.is_empty();
             let no_structure_effect = no_structures
                 || plan.only_disjoint_saved_mineshafts(position, &mut self.resources)?;
@@ -9786,12 +9828,13 @@ impl PreparedExistingGenerator {
             } else {
                 #[cfg(debug_assertions)]
                 bail!(
-                    "interrupted feature pass needs structure placement at {position:?}: {:?} (saved treasure {}, mineshafts {}, ocean ruins {}, portals {}, generated {})",
+                    "interrupted feature pass needs structure placement at {position:?}: {:?} (saved treasure {}, mineshafts {}, ocean ruins {}, portals {}, shipwrecks {}, generated {})",
                     plan.order,
                     plan.starts.len(),
                     plan.mineshafts.len(),
                     plan.ocean_ruins.len(),
                     plan.portals.len(),
+                    plan.shipwrecks.len(),
                     plan.generated.len()
                 );
                 #[cfg(not(debug_assertions))]
@@ -10424,6 +10467,7 @@ impl PreparedExistingGenerator {
                 mineshafts: BTreeMap::new(),
                 ocean_ruins: BTreeMap::new(),
                 portals: BTreeMap::new(),
+                shipwrecks: BTreeMap::new(),
                 generated: BTreeMap::new(),
                 order: Vec::new(),
             });
@@ -10458,6 +10502,7 @@ impl PreparedExistingGenerator {
         let mut mineshafts = BTreeMap::new();
         let mut ocean_ruins = BTreeMap::new();
         let mut portals = BTreeMap::new();
+        let mut shipwrecks = BTreeMap::new();
         let mut generated = BTreeMap::new();
         let mut order = Vec::new();
         for entry in schedule.steps().iter().flatten() {
@@ -10654,6 +10699,34 @@ impl PreparedExistingGenerator {
                         keys.push(key);
                         continue;
                     }
+                    if let [RestoredStructurePiece::Shipwreck(piece)] = pieces.as_slice() {
+                        if !shipwreck_may_touch_chunk(
+                            native_world::loaded::ChunkPos {
+                                x: target.x,
+                                z: target.z,
+                            },
+                            pieces,
+                        )? {
+                            continue;
+                        }
+                        let placement =
+                            native_session::worldgen::shipwreck::PreparedStart::from_saved_piece(
+                                &mut self.resources,
+                                [source.x, source.z],
+                                *adjustment,
+                                piece,
+                            )?;
+                        ensure!(
+                            shipwreck_height_is_stable(&placement),
+                            "saved shipwreck requires height adjustment state retention"
+                        );
+                        ensure!(
+                            shipwrecks.insert(key.clone(), placement).is_none(),
+                            "duplicate saved shipwreck reference"
+                        );
+                        keys.push(key);
+                        continue;
+                    }
                     let [RestoredStructurePiece::BuriedTreasure(bounds)] = pieces.as_slice() else {
                         let kind = match &pieces[0] {
                             RestoredStructurePiece::BuriedTreasure(_) => "buried_treasure",
@@ -10662,6 +10735,7 @@ impl PreparedExistingGenerator {
                             RestoredStructurePiece::Jigsaw(_) => "jigsaw",
                             RestoredStructurePiece::RuinedPortal(_) => "ruined_portal",
                             RestoredStructurePiece::OceanRuin(_) => "ocean_ruin",
+                            RestoredStructurePiece::Shipwreck(_) => "shipwreck",
                         };
                         bail!(
                             "saved structure decoration type is not supported: {}:{} at {},{} ({kind}, {} pieces)",
@@ -10704,6 +10778,7 @@ impl PreparedExistingGenerator {
             mineshafts,
             ocean_ruins,
             portals,
+            shipwrecks,
             generated,
             order,
         })
@@ -11938,7 +12013,8 @@ impl PreparedExistingGenerator {
             .is_some_and(|plan| !plan.generated.is_empty())
             || needs_mineshaft
             || needs_ocean
-            || needs_portal;
+            || needs_portal
+            || needs_shipwreck;
         let mut staged_placement = placement.clone();
         if needs_ocean || needs_jigsaw {
             *staged_placement
@@ -15326,6 +15402,10 @@ mod saved_light_test;
 mod saved_portal_tests;
 
 #[cfg(test)]
+#[path = "existing_saved_shipwreck_tests.rs"]
+mod saved_shipwreck_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use native_persistence::nbt::{JavaString, TagType};
@@ -16552,6 +16632,7 @@ mod tests {
             mineshafts: BTreeMap::from([(key.clone(), resumed)]),
             ocean_ruins: BTreeMap::new(),
             portals: BTreeMap::new(),
+            shipwrecks: BTreeMap::new(),
             generated: BTreeMap::new(),
             order: vec![(id.clone(), vec![key.clone()])],
         };

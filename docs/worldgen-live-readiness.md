@@ -9,6 +9,20 @@
 포털 한 조각의 비교이며, Java가 독립적으로 생성한 지형이나 전체 월드·플레이의
 동일성을 검증한 것은 아니다.
 
+저장된 난파선 구조물 시작점은 원본 NBT를 보존하면서 활성 템플릿으로 복원한다.
+Java가 다시 읽을 때 오래된 경계 상자를 재계산하는 동작을 포함해 32가지 조각
+조건을 비교했다. 원본이 이미 높이를 조정했거나 Java가 크기 때문에 추가 조정을
+생략하는 경우에는 인접 청크의 특징 생성 계획에 난파선을 포함한다. 다른 높이
+조정이 필요한 조각은 변경된 구조물 상태를 안전하게 이어받을 수 있을 때까지
+거부한다. Java의 실제 구조물 시작점과 기록용 조각으로 1,152개의 청크 경계에서
+조각 호출과 난수 소비를 비교했다.
+
+설치된 난파선 템플릿과 합성 지형으로 생성한 임시 지역 파일을 Java에서 다시 읽고
+쓴 뒤 Rust에서 조각과 배치 준비 상태를 복원했다. 별도로 복사한 시험 월드에
+합성 시작점을 추가해 저장 난파선의 생성 계획과 활성 리소스 준비를 검사했다.
+이 검사는 실제 자연 지형의 전체 난파선 배치나 플레이 중 청크 게시·저장을
+Java와 비교한 결과는 아니다.
+
 기존 조명에 등록된 청크에서 자수정 정동이 마른 또는 물에 잠긴 자수정 봉오리·
 송이를 공기로 바꿀 때 해당 위치의 조명을 다시 계산한다. 네 종류, 여섯 방향과
 물 잠김을 조합한 48개 상태를 검사했고, 일반 조명 12조건과 저장된 조명 8조건에서
@@ -965,6 +979,18 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin nativ
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib section_postprocessing_feature_light_matches_java -- --ignored
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib converted_mushroom_writes_match_java -- --ignored
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib proto_mushroom_tests::unlit_proto_mushroom_ -- --ignored
+```
+
+저장된 난파선 조각·지역 파일과 청크 경계 동작은 설치된 26.3과 Java 25로 다음처럼
+검사한다. `captured_saved_shipwreck_plan_uses_copied_world`에는
+`target/region-test-temp` 아래에 있는 전용 월드 경로를 환경 변수
+`RECRAFT_SAVED_SHIPWRECK_TEST_WORLD`로 지정한다. 검사는 복사본만 수정한다.
+
+```powershell
+cargo test --locked --target x86_64-pc-windows-msvc -p native-session --test vanilla_shipwreck_piece_nbt -- --ignored
+cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib fresh_batch_decorates_installed_shipwreck_template -- --ignored
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client saved_shipwreck_clip_and_randomness_match_java -- --ignored
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client captured_saved_shipwreck_plan_uses_copied_world -- --ignored
 ```
 
 `converted_feature_input_heightmaps_match_java`는 설치된 26.3과 Java 25를 사용해

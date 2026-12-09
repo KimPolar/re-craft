@@ -19,6 +19,10 @@ mod saved_piece;
 pub use placement::{DataMarker, ShipwreckPlacementWorld};
 pub use saved_piece::SavedShipwreckPiece;
 
+#[cfg(test)]
+#[path = "shipwreck_restore_tests.rs"]
+mod restore_tests;
+
 #[derive(Clone)]
 pub struct PreparedStart {
     pub chunk: [i32; 2],
@@ -34,6 +38,35 @@ pub struct PreparedStart {
 impl PreparedStart {
     pub fn saved_piece_tag(&self) -> Result<native_persistence::nbt::Tag> {
         SavedShipwreckPiece::capture(self)?.to_tag()
+    }
+
+    /// Rebuild placement state from a saved piece and the active template.
+    /// A saved start has no generation point; placement uses the piece state.
+    pub fn from_saved_piece(
+        provider: &mut impl ResourceProvider,
+        chunk: [i32; 2],
+        terrain_adjustment: TerrainAdjustment,
+        saved: &SavedShipwreckPiece,
+    ) -> Result<Self> {
+        let id = ResourceId::parse(&saved.piece.template)?;
+        let template = StructureTemplate::load(provider, &id)?
+            .context("saved shipwreck template is missing")?;
+        ensure!(
+            template.data_version == Some(5023),
+            "unsupported saved shipwreck template version"
+        );
+        let checked = SavedShipwreckPiece::from_tag(&saved.to_tag()?, template.size)?;
+        ensure!(checked == *saved, "saved shipwreck template size changed");
+        let loaded = checked.after_java_reload()?;
+        Ok(Self {
+            chunk,
+            generation_point: loaded.bounds.min,
+            terrain_adjustment,
+            piece: loaded.piece,
+            template: Arc::new(template),
+            bounds: loaded.bounds,
+            height_adjusted: loaded.height_adjusted,
+        })
     }
 
     /// Serialize a fresh start and its piece; this does not authorize a world save.

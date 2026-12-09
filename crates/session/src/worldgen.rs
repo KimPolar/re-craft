@@ -12602,6 +12602,59 @@ mod tests {
                                     ),
                                     canonical_nbt(batch.structure_data(pos)?)
                                 );
+                                if pos == source {
+                                    use super::saved_structure_starts::{
+                                        RestoredStructurePiece, RestoredStructureStart,
+                                        restore_saved_structure_starts_with_templates,
+                                    };
+                                    let expected = &batch
+                                        .shipwreck_starts(source)
+                                        .context("generated shipwreck start missing")?[&structure];
+                                    let expected_piece =
+                                        super::shipwreck::SavedShipwreckPiece::capture(expected)?
+                                            .after_java_reload()?;
+                                    let template_id = ResourceId::parse(&expected.piece.template)?;
+                                    let starts = chunk
+                                        .value
+                                        .get("structures")
+                                        .and_then(|value| value.get("starts"))
+                                        .context("saved shipwreck starts missing")?;
+                                    let restored = restore_saved_structure_starts_with_templates(
+                                        pos,
+                                        Some(starts),
+                                        |id| {
+                                            ensure!(id == &structure, "unexpected structure");
+                                            Ok(Some(json!({"type":"minecraft:shipwreck"})))
+                                        },
+                                        |id| {
+                                            ensure!(
+                                                id == &template_id,
+                                                "unexpected shipwreck template"
+                                            );
+                                            Ok(Some(expected.template.size))
+                                        },
+                                    )?;
+                                    let RestoredStructureStart::Present { pieces, .. } =
+                                        &restored[&structure]
+                                    else {
+                                        anyhow::bail!("saved shipwreck start missing")
+                                    };
+                                    let [RestoredStructurePiece::Shipwreck(piece)] = pieces.as_slice()
+                                    else {
+                                        anyhow::bail!("saved shipwreck piece missing")
+                                    };
+                                    assert_eq!(piece, &expected_piece);
+                                    let resumed = super::shipwreck::PreparedStart::from_saved_piece(
+                                        &mut data.vanilla,
+                                        [pos.x, pos.z],
+                                        expected.terrain_adjustment,
+                                        piece,
+                                    )?;
+                                    assert_eq!(
+                                        super::shipwreck::SavedShipwreckPiece::capture(&resumed)?,
+                                        expected_piece
+                                    );
+                                }
                                 let sections =
                                     native_persistence::palette::decode_sections(&chunk.value)?;
                                 for y in 0..height {

@@ -27,6 +27,7 @@ pub enum RestoredStructurePiece {
     Jigsaw(SavedJigsawPiece),
     RuinedPortal(super::ruined_portal::SavedRuinedPortalPiece),
     OceanRuin(super::ocean_ruin::SavedOceanRuinPiece),
+    Shipwreck(super::shipwreck::SavedShipwreckPiece),
 }
 
 impl RestoredStructurePiece {
@@ -38,6 +39,7 @@ impl RestoredStructurePiece {
             Self::Jigsaw(piece) => piece.piece.bounds,
             Self::RuinedPortal(piece) => piece.bounds,
             Self::OceanRuin(piece) => piece.bounds,
+            Self::Shipwreck(piece) => piece.bounds,
         }
     }
 }
@@ -436,6 +438,7 @@ pub fn restore_saved_structure_starts_with_templates(
                     | "jigsaw"
                     | "ruined_portal"
                     | "ocean_ruin"
+                    | "shipwreck"
             ),
             "unsupported saved structure type {}",
             kind.path
@@ -452,7 +455,7 @@ pub fn restore_saved_structure_starts_with_templates(
                     RestoredStructurePiece::Mineshaft(SavedMineshaftPiece::from_tag(value)?)
                 }
                 "jigsaw" => RestoredStructurePiece::Jigsaw(SavedJigsawPiece::from_tag(value)?),
-                "ruined_portal" | "ocean_ruin" => {
+                "ruined_portal" | "ocean_ruin" | "shipwreck" => {
                     let Some(Tag::String(name)) = field(value, "Template")? else {
                         bail!("saved {} template is missing", kind.path)
                     };
@@ -472,9 +475,14 @@ pub fn restore_saved_structure_starts_with_templates(
                         RestoredStructurePiece::RuinedPortal(
                             super::ruined_portal::SavedRuinedPortalPiece::from_tag(value, size)?,
                         )
-                    } else {
+                    } else if kind.path == "ocean_ruin" {
                         RestoredStructurePiece::OceanRuin(
                             super::ocean_ruin::SavedOceanRuinPiece::from_tag(value, size)?,
+                        )
+                    } else {
+                        RestoredStructurePiece::Shipwreck(
+                            super::shipwreck::SavedShipwreckPiece::from_tag(value, size)?
+                                .after_java_reload()?,
                         )
                     }
                 }

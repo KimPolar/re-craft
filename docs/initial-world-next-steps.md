@@ -15,6 +15,7 @@ Java 측은 설치된 클라이언트의 기본 태그와 실제 지형·장식 
 
 ```powershell
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_terrain_and_single_decoration_match_java -j 2 -- --ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_neighbor_decoration_matches_java -j 2 -- --ignored --nocapture
 ```
 
 기존 Java 지형 검사에서는 표면 규칙의 바이옴을 미캐시 기후 검색으로 직접
@@ -23,7 +24,15 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin nativ
 `WorldGenRegion`은 생성된 청크의 바이옴 팔레트를 사용하므로, Java 검사도
 동일한 바이옴 생성 순서로 팔레트를 만들고 이를 조회하도록 수정했다. 수정 후
 이 청크를 포함한 노이즈·표면·동굴 단계 비교가 통과했다. 위의 독립 장식
-비교는 이 보정 전 결과이므로 수정된 비교 도구로 다시 확인해야 한다.
+비교도 같은 보정을 적용해 세 조건을 다시 검사했으며, 블록·바이옴·후처리
+표시·예약 틱이 계속 일치했다.
+
+같은 시드 `42`의 `(0, 0)` 주변 9개 청크에서 `FEATURES`를 차례로 실행한 뒤,
+영향 범위 25개 청크의 블록 2,457,600개와 바이옴 38,400개, 후처리 표시의 순서,
+블록·유체 예약 틱을 Java와 비교했다. 이웃 `(2, 0)`은 장식 전 블록 98,304개도
+비교했다. Java와 Rust는 바이옴·장식 작업 순서만 공유하고 지형과 바이옴, 장식은
+각각 생성했다. Java 검사에서는 필요한 바이옴과 지형을 장식 전에 준비하므로,
+가능한 모든 병렬 실행 순서나 구조물·조명·엔티티·실제 게임의 저장은 검증하지 않았다.
 
 2026-12-03 구조물을 켠 시드 `-1`의 자연 지형에서 폐허 포털 시작 청크
 `(20, 19)`를 생성하고, 실제 `FEATURES` 단계의 포털 배치 직전과 직후를

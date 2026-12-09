@@ -30,7 +30,7 @@ import net.minecraft.world.level.DataPackConfig;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.ticks.WorldGenTickAccess;
 
-/** Run one vanilla FEATURES step over independently generated protochunks.
+/** Run vanilla FEATURES steps over independently generated protochunks.
  * The proxy deliberately rejects unsupported world callbacks; this fixture
  * does not start a server, place structures, or claim complete world support.
  */
@@ -40,7 +40,7 @@ public class IndependentDecorationOracle {
     // operations from the explicitly handled world callbacks below.
     static final Set<String> supportedDefaults = Set.of(
             "getMinSectionY", "getMaxSectionY", "getSectionIndex", "getSectionIndexFromSectionY",
-            "getSectionsCount", "getMaxY", "isOutsideBuildHeight", "isEmptyBlock",
+            "getSectionsCount", "getMaxY", "isOutsideBuildHeight", "isInsideBuildHeight", "isEmptyBlock", "isWaterAt",
             "setBlockAndUpdate", "getHeightmapPos", "scheduleTick", "createTick");
     static java.io.PrintStream output;
 
@@ -131,6 +131,27 @@ public class IndependentDecorationOracle {
         Bootstrap.bootStrap();
         long seed = Long.parseLong(args[1]);
         int cx = Integer.parseInt(args[2]), cz = Integer.parseInt(args[3]);
+        var center = new ChunkPos(cx, cz);
+        int biomeCount = Integer.parseInt(args[4]);
+        int index = 5;
+        var biomeOrder = new ArrayList<ChunkPos>();
+        for (int n = 0; n < biomeCount; n++)
+            biomeOrder.add(new ChunkPos(Integer.parseInt(args[index++]), Integer.parseInt(args[index++])));
+        int featureCount = Integer.parseInt(args[index++]);
+        var order = new ArrayList<ChunkPos>();
+        for (int n = 0; n < featureCount; n++)
+            order.add(new ChunkPos(Integer.parseInt(args[index++]), Integer.parseInt(args[index++])));
+        if (index != args.length || (featureCount != 1 && featureCount != 9))
+            throw new IllegalArgumentException("invalid generation order");
+        int radius = featureCount == 1 ? 1 : 2;
+        int biomeRadius = radius + 1;
+        if (biomeOrder.size() != (biomeRadius * 2 + 1) * (biomeRadius * 2 + 1)
+                || new HashSet<>(biomeOrder).size() != biomeOrder.size()
+                || new HashSet<>(order).size() != featureCount
+                || biomeOrder.stream().anyMatch(pos -> Math.abs(pos.x() - cx) > biomeRadius || Math.abs(pos.z() - cz) > biomeRadius)
+                || order.stream().anyMatch(pos -> Math.abs(pos.x() - cx) > 1 || Math.abs(pos.z() - cz) > 1)
+                || (featureCount == 1 && !order.get(0).equals(center)))
+            throw new IllegalArgumentException("invalid generation positions");
         var repo = ServerPacksSource.createPackRepository(Path.of(args[0]), new DirectoryValidator(path -> false));
         MinecraftServer.configurePackRepository(repo,
                 new WorldDataConfiguration(new DataPackConfig(List.of("vanilla"), List.of()), FeatureFlags.DEFAULT_FLAGS),
@@ -147,7 +168,6 @@ public class IndependentDecorationOracle {
             var settings = generator.generatorSettings().value();
             var random = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), seed, settings);
             var resolver = generator.getBiomeSource().createUncachedResolver(random);
-            var biomeManager = new BiomeManager(resolver, BiomeManager.obfuscateSeed(seed));
             var plains = lookup.lookupOrThrow(Registries.BIOME).getOrThrow(Biomes.PLAINS);
             var ids = new IdMapper<Holder<Biome>>();
             lookup.lookupOrThrow(Registries.BIOME).listElements().forEach(ids::add);
@@ -159,12 +179,26 @@ public class IndependentDecorationOracle {
             var picker = (Aquifer.FluidPicker) (x, y, z) -> y < Math.min(-54, settings.seaLevel())
                     ? new Aquifer.FluidStatus(-54, Blocks.LAVA.defaultBlockState())
                     : new Aquifer.FluidStatus(settings.seaLevel(), settings.defaultFluid());
-            var chunks = new HashMap<ChunkPos, ProtoChunk>();
-            for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) {
-                var pos = new ChunkPos(cx + dx, cz + dz);
+            var biomeChunks = new HashMap<ChunkPos, ProtoChunk>();
+            for (var pos : biomeOrder) {
                 var c = new ProtoChunk(pos, UpgradeData.EMPTY, height, factory, null);
-                chunks.put(pos, c);
                 c.fillBiomesFromNoise(resolver);
+                c.setPersistedStatus(ChunkStatus.BIOMES);
+                biomeChunks.put(pos, c);
+            }
+            // Both surface generation and FEATURES use WorldGenRegion's
+            // stored biome palettes. The resolver's tie-breaking is stateful.
+            var biomeManager = new BiomeManager((x, y, z) -> {
+                var pos = new ChunkPos(Math.floorDiv(x, 4), Math.floorDiv(z, 4));
+                var c = biomeChunks.get(pos);
+                if (c == null) throw new AssertionError("missing biome chunk " + pos);
+                return c.getNoiseBiome(x, y, z);
+            }, BiomeManager.obfuscateSeed(seed));
+            var chunks = new HashMap<ChunkPos, ProtoChunk>();
+            for (int dz = -radius; dz <= radius; dz++) for (int dx = -radius; dx <= radius; dx++) {
+                var pos = new ChunkPos(cx + dx, cz + dz);
+                var c = Objects.requireNonNull(biomeChunks.get(pos));
+                chunks.put(pos, c);
                 var volume = new DensityVolume(16, ns.height(), 16, pos.x() * 16, ns.minY(), pos.z() * 16);
                 try (var noise = new NoiseChunk(random, null, settings, picker, Blender.empty(), volume)) {
                     method("doFill").invoke(generator, noise, c);
@@ -175,10 +209,9 @@ public class IndependentDecorationOracle {
                 }
                 c.setPersistedStatus(ChunkStatus.TERRAIN);
             }
-            var center = new ChunkPos(cx, cz);
             // Match WorldGenRegion's positional RNG and per-region tick counter.
-            var regionRandom = random.getOrCreateRandomFactory(Identifier.withDefaultNamespace("worldgen_region_random"))
-                    .at(center.getWorldPosition());
+            var active = new ChunkPos[] { center };
+            var regionRandom = new net.minecraft.util.RandomSource[] { null };
             var subTicks = new java.util.concurrent.atomic.AtomicLong();
             var blockTicks = new WorldGenTickAccess<Block>(pos -> Objects.requireNonNull(chunks.get(chunk(pos))).getBlockTicks());
             var fluidTicks = new WorldGenTickAccess<Fluid>(pos -> Objects.requireNonNull(chunks.get(chunk(pos))).getFluidTicks());
@@ -187,7 +220,7 @@ public class IndependentDecorationOracle {
                 switch (m.getName()) {
                     case "getSeed": return seed;
                     case "getSeaLevel": return settings.seaLevel();
-                    case "getRandom": return regionRandom;
+                    case "getRandom": return regionRandom[0];
                     case "getGameTime": return 0L;
                     case "nextSubTickCount": return subTicks.getAndIncrement();
                     case "getBlockTicks": return blockTicks;
@@ -225,12 +258,15 @@ public class IndependentDecorationOracle {
                     case "ensureCanWrite":
                         var q = (BlockPos) a[0];
                         var qp = chunk(q);
-                        return Math.abs(qp.x() - cx) <= 1 && Math.abs(qp.z() - cz) <= 1
+                        return Math.abs(qp.x() - active[0].x()) <= 1 && Math.abs(qp.z() - active[0].z()) <= 1
                                 && q.getY() >= dim.minY() && q.getY() < dim.minY() + dim.height();
                     case "setBlock":
                         var pos = (BlockPos) a[0];
                         var target = chunks.get(chunk(pos));
-                        if (target == null || pos.getY() < dim.minY() || pos.getY() >= dim.minY() + dim.height()) return false;
+                        var targetPos = chunk(pos);
+                        if (target == null || Math.abs(targetPos.x() - active[0].x()) > 1
+                                || Math.abs(targetPos.z() - active[0].z()) > 1
+                                || pos.getY() < dim.minY() || pos.getY() >= dim.minY() + dim.height()) return false;
                         var state = (BlockState) a[1];
                         int flags = (int) a[2];
                         if (state.hasBlockEntity()) throw new UnsupportedOperationException("block entity write " + pos);
@@ -251,7 +287,14 @@ public class IndependentDecorationOracle {
             var structures = new StructureManager(world, new WorldOptions(seed, false, false), null);
             output.println("RESULT_BEGIN");
             dump("before", chunks, dim.minY(), dim.height());
-            generator.applyBiomeDecoration(world, chunks.get(center), structures);
+            for (var featurePos : order) {
+                active[0] = featurePos;
+                regionRandom[0] = random.getOrCreateRandomFactory(Identifier.withDefaultNamespace("worldgen_region_random"))
+                        .at(featurePos.getWorldPosition());
+                subTicks.set(0);
+                generator.applyBiomeDecoration(world, chunks.get(featurePos), structures);
+                chunks.get(featurePos).setPersistedStatus(ChunkStatus.FEATURES);
+            }
             dump("after", chunks, dim.minY(), dim.height());
             output.println("RESULT_END");
         }

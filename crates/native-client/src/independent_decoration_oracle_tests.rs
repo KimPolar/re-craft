@@ -1,14 +1,14 @@
 //! Compare independent vanilla and native terrain through one FEATURES step.
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::Command,
 };
 
 use anyhow::{Context, Result, ensure};
-use native_session::worldgen::schedule::GenerationStage;
-use native_world::loaded::{BlockState, ChunkPos};
+use native_session::worldgen::{CarvedTerrainWorld, schedule::GenerationStage};
+use native_world::loaded::{BlockState, ChunkPos, World};
 use serde_json::Value;
 
 use super::{FreshGenerationSettings, prepare};
@@ -35,6 +35,177 @@ fn key(state: &BlockState) -> String {
 #[test]
 #[ignore = "requires installed Minecraft Java Edition 26.3 and a Java 25 JDK"]
 fn independent_terrain_and_single_decoration_match_java() -> Result<()> {
+    let (game, java, temp, classpath) = prepare_java()?;
+    for (seed, center) in [
+        (42, ChunkPos { x: 0, z: 0 }),
+        (-1, ChunkPos { x: 20, z: 19 }),
+        (0, ChunkPos { x: -3, z: 0 }),
+    ] {
+        compare(&game, &java, temp.path(), &classpath, seed, center)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and a Java 25 JDK"]
+fn independent_neighbor_decoration_matches_java() -> Result<()> {
+    let (game, java, temp, classpath) = prepare_java()?;
+    let seed = 42;
+    let center = ChunkPos { x: 0, z: 0 };
+    let (mut batch, mut resources, mut classify, mut resolve) = prepare(FreshGenerationSettings {
+        minecraft_dir: game,
+        preset: "minecraft:normal".into(),
+        dimension: "minecraft:overworld".into(),
+        seed,
+        bonus_chest: false,
+        structures_enabled: false,
+        data_packs: None,
+    })?
+    .into_worker_inputs();
+    let mut targets = BTreeSet::new();
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            let pos = ChunkPos {
+                x: center.x + dx,
+                z: center.z + dz,
+            };
+            targets.insert(pos);
+            batch.request_features(pos)?;
+        }
+    }
+    let mut feature_order = Vec::new();
+    let mut biome_order = Vec::new();
+    let edge = ChunkPos {
+        x: center.x + 2,
+        z: center.z,
+    };
+    let mut edge_before = None;
+    while !batch.is_complete() {
+        let (pos, stage) = batch
+            .step(&mut resources, &mut classify, &mut resolve)?
+            .context("neighbor feature generation stopped early")?;
+        if stage == GenerationStage::Features {
+            feature_order.push(pos);
+        }
+        if stage == GenerationStage::Biomes {
+            biome_order.push(pos);
+        }
+        if stage == GenerationStage::Terrain && pos == edge {
+            edge_before = batch.snapshot();
+        }
+    }
+    ensure!(
+        feature_order.len() == 9
+            && feature_order.iter().copied().collect::<BTreeSet<_>>() == targets,
+        "unexpected neighbor feature order"
+    );
+    ensure!(biome_order.len() == 49, "unexpected neighbor biome order");
+    let after = batch.snapshot().context("decorated snapshot missing")?;
+    let (_, _, terrain, _) = batch.into_parts()?;
+    let terrain = terrain.context("generated terrain missing")?;
+
+    // Only the pass order is shared. Java independently generates all 25
+    // terrain chunks, biome palettes and decoration inputs.
+    let java_output = run_java(
+        &java,
+        temp.path(),
+        &classpath,
+        seed,
+        center,
+        &biome_order,
+        &feature_order,
+    )
+    .context("Java neighbor decoration")?;
+    compare_baseline_chunk(
+        &java_output,
+        edge,
+        edge_before.as_deref().context("edge terrain missing")?,
+    )?;
+    compare_output(&java_output, center, 2, None, &after, &terrain)?;
+    eprintln!(
+        "compared 25 independently generated chunks after 9 feature passes in order {feature_order:?}"
+    );
+    Ok(())
+}
+
+fn compare_baseline_chunk(output: &str, pos: ChunkPos, world: &World) -> Result<()> {
+    let mut palette = Vec::new();
+    let mut rows = BTreeSet::new();
+    let mut in_result = false;
+    let mut differences = Vec::new();
+    let mut mismatch_count = 0usize;
+    for line in output.lines() {
+        if line == "RESULT_BEGIN" {
+            in_result = true;
+            continue;
+        }
+        if line == "RESULT_END" {
+            break;
+        }
+        if !in_result {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        match parts.next() {
+            Some("L") => {
+                let index: usize = parts.next().context("baseline palette index")?.parse()?;
+                ensure!(index == palette.len(), "baseline palette order differs");
+                palette.push(parts.next().context("baseline palette state")?.to_owned());
+            }
+            Some("P") => {
+                if parts.next() != Some("before") {
+                    continue;
+                }
+                let cx: i32 = parts.next().context("baseline chunk x")?.parse()?;
+                let cz: i32 = parts.next().context("baseline chunk z")?.parse()?;
+                if (cx, cz) != (pos.x, pos.z) {
+                    continue;
+                }
+                let x: i32 = parts.next().context("baseline x")?.parse()?;
+                let z: i32 = parts.next().context("baseline z")?.parse()?;
+                ensure!(
+                    (0..16).contains(&x) && (0..16).contains(&z) && rows.insert((x, z)),
+                    "invalid baseline column"
+                );
+                let indices = parts.next().context("baseline states")?;
+                let mut count = 0;
+                for (offset, index) in indices.split(',').enumerate() {
+                    ensure!(offset < 384, "oversized baseline column");
+                    let expected = palette
+                        .get(index.parse::<usize>()?)
+                        .context("baseline palette missing")?;
+                    let y = -64 + i32::try_from(offset)?;
+                    let actual = world
+                        .block(cx * 16 + x, y, cz * 16 + z)
+                        .context("baseline block missing")?;
+                    let actual = key(actual);
+                    if &actual != expected {
+                        mismatch_count += 1;
+                        if differences.len() < 10 {
+                            differences.push(format!(
+                                "({},{y},{}) native={actual} java={expected}",
+                                cx * 16 + x,
+                                cz * 16 + z
+                            ));
+                        }
+                    }
+                    count += 1;
+                }
+                ensure!(count == 384, "incomplete baseline column");
+            }
+            _ => {}
+        }
+    }
+    ensure!(rows.len() == 256, "baseline chunk was incomplete");
+    ensure!(
+        mismatch_count == 0,
+        "baseline differs at {mismatch_count} blocks: {}",
+        differences.join(", ")
+    );
+    Ok(())
+}
+
+fn prepare_java() -> Result<(PathBuf, PathBuf, tempfile::TempDir, OsString)> {
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
@@ -74,14 +245,7 @@ fn independent_terrain_and_single_decoration_match_java() -> Result<()> {
         .arg(&classpath)
         .arg(&source))?;
 
-    for (seed, center) in [
-        (42, ChunkPos { x: 0, z: 0 }),
-        (-1, ChunkPos { x: 20, z: 19 }),
-        (0, ChunkPos { x: -3, z: 0 }),
-    ] {
-        compare(&game, &java, temp.path(), &classpath, seed, center)?;
-    }
-    Ok(())
+    Ok((game, java, temp, classpath))
 }
 
 fn compare(
@@ -92,17 +256,6 @@ fn compare(
     seed: i64,
     center: ChunkPos,
 ) -> Result<()> {
-    let java_output = run(Command::new(java.join("java.exe"))
-        .arg("-Xmx2g")
-        .arg("-classpath")
-        .arg(classpath)
-        .arg("IndependentDecorationOracle")
-        .arg(temp)
-        .arg(seed.to_string())
-        .arg(center.x.to_string())
-        .arg(center.z.to_string()))
-    .with_context(|| format!("Java seed {seed} chunk {center:?}"))?;
-
     let (mut batch, mut resources, mut classify, mut resolve) = prepare(FreshGenerationSettings {
         minecraft_dir: game.to_path_buf(),
         preset: "minecraft:normal".into(),
@@ -114,11 +267,16 @@ fn compare(
     })?
     .into_worker_inputs();
     batch.request_features(center)?;
+    let mut biome_order = Vec::new();
     while batch.schedule().next_ready() != Some((center, GenerationStage::Features)) {
-        batch
+        let (pos, stage) = batch
             .step(&mut resources, &mut classify, &mut resolve)?
             .context("features did not become ready")?;
+        if stage == GenerationStage::Biomes {
+            biome_order.push(pos);
+        }
     }
+    ensure!(biome_order.len() == 25, "unexpected biome generation order");
     let before = batch.snapshot().context("terrain snapshot missing")?;
     ensure!(
         batch.step(&mut resources, &mut classify, &mut resolve)?
@@ -129,21 +287,79 @@ fn compare(
     ensure!(batch.is_complete(), "more generation work remains");
     let (_, _, terrain, _) = batch.into_parts()?;
     let terrain = terrain.context("generated terrain missing")?;
+    let java_output = run_java(java, temp, classpath, seed, center, &biome_order, &[center])
+        .with_context(|| format!("Java seed {seed} chunk {center:?}"))?;
+    compare_output(&java_output, center, 1, Some(&before), &after, &terrain)?;
+    let mut changed = 0usize;
+    for z in (center.z - 1) * 16..(center.z + 2) * 16 {
+        for x in (center.x - 1) * 16..(center.x + 2) * 16 {
+            for y in -64..320 {
+                changed += usize::from(before.block(x, y, z) != after.block(x, y, z));
+            }
+        }
+    }
+    ensure!(changed > 0, "features made no changes");
+    eprintln!(
+        "seed {seed} chunk {center:?}: compared 9 chunks before and after one feature pass; changed {changed} blocks"
+    );
+    Ok(())
+}
+
+fn run_java(
+    java: &Path,
+    temp: &Path,
+    classpath: &OsStr,
+    seed: i64,
+    center: ChunkPos,
+    biomes: &[ChunkPos],
+    features: &[ChunkPos],
+) -> Result<String> {
+    let mut command = Command::new(java.join("java.exe"));
+    command
+        .arg("-Xmx2g")
+        .arg("-classpath")
+        .arg(classpath)
+        .arg("IndependentDecorationOracle")
+        .arg(temp)
+        .arg(seed.to_string())
+        .arg(center.x.to_string())
+        .arg(center.z.to_string())
+        .arg(biomes.len().to_string());
+    for pos in biomes {
+        command.arg(pos.x.to_string()).arg(pos.z.to_string());
+    }
+    command.arg(features.len().to_string());
+    for pos in features {
+        command.arg(pos.x.to_string()).arg(pos.z.to_string());
+    }
+    run(&mut command)
+}
+
+fn compare_output(
+    java_output: &str,
+    center: ChunkPos,
+    radius: i32,
+    before: Option<&World>,
+    after: &World,
+    terrain: &CarvedTerrainWorld,
+) -> Result<()> {
     let mut postprocessing = BTreeMap::new();
-    for dz in -1..=1 {
-        for dx in -1..=1 {
+    for dz in -radius..=radius {
+        for dx in -radius..=radius {
             let pos = ChunkPos {
                 x: center.x + dx,
                 z: center.z + dz,
             };
-            postprocessing.insert(
-                (0, pos),
-                terrain
-                    .carver_postprocessing(pos)
-                    .context("carver history missing")?
-                    .sections()
-                    .to_vec(),
-            );
+            if before.is_some() {
+                postprocessing.insert(
+                    (0, pos),
+                    terrain
+                        .carver_postprocessing(pos)
+                        .context("carver history missing")?
+                        .sections()
+                        .to_vec(),
+                );
+            }
             postprocessing.insert(
                 (1, pos),
                 terrain
@@ -194,13 +410,16 @@ fn compare(
                     Some("after") => 1,
                     _ => anyhow::bail!("invalid oracle phase"),
                 };
+                if phase == 0 && before.is_none() {
+                    continue;
+                }
                 let cx: i32 = parts.next().context("chunk x")?.parse()?;
                 let cz: i32 = parts.next().context("chunk z")?.parse()?;
                 let x: i32 = parts.next().context("column x")?.parse()?;
                 let z: i32 = parts.next().context("column z")?.parse()?;
                 ensure!(
-                    (center.x - 1..=center.x + 1).contains(&cx)
-                        && (center.z - 1..=center.z + 1).contains(&cz)
+                    (center.x - radius..=center.x + radius).contains(&cx)
+                        && (center.z - radius..=center.z + radius).contains(&cz)
                         && (0..16).contains(&x)
                         && (0..16).contains(&z)
                         && rows.insert((phase, cx, cz, x, z)),
@@ -208,7 +427,11 @@ fn compare(
                 );
                 let indices = parts.next().context("column states")?;
                 ensure!(parts.next().is_none(), "invalid oracle column");
-                let world = if phase == 0 { &before } else { &after };
+                let world = if phase == 0 {
+                    before.context("missing before world")?
+                } else {
+                    after
+                };
                 let mut count = 0;
                 for (offset, index) in indices.split(',').enumerate() {
                     ensure!(offset < 384, "oversized oracle column");
@@ -243,13 +466,16 @@ fn compare(
                     Some("after") => 1,
                     _ => anyhow::bail!("invalid biome phase"),
                 };
+                if phase == 0 && before.is_none() {
+                    continue;
+                }
                 let cx: i32 = parts.next().context("biome chunk x")?.parse()?;
                 let cz: i32 = parts.next().context("biome chunk z")?.parse()?;
                 let x: i32 = parts.next().context("biome x")?.parse()?;
                 let z: i32 = parts.next().context("biome z")?.parse()?;
                 ensure!(
-                    (center.x - 1..=center.x + 1).contains(&cx)
-                        && (center.z - 1..=center.z + 1).contains(&cz)
+                    (center.x - radius..=center.x + radius).contains(&cx)
+                        && (center.z - radius..=center.z + radius).contains(&cz)
                         && (0..4).contains(&x)
                         && (0..4).contains(&z)
                         && biome_rows.insert((phase, cx, cz, x, z)),
@@ -257,7 +483,11 @@ fn compare(
                 );
                 let values = parts.next().context("biome states")?;
                 ensure!(parts.next().is_none(), "invalid biome column");
-                let world = if phase == 0 { &before } else { &after };
+                let world = if phase == 0 {
+                    before.context("missing before world")?
+                } else {
+                    after
+                };
                 let mut count = 0;
                 for (offset, expected) in values.split(',').enumerate() {
                     ensure!(offset < 96, "oversized biome column");
@@ -281,6 +511,9 @@ fn compare(
                     Some("after") => 1,
                     _ => anyhow::bail!("invalid mark phase"),
                 };
+                if phase == 0 && before.is_none() {
+                    continue;
+                }
                 let pos = ChunkPos {
                     x: parts.next().context("mark chunk x")?.parse()?,
                     z: parts.next().context("mark chunk z")?.parse()?,
@@ -309,6 +542,9 @@ fn compare(
                     Some("after") => 1,
                     _ => anyhow::bail!("invalid tick phase"),
                 };
+                if phase == 0 && before.is_none() {
+                    continue;
+                }
                 let pos = ChunkPos {
                     x: parts.next().context("tick chunk x")?.parse()?,
                     z: parts.next().context("tick chunk z")?.parse()?,
@@ -339,12 +575,15 @@ fn compare(
             _ => anyhow::bail!("unexpected oracle result: {line}"),
         }
     }
+    let width = usize::try_from(radius * 2 + 1)?;
+    let phases = if before.is_some() { 2 } else { 1 };
+    let chunks = width * width;
     ensure!(
         ended
             && !in_result
-            && rows.len() == 2 * 9 * 256
-            && biome_rows.len() == 2 * 9 * 16
-            && mark_rows.len() == 2 * 9 * 24,
+            && rows.len() == phases * chunks * 256
+            && biome_rows.len() == phases * chunks * 16
+            && mark_rows.len() == phases * chunks * 24,
         "incomplete oracle result"
     );
     ensure!(
@@ -352,11 +591,15 @@ fn compare(
         "terrain differences {mismatches:?}: {}",
         examples.join(", ")
     );
-    let mut changed = 0usize;
     for phase in 0..2 {
-        let world = if phase == 0 { &before } else { &after };
-        for dz in -1..=1 {
-            for dx in -1..=1 {
+        let world = if phase == 0 {
+            let Some(world) = before else { continue };
+            world
+        } else {
+            after
+        };
+        for dz in -radius..=radius {
+            for dx in -radius..=radius {
                 let pos = ChunkPos {
                     x: center.x + dx,
                     z: center.z + dz,
@@ -387,16 +630,5 @@ fn compare(
         }
     }
     ensure!(ticks.is_empty(), "extra ticks");
-    for z in (center.z - 1) * 16..(center.z + 2) * 16 {
-        for x in (center.x - 1) * 16..(center.x + 2) * 16 {
-            for y in -64..320 {
-                changed += usize::from(before.block(x, y, z) != after.block(x, y, z));
-            }
-        }
-    }
-    ensure!(changed > 0, "features made no changes");
-    eprintln!(
-        "seed {seed} chunk {center:?}: compared 9 chunks before and after one feature pass; changed {changed} blocks"
-    );
     Ok(())
 }

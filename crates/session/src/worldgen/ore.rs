@@ -18,6 +18,7 @@ use native_resources::{
     freeze_feature::freeze_top_layer,
     geode_feature::{Direction as GeodeDirection, GeodeEnvironment, GeodeFeature},
     heightmap_tags::HeightmapTags,
+    huge_fungus_feature::{FungusWorld, FungusWrite, HugeFungusFeature},
     huge_mushroom_feature::{HugeMushroomFeature, MushroomWorld},
     lake_feature::{LakeFeature, LakeWorld},
     monster_room::{RoomBlock, RoomMob, place_monster_room},
@@ -952,6 +953,7 @@ enum ConfiguredDecoration {
     Geode(GeodeFeature<BlockState>),
     Multiface(MultifaceGrowth),
     Vines(VinesFeature<BlockState>),
+    HugeFungus(HugeFungusFeature<BlockState>),
     HugeMushroom(HugeMushroomFeature<BlockState>),
     VegetationPatch(VegetationPatch<BlockState>, Box<PlacedDecorationFeature>),
     RootSystem(RootSystemFeature<BlockState>, Box<PlacedDecorationFeature>),
@@ -1010,6 +1012,7 @@ impl ConfiguredDecoration {
             Self::Geode(v) => v.required_blocks(),
             Self::Multiface(v) => v.required_blocks(),
             Self::Vines(_) => BTreeSet::from([ResourceId::parse("minecraft:vine").unwrap()]),
+            Self::HugeFungus(v) => v.required_blocks(),
             Self::HugeMushroom(v) => v.required_blocks(),
             Self::VegetationPatch(v, nested) => {
                 let mut blocks = v.required_blocks();
@@ -1068,6 +1071,7 @@ impl ConfiguredDecoration {
             Self::Lake(v) => v.needs_survival(name),
             Self::Geode(v) => v.needs_survival(name),
             Self::Tree(v) => v.needs_survival(name),
+            Self::HugeFungus(v) => v.needs_survival(name),
             Self::HugeMushroom(v) => v.needs_survival(name),
             Self::VegetationPatch(v, nested) => {
                 v.needs_survival(name) || nested.needs_survival(name)
@@ -1268,6 +1272,9 @@ impl ConfiguredDecoration {
                 Ok(Self::Multiface(MultifaceGrowth::decode(value)?))
             }
             ("minecraft", "vines") => Ok(Self::Vines(VinesFeature::decode(value, resolve)?)),
+            ("minecraft", "huge_fungus") => Ok(Self::HugeFungus(
+                HugeFungusFeature::decode(value, resolve)?,
+            )),
             ("minecraft", "huge_brown_mushroom" | "huge_red_mushroom") => Ok(Self::HugeMushroom(
                 HugeMushroomFeature::decode(provider, value, resolve)?,
             )),
@@ -1441,6 +1448,7 @@ impl ConfiguredDecoration {
             Self::FallenTree(v) => v.required_tags(),
             Self::Geode(v) => v.required_tags(),
             Self::Multiface(v) => v.required_tags(),
+            Self::HugeFungus(v) => v.required_tags(),
             Self::HugeMushroom(v) => v.required_tags(),
             Self::VegetationPatch(v, nested) => {
                 let mut tags = v.required_tags();
@@ -1540,6 +1548,7 @@ impl ConfiguredDecoration {
             Self::Geode(v) => v.place(world, random, world.target.seed, pos),
             Self::Multiface(v) => v.place(world, random, pos),
             Self::Vines(v) => v.place(world, pos),
+            Self::HugeFungus(v) => v.place(world, random, pos, generator_height),
             Self::HugeMushroom(v) => v.place(world, random, pos),
             Self::VegetationPatch(v, nested) => {
                 v.place(world, random, pos, |world, random, origin| {
@@ -6137,6 +6146,115 @@ impl TreeWorld for DecorationRegion<'_> {
     }
 }
 
+// These block families have been checked against BlockState.canBeReplaced,
+// POI and block-entity behavior in Java 26.3. Unknown states must not be
+// guessed: a failed decoration attempt is discarded transactionally.
+fn fungus_known_replaceable(state: &BlockState) -> Result<bool> {
+    let replaceable = match state.name.as_str() {
+        "minecraft:air"
+        | "minecraft:cave_air"
+        | "minecraft:void_air"
+        | "minecraft:water"
+        | "minecraft:lava"
+        | "minecraft:crimson_roots"
+        | "minecraft:warped_roots"
+        | "minecraft:nether_sprouts" => true,
+        "minecraft:stone"
+        | "minecraft:netherrack"
+        | "minecraft:basalt"
+        | "minecraft:blackstone"
+        | "minecraft:soul_sand"
+        | "minecraft:soul_soil"
+        | "minecraft:gravel"
+        | "minecraft:magma_block"
+        | "minecraft:ancient_debris"
+        | "minecraft:nether_quartz_ore"
+        | "minecraft:nether_gold_ore"
+        | "minecraft:glowstone"
+        | "minecraft:crimson_nylium"
+        | "minecraft:warped_nylium"
+        | "minecraft:crimson_stem"
+        | "minecraft:warped_stem"
+        | "minecraft:nether_wart_block"
+        | "minecraft:warped_wart_block"
+        | "minecraft:shroomlight"
+        | "minecraft:crimson_fungus"
+        | "minecraft:warped_fungus"
+        | "minecraft:weeping_vines"
+        | "minecraft:weeping_vines_plant"
+        | "minecraft:twisting_vines"
+        | "minecraft:twisting_vines_plant" => false,
+        _ => bail!("unsupported huge-fungus replacement state: {state:?}"),
+    };
+    ensure!(
+        native_world::block_light::same_light_behavior(state, state) == Some(true),
+        "invalid huge-fungus block state: {state:?}"
+    );
+    Ok(replaceable)
+}
+
+// The verified destination states have no block entity, POI or
+// WorldGenRegion postprocessing effect. Soul sand and magma are intentionally
+// excluded as destinations because they request postprocessing.
+fn fungus_inert_destination(state: &BlockState) -> bool {
+    !matches!(state.name.as_str(), "minecraft:soul_sand" | "minecraft:magma_block")
+        && fungus_known_replaceable(state).is_ok()
+}
+
+impl FungusWorld for DecorationRegion<'_> {
+    fn fungus_same_block(&mut self, a: &BlockState, b: &BlockState) -> Result<bool> {
+        Ok(a.name == b.name)
+    }
+
+    fn fungus_can_be_replaced(&mut self, state: &BlockState) -> Result<bool> {
+        let result = fungus_known_replaceable(state);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn fungus_write(
+        &mut self,
+        pos: [i32; 3],
+        state: &BlockState,
+        _kind: FungusWrite,
+    ) -> Result<()> {
+        let result = (|| {
+            if !self.writable.contains(&chunk(pos)) {
+                return Ok(());
+            }
+            ensure!(
+                self.world.chunks.contains_key(&chunk(pos)),
+                "huge-fungus write chunk is missing"
+            );
+            if self.is_outside(pos[1]) {
+                return Ok(());
+            }
+            ensure!(
+                !self.target.converted_feature_chunks.contains(&chunk(pos)),
+                "huge-fungus writes to converted chunks are not supported"
+            );
+            ensure!(
+                fungus_inert_destination(state),
+                "unsupported huge-fungus destination: {state:?}"
+            );
+            let old = self.read(pos)?;
+            fungus_known_replaceable(&old)?;
+            self.set_proto_block(pos, state)
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn fungus_destroy_with_drops(&mut self, _pos: [i32; 3]) -> Result<()> {
+        self.failed = true;
+        bail!("planted huge-fungus destruction effects are not supported")
+    }
+}
+
 impl MushroomWorld for DecorationRegion<'_> {
     fn mushroom_min_y(&self) -> i32 {
         self.target.min_y
@@ -8222,7 +8340,10 @@ impl DiskWorld for DecorationRegion<'_> {
             return Ok(None);
         };
         let bounds = match (state.name.as_str(), name) {
-            ("minecraft:cave_vines" | "minecraft:kelp", "age") => Some((0, 25)),
+            (
+                "minecraft:cave_vines" | "minecraft:kelp" | "minecraft:weeping_vines",
+                "age",
+            ) => Some((0, 25)),
             ("minecraft:sugar_cane" | "minecraft:cactus", "age") => Some((0, 15)),
             ("minecraft:sweet_berry_bush", "age") => Some((0, 3)),
             ("minecraft:water" | "minecraft:lava", "level") => Some((0, 15)),
@@ -10023,6 +10144,8 @@ impl OreVeinWorld for DecorationRegion<'_> {
 
 #[cfg(test)]
 mod disk_tests;
+#[cfg(test)]
+mod huge_fungus_tests;
 #[cfg(test)]
 mod layer_tests;
 #[cfg(test)]

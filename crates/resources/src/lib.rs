@@ -69,6 +69,7 @@ pub mod ore_feature;
 pub mod packs;
 pub mod placed_feature;
 pub mod random_enchantment;
+pub mod random_neighbor_spread;
 pub mod recipes;
 pub mod respawn_environment;
 pub mod respawn_tags;

@@ -479,11 +479,17 @@ fn visible_light_rows(
 #[test]
 #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
 fn last_torch_section_light_and_saved_queue_match_java() -> Result<()> {
+    use super::super::{CarvedTerrainWorld, MaterializedTerrain, QueuedGenerationLightEngine};
     use native_world::{
         block_light::LightBounds,
         generation_light::{LightChannel, QueuedLightEvent, QueuedSectionLightTracker},
         loaded::{BLOCK_COUNT, Chunk, LIGHT_BYTES, Section},
     };
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let mut resources = native_resources::packs::ResourceStack::open(&game)?;
+    let block_registry = resources.vanilla_generated_block_registry()?;
     let center = ChunkPos { x: 0, z: 0 };
     let position = BlockPosition { x: 8, y: 8, z: 8 };
     for sky in [false, true] {
@@ -566,7 +572,7 @@ fn last_torch_section_light_and_saved_queue_match_java() -> Result<()> {
                     sources.insert(chunk, Arc::from(heights));
                 }
             }
-            let covered = (-2..=2).flat_map(|x| (-2..=2).map(move |z| ChunkPos { x, z }));
+            let covered = (-3..=3).flat_map(|x| (-3..=3).map(move |z| ChunkPos { x, z }));
             let mut tracker = QueuedSectionLightTracker::fresh(true, sky, covered).unwrap();
             let mut events = Vec::new();
             if saved {
@@ -606,7 +612,28 @@ fn last_torch_section_light_and_saved_queue_match_java() -> Result<()> {
             tracker
                 .propagate_chunk(&original.world, bounds, center, &sources)
                 .context("initial torch light propagation failed")?;
+            let terrain = CarvedTerrainWorld::new(MaterializedTerrain {
+                world: (*original.world).clone(),
+                position: center,
+                seed: 42,
+                min_y: 0,
+                height: 16,
+                postprocessing: vec![false; BLOCK_COUNT].into(),
+                noise_postprocessing: None,
+                surface_postprocessing: None,
+                carver_postprocessing: None,
+            });
+            original.source = terrain.snapshot();
+            original.world = terrain.snapshot();
             let registered = original.world.chunks.clone();
+            let engine = QueuedGenerationLightEngine::new_with_registry(
+                &terrain,
+                tracker.clone(),
+                registered.keys().copied(),
+                sources.clone(),
+                sky,
+                &block_registry,
+            )?;
             for &queue in if saved {
                 &[true][..]
             } else {
@@ -622,12 +649,38 @@ fn last_torch_section_light_and_saved_queue_match_java() -> Result<()> {
                     visible_light_rows(tracker.snapshot(), Some(&tracker), "before", sky);
                 stage.try_poll(center, 1)?;
                 assert_eq!(stage.light_section_statuses, [(center, 0, false)]);
-                assert!(stage.drain_recorded_light_with_sections(
-                    tracker.snapshot().clone(),
-                    tracker.active_chunks(),
-                    &sources,
-                    Some(context),
-                )?);
+                if queue {
+                    assert!(terrain.drain_captured_postprocessing_light(
+                        &mut stage,
+                        &engine,
+                        &block_registry,
+                    )?);
+                    let mut completed_stage = stage.clone();
+                    while !completed_stage.completed.contains(&center) {
+                        completed_stage.poll(center, 64)?;
+                    }
+                    let completed = completed_stage.finish()?;
+                    let preview = terrain.captured_postprocessed_light_snapshot(
+                        &completed,
+                        &engine,
+                        &block_registry,
+                        [center],
+                    )?;
+                    assert_eq!(
+                        preview.same_complete_column(
+                            &stage.light_checkpoint.as_ref().unwrap().visible,
+                            center,
+                        ),
+                        Some(true),
+                    );
+                } else {
+                    assert!(stage.drain_recorded_light_with_sections(
+                        tracker.snapshot().clone(),
+                        tracker.active_chunks(),
+                        &sources,
+                        Some(context),
+                    )?);
+                }
                 rows.extend(visible_light_rows(
                     &stage.light_checkpoint.as_ref().unwrap().visible,
                     stage.light_checkpoint.as_ref().unwrap().queued.as_deref(),
@@ -650,12 +703,20 @@ fn last_torch_section_light_and_saved_queue_match_java() -> Result<()> {
                     if check {
                         stage.light_checks.push(position);
                     }
-                    assert!(stage.drain_recorded_light_with_sections(
-                        before,
-                        tracker.active_chunks(),
-                        &sources,
-                        Some(context),
-                    )?);
+                    if queue {
+                        assert!(terrain.drain_captured_postprocessing_light(
+                            &mut stage,
+                            &engine,
+                            &block_registry,
+                        )?);
+                    } else {
+                        assert!(stage.drain_recorded_light_with_sections(
+                            before,
+                            tracker.active_chunks(),
+                            &sources,
+                            Some(context),
+                        )?);
+                    }
                     rows.extend(visible_light_rows(
                         &stage.light_checkpoint.as_ref().unwrap().visible,
                         stage.light_checkpoint.as_ref().unwrap().queued.as_deref(),

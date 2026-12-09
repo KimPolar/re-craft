@@ -1294,7 +1294,7 @@ pub struct RewriteResult {
 #[derive(Default)]
 pub struct WorldSavePlan {
     chunks: Vec<PlannedChunk>,
-    treasure_sources: Vec<PlannedTreasureSource>,
+    structure_sources: Vec<PlannedStructureSource>,
     generated_chunks: Vec<PlannedGeneratedChunk>,
     entity_chunks: Vec<PlannedEntityChunk>,
     poi_chunks: Vec<PlannedEntityChunk>,
@@ -1323,6 +1323,16 @@ pub struct SavedTreasureSource<'a> {
     pub source: &'a nbt::NamedTag,
     pub moves: &'a [SavedTreasureMove],
     /// Complete source-preserving draft produced by the generation pass.
+    pub expected: &'a nbt::NamedTag,
+    pub region_timestamp_seconds: u32,
+}
+
+/// Source-preserving updates for multiple saved structures in one chunk.
+pub struct SavedStructureSource<'a> {
+    pub position: crate::world::ChunkPos,
+    pub source: &'a nbt::NamedTag,
+    pub treasure_moves: &'a [SavedTreasureMove],
+    pub shipwreck_moves: &'a [crate::shipwreck_source::SavedShipwreckMove],
     pub expected: &'a nbt::NamedTag,
     pub region_timestamp_seconds: u32,
 }
@@ -1506,7 +1516,7 @@ fn validate_materialized_source_ticks(
     Ok(())
 }
 
-struct PlannedTreasureSource {
+struct PlannedStructureSource {
     dimension: DimensionId,
     position: crate::world::ChunkPos,
     source_nbt: Vec<u8>,
@@ -1580,6 +1590,42 @@ fn draft_treasure_source(
         );
         bounds[1] = change.new_y;
         bounds[4] = change.new_y;
+    }
+    Ok(document)
+}
+
+fn draft_structure_source(
+    source: &nbt::NamedTag,
+    position: crate::world::ChunkPos,
+    treasure_moves: &[SavedTreasureMove],
+    shipwreck_moves: &[crate::shipwreck_source::SavedShipwreckMove],
+) -> Result<nbt::NamedTag> {
+    ensure!(
+        !treasure_moves.is_empty() || !shipwreck_moves.is_empty(),
+        "no saved structure changes provided"
+    );
+    validate_generation_chunk(&source.value, position.x, position.z)?;
+    let mut seen = BTreeSet::new();
+    for id in treasure_moves
+        .iter()
+        .map(|change| &change.structure_id)
+        .chain(shipwreck_moves.iter().map(|change| &change.structure_id))
+    {
+        ensure!(seen.insert(id), "duplicate saved structure change");
+    }
+    let mut document = if treasure_moves.is_empty() {
+        source.clone()
+    } else {
+        draft_treasure_source(source, position, treasure_moves)?
+    };
+    if !shipwreck_moves.is_empty() {
+        let structures = unique_treasure_field_mut(&mut document.value, "structures")?;
+        let starts = unique_treasure_field_mut(structures, "starts")?;
+        for change in shipwreck_moves {
+            let name = format!("{}:{}", change.structure_id.namespace, change.structure_id.path);
+            let start = unique_treasure_field_mut(starts, &name)?;
+            *start = crate::shipwreck_source::draft_saved_shipwreck_start(start, position, change)?;
+        }
     }
     Ok(document)
 }
@@ -1676,8 +1722,8 @@ struct RegionChange {
     check_only: bool,
     /// A source-bound generation replacement may start from a protochunk.
     source_proto: bool,
-    /// Only validated saved treasure-start edits may rewrite protochunks.
-    treasure_source: bool,
+    /// Only validated saved structure-start edits may rewrite protochunks.
+    structure_source: bool,
 }
 
 struct PlannedPlayerData {
@@ -1722,7 +1768,7 @@ impl WorldSavePlan {
                 .iter()
                 .any(|entry| { entry.dimension == dimension && entry.position == position })
                 && !self
-                    .treasure_sources
+                    .structure_sources
                     .iter()
                     .any(|entry| { entry.dimension == dimension && entry.position == position }),
             "world save plan contains a duplicate chunk"
@@ -1736,7 +1782,7 @@ impl WorldSavePlan {
     }
 
     pub fn chunk_count(&self) -> usize {
-        self.chunks.len() + self.generated_chunks.len() + self.treasure_sources.len()
+        self.chunks.len() + self.generated_chunks.len() + self.structure_sources.len()
     }
 
     /// Inspect every recorded block edit in an existing-chunk plan before a
@@ -1747,7 +1793,7 @@ impl WorldSavePlan {
         mut visit: impl FnMut(&DimensionId, &crate::edit::BlockChange) -> Result<()>,
     ) -> Result<()> {
         ensure!(
-            self.generated_chunks.is_empty() && self.treasure_sources.is_empty(),
+            self.generated_chunks.is_empty() && self.structure_sources.is_empty(),
             "generated terrain requires separate block coverage validation"
         );
         for chunk in &self.chunks {
@@ -2127,20 +2173,39 @@ impl WorldSavePlan {
         Ok(MaterializedCapturedGeneration { world, chunks })
     }
 
-    /// Stage saved treasure start moves without changing any other NBT fields.
-    /// All sources are validated before the plan changes. Generation, live
-    /// inputs and cross-chunk effects still require independent validation.
+    /// Preserve the existing treasure-only API while sharing the validation
+    /// and atomic staging used by mixed structure-source changes.
     fn add_saved_treasure_sources(
         &mut self,
         dimension: DimensionId,
         sources: &[SavedTreasureSource<'_>],
     ) -> Result<()> {
-        ensure!(!sources.is_empty(), "no treasure sources provided");
+        let combined: Vec<_> = sources
+            .iter()
+            .map(|source| SavedStructureSource {
+                position: source.position,
+                source: source.source,
+                treasure_moves: source.moves,
+                shipwreck_moves: &[],
+                expected: source.expected,
+                region_timestamp_seconds: source.region_timestamp_seconds,
+            })
+            .collect();
+        self.add_saved_structure_sources(dimension, &combined)
+    }
+
+    /// Validate every source and replacement before changing the plan.
+    fn add_saved_structure_sources(
+        &mut self,
+        dimension: DimensionId,
+        sources: &[SavedStructureSource<'_>],
+    ) -> Result<()> {
+        ensure!(!sources.is_empty(), "no structure sources provided");
         let mut seen = BTreeSet::new();
         let mut pending = Vec::with_capacity(sources.len());
         for source in sources {
             let position = source.position;
-            ensure!(seen.insert(position), "duplicate treasure source");
+            ensure!(seen.insert(position), "duplicate structure source");
             ensure!(
                 !self
                     .chunks
@@ -2151,23 +2216,29 @@ impl WorldSavePlan {
                         .iter()
                         .any(|entry| entry.dimension == dimension && entry.position == position)
                     && !self
-                        .treasure_sources
+                        .structure_sources
                         .iter()
                         .any(|entry| entry.dimension == dimension && entry.position == position),
                 "world save plan contains a duplicate chunk"
             );
-            let document = draft_treasure_source(source.source, position, source.moves)?;
+            let document = draft_structure_source(
+                source.source,
+                position,
+                source.treasure_moves,
+                source.shipwreck_moves,
+            )?;
             ensure!(
-                &document == source.expected,
-                "treasure source draft differs from validated moves"
+                document.name == source.expected.name
+                    && document.value.exact_eq(&source.expected.value),
+                "structure source draft differs from validated moves"
             );
             let source_nbt = nbt::write(source.source)?;
             let replacement = nbt::write(&document)?;
             ensure!(
                 source_nbt.len() <= nbt::MAX_NBT_BYTES && replacement.len() <= nbt::MAX_NBT_BYTES,
-                "treasure source exceeds NBT limit"
+                "structure source exceeds NBT limit"
             );
-            pending.push(PlannedTreasureSource {
+            pending.push(PlannedStructureSource {
                 dimension: dimension.clone(),
                 position,
                 source_nbt,
@@ -2175,7 +2246,7 @@ impl WorldSavePlan {
                 region_timestamp_seconds: source.region_timestamp_seconds,
             });
         }
-        self.treasure_sources.extend(pending);
+        self.structure_sources.extend(pending);
         Ok(())
     }
 
@@ -2187,6 +2258,27 @@ impl WorldSavePlan {
         &mut self,
         dimension: DimensionId,
         sources: &[SavedTreasureSource<'_>],
+    ) -> Result<()> {
+        let combined: Vec<_> = sources
+            .iter()
+            .map(|source| SavedStructureSource {
+                position: source.position,
+                source: source.source,
+                treasure_moves: source.moves,
+                shipwreck_moves: &[],
+                expected: source.expected,
+                region_timestamp_seconds: source.region_timestamp_seconds,
+            })
+            .collect();
+        self.add_captured_structure_sources(dimension, &combined)
+    }
+
+    /// Stage validated saved treasure and shipwreck updates from one generation
+    /// capture. Live state and all other effects still require reconciliation.
+    pub fn add_captured_structure_sources(
+        &mut self,
+        dimension: DimensionId,
+        sources: &[SavedStructureSource<'_>],
     ) -> Result<()> {
         ensure!(
             self.generation_settings.is_some()
@@ -2209,10 +2301,10 @@ impl WorldSavePlan {
             ensure!(
                 captured.get(&(&dimension, RegionKind::Blocks, source.position))
                     == Some(&Some(original.as_slice())),
-                "treasure source differs from generation capture"
+                "structure source differs from generation capture"
             );
         }
-        self.add_saved_treasure_sources(dimension, sources)
+        self.add_saved_structure_sources(dimension, sources)
     }
 
     /// Require the exact generator settings used for generation to remain on
@@ -2439,7 +2531,7 @@ impl WorldSavePlan {
                     .iter()
                     .any(|entry| entry.dimension == dimension && entry.position == position)
                 && !self
-                    .treasure_sources
+                    .structure_sources
                     .iter()
                     .any(|entry| entry.dimension == dimension && entry.position == position),
             "world save plan contains a duplicate chunk"
@@ -2537,7 +2629,7 @@ impl WorldSavePlan {
                     .map(|entry| entry.position),
             )
             .chain(
-                self.treasure_sources
+                self.structure_sources
                     .iter()
                     .filter(|entry| entry.dimension == dimension)
                     .map(|entry| entry.position),
@@ -2693,7 +2785,7 @@ impl WorldSavePlan {
                     .map(|entry| entry.position),
             )
             .chain(
-                self.treasure_sources
+                self.structure_sources
                     .iter()
                     .filter(|entry| entry.dimension == dimension)
                     .map(|entry| entry.position),
@@ -2772,7 +2864,7 @@ impl WorldSavePlan {
                     .map(|entry| entry.position),
             )
             .chain(
-                self.treasure_sources
+                self.structure_sources
                     .iter()
                     .filter(|entry| entry.dimension == dimension)
                     .map(|entry| entry.position),
@@ -2783,7 +2875,7 @@ impl WorldSavePlan {
                 .generated_chunks
                 .iter()
                 .map(|entry| entry.position)
-                .chain(pending.treasure_sources.iter().map(|entry| entry.position))
+                .chain(pending.structure_sources.iter().map(|entry| entry.position))
                 .all(|pos| !occupied_terrain.contains(&pos)),
             "world save plan contains a duplicate chunk"
         );
@@ -2802,7 +2894,7 @@ impl WorldSavePlan {
             "world save plan contains duplicate chunk sidecars"
         );
         self.generated_chunks.extend(pending.generated_chunks);
-        self.treasure_sources.extend(pending.treasure_sources);
+        self.structure_sources.extend(pending.structure_sources);
         self.entity_chunks.extend(pending.entity_chunks);
         self.poi_chunks.extend(pending.poi_chunks);
         Ok(())
@@ -4065,7 +4157,7 @@ impl WorldWriteGuard {
         ensure!(
             !plan.chunks.is_empty()
                 || !plan.generated_chunks.is_empty()
-                || !plan.treasure_sources.is_empty()
+                || !plan.structure_sources.is_empty()
                 || !plan.entity_chunks.is_empty()
                 || !plan.poi_chunks.is_empty()
                 || !plan.players.is_empty()
@@ -4084,7 +4176,7 @@ impl WorldWriteGuard {
                 "statistics require matching player data in the same transaction"
             );
         }
-        if !plan.treasure_sources.is_empty()
+        if !plan.structure_sources.is_empty()
             || plan.generated_chunks.iter().any(|chunk| chunk.captured)
         {
             ensure!(
@@ -4103,11 +4195,11 @@ impl WorldWriteGuard {
                     )
                 })
                 .collect();
-            for source in &plan.treasure_sources {
+            for source in &plan.structure_sources {
                 ensure!(
                     captured.get(&(&source.dimension, RegionKind::Blocks, source.position))
                         == Some(&Some(source.source_nbt.as_slice())),
-                    "treasure source is absent from generation capture"
+                    "structure source is absent from generation capture"
                 );
             }
             let entity_sources: BTreeMap<_, _> = plan
@@ -4216,7 +4308,7 @@ impl WorldWriteGuard {
                     timestamp: chunk.region_timestamp_seconds,
                     check_only: false,
                     source_proto: false,
-                    treasure_source: false,
+                    structure_source: false,
                 });
         }
         for chunk in &plan.generated_chunks {
@@ -4236,10 +4328,10 @@ impl WorldWriteGuard {
                     timestamp: chunk.region_timestamp_seconds,
                     check_only: false,
                     source_proto: chunk.source_nbt.is_some(),
-                    treasure_source: false,
+                    structure_source: false,
                 });
         }
-        for chunk in &plan.treasure_sources {
+        for chunk in &plan.structure_sources {
             let position = chunk.position;
             groups
                 .entry((
@@ -4256,7 +4348,7 @@ impl WorldWriteGuard {
                     timestamp: chunk.region_timestamp_seconds,
                     check_only: false,
                     source_proto: false,
-                    treasure_source: true,
+                    structure_source: true,
                 });
         }
         for chunk in &plan.entity_chunks {
@@ -4276,7 +4368,7 @@ impl WorldWriteGuard {
                     timestamp: chunk.region_timestamp_seconds,
                     check_only: false,
                     source_proto: false,
-                    treasure_source: false,
+                    structure_source: false,
                 });
         }
         for chunk in &plan.poi_chunks {
@@ -4296,7 +4388,7 @@ impl WorldWriteGuard {
                     timestamp: chunk.region_timestamp_seconds,
                     check_only: false,
                     source_proto: false,
-                    treasure_source: false,
+                    structure_source: false,
                 });
         }
         for observed in &plan.generation_dependencies {
@@ -4322,7 +4414,7 @@ impl WorldWriteGuard {
                     timestamp: 0,
                     check_only: true,
                     source_proto: false,
-                    treasure_source: false,
+                    structure_source: false,
                 });
             }
         }
@@ -4573,7 +4665,7 @@ impl WorldWriteGuard {
                     match kind {
                         RegionKind::Blocks
                             if planned.check_only
-                                || planned.treasure_source
+                                || planned.structure_source
                                 || planned.source_proto =>
                         {
                             validate_generation_chunk(&source.value, position.x, position.z)?
@@ -4596,7 +4688,7 @@ impl WorldWriteGuard {
                 if let Some(replacement) = &planned.replacement {
                     let draft = nbt::read(replacement).context("invalid chunk draft NBT")?;
                     match kind {
-                        RegionKind::Blocks if planned.treasure_source => {
+                        RegionKind::Blocks if planned.structure_source => {
                             validate_generation_chunk(&draft.value, position.x, position.z)?
                         }
                         RegionKind::Blocks => validate_chunk(&draft.value, position.x, position.z)?,
@@ -10971,6 +11063,232 @@ mod tests {
             player_replacement
         );
         assert!(!world.path().join(".minecraft-native-pending").exists());
+    }
+
+    #[test]
+    fn captured_mixed_structure_sources_commit_atomically() -> Result<()> {
+        use crate::shipwreck_source::SavedShipwreckMove;
+        use native_resources::packs::ResourceId;
+
+        let world = test_world();
+        let (region_path, mut region, _) = fixture(world.path());
+        let dimension = DimensionId::parse("overworld")?;
+        let source_pos = ChunkPos { x: 1, z: 0 };
+        let generated_pos = ChunkPos { x: 32, z: 0 };
+        let generated_region = region_path.parent().unwrap().join("r.1.0.mca");
+        let mut source = editable_chunk(source_pos.x);
+        let Tag::Compound(root) = &mut source.value else {
+            unreachable!()
+        };
+        root.iter_mut()
+            .find(|(name, _)| name.matches("Status"))
+            .unwrap()
+            .1 = Tag::String("minecraft:biomes".into());
+        root.push(("future_nan".into(), Tag::Float(f32::from_bits(0x7fc0_0001))));
+        let start = |id: &str, piece: Tag| {
+            Tag::Compound(vec![
+                ("id".into(), Tag::String(id.into())),
+                ("ChunkX".into(), Tag::Int(source_pos.x)),
+                ("ChunkZ".into(), Tag::Int(source_pos.z)),
+                ("references".into(), Tag::Int(2)),
+                ("future_start".into(), Tag::String("preserve".into())),
+                (
+                    "Children".into(),
+                    Tag::List {
+                        element_type: TagType::Compound,
+                        values: vec![piece],
+                    },
+                ),
+            ])
+        };
+        let treasure = start(
+            "minecraft:buried_treasure",
+            Tag::Compound(vec![
+                ("id".into(), Tag::String("minecraft:btp".into())),
+                ("BB".into(), Tag::IntArray(vec![25, 90, 8, 25, 90, 8])),
+                ("O".into(), Tag::Int(-1)),
+                ("GD".into(), Tag::Int(0)),
+            ]),
+        );
+        let wreck = start(
+            "minecraft:shipwreck",
+            Tag::Compound(vec![
+                ("id".into(), Tag::String("minecraft:shipwreck".into())),
+                ("BB".into(), Tag::IntArray(vec![16, 90, 0, 22, 93, 4])),
+                ("O".into(), Tag::Int(2)),
+                ("GD".into(), Tag::Int(0)),
+                ("TPX".into(), Tag::Int(16)),
+                ("TPY".into(), Tag::Int(90)),
+                ("TPZ".into(), Tag::Int(0)),
+                (
+                    "Template".into(),
+                    Tag::String("minecraft:shipwreck/with_mast".into()),
+                ),
+                ("Rot".into(), Tag::String("NONE".into())),
+                ("isBeached".into(), Tag::Byte(0)),
+                ("height_adjusted".into(), Tag::Byte(0)),
+            ]),
+        );
+        root.push((
+            "structures".into(),
+            Tag::Compound(vec![(
+                "starts".into(),
+                Tag::Compound(vec![
+                    ("minecraft:buried_treasure".into(), treasure),
+                    ("minecraft:shipwreck".into(), wreck),
+                ]),
+            )]),
+        ));
+        store_record(&mut region, 1, 3, &source, 1_001);
+        fs::write(&region_path, &region)?;
+        let settings_dir = world.path().join("data/minecraft");
+        fs::create_dir_all(&settings_dir)?;
+        let settings = NamedTag {
+            name: "".into(),
+            value: Tag::Compound(vec![
+                ("DataVersion".into(), Tag::Int(TARGET_DATA_VERSION)),
+                (
+                    "data".into(),
+                    Tag::Compound(vec![("seed".into(), Tag::Long(42))]),
+                ),
+            ]),
+        };
+        fs::write(
+            settings_dir.join("world_gen_settings.dat"),
+            nbt::write(&settings)?,
+        )?;
+
+        let treasure_moves = [SavedTreasureMove {
+            structure_id: ResourceId::parse("minecraft:buried_treasure")?,
+            new_y: 64,
+        }];
+        let shipwreck_moves = [SavedShipwreckMove {
+            structure_id: ResourceId::parse("minecraft:shipwreck")?,
+            template_size: [7, 4, 5],
+            new_y: 60,
+        }];
+        let mut expected = source.clone();
+        let starts = unique_treasure_field_mut(
+            unique_treasure_field_mut(&mut expected.value, "structures")?,
+            "starts",
+        )?;
+        for (name, bounds, height) in [
+            (
+                "minecraft:buried_treasure",
+                vec![25, 64, 8, 25, 64, 8],
+                None,
+            ),
+            ("minecraft:shipwreck", vec![16, 60, 0, 22, 63, 4], Some(60)),
+        ] {
+            let start = unique_treasure_field_mut(starts, name)?;
+            let Tag::List { values, .. } = unique_treasure_field_mut(start, "Children")? else {
+                unreachable!()
+            };
+            *unique_treasure_field_mut(&mut values[0], "BB")? = Tag::IntArray(bounds);
+            if let Some(y) = height {
+                *unique_treasure_field_mut(&mut values[0], "TPY")? = Tag::Int(y);
+                *unique_treasure_field_mut(&mut values[0], "height_adjusted")? = Tag::Byte(1);
+            }
+        }
+        let entry = || SavedStructureSource {
+            position: source_pos,
+            source: &source,
+            treasure_moves: &treasure_moves,
+            shipwreck_moves: &shipwreck_moves,
+            expected: &expected,
+            region_timestamp_seconds: 10,
+        };
+        let mut reader =
+            crate::world::WorldReader::open_for_session(world.path(), dimension.clone())?;
+        let session = reader.session_guard().context("session missing")?;
+        let capture = reader.capture_generation_context([source_pos, generated_pos])?;
+        let generated = editable_chunk(generated_pos.x);
+        let chunk = || CapturedGeneratedChunk {
+            position: generated_pos,
+            source_terrain: None,
+            source_entities: None,
+            source_poi: None,
+            terrain: &generated,
+            entities: None,
+            poi: None,
+            region_timestamp_seconds: 11,
+        };
+        let build = || -> Result<WorldSavePlan> {
+            let mut plan = WorldSavePlan::new();
+            plan.add_generation_context(&capture)?;
+            plan.add_captured_generated_chunks(dimension.clone(), &[chunk()])?;
+            Ok(plan)
+        };
+        let mut plan = build()?;
+        assert!(
+            plan.add_captured_structure_sources(dimension.clone(), &[entry(), entry()])
+                .is_err()
+        );
+        let mut wrong = expected.clone();
+        *unique_treasure_field_mut(&mut wrong.value, "future_nan")? =
+            Tag::Float(f32::from_bits(0x7fc0_0002));
+        assert!(
+            plan.add_captured_structure_sources(
+                dimension.clone(),
+                &[SavedStructureSource {
+                    expected: &wrong,
+                    ..entry()
+                }]
+            )
+            .is_err()
+        );
+        assert_eq!(plan.chunk_count(), 1);
+        let duplicate = [SavedShipwreckMove {
+            structure_id: treasure_moves[0].structure_id.clone(),
+            template_size: [7, 4, 5],
+            new_y: 60,
+        }];
+        assert!(
+            plan.add_captured_structure_sources(
+                dimension.clone(),
+                &[SavedStructureSource {
+                    shipwreck_moves: &duplicate,
+                    ..entry()
+                }]
+            )
+            .is_err()
+        );
+        assert_eq!(plan.chunk_count(), 1);
+        plan.add_captured_structure_sources(dimension.clone(), &[entry()])?;
+        let mut changed = source.clone();
+        *unique_treasure_field_mut(&mut changed.value, "future_nan")? = Tag::Float(1.0);
+        store_record(&mut region, 1, 3, &changed, 1_002);
+        fs::write(&region_path, &region)?;
+        let mut writer = session.acquire_write()?;
+        assert!(writer.write_plan(plan, |_, _| Ok(())).is_err());
+        assert_eq!(fs::read(&region_path)?, region);
+        assert!(!generated_region.exists());
+        drop(writer);
+
+        store_record(&mut region, 1, 3, &source, 1_001);
+        fs::write(&region_path, &region)?;
+        let mut plan = build()?;
+        plan.add_captured_structure_sources(dimension.clone(), &[entry()])?;
+        let mut writer = session.acquire_write()?;
+        let result = writer.write_plan(plan, |_, _| Ok(()))?;
+        assert!(result.backup_directory.exists());
+        assert!(generated_region.exists());
+        drop(writer);
+        let mut check = crate::world::WorldReader::open(world.path(), dimension)?;
+        let saved = check
+            .read_chunk(source_pos.x, source_pos.z)?
+            .unwrap()
+            .document;
+        assert_eq!(saved.name, expected.name);
+        assert!(saved.value.exact_eq(&expected.value));
+        assert_eq!(
+            *check
+                .read_chunk(generated_pos.x, generated_pos.z)?
+                .unwrap()
+                .document,
+            generated
+        );
+        Ok(())
     }
 
     #[test]

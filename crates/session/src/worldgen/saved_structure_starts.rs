@@ -347,6 +347,49 @@ pub fn draft_saved_treasure_start(
     Ok(result)
 }
 
+/// Preserve a saved shipwreck start while recording the height selected by a
+/// completed feature pass. The caller must still validate the terrain inputs,
+/// live state, and all other effects before publishing or saving this draft.
+pub fn draft_saved_shipwreck_start(
+    original: &Tag,
+    id: &ResourceId,
+    position: ChunkPos,
+    references: i32,
+    placed: &super::shipwreck::PreparedStart,
+) -> Result<Tag> {
+    ensure!(
+        placed.chunk == [position.x, position.z]
+            && integer(original, "references")? == references
+            && placed.template.data_version == Some(5023),
+        "saved shipwreck source or template differs"
+    );
+    let change = native_persistence::shipwreck_source::SavedShipwreckMove {
+        structure_id: id.clone(),
+        template_size: placed.template.size,
+        new_y: placed.piece.position[1],
+    };
+    let result = native_persistence::shipwreck_source::draft_saved_shipwreck_start(
+        original,
+        native_persistence::world::ChunkPos {
+            x: position.x,
+            z: position.z,
+        },
+        &change,
+    )?;
+    let Some(Tag::List { values, .. }) = field(&result, "Children")? else {
+        unreachable!("shipwreck draft was validated")
+    };
+    let [piece] = values.as_slice() else {
+        unreachable!("shipwreck draft was validated")
+    };
+    ensure!(
+        super::shipwreck::SavedShipwreckPiece::from_tag(piece, placed.template.size)?
+            == super::shipwreck::SavedShipwreckPiece::capture(placed)?,
+        "decorated shipwreck differs from the saved source"
+    );
+    Ok(result)
+}
+
 /// Decode starts for one captured chunk using the active structure registry.
 /// Unsupported types and lossy piece encodings fail without publishing partial
 /// results. Retained NBT does not authorize modifying an existing world.

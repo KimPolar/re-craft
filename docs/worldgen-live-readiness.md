@@ -17,6 +17,13 @@ Java가 다시 읽을 때 오래된 경계 상자를 재계산하는 동작을 �
 거부한다. Java의 실제 구조물 시작점과 기록용 조각으로 1,152개의 청크 경계에서
 조각 호출과 난수 소비를 비교했다.
 
+높이 조정 결과의 저장 초안은 원본 조각을 전달받은 템플릿 크기와 대조한 뒤 높이,
+경계 상자와 조정 여부만 변경한다. Java 26.3에서 네 회전, 해변 여부와 템플릿
+크기를 조합한 64가지 조건 및 두 번째 처리 결과를 비교했다. 같은 원본 청크의
+보물과 난파선 변경을 묶는 임시 월드 저장 검사에서는 백업과 원본 변경 시 전체
+쓰기 중단을 확인했다. 이 저장 초안은 아직 청크 생성 중 변경 상태를 이어받는
+경로에 연결되지 않았으므로 높이 조정이 필요한 저장 난파선의 지원을 뜻하지 않는다.
+
 설치된 난파선 템플릿과 합성 지형으로 생성한 임시 지역 파일을 Java에서 다시 읽고
 쓴 뒤 Rust에서 조각과 배치 준비 상태를 복원했다. 별도로 복사한 시험 월드에
 합성 시작점을 추가해 저장 난파선의 생성 계획과 활성 리소스 준비를 검사했다.
@@ -987,6 +994,7 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib prot
 `RECRAFT_SAVED_SHIPWRECK_TEST_WORLD`로 지정한다. 검사는 복사본만 수정한다.
 
 ```powershell
+cargo test --locked --target x86_64-pc-windows-msvc -p native-persistence --test vanilla_shipwreck_source -- --ignored
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --test vanilla_shipwreck_piece_nbt -- --ignored
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib fresh_batch_decorates_installed_shipwreck_template -- --ignored
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client saved_shipwreck_clip_and_randomness_match_java -- --ignored

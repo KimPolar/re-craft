@@ -172,6 +172,10 @@ fn generated_block_defaults_match_java() {
         .arg(&cp)
         .arg(&source));
     let mut cases = vec![
+        serde_json::json!("minecraft:fire"),
+        serde_json::json!("minecraft:soul_fire"),
+        serde_json::json!({"id":"minecraft:fire","properties":{"age":"15","east":"true","up":"true"}}),
+        serde_json::json!({"id":"minecraft:fire","properties":{"age":"16","west":"invalid"}}),
         serde_json::json!("minecraft:bubble_column"),
         serde_json::json!({"id":"minecraft:bubble_column","properties":{"drag":"true"}}),
         serde_json::json!({"id":"minecraft:bubble_column","properties":{"drag":"false"}}),
@@ -560,7 +564,7 @@ fn generated_block_defaults_match_java() {
             cases.push(serde_json::json!({"id":id, "properties":{"level":level.to_string()}}));
         }
     }
-    for id in ["minecraft:sugar_cane", "minecraft:cactus"] {
+    for id in ["minecraft:sugar_cane", "minecraft:cactus", "minecraft:fire"] {
         cases.push(serde_json::json!(id));
         for age in -1..=16 {
             cases.push(serde_json::json!({"id":id,"properties":{"age":age.to_string()}}));

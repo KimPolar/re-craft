@@ -49,6 +49,7 @@ enum StateSchema {
     Axis,
     DoublePlant,
     BerryBush,
+    Fire,
     Age7,
     Farmland,
     Age15,
@@ -315,6 +316,15 @@ impl StateSchema {
                     .into_iter()
                     .map(|name| (name.into(), "false".into()))
                     .collect();
+            }
+            Self::Fire => {
+                let mut properties: BTreeMap<String, String> =
+                    ["up", "north", "south", "west", "east"]
+                        .into_iter()
+                        .map(|name| (name.into(), "false".into()))
+                        .collect();
+                properties.insert("age".into(), "0".into());
+                return properties;
             }
             Self::HugeMushroom => {
                 return ["down", "up", "north", "south", "west", "east"]
@@ -615,7 +625,7 @@ impl StateSchema {
             Self::Chest if name == "waterlogged" && matches!(value, "true" | "false") => {
                 Some(value.to_owned())
             }
-            Self::Vine
+            Self::Vine | Self::Fire
                 if matches!(name, "up" | "north" | "south" | "west" | "east")
                     && matches!(value, "true" | "false") =>
             {
@@ -707,7 +717,7 @@ impl StateSchema {
             Self::Farmland if name == "moisture" => java_decimal(value)
                 .filter(|n| (0..=7).contains(n))
                 .map(|n| n.to_string()),
-            Self::Age15 if name == "age" => java_decimal(value)
+            Self::Age15 | Self::Fire if name == "age" => java_decimal(value)
                 .filter(|n| (0..=15).contains(n))
                 .map(|n| n.to_string()),
             Self::Age25 if name == "age" => java_decimal(value)
@@ -1255,6 +1265,7 @@ impl GeneratedBlockRegistry {
                 "net/minecraft/world/level/block/FarmlandBlock" => Some(StateSchema::Farmland),
                 "net/minecraft/world/level/block/SugarCaneBlock"
                 | "net/minecraft/world/level/block/CactusBlock" => Some(StateSchema::Age15),
+                "net/minecraft/world/level/block/FireBlock" => Some(StateSchema::Fire),
                 "net/minecraft/world/level/block/SaplingBlock" => Some(StateSchema::Sapling),
                 "net/minecraft/world/level/block/LeavesBlock"
                 | "net/minecraft/world/level/block/TintedParticleLeavesBlock"

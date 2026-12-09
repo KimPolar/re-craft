@@ -153,6 +153,16 @@ fn properties(state: &BlockState) -> Option<(u8, u8)> {
         (value <= maximum && value.to_string() == *raw).then_some(())
     };
     let pair = match state.name.as_str() {
+        "minecraft:fire"
+            if state.properties.len() == 6
+                && bounded("age", 15).is_some()
+                && ["up", "north", "south", "east", "west"]
+                    .iter()
+                    .all(|face| boolean(face).is_some()) =>
+        {
+            (0, 15)
+        }
+        "minecraft:soul_fire" if state.properties.is_empty() => (0, 10),
         "minecraft:red_mushroom_block"
         | "minecraft:brown_mushroom_block"
         | "minecraft:mushroom_stem"
@@ -2795,6 +2805,8 @@ mod tests {
             .arg(&cp)
             .arg(&source));
         let names = [
+            "fire",
+            "soul_fire",
             "bee_nest",
             "beehive",
             "red_mushroom_block",

@@ -1333,6 +1333,7 @@ pub struct SavedStructureSource<'a> {
     pub source: &'a nbt::NamedTag,
     pub treasure_moves: &'a [SavedTreasureMove],
     pub shipwreck_moves: &'a [crate::shipwreck_source::SavedShipwreckMove],
+    pub mineshaft_changes: &'a [crate::mineshaft_source::SavedMineshaftChange],
     pub expected: &'a nbt::NamedTag,
     pub region_timestamp_seconds: u32,
 }
@@ -1599,9 +1600,10 @@ fn draft_structure_source(
     position: crate::world::ChunkPos,
     treasure_moves: &[SavedTreasureMove],
     shipwreck_moves: &[crate::shipwreck_source::SavedShipwreckMove],
+    mineshaft_changes: &[crate::mineshaft_source::SavedMineshaftChange],
 ) -> Result<nbt::NamedTag> {
     ensure!(
-        !treasure_moves.is_empty() || !shipwreck_moves.is_empty(),
+        !treasure_moves.is_empty() || !shipwreck_moves.is_empty() || !mineshaft_changes.is_empty(),
         "no saved structure changes provided"
     );
     validate_generation_chunk(&source.value, position.x, position.z)?;
@@ -1610,6 +1612,7 @@ fn draft_structure_source(
         .iter()
         .map(|change| &change.structure_id)
         .chain(shipwreck_moves.iter().map(|change| &change.structure_id))
+        .chain(mineshaft_changes.iter().map(|change| &change.structure_id))
     {
         ensure!(seen.insert(id), "duplicate saved structure change");
     }
@@ -1625,6 +1628,15 @@ fn draft_structure_source(
             let name = format!("{}:{}", change.structure_id.namespace, change.structure_id.path);
             let start = unique_treasure_field_mut(starts, &name)?;
             *start = crate::shipwreck_source::draft_saved_shipwreck_start(start, position, change)?;
+        }
+    }
+    if !mineshaft_changes.is_empty() {
+        let structures = unique_treasure_field_mut(&mut document.value, "structures")?;
+        let starts = unique_treasure_field_mut(structures, "starts")?;
+        for change in mineshaft_changes {
+            let name = format!("{}:{}", change.structure_id.namespace, change.structure_id.path);
+            let start = unique_treasure_field_mut(starts, &name)?;
+            *start = crate::mineshaft_source::draft_saved_mineshaft_start(start, position, change)?;
         }
     }
     Ok(document)
@@ -2187,6 +2199,7 @@ impl WorldSavePlan {
                 source: source.source,
                 treasure_moves: source.moves,
                 shipwreck_moves: &[],
+                mineshaft_changes: &[],
                 expected: source.expected,
                 region_timestamp_seconds: source.region_timestamp_seconds,
             })
@@ -2226,6 +2239,7 @@ impl WorldSavePlan {
                 position,
                 source.treasure_moves,
                 source.shipwreck_moves,
+                source.mineshaft_changes,
             )?;
             ensure!(
                 document.name == source.expected.name
@@ -2266,6 +2280,7 @@ impl WorldSavePlan {
                 source: source.source,
                 treasure_moves: source.moves,
                 shipwreck_moves: &[],
+                mineshaft_changes: &[],
                 expected: source.expected,
                 region_timestamp_seconds: source.region_timestamp_seconds,
             })
@@ -2273,7 +2288,7 @@ impl WorldSavePlan {
         self.add_captured_structure_sources(dimension, &combined)
     }
 
-    /// Stage validated saved treasure and shipwreck updates from one generation
+    /// Stage validated saved structure updates from one generation
     /// capture. Live state and all other effects still require reconciliation.
     pub fn add_captured_structure_sources(
         &mut self,
@@ -11067,6 +11082,7 @@ mod tests {
 
     #[test]
     fn captured_mixed_structure_sources_commit_atomically() -> Result<()> {
+        use crate::mineshaft_source::SavedMineshaftChange;
         use crate::shipwreck_source::SavedShipwreckMove;
         use native_resources::packs::ResourceId;
 
@@ -11129,6 +11145,20 @@ mod tests {
                 ("height_adjusted".into(), Tag::Byte(0)),
             ]),
         );
+        let mine = start(
+            "minecraft:mineshaft",
+            Tag::Compound(vec![
+                ("id".into(), Tag::String("minecraft:mscorridor".into())),
+                ("BB".into(), Tag::IntArray(vec![16, 20, 0, 18, 22, 9])),
+                ("O".into(), Tag::Int(0)),
+                ("GD".into(), Tag::Int(1)),
+                ("MST".into(), Tag::Int(0)),
+                ("hr".into(), Tag::Byte(0)),
+                ("sc".into(), Tag::Byte(1)),
+                ("hps".into(), Tag::Byte(0)),
+                ("Num".into(), Tag::Int(2)),
+            ]),
+        );
         root.push((
             "structures".into(),
             Tag::Compound(vec![(
@@ -11136,6 +11166,7 @@ mod tests {
                 Tag::Compound(vec![
                     ("minecraft:buried_treasure".into(), treasure),
                     ("minecraft:shipwreck".into(), wreck),
+                    ("minecraft:mineshaft".into(), mine),
                 ]),
             )]),
         ));
@@ -11167,6 +11198,10 @@ mod tests {
             template_size: [7, 4, 5],
             new_y: 60,
         }];
+        let mineshaft_changes = [SavedMineshaftChange {
+            structure_id: ResourceId::parse("minecraft:mineshaft")?,
+            spawner_pieces: vec![0],
+        }];
         let mut expected = source.clone();
         let starts = unique_treasure_field_mut(
             unique_treasure_field_mut(&mut expected.value, "structures")?,
@@ -11190,11 +11225,17 @@ mod tests {
                 *unique_treasure_field_mut(&mut values[0], "height_adjusted")? = Tag::Byte(1);
             }
         }
+        let mine = unique_treasure_field_mut(starts, "minecraft:mineshaft")?;
+        let Tag::List { values, .. } = unique_treasure_field_mut(mine, "Children")? else {
+            unreachable!()
+        };
+        *unique_treasure_field_mut(&mut values[0], "hps")? = Tag::Byte(1);
         let entry = || SavedStructureSource {
             position: source_pos,
             source: &source,
             treasure_moves: &treasure_moves,
             shipwreck_moves: &shipwreck_moves,
+            mineshaft_changes: &mineshaft_changes,
             expected: &expected,
             region_timestamp_seconds: 10,
         };
@@ -11248,6 +11289,21 @@ mod tests {
                 dimension.clone(),
                 &[SavedStructureSource {
                     shipwreck_moves: &duplicate,
+                    ..entry()
+                }]
+            )
+            .is_err()
+        );
+        assert_eq!(plan.chunk_count(), 1);
+        let invalid_mineshaft = [SavedMineshaftChange {
+            structure_id: mineshaft_changes[0].structure_id.clone(),
+            spawner_pieces: vec![0, 0],
+        }];
+        assert!(
+            plan.add_captured_structure_sources(
+                dimension.clone(),
+                &[SavedStructureSource {
+                    mineshaft_changes: &invalid_mineshaft,
                     ..entry()
                 }]
             )

@@ -390,6 +390,85 @@ pub fn draft_saved_shipwreck_start(
     Ok(result)
 }
 
+/// Identify the corridor spawners newly placed in a captured mineshaft. All
+/// pieces are checked against the original so unsupported data is never lost.
+pub fn saved_mineshaft_change(
+    original: &Tag,
+    id: &ResourceId,
+    position: ChunkPos,
+    references: i32,
+    placed: &super::mineshaft::PreparedStart,
+) -> Result<Option<native_persistence::mineshaft_source::SavedMineshaftChange>> {
+    let name = format!("{}:{}", id.namespace, id.path);
+    ensure!(
+        ResourceId::parse(&name)? == *id
+            && matches!(field(original, "id")?, Some(Tag::String(value)) if value.matches(&name))
+            && integer(original, "ChunkX")? == position.x
+            && integer(original, "ChunkZ")? == position.z
+            && integer(original, "references")? == references
+            && placed.chunk == [position.x, position.z],
+        "saved mineshaft identity or source differs"
+    );
+    let Some(Tag::List {
+        element_type: TagType::Compound,
+        values,
+    }) = field(original, "Children")?
+    else {
+        bail!("saved mineshaft pieces are missing")
+    };
+    ensure!(
+        !values.is_empty() && values.len() == placed.pieces.len(),
+        "saved mineshaft piece count differs"
+    );
+    let mut spawner_pieces = Vec::new();
+    for (index, (saved, after)) in values.iter().zip(&placed.pieces).enumerate() {
+        let before = SavedMineshaftPiece::from_tag(saved)?;
+        after.validate()?;
+        ensure!(
+            before.piece == after.piece
+                && before.variant == placed.variant
+                && after.variant == placed.variant
+                && (!before.placed_spider || after.placed_spider),
+            "saved mineshaft piece changed unexpectedly"
+        );
+        if !before.placed_spider && after.placed_spider {
+            spawner_pieces.push(index);
+        }
+    }
+    Ok((!spawner_pieces.is_empty()).then(|| {
+        native_persistence::mineshaft_source::SavedMineshaftChange {
+            structure_id: id.clone(),
+            spawner_pieces,
+        }
+    }))
+}
+
+/// Produce a source-preserving draft, including an unchanged start when no
+/// corridor state changed. This alone does not authorize a world save.
+pub fn draft_saved_mineshaft_start(
+    original: &Tag,
+    id: &ResourceId,
+    position: ChunkPos,
+    references: i32,
+    placed: &super::mineshaft::PreparedStart,
+) -> Result<Tag> {
+    let Some(change) = saved_mineshaft_change(original, id, position, references, placed)? else {
+        return Ok(original.clone());
+    };
+    native_persistence::mineshaft_source::draft_saved_mineshaft_start(
+        original,
+        native_persistence::world::ChunkPos {
+            x: position.x,
+            z: position.z,
+        },
+        &change,
+    )
+}
+
+#[cfg(test)]
+#[path = "saved_mineshaft_draft_tests.rs"]
+mod saved_mineshaft_draft_tests;
+
 /// Decode starts for one captured chunk using the active structure registry.
 /// Unsupported types and lossy piece encodings fail without publishing partial
 /// results. Retained NBT does not authorize modifying an existing world.

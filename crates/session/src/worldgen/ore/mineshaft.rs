@@ -1164,6 +1164,8 @@ mod tests {
             sections: 4,
         };
         let mut start = test_start(vec![long]);
+        let structure_id = ResourceId::parse("minecraft:mineshaft").unwrap();
+        let original = start.to_tag(&structure_id).unwrap();
         let mut uuid = |_: [f64; 3]| Ok(Some([1, 2, 3, 4]));
         for (z, seed) in [(0, 5), (1, 19)] {
             let chunk = ChunkPos { x: 0, z };
@@ -1178,6 +1180,25 @@ mod tests {
             region.finish().unwrap();
             assert!(start.pieces[1].placed_spider);
             assert_eq!(terrain.generated_monster_entities().count(), 1);
+            if z == 0 {
+                let saved = super::super::super::saved_structure_starts::draft_saved_mineshaft_start(
+                    &original,
+                    &structure_id,
+                    ChunkPos { x: 1, z: 1 },
+                    0,
+                    &start,
+                )
+                .unwrap();
+                let Some(native_persistence::nbt::Tag::List { values, .. }) = saved.get("Children")
+                else {
+                    panic!("missing saved pieces")
+                };
+                start.pieces = values
+                    .iter()
+                    .map(super::super::super::SavedMineshaftPiece::from_tag)
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+            }
         }
         let tag = start
             .to_tag(&ResourceId::parse("minecraft:mineshaft").unwrap())

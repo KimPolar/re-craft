@@ -1602,6 +1602,26 @@ mod tests {
             &refs,
             &BTreeMap::new(),
         )?;
+        let mut before = start.clone();
+        before
+            .pieces
+            .iter_mut()
+            .find(|piece| piece.placed_spider)
+            .context("fixture needs a placed spider")?
+            .placed_spider = false;
+        let saved_start = before.to_tag(&id)?;
+        let draft = super::super::saved_structure_starts::draft_saved_mineshaft_start(
+            &saved_start,
+            &id,
+            pos,
+            0,
+            &start,
+        )?;
+        let packed_start = tag
+            .get("starts")
+            .and_then(|starts| starts.get("example:mine"))
+            .context("packed mineshaft start is missing")?;
+        ensure!(draft.exact_eq(packed_start), "saved mineshaft draft differs");
         let restored = super::super::saved_structure_starts::restore_saved_structure_starts(
             pos,
             tag.get("starts"),

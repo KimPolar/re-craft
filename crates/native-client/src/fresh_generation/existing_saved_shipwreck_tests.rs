@@ -280,6 +280,7 @@ pub(super) fn exercise_captured_shipwreck_execution(
         generated_references: batch.generated_references.clone(),
         generated_starts: batch.generated_starts.clone(),
         treasure_starts: batch.treasure_starts.clone(),
+        mineshaft_starts: batch.mineshaft_starts.clone(),
         shipwreck_starts: batch.shipwreck_starts.clone(),
         feature_entity_sources: ResumedFeatureEntitySources::default(),
         revision: Arc::clone(&batch.revision),
@@ -626,8 +627,12 @@ fn captured_saved_shipwreck_plan_uses_copied_world() -> Result<()> {
     )?;
     assert_eq!(continued.shipwrecks[&key].placement.piece, adjusted.piece);
     assert!(continued.shipwrecks[&key].changed);
-    let draft =
-        generator.draft_saved_structure_starts(&BTreeMap::new(), &retained, unaligned_pos)?;
+    let draft = generator.draft_saved_structure_starts(
+        &BTreeMap::new(),
+        &retained,
+        &BTreeMap::new(),
+        unaligned_pos,
+    )?;
     let saved = draft
         .document()
         .value
@@ -664,7 +669,12 @@ fn captured_saved_shipwreck_plan_uses_copied_world() -> Result<()> {
     );
     assert!(
         generator
-            .draft_saved_structure_starts(&BTreeMap::new(), &stale, unaligned_pos)
+            .draft_saved_structure_starts(
+                &BTreeMap::new(),
+                &stale,
+                &BTreeMap::new(),
+                unaligned_pos,
+            )
             .is_err()
     );
     use native_resources::structure_start::{SimpleStructureKind, SimpleStructureStart};
@@ -727,6 +737,7 @@ fn captured_saved_shipwreck_plan_uses_copied_world() -> Result<()> {
         generated_references: BTreeMap::new(),
         generated_starts: BTreeMap::new(),
         treasure_starts: BTreeMap::from([((treasure_id, unaligned), treasure)]),
+        mineshaft_starts: BTreeMap::new(),
         shipwreck_starts: retained.clone(),
         feature_entity_sources: ResumedFeatureEntitySources::default(),
         revision: Arc::new(()),

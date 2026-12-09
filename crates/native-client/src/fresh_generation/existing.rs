@@ -503,9 +503,79 @@ struct ResumedTreasureStart {
 #[derive(Clone)]
 struct ResumedMineshaftStart {
     source: Arc<NamedTag>,
-    original: Tag,
+    original: Arc<Tag>,
     references: i32,
     placement: native_session::worldgen::mineshaft::PreparedStart,
+}
+
+fn validate_mineshaft_update(
+    key: &SavedStructureKey,
+    before: &ResumedMineshaftStart,
+    after: &native_session::worldgen::mineshaft::PreparedStart,
+) -> Result<()> {
+    let current = &before.placement;
+    ensure!(
+        current.chunk == after.chunk
+            && current.generation_point == after.generation_point
+            && current.terrain_adjustment == after.terrain_adjustment
+            && current.variant == after.variant
+            && current.pieces.len() == after.pieces.len(),
+        "saved mineshaft source changed"
+    );
+    for (old, new) in current.pieces.iter().zip(&after.pieces) {
+        ensure!(
+            old.piece == new.piece
+                && old.variant == new.variant
+                && (!old.placed_spider || new.placed_spider),
+            "saved mineshaft piece changed unexpectedly"
+        );
+    }
+    native_session::worldgen::saved_structure_starts::saved_mineshaft_change(
+        &before.original,
+        &key.0,
+        key.1,
+        before.references,
+        after,
+    )?;
+    Ok(())
+}
+
+fn changed_saved_mineshafts(
+    starts: &BTreeMap<SavedStructureKey, ResumedMineshaftStart>,
+) -> Result<BTreeMap<SavedStructureKey, ResumedMineshaftStart>> {
+    let mut changed = BTreeMap::new();
+    for (key, saved) in starts {
+        if native_session::worldgen::saved_structure_starts::saved_mineshaft_change(
+            &saved.original,
+            &key.0,
+            key.1,
+            saved.references,
+            &saved.placement,
+        )?
+        .is_some()
+        {
+            changed.insert(key.clone(), saved.clone());
+        }
+    }
+    Ok(changed)
+}
+
+fn retained_mineshafts_match(
+    retained: &BTreeMap<SavedStructureKey, ResumedMineshaftStart>,
+    previous: Option<&BTreeMap<SavedStructureKey, ResumedMineshaftStart>>,
+) -> bool {
+    retained.iter().all(|(key, saved)| {
+        previous.and_then(|starts| starts.get(key)).is_some_and(|other| {
+            Arc::ptr_eq(&saved.source, &other.source)
+                && Arc::ptr_eq(&saved.original, &other.original)
+                && saved.references == other.references
+                && saved.placement.chunk == other.placement.chunk
+                && saved.placement.generation_point == other.placement.generation_point
+                && saved.placement.terrain_adjustment == other.placement.terrain_adjustment
+                && saved.placement.variant == other.placement.variant
+                && saved.placement.pieces == other.placement.pieces
+        })
+    })
 }
 
 /// Preserve the original start while its ordered pieces advance through
@@ -627,7 +697,7 @@ fn resume_saved_mineshaft(
     };
     Ok(ResumedMineshaftStart {
         source,
-        original: original.clone(),
+        original: Arc::new(original.clone()),
         references,
         placement,
     })
@@ -954,11 +1024,17 @@ impl SavedStructurePlan {
                     validate_shipwreck_update(key, original, updated)?;
                     continue;
                 }
+                if let PreparedStructureStart::Mineshaft(updated) = value {
+                    let original = self
+                        .mineshafts
+                        .get(key)
+                        .context("mineshaft update is missing")?;
+                    validate_mineshaft_update(key, original, updated)?;
+                    continue;
+                }
                 ensure!(
                     matches!(value, PreparedStructureStart::Simple(_))
                         && self.starts.contains_key(key)
-                        || matches!(value, PreparedStructureStart::Mineshaft(_))
-                            && self.mineshafts.contains_key(key)
                         || matches!(value, PreparedStructureStart::OceanRuin(_))
                             && self.ocean_ruins.contains_key(key)
                         || matches!(value, PreparedStructureStart::RuinedPortal(updated)
@@ -1230,6 +1306,7 @@ pub(crate) struct CapturedTerrainBatch {
     generated_references: BTreeMap<native_world::loaded::ChunkPos, CapturedGeneratedReferences>,
     generated_starts: CapturedGeneratedStarts,
     treasure_starts: BTreeMap<SavedStructureKey, ResumedTreasureStart>,
+    mineshaft_starts: BTreeMap<SavedStructureKey, ResumedMineshaftStart>,
     shipwreck_starts: BTreeMap<SavedStructureKey, ResumedShipwreckStart>,
     feature_entity_sources: ResumedFeatureEntitySources,
     revision: Arc<()>,
@@ -3367,6 +3444,7 @@ impl CapturedPostprocessedRegion {
 impl CapturedTerrainBatch {
     fn has_retained_structure_sources(&self) -> bool {
         !self.treasure_starts.is_empty()
+            || !self.mineshaft_starts.is_empty()
             || !self.shipwreck_starts.is_empty()
             || !self.generated_starts.is_empty()
     }
@@ -3599,6 +3677,7 @@ pub(crate) struct CapturedObservedFeatureProvenance {
 impl CapturedObservedFeatureProvenance {
     pub fn matches_batch(&self, batch: &CapturedTerrainBatch) -> bool {
         observed_saved_light_context_matches(self.observed_light_context.as_ref(), batch)
+            && retained_mineshafts_match(&batch.mineshaft_starts, Some(&self.mineshaft_starts))
     }
 
     pub fn matches_light(&self, batch: &CapturedTerrainBatch, light: &CapturedStagedLight) -> bool {
@@ -5030,6 +5109,7 @@ impl PreparedExistingGenerator {
             .treasure_starts
             .keys()
             .chain(batch.shipwreck_starts.keys())
+            .chain(batch.mineshaft_starts.keys())
             .any(|(_, source)| *source == key)
         {
             self.draft_captured_structure_starts(batch, position)?.document
@@ -6886,6 +6966,21 @@ impl PreparedExistingGenerator {
                     });
             }
         }
+        let mut mineshaft_changes = BTreeMap::<_, Vec<_>>::new();
+        for ((id, position), start) in &batch.mineshaft_starts {
+            if drafts.contains_key(position) {
+                let change =
+                    native_session::worldgen::saved_structure_starts::saved_mineshaft_change(
+                        &start.original,
+                        id,
+                        *position,
+                        start.references,
+                        &start.placement,
+                    )?
+                    .context("unchanged mineshaft cannot be staged")?;
+                mineshaft_changes.entry(*position).or_default().push(change);
+            }
+        }
         let captured = self.context.inputs().sources();
         let mut sources = Vec::with_capacity(drafts.len());
         for (&position, draft) in drafts {
@@ -6915,6 +7010,9 @@ impl PreparedExistingGenerator {
                     .get(&live_position)
                     .map_or(&[], Vec::as_slice),
                 shipwreck_moves: shipwreck_moves
+                    .get(&live_position)
+                    .map_or(&[], Vec::as_slice),
+                mineshaft_changes: mineshaft_changes
                     .get(&live_position)
                     .map_or(&[], Vec::as_slice),
                 expected: draft.document(),
@@ -10295,6 +10393,11 @@ impl PreparedExistingGenerator {
         } else {
             ensure!(updates.is_none(), "unexpected structure updates");
         }
+        let changed_mineshafts = structures
+            .as_ref()
+            .map(|plan| changed_saved_mineshafts(&plan.mineshafts))
+            .transpose()?
+            .unwrap_or_default();
         let revision = Arc::new(());
         let spawn_heightmaps = spawns
             .iter()
@@ -10326,6 +10429,7 @@ impl PreparedExistingGenerator {
 
         batch.schedule = schedule;
         batch.terrain = terrain;
+        batch.mineshaft_starts.extend(changed_mineshafts);
         batch.feature_entity_sources.complete(position, entity_free);
         batch.revision = Arc::clone(&revision);
         light.revision = Arc::clone(&revision);
@@ -10369,7 +10473,12 @@ impl PreparedExistingGenerator {
             Arc::ptr_eq(&self.identity, &batch.identity),
             "structure belongs to another generation capture"
         );
-        self.draft_saved_structure_starts(&batch.treasure_starts, &batch.shipwreck_starts, position)
+        self.draft_saved_structure_starts(
+            &batch.treasure_starts,
+            &batch.shipwreck_starts,
+            &batch.mineshaft_starts,
+            position,
+        )
     }
 
     fn draft_captured_structure_sources(
@@ -10385,6 +10494,7 @@ impl PreparedExistingGenerator {
             .treasure_starts
             .keys()
             .chain(batch.shipwreck_starts.keys())
+            .chain(batch.mineshaft_starts.keys())
         {
             if !drafts.contains_key(position) {
                 let saved_pos = native_persistence::world::ChunkPos {
@@ -10396,6 +10506,7 @@ impl PreparedExistingGenerator {
                     self.draft_saved_structure_starts(
                         &batch.treasure_starts,
                         &batch.shipwreck_starts,
+                        &batch.mineshaft_starts,
                         saved_pos,
                     )?,
                 );
@@ -10409,13 +10520,19 @@ impl PreparedExistingGenerator {
         treasure_starts: &BTreeMap<SavedStructureKey, ResumedTreasureStart>,
         position: native_persistence::world::ChunkPos,
     ) -> Result<ResumedStructureDraft> {
-        self.draft_saved_structure_starts(treasure_starts, &BTreeMap::new(), position)
+        self.draft_saved_structure_starts(
+            treasure_starts,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            position,
+        )
     }
 
     fn draft_saved_structure_starts(
         &self,
         treasure_starts: &BTreeMap<SavedStructureKey, ResumedTreasureStart>,
         shipwreck_starts: &BTreeMap<SavedStructureKey, ResumedShipwreckStart>,
+        mineshaft_starts: &BTreeMap<SavedStructureKey, ResumedMineshaftStart>,
         position: native_persistence::world::ChunkPos,
     ) -> Result<ResumedStructureDraft> {
         let source = self
@@ -10438,8 +10555,12 @@ impl PreparedExistingGenerator {
             .iter()
             .filter(|((_, pos), _)| *pos == source_pos)
             .collect();
+        let mine_updates: Vec<_> = mineshaft_starts
+            .iter()
+            .filter(|((_, pos), _)| *pos == source_pos)
+            .collect();
         ensure!(
-            !updates.is_empty() || !wreck_updates.is_empty(),
+            !updates.is_empty() || !wreck_updates.is_empty() || !mine_updates.is_empty(),
             "no resumed structure starts for source chunk"
         );
         let source_nbt = native_persistence::nbt::write(&source.document)?;
@@ -10484,6 +10605,33 @@ impl PreparedExistingGenerator {
                 source_pos,
                 saved.references,
                 &saved.placement,
+            )?;
+        }
+        for ((id, _), saved) in mine_updates {
+            ensure!(
+                Arc::ptr_eq(&saved.source, &source.document)
+                    && !treasure_starts.contains_key(&(id.clone(), source_pos))
+                    && !shipwreck_starts.contains_key(&(id.clone(), source_pos)),
+                "saved mineshaft source or type differs"
+            );
+            let name = format!("{}:{}", id.namespace, id.path);
+            let start = unique_compound_field_mut(starts, &name)?;
+            ensure!(
+                start.exact_eq(&saved.original),
+                "saved mineshaft start differs from captured source"
+            );
+            let change = native_session::worldgen::saved_structure_starts::saved_mineshaft_change(
+                &saved.original,
+                id,
+                source_pos,
+                saved.references,
+                &saved.placement,
+            )?
+            .context("saved mineshaft did not change")?;
+            *start = native_persistence::mineshaft_source::draft_saved_mineshaft_start(
+                &saved.original,
+                position,
+                &change,
             )?;
         }
         native_persistence::nbt::write(&document)?;
@@ -12281,6 +12429,10 @@ impl PreparedExistingGenerator {
             light.is_none() || queued.is_none(),
             "lighting modes are mutually exclusive"
         );
+        ensure!(
+            retained_mineshafts_match(&batch.mineshaft_starts, previous_mineshafts.as_deref()),
+            "saved mineshaft feature state differs from retained terrain"
+        );
         let center = native_world::loaded::ChunkPos {
             x: context.position.x,
             z: context.position.z,
@@ -12610,7 +12762,16 @@ impl PreparedExistingGenerator {
                     return Err(error);
                 }
             };
+            let changed_mineshafts = match changed_saved_mineshafts(&structures.mineshafts) {
+                Ok(changed) => changed,
+                Err(error) => {
+                    batch.terrain = previous_terrain;
+                    batch.schedule = previous_schedule;
+                    return Err(error);
+                }
+            };
             batch.treasure_starts.append(&mut structures.starts);
+            batch.mineshaft_starts.extend(changed_mineshafts);
             structures.shipwrecks.retain(|_, start| start.changed);
             batch.shipwreck_starts.append(&mut structures.shipwrecks);
             if let Some(previous) = previous_mineshafts.as_deref_mut() {
@@ -13531,6 +13692,7 @@ impl PreparedExistingGenerator {
             generated_references,
             generated_starts,
             treasure_starts: BTreeMap::new(),
+            mineshaft_starts: BTreeMap::new(),
             shipwreck_starts: BTreeMap::new(),
             feature_entity_sources: ResumedFeatureEntitySources::default(),
             revision: Arc::new(()),
@@ -16126,6 +16288,7 @@ mod tests {
             generated_references: BTreeMap::new(),
             generated_starts: CapturedGeneratedStarts::default(),
             treasure_starts: BTreeMap::new(),
+            mineshaft_starts: BTreeMap::new(),
             shipwreck_starts: BTreeMap::new(),
             feature_entity_sources: ResumedFeatureEntitySources::default(),
             revision: Arc::clone(&revision),
@@ -16386,6 +16549,7 @@ mod tests {
             generated_references: BTreeMap::new(),
             generated_starts: BTreeMap::new(),
             treasure_starts: BTreeMap::new(),
+            mineshaft_starts: BTreeMap::new(),
             shipwreck_starts: BTreeMap::new(),
             feature_entity_sources: ResumedFeatureEntitySources::default(),
             revision: Arc::new(()),
@@ -17011,7 +17175,6 @@ mod tests {
             name: "".into(),
             value: Tag::Compound(vec![("unrecognized".into(), Tag::Int(7))]),
         });
-        let original = Tag::Compound(vec![("saved".into(), Tag::Int(17))]);
         let piece = SavedMineshaftPiece::capture(
             &MineshaftGraphPiece {
                 bounds: BoundingBox::new([0, 4, 0], [2, 6, 9]).unwrap(),
@@ -17026,6 +17189,20 @@ mod tests {
             MineshaftVariant::Normal,
             false,
         )?;
+        let original = Tag::Compound(vec![
+            ("id".into(), Tag::String("example:mine".into())),
+            ("ChunkX".into(), Tag::Int(pos.x)),
+            ("ChunkZ".into(), Tag::Int(pos.z)),
+            ("references".into(), Tag::Int(3)),
+            ("saved".into(), Tag::Int(17)),
+            (
+                "Children".into(),
+                Tag::List {
+                    element_type: TagType::Compound,
+                    values: vec![piece.to_tag()?],
+                },
+            ),
+        ]);
         let saved_piece = RestoredStructurePiece::Mineshaft(piece.clone());
         let resumed = resume_saved_mineshaft(
             Arc::clone(&source),
@@ -17114,6 +17291,7 @@ mod tests {
             mixed[0].starts[0],
             PlannedStructureStart::Mineshaft(_)
         ));
+        assert!(changed_saved_mineshafts(&plan.mineshafts)?.is_empty());
         let wrong = SimpleStructureStart {
             kind: SimpleStructureKind::BuriedTreasure,
             chunk: [0, 0],
@@ -17127,13 +17305,33 @@ mod tests {
                 .is_err()
         );
         assert!(!plan.mineshafts[&key].placement.pieces[0].placed_spider);
+        let mut updated = placement.clone();
+        updated.pieces[0].piece.bounds.max[2] += 1;
+        assert!(
+            plan.apply_mixed_updates(vec![vec![PreparedStructureStart::Mineshaft(updated)]])
+                .is_err()
+        );
+        assert!(!plan.mineshafts[&key].placement.pieces[0].placed_spider);
         let mut updated = placement;
         updated.pieces[0].placed_spider = true;
-        plan.apply_mixed_updates(vec![vec![PreparedStructureStart::Mineshaft(updated)]])?;
+        plan.apply_mixed_updates(vec![vec![PreparedStructureStart::Mineshaft(updated.clone())]])?;
+        updated.pieces[0].placed_spider = false;
+        assert!(
+            plan.apply_mixed_updates(vec![vec![PreparedStructureStart::Mineshaft(updated)]])
+                .is_err()
+        );
         let actual = &plan.mineshafts[&key];
         assert!(actual.placement.pieces[0].placed_spider);
+        let retained = changed_saved_mineshafts(&plan.mineshafts)?;
+        assert!(retained[&key].placement.pieces[0].placed_spider);
+        assert!(Arc::ptr_eq(&retained[&key].original, &actual.original));
+        assert!(retained_mineshafts_match(&retained, Some(&plan.mineshafts)));
+        assert!(!retained_mineshafts_match(&retained, None));
+        let mut stale = plan.mineshafts.clone();
+        stale.get_mut(&key).unwrap().placement.pieces[0].placed_spider = false;
+        assert!(!retained_mineshafts_match(&retained, Some(&stale)));
         assert!(Arc::ptr_eq(&actual.source, &source));
-        assert_eq!(actual.original, original);
+        assert_eq!(actual.original.as_ref(), &original);
         assert_eq!(actual.references, 3);
         Ok(())
     }
@@ -19292,7 +19490,7 @@ mod tests {
             ("UUID".into(), Tag::IntArray(vec![55, 66, 77, 88])),
             ("example:proto_field".into(), Tag::Int(89)),
         ]);
-        let saved = NamedTag {
+        let mut saved = NamedTag {
             name: "".into(),
             value: Tag::Compound(vec![
                 ("DataVersion".into(), Tag::Int(5023)),
@@ -19391,6 +19589,35 @@ mod tests {
                 ),
             ]),
         };
+        let mine_piece = Tag::Compound(vec![
+            ("id".into(), Tag::String("minecraft:mscorridor".into())),
+            ("BB".into(), Tag::IntArray(vec![0, 20, 32, 2, 22, 41])),
+            ("O".into(), Tag::Int(0)),
+            ("GD".into(), Tag::Int(1)),
+            ("MST".into(), Tag::Int(0)),
+            ("hr".into(), Tag::Byte(0)),
+            ("sc".into(), Tag::Byte(1)),
+            ("hps".into(), Tag::Byte(0)),
+            ("Num".into(), Tag::Int(2)),
+        ]);
+        let mine_start = Tag::Compound(vec![
+            ("id".into(), Tag::String("minecraft:mineshaft".into())),
+            ("ChunkX".into(), Tag::Int(second.x)),
+            ("ChunkZ".into(), Tag::Int(second.z)),
+            ("references".into(), Tag::Int(0)),
+            (
+                "Children".into(),
+                Tag::List {
+                    element_type: TagType::Compound,
+                    values: vec![mine_piece.clone()],
+                },
+            ),
+        ]);
+        let structures = unique_compound_field_mut(&mut saved.value, "structures")?;
+        let Tag::Compound(starts) = unique_compound_field_mut(structures, "starts")? else {
+            bail!("saved fixture starts are missing")
+        };
+        starts.push(("minecraft:mineshaft".into(), mine_start.clone()));
         let bytes = native_persistence::nbt::write(&saved)?;
         let sectors = (bytes.len() + 5).div_ceil(4096);
         ensure!(sectors < 256, "test protochunk is too large");
@@ -20460,6 +20687,7 @@ mod tests {
                 )]),
                 generated_starts: batch.generated_starts.clone(),
                 treasure_starts: batch.treasure_starts.clone(),
+                mineshaft_starts: batch.mineshaft_starts.clone(),
                 shipwreck_starts: batch.shipwreck_starts.clone(),
                 feature_entity_sources: ResumedFeatureEntitySources::default(),
                 revision: Arc::clone(&batch.revision),
@@ -20496,7 +20724,24 @@ mod tests {
                     .as_ref()
                     .context("test source is missing")?,
             );
-            let original = Tag::Compound(vec![("example:retained".into(), Tag::Int(42))]);
+            let original = Tag::Compound(vec![
+                ("id".into(), Tag::String("minecraft:mineshaft".into())),
+                ("ChunkX".into(), Tag::Int(second.x)),
+                ("ChunkZ".into(), Tag::Int(second.z)),
+                ("references".into(), Tag::Int(2)),
+                ("example:retained".into(), Tag::Int(42)),
+                (
+                    "Children".into(),
+                    Tag::List {
+                        element_type: TagType::Compound,
+                        values: start
+                            .pieces
+                            .iter()
+                            .map(|piece| piece.to_tag())
+                            .collect::<Result<_>>()?,
+                    },
+                ),
+            ]);
             let key = (mine, second);
             let saved_pieces: Vec<_> = start
                 .pieces
@@ -20533,7 +20778,7 @@ mod tests {
                 Some(GenerationStage::Terrain)
             );
             assert!(Arc::ptr_eq(&starts[&key].source, &source));
-            assert_eq!(starts[&key].original, original);
+            assert_eq!(starts[&key].original.as_ref(), &original);
             assert_eq!(starts[&key].references, 2);
             mine_context.schedule = empty_schedule;
             let placed = actual.run_captured_features_inner(
@@ -20563,7 +20808,7 @@ mod tests {
                 "intersecting saved mineshaft did not change terrain"
             );
             assert!(Arc::ptr_eq(&starts[&key].source, &source));
-            assert_eq!(starts[&key].original, original);
+            assert_eq!(starts[&key].original.as_ref(), &original);
             assert_eq!(starts[&key].references, 2);
             assert!(Arc::ptr_eq(&world, &batch.terrain().snapshot()));
 
@@ -20715,6 +20960,7 @@ mod tests {
                 )]),
                 generated_starts: batch.generated_starts.clone(),
                 treasure_starts: batch.treasure_starts.clone(),
+                mineshaft_starts: batch.mineshaft_starts.clone(),
                 shipwreck_starts: batch.shipwreck_starts.clone(),
                 feature_entity_sources: ResumedFeatureEntitySources::default(),
                 revision: Arc::clone(&batch.revision),
@@ -20874,6 +21120,7 @@ mod tests {
                     )]),
                     generated_starts: batch.generated_starts.clone(),
                     treasure_starts: batch.treasure_starts.clone(),
+                    mineshaft_starts: batch.mineshaft_starts.clone(),
                     shipwreck_starts: batch.shipwreck_starts.clone(),
                     feature_entity_sources: ResumedFeatureEntitySources::default(),
                     revision: Arc::clone(&batch.revision),
@@ -21015,6 +21262,7 @@ mod tests {
                     )]),
                     generated_starts: batch.generated_starts.clone(),
                     treasure_starts: batch.treasure_starts.clone(),
+                    mineshaft_starts: batch.mineshaft_starts.clone(),
                     shipwreck_starts: batch.shipwreck_starts.clone(),
                     feature_entity_sources: ResumedFeatureEntitySources::default(),
                     revision: Arc::clone(&batch.revision),
@@ -21114,6 +21362,7 @@ mod tests {
                 generated_references: BTreeMap::new(),
                 generated_starts: batch.generated_starts.clone(),
                 treasure_starts: batch.treasure_starts.clone(),
+                mineshaft_starts: batch.mineshaft_starts.clone(),
                 shipwreck_starts: batch.shipwreck_starts.clone(),
                 feature_entity_sources: ResumedFeatureEntitySources::default(),
                 revision: Arc::clone(&batch.revision),
@@ -24211,6 +24460,35 @@ mod tests {
                 .is_err()
         );
         batch.treasure_starts.remove(&treasure_key);
+        let mine_id = ResourceId::parse("minecraft:mineshaft")?;
+        let saved_piece =
+            native_session::worldgen::saved_structure_starts::RestoredStructurePiece::Mineshaft(
+                native_session::worldgen::SavedMineshaftPiece::from_tag(&mine_piece)?,
+            );
+        let mut mine = resume_saved_mineshaft(
+            Arc::clone(&source),
+            &mine_start,
+            0,
+            second,
+            native_core::beardifier::TerrainAdjustment::None,
+            &[saved_piece],
+        )?;
+        mine.placement.pieces[0].placed_spider = true;
+        let mine_key = (mine_id, second);
+        batch.mineshaft_starts.insert(mine_key.clone(), mine);
+        let revised = actual.draft_captured_saved_lit_chunk(&batch, &staged, saved_second)?;
+        let revised_mine = revised
+            .document()
+            .value
+            .get("structures")
+            .and_then(|value| value.get("starts"))
+            .and_then(|value| value.get("minecraft:mineshaft"))
+            .context("revised mineshaft start missing")?;
+        let Some(Tag::List { values, .. }) = revised_mine.get("Children") else {
+            bail!("revised mineshaft pieces missing")
+        };
+        assert!(matches!(values[0].get("hps"), Some(Tag::Byte(1))));
+        batch.mineshaft_starts.remove(&mine_key);
         actual.generate_structures = false;
         assert!(
             source
@@ -26653,16 +26931,19 @@ mod tests {
                             "entities".into(),
                             Tag::List {
                                 element_type: TagType::Compound,
-                                values: vec![Tag::Compound(vec![(
-                                    "Passengers".into(),
-                                    Tag::List {
-                                        element_type: TagType::Compound,
-                                        values: vec![Tag::Compound(vec![(
-                                            "UUID".into(),
-                                            Tag::IntArray(vec![9, 9, 9, 9]),
-                                        )])],
-                                    },
-                                )])],
+                                values: vec![Tag::Compound(vec![
+                                    ("UUID".into(), Tag::IntArray(vec![9, 9, 9, 8])),
+                                    (
+                                        "Passengers".into(),
+                                        Tag::List {
+                                            element_type: TagType::Compound,
+                                            values: vec![Tag::Compound(vec![(
+                                                "UUID".into(),
+                                                Tag::IntArray(vec![9, 9, 9, 9]),
+                                            )])],
+                                        },
+                                    ),
+                                ])],
                             },
                         ));
                     }
@@ -28727,6 +29008,7 @@ mod tests {
             generated_references: BTreeMap::new(),
             generated_starts: BTreeMap::new(),
             treasure_starts: BTreeMap::new(),
+            mineshaft_starts: BTreeMap::new(),
             shipwreck_starts: BTreeMap::new(),
             feature_entity_sources: ResumedFeatureEntitySources::default(),
             revision: Arc::new(()),
@@ -28884,6 +29166,31 @@ mod tests {
                 },
             ),
         ]);
+        let mine_piece = Tag::Compound(vec![
+            ("id".into(), Tag::String("minecraft:mscorridor".into())),
+            ("BB".into(), Tag::IntArray(vec![48, 20, 48, 50, 22, 57])),
+            ("O".into(), Tag::Int(0)),
+            ("GD".into(), Tag::Int(1)),
+            ("MST".into(), Tag::Int(0)),
+            ("hr".into(), Tag::Byte(0)),
+            ("sc".into(), Tag::Byte(1)),
+            ("hps".into(), Tag::Byte(0)),
+            ("Num".into(), Tag::Int(2)),
+        ]);
+        let original_mine = Tag::Compound(vec![
+            ("id".into(), Tag::String("minecraft:mineshaft".into())),
+            ("ChunkX".into(), Tag::Int(3)),
+            ("ChunkZ".into(), Tag::Int(3)),
+            ("references".into(), Tag::Int(2)),
+            ("opaque_mine".into(), Tag::Int(91)),
+            (
+                "Children".into(),
+                Tag::List {
+                    element_type: TagType::Compound,
+                    values: vec![mine_piece.clone()],
+                },
+            ),
+        ]);
         let original_document = &structured.context.inputs().sources().chunks()[&saved_center]
             .terrain
             .as_ref()
@@ -28891,6 +29198,7 @@ mod tests {
             .document;
         let mut treasure_document = (**original_document).clone();
         let original_proto = Tag::Compound(vec![
+            ("UUID".into(), Tag::IntArray(vec![6, 6, 6, 6])),
             ("n".into(), Tag::Int(11)),
             ("opaque".into(), Tag::String("keep".into())),
         ]);
@@ -28908,10 +29216,10 @@ mod tests {
             Tag::Compound(vec![
                 (
                     "starts".into(),
-                    Tag::Compound(vec![(
-                        "minecraft:buried_treasure".into(),
-                        original_start.clone(),
-                    )]),
+                    Tag::Compound(vec![
+                        ("minecraft:buried_treasure".into(), original_start.clone()),
+                        ("minecraft:mineshaft".into(), original_mine.clone()),
+                    ]),
                 ),
                 (
                     "References".into(),
@@ -29076,6 +29384,7 @@ mod tests {
             generated_references: BTreeMap::new(),
             generated_starts: BTreeMap::new(),
             treasure_starts: BTreeMap::new(),
+            mineshaft_starts: BTreeMap::new(),
             shipwreck_starts: BTreeMap::new(),
             feature_entity_sources: ResumedFeatureEntitySources::default(),
             revision: Arc::new(()),
@@ -29145,6 +29454,50 @@ mod tests {
         assert_eq!(captured_sources.len(), 1);
         assert_eq!(captured_sources[&center].document(), draft.document());
         assert!(captured_sources[&center].matches_source(&treasure.source)?);
+        // This synthetic placement checks only source-bound drafting and
+        // staging; the test does not claim a real spawner was generated.
+        let mine_id = ResourceId::parse("minecraft:mineshaft")?;
+        let mine_saved_piece =
+            native_session::worldgen::saved_structure_starts::RestoredStructurePiece::Mineshaft(
+                native_session::worldgen::SavedMineshaftPiece::from_tag(&mine_piece)?,
+            );
+        let mut mine = resume_saved_mineshaft(
+            Arc::clone(&treasure.source),
+            &original_mine,
+            2,
+            center,
+            native_core::beardifier::TerrainAdjustment::None,
+            &[mine_saved_piece],
+        )?;
+        mine.placement.pieces[0].placed_spider = true;
+        let mine_key = (mine_id, center);
+        captured.mineshaft_starts.insert(mine_key.clone(), mine);
+        let mixed_sources = restored.draft_captured_structure_sources(&captured)?;
+        let mine_draft = mixed_sources[&center]
+            .document()
+            .value
+            .get("structures")
+            .and_then(|tag| tag.get("starts"))
+            .and_then(|tag| tag.get("minecraft:mineshaft"))
+            .context("mineshaft draft missing")?;
+        let Some(Tag::List { values, .. }) = mine_draft.get("Children") else {
+            bail!("mineshaft draft pieces missing")
+        };
+        assert!(matches!(values[0].get("hps"), Some(Tag::Byte(1))));
+        assert!(matches!(mine_draft.get("opaque_mine"), Some(Tag::Int(91))));
+        let mut mixed_plan = native_persistence::save::WorldSavePlan::new();
+        mixed_plan.add_generation_context(&restored.context)?;
+        restored.stage_captured_external_structure_sources(
+            &captured,
+            &mixed_sources,
+            &mut mixed_plan,
+            10,
+        )?;
+        assert_eq!(mixed_plan.chunk_count(), 1);
+        let retained = captured.mineshaft_starts.get_mut(&mine_key).unwrap();
+        retained.source = Arc::new((*retained.source).clone());
+        assert!(restored.draft_captured_structure_sources(&captured).is_err());
+        captured.mineshaft_starts.clear();
         let mut source_plan = native_persistence::save::WorldSavePlan::new();
         source_plan.add_generation_context(&restored.context)?;
         restored.stage_captured_external_structure_sources(
@@ -29332,6 +29685,7 @@ mod tests {
         let generated_empty = Tag::Compound(vec![]);
         let generated_two = Tag::Compound(vec![("n".into(), Tag::Int(22))]);
         restored.check_known_entity_id(&terrain, [8, 8, 8, 8])?;
+        let before_entity_records = terrain.terrain.clone();
         let block_ids = restored
             .terrain_assets
             .as_ref()
@@ -29499,6 +29853,10 @@ mod tests {
             String::from_utf8_lossy(&checked.stdout),
             String::from_utf8_lossy(&checked.stderr)
         );
+        // The deliberately incomplete records above are valid for a raw NBT
+        // round trip, but cannot be reused for further checked generation.
+        terrain.terrain = before_entity_records;
+        terrain.revision = Arc::new(());
         for z in 2..=4 {
             let next = restored.resume_saved_terrain(ChunkPos { x: 5, z }, &[], &mut evaluator)?;
             terrain.insert(&next)?;

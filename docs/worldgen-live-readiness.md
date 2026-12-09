@@ -18,8 +18,11 @@ Java 26.3에서 구조물과 청크를 읽어 다시 쓰는 검사를 통과했�
 
 저장된 구조물이 있는 BIOMES 단계 청크는 구조물 생성이 켜진 경우에도 캡처된
 원본을 보존해 조명·스폰 초안을 만들 수 있다. 시험 지형에서 저장된 보물의 높이
-변경과 원본 불일치 거부를 검사했다. 광산과 해저 유적처럼 외부에서 유지되는
-구조물 변경은 이 초안에 통합하지 않는다.
+변경과 원본 불일치 거부를 검사했다. 저장된 광산 복도의 거미 생성기 배치 상태도
+원본 구조물 NBT에 보존해 청크 초안과 외부 원본 저장 계획에 포함한다. 복도 순서나
+원본이 달라지면 거부하며, 다른 구조물 필드와 알 수 없는 시작점 필드는 유지한다.
+해저 유적의 변경은 아직 이 초안에 통합되지 않았다. 광산 블록 엔티티와 조명 등
+다른 효과까지 실시간 세션에 안전하게 반영하고 저장하는 검증은 별도로 남아 있다.
 
 저장된 `STRUCTURE_STARTS` 단계 청크는 구조물 생성이 켜져 있어도 주변 시작점과
 참조를 확인한 뒤 지형·조명·스폰 초안으로 재개할 수 있다. 합성 데이터팩과 임시
@@ -1028,6 +1031,17 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib fres
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client saved_shipwreck_clip_and_randomness_match_java -- --ignored
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client captured_saved_shipwreck_plan_uses_copied_world -- --ignored
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client captured_empty_chunk_generates_scheduled_terrain_without_structures -- --ignored
+```
+
+저장된 광산 복도는 첫 청크에서 생성기 상태를 기록한 뒤 다시 읽고 다음 청크를
+생성해 중복 생성기를 검사한다. Java 직렬화 비교는 실제 26.3과 Java 25가 필요하며
+`MINECRAFT_JAVA_HOME` 또는 `JAVA_HOME`을 JDK 경로로 지정한다.
+
+```powershell
+cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib start_keeps_one_spawner_across_two_chunks
+cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib mineshaft_structure_data_round_trips_java_chunk_serializer -- --ignored
+cargo test --locked --target x86_64-pc-windows-msvc -p native-persistence --lib captured_mixed_structure_sources_commit_atomically
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client captured_vanilla_world_prepares_each_noise_dimension -- --ignored
 ```
 
 `converted_feature_input_heightmaps_match_java`는 설치된 26.3과 Java 25를 사용해

@@ -14,6 +14,7 @@ pub mod jigsaw_piece;
 pub mod jigsaw_replacement;
 pub mod jigsaw_template;
 pub mod level_data;
+pub mod mineshaft_source;
 pub mod nbt;
 pub mod palette;
 pub mod poi;

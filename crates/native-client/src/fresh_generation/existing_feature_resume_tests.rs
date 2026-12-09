@@ -3,6 +3,7 @@
 use super::*;
 use native_core::postprocessing::PostProcessing;
 use native_persistence::heightmap::{FullHeightmaps, HeightBounds, generated_full_heightmaps};
+use native_persistence::nbt::TagType;
 use native_resources::feature_order::FeatureSchedule;
 use native_session::worldgen::{
     QueuedGenerationLightEngine,
@@ -53,6 +54,7 @@ pub(super) fn check_interrupted_features(
         generated_references: original.generated_references.clone(),
         generated_starts: original.generated_starts.clone(),
         treasure_starts: original.treasure_starts.clone(),
+        mineshaft_starts: original.mineshaft_starts.clone(),
         shipwreck_starts: original.shipwreck_starts.clone(),
         feature_entity_sources: ResumedFeatureEntitySources::default(),
         revision: Arc::clone(&original.revision),
@@ -380,12 +382,29 @@ pub(super) fn check_interrupted_features(
         },
     );
     let key = (mine, converted);
-    let saved_start = Tag::Compound(vec![("example:retained".into(), Tag::Int(42))]);
+    let saved_start = Tag::Compound(vec![
+        ("id".into(), Tag::String("minecraft:mineshaft".into())),
+        ("ChunkX".into(), Tag::Int(converted.x)),
+        ("ChunkZ".into(), Tag::Int(converted.z)),
+        ("references".into(), Tag::Int(2)),
+        ("example:retained".into(), Tag::Int(42)),
+        (
+            "Children".into(),
+            Tag::List {
+                element_type: TagType::Compound,
+                values: start
+                    .pieces
+                    .iter()
+                    .map(|piece| piece.to_tag())
+                    .collect::<Result<_>>()?,
+            },
+        ),
+    ]);
     provenance.mineshaft_starts.insert(
         key.clone(),
         ResumedMineshaftStart {
             source: Arc::clone(&saved_source),
-            original: saved_start.clone(),
+            original: Arc::new(saved_start.clone()),
             references: 2,
             placement: start.clone(),
         },
@@ -453,7 +472,7 @@ pub(super) fn check_interrupted_features(
     assert_eq!(provenance.feature_order, [target]);
     let saved = &provenance.mineshaft_starts[&key];
     assert!(Arc::ptr_eq(&saved.source, &saved_source));
-    assert_eq!(saved.original, saved_start);
+    assert_eq!(saved.original.as_ref(), &saved_start);
     assert_eq!(saved.references, 2);
     assert_eq!(saved.placement.pieces, start.pieces);
     assert!(stage.matches_state(&batch, &light, post_inputs));

@@ -158,7 +158,7 @@ impl ShapeEdgeWorld for ShipwreckRegion<'_, '_, '_> {
             let mut updated = state.clone();
             if let Some(side) = side {
                 let connected = super::super::postprocessing_world::fence_connection(
-                    &self.template.wall_tags.fence_tags,
+                    &self.template.wall_tags.neighbor_tags,
                     state,
                     neighbor,
                     direction,
@@ -374,7 +374,7 @@ mod tests {
             ] {
                 ensure!(
                     update_tags
-                        .fence_tags
+                        .neighbor_tags
                         .contains(&ResourceId::parse(tag)?, id)?
                         == expected,
                     "Java oracle tag setup differs for {tag}: {id}"

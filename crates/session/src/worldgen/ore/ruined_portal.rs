@@ -14,6 +14,10 @@ use native_world::fluid::FluidState;
 #[path = "ruined_portal_oracle_tests.rs"]
 mod oracle_tests;
 
+#[cfg(all(test, target_os = "windows"))]
+#[path = "snowy_portal_tests.rs"]
+mod snowy_portal_tests;
+
 // These stateless blocks have no updateShape effects; magma marks above itself.
 pub(super) fn portal_full(state: &BlockState) -> bool {
     state.properties.is_empty()
@@ -81,7 +85,7 @@ pub struct PortalUpdateTags {
     bubble_fluids: BTreeSet<String>,
     bubble_drag: BTreeSet<String>,
     bubble_push: BTreeSet<String>,
-    pub(super) fence_tags: Arc<OreBlockTags>,
+    pub(super) neighbor_tags: Arc<OreBlockTags>,
 }
 
 impl PortalUpdateTags {
@@ -89,16 +93,17 @@ impl PortalUpdateTags {
         resources: &mut impl native_resources::packs::ResourceProvider,
         blocks: &BTreeSet<String>,
     ) -> Result<Self> {
-        let fence_tags = [
+        let neighbor_tags = [
             "minecraft:fences",
             "minecraft:wooden_fences",
             "minecraft:shulker_boxes",
+            "minecraft:snow",
         ]
         .into_iter()
         .map(ResourceId::parse)
         .collect::<Result<BTreeSet<_>>>()?;
         Ok(Self {
-            fence_tags: Arc::new(OreBlockTags::load(resources, blocks, &fence_tags)?),
+            neighbor_tags: Arc::new(OreBlockTags::load(resources, blocks, &neighbor_tags)?),
             walls: resolve_block_tag(resources, &ResourceId::parse("minecraft:walls")?, blocks)?,
             post_override: resolve_block_tag(
                 resources,
@@ -291,6 +296,22 @@ impl ShapeEdgeWorld for PortalTemplateRegion<'_, '_, '_> {
         );
         if native_world::collision::jigsaw_state(state) {
             return Ok(state.clone());
+        }
+        if super::super::postprocessing_world::snowy_fluid_barrier(state) {
+            if direction == [0, 1, 0] {
+                ensure!(
+                    self.inner
+                        .registry
+                        .is_canonical_state(&neighbor.name, &neighbor.properties),
+                    "invalid snowy surface neighbor"
+                );
+            }
+            return super::super::postprocessing_world::snowy_shape_update(
+                state,
+                direction,
+                neighbor,
+                Some(&self.wall_tags.neighbor_tags),
+            );
         }
         if matches!(
             state.name.as_str(),
@@ -604,6 +625,37 @@ impl ShapeEdgeWorld for PortalTemplateRegion<'_, '_, '_> {
             flags != 18 || state.name != "minecraft:magma_block",
             "unsupported known-shape magma update"
         );
+        if super::super::postprocessing_world::snowy_fluid_barrier(state) {
+            if !self.inner.region.writable.contains(&chunk(pos)) {
+                return Ok(());
+            }
+            ensure!(
+                self.inner.region.world.chunks.contains_key(&chunk(pos)),
+                "snowy surface chunk is missing"
+            );
+            if self.inner.region.is_outside(pos[1]) {
+                return Ok(());
+            }
+            let old = self.inner.region.read(pos)?;
+            ensure!(
+                old.name == state.name
+                    && super::super::postprocessing_world::snowy_fluid_barrier(&old)
+                    && self
+                        .inner
+                        .registry
+                        .is_canonical_state(&old.name, &old.properties)
+                    && self
+                        .inner
+                        .registry
+                        .is_canonical_state(&state.name, &state.properties)
+                    && self.inner.registry.has_block_entity(&state.name) == Some(false)
+                    && !self.inner.region.monster_entities.contains_key(&pos)
+                    && !self.inner.region.bee_nests.contains_key(&pos),
+                "unsupported snowy surface replacement"
+            );
+            self.inner.region.set_proto_block(pos, state)?;
+            return Ok(());
+        }
         let mut unused = DecorationRandom::new(0);
         self.place_structure_block(pos, state, None, &mut unused)?;
         Ok(())
@@ -2479,7 +2531,7 @@ mod tests {
             bubble_fluids: wall_tags.bubble_fluids.clone(),
             bubble_drag: wall_tags.bubble_drag.clone(),
             bubble_push: wall_tags.bubble_push.clone(),
-            fence_tags: Arc::clone(&wall_tags.fence_tags),
+            neighbor_tags: Arc::clone(&wall_tags.neighbor_tags),
         };
         custom_tags.walls.insert("minecraft:air".into());
         custom_tags.post_override.insert("minecraft:air".into());

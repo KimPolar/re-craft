@@ -5317,9 +5317,8 @@ pub(crate) fn inert_generated_full_cube(name: &str) -> bool {
     })
 }
 
-// Snowy surfaces have full fluid-occlusion faces in either state. This only
-// classifies a neighbor for fluid flow; their shape callbacks are separate.
-fn snowy_fluid_barrier(state: &BlockState) -> bool {
+// These snowy surfaces have full fluid-occlusion faces in either state.
+pub(super) fn snowy_fluid_barrier(state: &BlockState) -> bool {
     matches!(
         state.name.as_str(),
         "minecraft:grass_block" | "minecraft:podzol" | "minecraft:mycelium"
@@ -5330,7 +5329,7 @@ fn snowy_fluid_barrier(state: &BlockState) -> bool {
         )
 }
 
-fn snowy_shape_update(
+pub(super) fn snowy_shape_update(
     state: &BlockState,
     direction: [i32; 3],
     neighbor: &BlockState,

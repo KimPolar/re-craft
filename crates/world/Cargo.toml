@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+chunk-import-benchmark = []
+
 [dependencies]
 glam.workspace = true
 native-core = { path = "../core" }
@@ -13,4 +16,9 @@ sha2.workspace = true
 native-resources = { path = "../resources" }
 serde_json.workspace = true
 tempfile = "3.27"
+
+[[bench]]
+name = "chunk_import"
+harness = false
+required-features = ["chunk-import-benchmark"]
 

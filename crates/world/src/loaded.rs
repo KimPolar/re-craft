@@ -128,6 +128,30 @@ impl<T: Ord + Clone> Registry<T> {
     fn get(&self, id: u32) -> Option<&T> {
         self.entries.get(id as usize)
     }
+
+    /// Merge every source entry in order. A missing map means that the source
+    /// IDs already have the same meanings in the resulting registry.
+    fn merge_from(&mut self, source: &Self) -> Option<Vec<u32>> {
+        if Arc::ptr_eq(&self.entries, &source.entries) {
+            return None;
+        }
+        if self.entries.len() >= source.entries.len() {
+            if self.entries.starts_with(&source.entries) {
+                return None;
+            }
+        } else if source.entries.starts_with(&self.entries) {
+            *self = source.clone();
+            return None;
+        }
+        Some(
+            source
+                .entries
+                .iter()
+                .cloned()
+                .map(|value| self.intern(value))
+                .collect(),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -582,28 +606,8 @@ impl World {
                 return Err(ChunkImportError::UnknownBiome);
             }
         }
-        let states: Vec<_> = source
-            .states
-            .entries
-            .iter()
-            .cloned()
-            .map(|state| self.intern_state(state))
-            .collect();
-        let biomes: Vec<_> = source
-            .biomes
-            .entries
-            .iter()
-            .cloned()
-            .map(|biome| self.intern_biome(biome))
-            .collect();
-        let same_states = states
-            .iter()
-            .enumerate()
-            .all(|(old, new)| new.0 as usize == old);
-        let same_biomes = biomes
-            .iter()
-            .enumerate()
-            .all(|(old, new)| new.0 as usize == old);
+        let states = self.states.merge_from(&source.states);
+        let biomes = self.biomes.merge_from(&source.biomes);
         let mut sections: BTreeMap<_, _> =
             chunk
                 .sections
@@ -611,26 +615,30 @@ impl World {
                 .map(|(&y, section)| {
                     // A streamed section can be shared when every ID it uses has
                     // the same meaning in both registries. Later edits use COW.
-                    let blocks_unchanged = same_states
-                        || section.blocks.as_ref().is_none_or(|blocks| {
-                            blocks.iter().all(|id| states[id.0 as usize] == *id)
-                        });
-                    let biomes_unchanged = same_biomes
-                        || section.biomes.as_ref().is_none_or(|values| {
-                            values.iter().all(|id| biomes[id.0 as usize] == *id)
-                        });
+                    let blocks_unchanged = states.as_ref().is_none_or(|states| {
+                        section.blocks.as_ref().is_none_or(|blocks| {
+                            blocks.iter().all(|id| states[id.0 as usize] == id.0)
+                        })
+                    });
+                    let biomes_unchanged = biomes.as_ref().is_none_or(|biomes| {
+                        section.biomes.as_ref().is_none_or(|values| {
+                            values.iter().all(|id| biomes[id.0 as usize] == id.0)
+                        })
+                    });
                     if blocks_unchanged && biomes_unchanged {
                         return (y, Arc::clone(section));
                     }
                     let mut section = (**section).clone();
                     if !blocks_unchanged && let Some(blocks) = &mut section.blocks {
+                        let states = states.as_ref().expect("changed block IDs have a mapping");
                         for id in blocks.iter_mut() {
-                            *id = states[id.0 as usize];
+                            id.0 = states[id.0 as usize];
                         }
                     }
                     if !biomes_unchanged && let Some(values) = &mut section.biomes {
+                        let biomes = biomes.as_ref().expect("changed biome IDs have a mapping");
                         for id in values.iter_mut() {
-                            *id = biomes[id.0 as usize];
+                            id.0 = biomes[id.0 as usize];
                         }
                     }
                     (y, Arc::new(section))
@@ -1509,6 +1517,261 @@ mod tests {
         assert_eq!(target.state_count(), 0);
         assert_eq!(target.biome_count(), 0);
         assert!(target.chunks.is_empty());
+    }
+
+    #[test]
+    fn imported_prefix_registries_preserve_ids_sidecars_and_snapshots() {
+        let block = |name: &str| BlockState {
+            name: format!("minecraft:{name}"),
+            properties: BTreeMap::new(),
+        };
+        let mut source = World::new("minecraft:overworld");
+        let air = source.intern_state(block("air"));
+        let stone = source.intern_state(block("stone"));
+        let dirt = source.intern_state(block("dirt"));
+        let plains = source.intern_biome("minecraft:plains".into());
+        let forest = source.intern_biome("minecraft:forest".into());
+        let pos = ChunkPos { x: -1, z: 2 };
+        let mut blocks = Box::new([air; BLOCK_COUNT]);
+        blocks[1] = stone;
+        blocks[2] = dirt;
+        let mut biomes = Box::new([plains; BIOME_COUNT]);
+        biomes[1] = forest;
+        source.chunks.insert(
+            pos,
+            Arc::new(Chunk {
+                position: pos,
+                status: Some("minecraft:full".into()),
+                block_light_correct: true,
+                sections: BTreeMap::from([(
+                    0,
+                    Arc::new(Section {
+                        blocks: Some(blocks),
+                        biomes: Some(biomes),
+                        block_light: Some(Box::new([0x21; LIGHT_BYTES])),
+                        sky_light: None,
+                    }),
+                )]),
+            }),
+        );
+        source.saved_block_ticks.insert(
+            pos,
+            vec![SavedBlockTick {
+                block: "minecraft:sand".into(),
+                position: [-16, 0, 32],
+                delay: 3,
+                priority: -1,
+            }],
+        );
+        source
+            .saved_block_entities
+            .insert(pos, SavedBlockEntities::Encoded(Arc::from([1u8, 2, 3])));
+        source.remember_saved_chunk_source_with_activation(
+            pos,
+            [9; 32],
+            SavedChunkActivation::Encoded(Arc::from([4u8, 5, 6])),
+        );
+
+        let mut shorter = World::new("minecraft:overworld");
+        shorter.intern_state(block("air"));
+        shorter.intern_biome("minecraft:plains".into());
+        let before = shorter.registries_snapshot();
+        assert!(shorter.import_chunk(&source, pos).unwrap());
+        assert_eq!(before.states.entries.len(), 1);
+        assert_eq!(before.biomes.entries.len(), 1);
+        assert!(Arc::ptr_eq(&shorter.states.entries, &source.states.entries));
+        assert!(Arc::ptr_eq(&shorter.biomes.entries, &source.biomes.entries));
+        assert!(Arc::ptr_eq(
+            &shorter.chunks[&pos].sections[&0],
+            &source.chunks[&pos].sections[&0]
+        ));
+        assert_eq!(shorter.block(-15, 0, 32), Some(&block("stone")));
+        assert_eq!(shorter.biome(-12, 0, 32), Some("minecraft:forest"));
+        assert_eq!(shorter.light(-16, 0, 32, false), Some(1));
+        assert_eq!(shorter.saved_block_ticks, source.saved_block_ticks);
+        assert_eq!(shorter.saved_block_entities, source.saved_block_entities);
+        assert_eq!(shorter.saved_chunk_source(pos), Some([9; 32]));
+        assert_eq!(
+            shorter.saved_chunk_activation(pos),
+            source.saved_chunk_activation(pos)
+        );
+
+        shorter.intern_state(block("glass"));
+        shorter.intern_biome("minecraft:desert".into());
+        assert_eq!(source.state_count(), 3);
+        assert_eq!(source.biome_count(), 2);
+        let longer_states = Arc::clone(&shorter.states.entries);
+        let longer_biomes = Arc::clone(&shorter.biomes.entries);
+        shorter.chunks.remove(&pos);
+        assert!(shorter.import_chunk(&source, pos).unwrap());
+        assert!(Arc::ptr_eq(&shorter.states.entries, &longer_states));
+        assert!(Arc::ptr_eq(&shorter.biomes.entries, &longer_biomes));
+        assert_eq!(shorter.state_count(), 4);
+        assert_eq!(shorter.biome_count(), 3);
+
+        let mut overlay = World::new("minecraft:overworld");
+        overlay.intern_state(block("air"));
+        overlay.intern_biome("minecraft:plains".into());
+        overlay.record_block_edit(
+            BlockPosition {
+                x: -16,
+                y: 0,
+                z: 32,
+            },
+            Some(block("air")),
+            block("dirt"),
+        );
+        assert!(overlay.import_chunk(&source, pos).unwrap());
+        assert_eq!(overlay.block(-16, 0, 32), Some(&block("dirt")));
+        assert_eq!(source.block(-16, 0, 32), Some(&block("air")));
+        assert!(!Arc::ptr_eq(
+            &overlay.chunks[&pos].sections[&0],
+            &source.chunks[&pos].sections[&0]
+        ));
+
+        let mut mixed = World::new("minecraft:overworld");
+        mixed.intern_state(block("air"));
+        mixed.intern_biome("minecraft:forest".into());
+        mixed.intern_biome("minecraft:plains".into());
+        assert!(mixed.import_chunk(&source, pos).unwrap());
+        assert!(Arc::ptr_eq(&mixed.states.entries, &source.states.entries));
+        assert_eq!(mixed.biome(-16, 0, 32), Some("minecraft:plains"));
+        assert_eq!(mixed.biome(-12, 0, 32), Some("minecraft:forest"));
+        assert_eq!(mixed.block(-15, 0, 32), Some(&block("stone")));
+        assert!(!Arc::ptr_eq(
+            &mixed.chunks[&pos].sections[&0],
+            &source.chunks[&pos].sections[&0]
+        ));
+
+        let mut invalid = source.clone();
+        let chunk = Arc::make_mut(invalid.chunks.get_mut(&pos).unwrap());
+        Arc::make_mut(chunk.sections.get_mut(&0).unwrap())
+            .biomes
+            .as_mut()
+            .unwrap()[0] = BiomeId(u32::MAX);
+        let mut untouched = World::new("minecraft:overworld");
+        untouched.intern_state(block("air"));
+        untouched.intern_biome("minecraft:plains".into());
+        let original = untouched.registries_snapshot();
+        assert_eq!(
+            untouched.import_chunk(&invalid, pos),
+            Err(ChunkImportError::UnknownBiome)
+        );
+        assert!(Arc::ptr_eq(
+            &untouched.states.entries,
+            &original.states.entries
+        ));
+        assert!(Arc::ptr_eq(
+            &untouched.biomes.entries,
+            &original.biomes.entries
+        ));
+        assert!(untouched.chunks.is_empty());
+    }
+
+    #[test]
+    fn imported_registry_orders_match_sequential_interning() {
+        fn visit(prefix: &mut Vec<usize>, used: &mut [bool; 3], orders: &mut Vec<Vec<usize>>) {
+            orders.push(prefix.clone());
+            for value in 0..used.len() {
+                if !used[value] {
+                    used[value] = true;
+                    prefix.push(value);
+                    visit(prefix, used, orders);
+                    prefix.pop();
+                    used[value] = false;
+                }
+            }
+        }
+        let mut orders = Vec::new();
+        visit(&mut Vec::new(), &mut [false; 3], &mut orders);
+        let block = |index| BlockState {
+            name: format!("minecraft:test_block_{index}"),
+            properties: BTreeMap::from([("variant".into(), format!("{index}"))]),
+        };
+        let biome = |index| format!("minecraft:test_biome_{index}");
+        let pos = ChunkPos { x: 0, z: 0 };
+
+        for (i, source_order) in orders.iter().enumerate() {
+            for (j, target_order) in orders.iter().enumerate() {
+                let source_biomes = &orders[(i + j) % orders.len()];
+                let target_biomes = &orders[(i * 5 + j * 7) % orders.len()];
+                let mut source = World::new("minecraft:overworld");
+                for &index in source_order {
+                    source.intern_state(block(index));
+                }
+                for &index in source_biomes {
+                    source.intern_biome(biome(index));
+                }
+                let blocks = (!source_order.is_empty()).then(|| {
+                    Box::new(std::array::from_fn(|index| {
+                        BlockStateId((index % source_order.len()) as u32)
+                    }))
+                });
+                let biomes = (!source_biomes.is_empty()).then(|| {
+                    Box::new(std::array::from_fn(|index| {
+                        BiomeId((index % source_biomes.len()) as u32)
+                    }))
+                });
+                source.chunks.insert(
+                    pos,
+                    Arc::new(Chunk {
+                        position: pos,
+                        status: Some("minecraft:full".into()),
+                        block_light_correct: true,
+                        sections: BTreeMap::from([(
+                            0,
+                            Arc::new(Section {
+                                blocks,
+                                biomes,
+                                block_light: Some(Box::new([0x21; LIGHT_BYTES])),
+                                sky_light: Some(Box::new([0xfe; LIGHT_BYTES])),
+                            }),
+                        )]),
+                    }),
+                );
+                let mut target = World::new("minecraft:overworld");
+                for &index in target_order {
+                    target.intern_state(block(index));
+                }
+                for &index in target_biomes {
+                    target.intern_biome(biome(index));
+                }
+                let mut reference = target.clone();
+                let state_map: Vec<_> = source
+                    .states()
+                    .map(|(_, state)| reference.intern_state(state.clone()))
+                    .collect();
+                let biome_map: Vec<_> = source
+                    .biomes()
+                    .map(|value| reference.intern_biome(value.to_owned()))
+                    .collect();
+                assert!(target.import_chunk(&source, pos).unwrap());
+                assert_eq!(target.states.entries, reference.states.entries);
+                assert_eq!(target.biomes.entries, reference.biomes.entries);
+                let original = &source.chunks[&pos].sections[&0];
+                let imported = &target.chunks[&pos].sections[&0];
+                match (&original.blocks, &imported.blocks) {
+                    (Some(original), Some(imported)) => {
+                        for (before, after) in original.iter().zip(imported.iter()) {
+                            assert_eq!(*after, state_map[before.0 as usize]);
+                        }
+                    }
+                    (None, None) => {}
+                    _ => panic!("block data presence changed"),
+                }
+                match (&original.biomes, &imported.biomes) {
+                    (Some(original), Some(imported)) => {
+                        for (before, after) in original.iter().zip(imported.iter()) {
+                            assert_eq!(*after, biome_map[before.0 as usize]);
+                        }
+                    }
+                    (None, None) => {}
+                    _ => panic!("biome data presence changed"),
+                }
+                assert_eq!(original.block_light, imported.block_light);
+                assert_eq!(original.sky_light, imported.sky_light);
+            }
+        }
     }
 
     #[test]

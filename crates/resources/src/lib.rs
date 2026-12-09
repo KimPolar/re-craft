@@ -45,6 +45,7 @@ pub mod geode_feature;
 pub mod geometry;
 pub mod height_provider;
 pub mod heightmap_tags;
+pub mod huge_fungus_feature;
 pub mod huge_mushroom_feature;
 pub mod item_registry;
 pub mod jigsaw;

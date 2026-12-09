@@ -16,6 +16,7 @@ pub mod jigsaw_template;
 pub mod level_data;
 pub mod mineshaft_source;
 pub mod nbt;
+pub mod ocean_ruin_source;
 pub mod palette;
 pub mod poi;
 pub mod postprocessing;

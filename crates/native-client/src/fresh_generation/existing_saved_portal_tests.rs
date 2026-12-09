@@ -421,6 +421,7 @@ pub(super) fn exercise_captured_portal_execution(
         generated_starts: batch.generated_starts.clone(),
         treasure_starts: batch.treasure_starts.clone(),
         mineshaft_starts: batch.mineshaft_starts.clone(),
+        ocean_starts: batch.ocean_starts.clone(),
         shipwreck_starts: batch.shipwreck_starts.clone(),
         feature_entity_sources: ResumedFeatureEntitySources::default(),
         revision: Arc::clone(&batch.revision),

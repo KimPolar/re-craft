@@ -465,9 +465,91 @@ pub fn draft_saved_mineshaft_start(
     )
 }
 
+/// Identify piece-height changes relative to the captured ocean-ruin start.
+/// Every original and updated piece is validated against the active template.
+pub fn saved_ocean_ruin_move(
+    original: &Tag,
+    id: &ResourceId,
+    position: ChunkPos,
+    references: i32,
+    placed: &super::ocean_ruin::PreparedStart,
+) -> Result<Option<native_persistence::ocean_ruin_source::SavedOceanRuinMove>> {
+    let name = format!("{}:{}", id.namespace, id.path);
+    ensure!(
+        ResourceId::parse(&name)? == *id
+            && matches!(field(original, "id")?, Some(Tag::String(value)) if value.matches(&name))
+            && integer(original, "ChunkX")? == position.x
+            && integer(original, "ChunkZ")? == position.z
+            && integer(original, "references")? == references
+            && placed.chunk == [position.x, position.z],
+        "saved ocean ruin identity or source differs"
+    );
+    let Some(Tag::List {
+        element_type: TagType::Compound,
+        values,
+    }) = field(original, "Children")?
+    else {
+        bail!("saved ocean ruin pieces are missing")
+    };
+    ensure!(
+        !values.is_empty() && values.len() == placed.pieces.len(),
+        "saved ocean ruin piece count differs"
+    );
+    let mut pieces = Vec::new();
+    for (index, (saved, after)) in values.iter().zip(&placed.pieces).enumerate() {
+        ensure!(
+            after.template.data_version == Some(5023),
+            "ocean ruin template needs data-version conversion"
+        );
+        let before = super::ocean_ruin::SavedOceanRuinPiece::from_tag(saved, after.template.size)?;
+        super::ocean_ruin::SavedOceanRuinPiece::capture(after)?;
+        let mut same_piece = after.clone();
+        before.restore(&mut same_piece)?;
+        if before.selection.position[1] != after.selection.position[1] {
+            pieces.push(native_persistence::ocean_ruin_source::SavedOceanRuinPieceMove {
+                index,
+                template_size: after.template.size,
+                new_y: after.selection.position[1],
+            });
+        }
+    }
+    Ok((!pieces.is_empty()).then(|| {
+        native_persistence::ocean_ruin_source::SavedOceanRuinMove {
+            structure_id: id.clone(),
+            pieces,
+        }
+    }))
+}
+
+/// Preserve the original start when no piece moved, or draft only changed
+/// heights and bounds. This does not authorize writing an existing world.
+pub fn draft_saved_ocean_ruin_start(
+    original: &Tag,
+    id: &ResourceId,
+    position: ChunkPos,
+    references: i32,
+    placed: &super::ocean_ruin::PreparedStart,
+) -> Result<Tag> {
+    let Some(change) = saved_ocean_ruin_move(original, id, position, references, placed)? else {
+        return Ok(original.clone());
+    };
+    native_persistence::ocean_ruin_source::draft_saved_ocean_ruin_start(
+        original,
+        native_persistence::world::ChunkPos {
+            x: position.x,
+            z: position.z,
+        },
+        &change,
+    )
+}
+
 #[cfg(test)]
 #[path = "saved_mineshaft_draft_tests.rs"]
 mod saved_mineshaft_draft_tests;
+
+#[cfg(test)]
+#[path = "saved_ocean_ruin_draft_tests.rs"]
+mod saved_ocean_ruin_draft_tests;
 
 /// Decode starts for one captured chunk using the active structure registry.
 /// Unsupported types and lossy piece encodings fail without publishing partial

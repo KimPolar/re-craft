@@ -55,6 +55,7 @@ pub(super) fn check_interrupted_features(
         generated_starts: original.generated_starts.clone(),
         treasure_starts: original.treasure_starts.clone(),
         mineshaft_starts: original.mineshaft_starts.clone(),
+        ocean_starts: original.ocean_starts.clone(),
         shipwreck_starts: original.shipwreck_starts.clone(),
         feature_entity_sources: ResumedFeatureEntitySources::default(),
         revision: Arc::clone(&original.revision),

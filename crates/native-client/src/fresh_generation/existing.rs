@@ -583,9 +583,92 @@ fn retained_mineshafts_match(
 #[derive(Clone)]
 struct ResumedOceanStart {
     source: Arc<NamedTag>,
-    original: Tag,
+    original: Arc<Tag>,
     references: i32,
     placement: native_session::worldgen::ocean_ruin::PreparedStart,
+}
+
+fn validate_ocean_update(
+    key: &SavedStructureKey,
+    before: &ResumedOceanStart,
+    after: &native_session::worldgen::ocean_ruin::PreparedStart,
+) -> Result<()> {
+    let current = &before.placement;
+    ensure!(
+        current.chunk == after.chunk
+            && current.generation_point == after.generation_point
+            && current.terrain_adjustment == after.terrain_adjustment
+            && current.pieces.len() == after.pieces.len(),
+        "saved ocean ruin source changed"
+    );
+    for (old, new) in current.pieces.iter().zip(&after.pieces) {
+        ensure!(Arc::ptr_eq(&old.template, &new.template), "ocean ruin template changed");
+        let saved = native_session::worldgen::ocean_ruin::SavedOceanRuinPiece::capture(new)?;
+        saved.restore(&mut old.clone())?;
+    }
+    native_session::worldgen::saved_structure_starts::saved_ocean_ruin_move(
+        &before.original,
+        &key.0,
+        key.1,
+        before.references,
+        after,
+    )?;
+    Ok(())
+}
+
+fn changed_saved_oceans(
+    starts: &BTreeMap<SavedStructureKey, ResumedOceanStart>,
+) -> Result<BTreeMap<SavedStructureKey, Option<ResumedOceanStart>>> {
+    let mut changes = BTreeMap::new();
+    for (key, saved) in starts {
+        let changed = native_session::worldgen::saved_structure_starts::saved_ocean_ruin_move(
+            &saved.original,
+            &key.0,
+            key.1,
+            saved.references,
+            &saved.placement,
+        )?
+        .is_some();
+        changes.insert(key.clone(), changed.then(|| saved.clone()));
+    }
+    Ok(changes)
+}
+
+fn apply_saved_ocean_changes(
+    retained: &mut BTreeMap<SavedStructureKey, ResumedOceanStart>,
+    changes: BTreeMap<SavedStructureKey, Option<ResumedOceanStart>>,
+) {
+    for (key, value) in changes {
+        if let Some(value) = value {
+            retained.insert(key, value);
+        } else {
+            retained.remove(&key);
+        }
+    }
+}
+
+fn retained_oceans_match(
+    retained: &BTreeMap<SavedStructureKey, ResumedOceanStart>,
+    previous: Option<&BTreeMap<SavedStructureKey, ResumedOceanStart>>,
+) -> bool {
+    retained.iter().all(|(key, saved)| {
+        previous.and_then(|starts| starts.get(key)).is_some_and(|other| {
+            Arc::ptr_eq(&saved.source, &other.source)
+                && Arc::ptr_eq(&saved.original, &other.original)
+                && saved.references == other.references
+                && saved.placement.chunk == other.placement.chunk
+                && saved.placement.generation_point == other.placement.generation_point
+                && saved.placement.terrain_adjustment == other.placement.terrain_adjustment
+                && saved.placement.pieces.len() == other.placement.pieces.len()
+                && saved.placement.pieces.iter().zip(&other.placement.pieces).all(|(a, b)| {
+                    Arc::ptr_eq(&a.template, &b.template)
+                        && a.selection == b.selection
+                        && a.selection.integrity.to_bits() == b.selection.integrity.to_bits()
+                        && a.temperature == b.temperature
+                        && a.bounds == b.bounds
+                })
+        })
+    })
 }
 
 /// Retain the captured start until its height change can be saved safely.
@@ -656,7 +739,7 @@ fn resume_saved_ocean(
     )?;
     Ok(ResumedOceanStart {
         source,
-        original: original.clone(),
+        original: Arc::new(original.clone()),
         references,
         placement,
     })
@@ -1032,11 +1115,17 @@ impl SavedStructurePlan {
                     validate_mineshaft_update(key, original, updated)?;
                     continue;
                 }
+                if let PreparedStructureStart::OceanRuin(updated) = value {
+                    let original = self
+                        .ocean_ruins
+                        .get(key)
+                        .context("ocean ruin update is missing")?;
+                    validate_ocean_update(key, original, updated)?;
+                    continue;
+                }
                 ensure!(
                     matches!(value, PreparedStructureStart::Simple(_))
                         && self.starts.contains_key(key)
-                        || matches!(value, PreparedStructureStart::OceanRuin(_))
-                            && self.ocean_ruins.contains_key(key)
                         || matches!(value, PreparedStructureStart::RuinedPortal(updated)
                             if self.portals.get(key).is_some_and(|original|
                                 original.chunk == updated.chunk
@@ -1307,6 +1396,7 @@ pub(crate) struct CapturedTerrainBatch {
     generated_starts: CapturedGeneratedStarts,
     treasure_starts: BTreeMap<SavedStructureKey, ResumedTreasureStart>,
     mineshaft_starts: BTreeMap<SavedStructureKey, ResumedMineshaftStart>,
+    ocean_starts: BTreeMap<SavedStructureKey, ResumedOceanStart>,
     shipwreck_starts: BTreeMap<SavedStructureKey, ResumedShipwreckStart>,
     feature_entity_sources: ResumedFeatureEntitySources,
     revision: Arc<()>,
@@ -3445,6 +3535,7 @@ impl CapturedTerrainBatch {
     fn has_retained_structure_sources(&self) -> bool {
         !self.treasure_starts.is_empty()
             || !self.mineshaft_starts.is_empty()
+            || !self.ocean_starts.is_empty()
             || !self.shipwreck_starts.is_empty()
             || !self.generated_starts.is_empty()
     }
@@ -3678,6 +3769,7 @@ impl CapturedObservedFeatureProvenance {
     pub fn matches_batch(&self, batch: &CapturedTerrainBatch) -> bool {
         observed_saved_light_context_matches(self.observed_light_context.as_ref(), batch)
             && retained_mineshafts_match(&batch.mineshaft_starts, Some(&self.mineshaft_starts))
+            && retained_oceans_match(&batch.ocean_starts, Some(&self.ocean_starts))
     }
 
     pub fn matches_light(&self, batch: &CapturedTerrainBatch, light: &CapturedStagedLight) -> bool {
@@ -5110,6 +5202,7 @@ impl PreparedExistingGenerator {
             .keys()
             .chain(batch.shipwreck_starts.keys())
             .chain(batch.mineshaft_starts.keys())
+            .chain(batch.ocean_starts.keys())
             .any(|(_, source)| *source == key)
         {
             self.draft_captured_structure_starts(batch, position)?.document
@@ -6981,6 +7074,21 @@ impl PreparedExistingGenerator {
                 mineshaft_changes.entry(*position).or_default().push(change);
             }
         }
+        let mut ocean_moves = BTreeMap::<_, Vec<_>>::new();
+        for ((id, position), start) in &batch.ocean_starts {
+            if drafts.contains_key(position) {
+                let movement =
+                    native_session::worldgen::saved_structure_starts::saved_ocean_ruin_move(
+                        &start.original,
+                        id,
+                        *position,
+                        start.references,
+                        &start.placement,
+                    )?
+                    .context("unchanged ocean ruin cannot be staged")?;
+                ocean_moves.entry(*position).or_default().push(movement);
+            }
+        }
         let captured = self.context.inputs().sources();
         let mut sources = Vec::with_capacity(drafts.len());
         for (&position, draft) in drafts {
@@ -7015,6 +7123,7 @@ impl PreparedExistingGenerator {
                 mineshaft_changes: mineshaft_changes
                     .get(&live_position)
                     .map_or(&[], Vec::as_slice),
+                ocean_ruin_moves: ocean_moves.get(&live_position).map_or(&[], Vec::as_slice),
                 expected: draft.document(),
                 region_timestamp_seconds,
             });
@@ -10477,6 +10586,7 @@ impl PreparedExistingGenerator {
             &batch.treasure_starts,
             &batch.shipwreck_starts,
             &batch.mineshaft_starts,
+            &batch.ocean_starts,
             position,
         )
     }
@@ -10495,6 +10605,7 @@ impl PreparedExistingGenerator {
             .keys()
             .chain(batch.shipwreck_starts.keys())
             .chain(batch.mineshaft_starts.keys())
+            .chain(batch.ocean_starts.keys())
         {
             if !drafts.contains_key(position) {
                 let saved_pos = native_persistence::world::ChunkPos {
@@ -10507,6 +10618,7 @@ impl PreparedExistingGenerator {
                         &batch.treasure_starts,
                         &batch.shipwreck_starts,
                         &batch.mineshaft_starts,
+                        &batch.ocean_starts,
                         saved_pos,
                     )?,
                 );
@@ -10524,6 +10636,7 @@ impl PreparedExistingGenerator {
             treasure_starts,
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &BTreeMap::new(),
             position,
         )
     }
@@ -10533,6 +10646,7 @@ impl PreparedExistingGenerator {
         treasure_starts: &BTreeMap<SavedStructureKey, ResumedTreasureStart>,
         shipwreck_starts: &BTreeMap<SavedStructureKey, ResumedShipwreckStart>,
         mineshaft_starts: &BTreeMap<SavedStructureKey, ResumedMineshaftStart>,
+        ocean_starts: &BTreeMap<SavedStructureKey, ResumedOceanStart>,
         position: native_persistence::world::ChunkPos,
     ) -> Result<ResumedStructureDraft> {
         let source = self
@@ -10559,8 +10673,15 @@ impl PreparedExistingGenerator {
             .iter()
             .filter(|((_, pos), _)| *pos == source_pos)
             .collect();
+        let ocean_updates: Vec<_> = ocean_starts
+            .iter()
+            .filter(|((_, pos), _)| *pos == source_pos)
+            .collect();
         ensure!(
-            !updates.is_empty() || !wreck_updates.is_empty() || !mine_updates.is_empty(),
+            !updates.is_empty()
+                || !wreck_updates.is_empty()
+                || !mine_updates.is_empty()
+                || !ocean_updates.is_empty(),
             "no resumed structure starts for source chunk"
         );
         let source_nbt = native_persistence::nbt::write(&source.document)?;
@@ -10632,6 +10753,34 @@ impl PreparedExistingGenerator {
                 &saved.original,
                 position,
                 &change,
+            )?;
+        }
+        for ((id, _), saved) in ocean_updates {
+            ensure!(
+                Arc::ptr_eq(&saved.source, &source.document)
+                    && !treasure_starts.contains_key(&(id.clone(), source_pos))
+                    && !shipwreck_starts.contains_key(&(id.clone(), source_pos))
+                    && !mineshaft_starts.contains_key(&(id.clone(), source_pos)),
+                "saved ocean ruin source or type differs"
+            );
+            let name = format!("{}:{}", id.namespace, id.path);
+            let start = unique_compound_field_mut(starts, &name)?;
+            ensure!(
+                start.exact_eq(&saved.original),
+                "saved ocean ruin start differs from captured source"
+            );
+            let movement = native_session::worldgen::saved_structure_starts::saved_ocean_ruin_move(
+                &saved.original,
+                id,
+                source_pos,
+                saved.references,
+                &saved.placement,
+            )?
+            .context("saved ocean ruin did not change")?;
+            *start = native_persistence::ocean_ruin_source::draft_saved_ocean_ruin_start(
+                &saved.original,
+                position,
+                &movement,
             )?;
         }
         native_persistence::nbt::write(&document)?;
@@ -12433,6 +12582,10 @@ impl PreparedExistingGenerator {
             retained_mineshafts_match(&batch.mineshaft_starts, previous_mineshafts.as_deref()),
             "saved mineshaft feature state differs from retained terrain"
         );
+        ensure!(
+            retained_oceans_match(&batch.ocean_starts, previous_oceans.as_deref()),
+            "saved ocean ruin feature state differs from retained terrain"
+        );
         let center = native_world::loaded::ChunkPos {
             x: context.position.x,
             z: context.position.z,
@@ -12770,8 +12923,17 @@ impl PreparedExistingGenerator {
                     return Err(error);
                 }
             };
+            let changed_oceans = match changed_saved_oceans(&structures.ocean_ruins) {
+                Ok(changed) => changed,
+                Err(error) => {
+                    batch.terrain = previous_terrain;
+                    batch.schedule = previous_schedule;
+                    return Err(error);
+                }
+            };
             batch.treasure_starts.append(&mut structures.starts);
             batch.mineshaft_starts.extend(changed_mineshafts);
+            apply_saved_ocean_changes(&mut batch.ocean_starts, changed_oceans);
             structures.shipwrecks.retain(|_, start| start.changed);
             batch.shipwreck_starts.append(&mut structures.shipwrecks);
             if let Some(previous) = previous_mineshafts.as_deref_mut() {
@@ -13693,6 +13855,7 @@ impl PreparedExistingGenerator {
             generated_starts,
             treasure_starts: BTreeMap::new(),
             mineshaft_starts: BTreeMap::new(),
+            ocean_starts: BTreeMap::new(),
             shipwreck_starts: BTreeMap::new(),
             feature_entity_sources: ResumedFeatureEntitySources::default(),
             revision: Arc::new(()),
@@ -15978,6 +16141,10 @@ mod saved_portal_tests;
 mod saved_shipwreck_tests;
 
 #[cfg(test)]
+#[path = "existing_saved_ocean_tests.rs"]
+mod saved_ocean_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use native_persistence::nbt::{JavaString, TagType};
@@ -16289,6 +16456,7 @@ mod tests {
             generated_starts: CapturedGeneratedStarts::default(),
             treasure_starts: BTreeMap::new(),
             mineshaft_starts: BTreeMap::new(),
+            ocean_starts: BTreeMap::new(),
             shipwreck_starts: BTreeMap::new(),
             feature_entity_sources: ResumedFeatureEntitySources::default(),
             revision: Arc::clone(&revision),
@@ -16550,6 +16718,7 @@ mod tests {
             generated_starts: BTreeMap::new(),
             treasure_starts: BTreeMap::new(),
             mineshaft_starts: BTreeMap::new(),
+            ocean_starts: BTreeMap::new(),
             shipwreck_starts: BTreeMap::new(),
             feature_entity_sources: ResumedFeatureEntitySources::default(),
             revision: Arc::new(()),
@@ -17036,7 +17205,7 @@ mod tests {
         )?;
         let key = (id.clone(), source);
         let resumed = &resumable.ocean_ruins[&key];
-        assert_eq!(resumed.original, original);
+        assert_eq!(resumed.original.as_ref(), &original);
         assert_eq!(resumed.references, *references);
         assert_eq!(resumed.placement.pieces.len(), pieces.len());
         for (prepared, saved) in resumed.placement.pieces.iter().zip(pieces) {
@@ -17076,7 +17245,7 @@ mod tests {
             continued.ocean_ruins[&key].placement.pieces[0].bounds,
             updated.pieces[0].bounds
         );
-        assert_eq!(continued.ocean_ruins[&key].original, original);
+        assert_eq!(continued.ocean_ruins[&key].original.as_ref(), &original);
         let mut stale = resumable.ocean_ruins.clone();
         let previous_source = (*stale[&key].source).clone();
         stale.get_mut(&key).unwrap().source = Arc::new(previous_source);
@@ -19618,6 +19787,14 @@ mod tests {
             bail!("saved fixture starts are missing")
         };
         starts.push(("minecraft:mineshaft".into(), mine_start.clone()));
+        let ocean_template = native_persistence::structure_template::StructureTemplate::load(
+            &mut resources,
+            &ResourceId::parse("minecraft:underwater_ruin/warm_1")?,
+        )?
+        .context("ocean ruin fixture template missing")?;
+        let (ocean_start, ocean_placement) =
+            saved_ocean_tests::fixture(second, 0, Arc::new(ocean_template))?;
+        starts.push(("minecraft:ocean_ruin_warm".into(), ocean_start.clone()));
         let bytes = native_persistence::nbt::write(&saved)?;
         let sectors = (bytes.len() + 5).div_ceil(4096);
         ensure!(sectors < 256, "test protochunk is too large");
@@ -20688,6 +20865,7 @@ mod tests {
                 generated_starts: batch.generated_starts.clone(),
                 treasure_starts: batch.treasure_starts.clone(),
                 mineshaft_starts: batch.mineshaft_starts.clone(),
+                ocean_starts: batch.ocean_starts.clone(),
                 shipwreck_starts: batch.shipwreck_starts.clone(),
                 feature_entity_sources: ResumedFeatureEntitySources::default(),
                 revision: Arc::clone(&batch.revision),
@@ -20930,6 +21108,20 @@ mod tests {
                     bounds: BoundingBox::new(position, position).unwrap(),
                 }],
             };
+            let ocean_original = Tag::Compound(vec![
+                ("id".into(), Tag::String("minecraft:ocean_ruin_warm".into())),
+                ("ChunkX".into(), Tag::Int(second.x)),
+                ("ChunkZ".into(), Tag::Int(second.z)),
+                ("references".into(), Tag::Int(2)),
+                ("example:retained".into(), Tag::Int(42)),
+                (
+                    "Children".into(),
+                    Tag::List {
+                        element_type: TagType::Compound,
+                        values: ocean_start.saved_piece_tags()?,
+                    },
+                ),
+            ]);
             let bounds = ocean_start.reference_bounds(ocean.clone())?;
             let references = collect_ordered_structure_references(target, |pos| {
                 Ok(if pos == second {
@@ -20961,6 +21153,7 @@ mod tests {
                 generated_starts: batch.generated_starts.clone(),
                 treasure_starts: batch.treasure_starts.clone(),
                 mineshaft_starts: batch.mineshaft_starts.clone(),
+                ocean_starts: batch.ocean_starts.clone(),
                 shipwreck_starts: batch.shipwreck_starts.clone(),
                 feature_entity_sources: ResumedFeatureEntitySources::default(),
                 revision: Arc::clone(&batch.revision),
@@ -20970,7 +21163,7 @@ mod tests {
                 ocean_key.clone(),
                 ResumedOceanStart {
                     source: Arc::clone(&source),
-                    original: original.clone(),
+                    original: Arc::new(ocean_original.clone()),
                     references: 2,
                     placement: ocean_start,
                 },
@@ -21050,7 +21243,16 @@ mod tests {
                 oceans[&ocean_key].placement.pieces[0].selection.position[1],
                 position[1] - 1
             );
-            assert_eq!(oceans[&ocean_key].original, original);
+            assert_eq!(oceans[&ocean_key].original.as_ref(), &ocean_original);
+            assert_eq!(
+                ocean_batch.ocean_starts[&ocean_key].placement.pieces[0]
+                    .selection
+                    .position[1],
+                position[1] - 1
+            );
+            // The probe uses a deliberately different captured start, so it
+            // must never become a writable structure-source draft.
+            assert!(actual.draft_captured_structure_sources(&ocean_batch).is_err());
             assert!(!ocean_batch.has_entity_free_feature_coverage(target));
 
             // Run a real marker through the captured drowned adapter. The
@@ -21095,6 +21297,19 @@ mod tests {
                     ],
                     entities: vec![],
                 });
+            let drowned_original = Tag::Compound(vec![
+                ("id".into(), Tag::String("minecraft:ocean_ruin_warm".into())),
+                ("ChunkX".into(), Tag::Int(second.x)),
+                ("ChunkZ".into(), Tag::Int(second.z)),
+                ("references".into(), Tag::Int(2)),
+                (
+                    "Children".into(),
+                    Tag::List {
+                        element_type: TagType::Compound,
+                        values: drowned_piece.saved_piece_tags()?,
+                    },
+                ),
+            ]);
             let mut drowned_biomes = actual.generator.biome_neighborhood()?;
             for (pos, _) in batch.schedule.requirements() {
                 if let Some(biome) = batch.biomes.chunk([pos.x, pos.z]) {
@@ -21121,6 +21336,7 @@ mod tests {
                     generated_starts: batch.generated_starts.clone(),
                     treasure_starts: batch.treasure_starts.clone(),
                     mineshaft_starts: batch.mineshaft_starts.clone(),
+                    ocean_starts: batch.ocean_starts.clone(),
                     shipwreck_starts: batch.shipwreck_starts.clone(),
                     feature_entity_sources: ResumedFeatureEntitySources::default(),
                     revision: Arc::clone(&batch.revision),
@@ -21131,7 +21347,7 @@ mod tests {
                     ocean_key.clone(),
                     ResumedOceanStart {
                         source: Arc::clone(&source),
-                        original: original.clone(),
+                        original: Arc::new(drowned_original),
                         references: 2,
                         placement: drowned_piece,
                     },
@@ -21263,6 +21479,7 @@ mod tests {
                     generated_starts: batch.generated_starts.clone(),
                     treasure_starts: batch.treasure_starts.clone(),
                     mineshaft_starts: batch.mineshaft_starts.clone(),
+                    ocean_starts: batch.ocean_starts.clone(),
                     shipwreck_starts: batch.shipwreck_starts.clone(),
                     feature_entity_sources: ResumedFeatureEntitySources::default(),
                     revision: Arc::clone(&batch.revision),
@@ -21363,6 +21580,7 @@ mod tests {
                 generated_starts: batch.generated_starts.clone(),
                 treasure_starts: batch.treasure_starts.clone(),
                 mineshaft_starts: batch.mineshaft_starts.clone(),
+                ocean_starts: batch.ocean_starts.clone(),
                 shipwreck_starts: batch.shipwreck_starts.clone(),
                 feature_entity_sources: ResumedFeatureEntitySources::default(),
                 revision: Arc::clone(&batch.revision),
@@ -24489,6 +24707,50 @@ mod tests {
         };
         assert!(matches!(values[0].get("hps"), Some(Tag::Byte(1))));
         batch.mineshaft_starts.remove(&mine_key);
+        let ocean_key = (ResourceId::parse("minecraft:ocean_ruin_warm")?, second);
+        let mut moved_ocean = ocean_placement.clone();
+        saved_ocean_tests::move_fixture(&mut moved_ocean, 53)?;
+        batch.ocean_starts.insert(
+            ocean_key.clone(),
+            ResumedOceanStart {
+                source: Arc::clone(&source),
+                original: Arc::new(ocean_start.clone()),
+                references: 0,
+                placement: moved_ocean.clone(),
+            },
+        );
+        let revised = actual.draft_captured_saved_lit_chunk(&batch, &staged, saved_second)?;
+        assert!(revised.matches_source(&source)?);
+        let revised_ocean = revised
+            .document()
+            .value
+            .get("structures")
+            .and_then(|value| value.get("starts"))
+            .and_then(|value| value.get("minecraft:ocean_ruin_warm"))
+            .context("revised ocean ruin start missing")?;
+        let Some(Tag::List { values, .. }) = revised_ocean.get("Children") else {
+            bail!("revised ocean ruin pieces missing")
+        };
+        assert_eq!(values[0].get("TPY"), Some(&Tag::Int(53)));
+        let bounds = moved_ocean.pieces[0].bounds;
+        assert_eq!(
+            values[0].get("BB"),
+            Some(&Tag::IntArray(bounds.min.into_iter().chain(bounds.max).collect()))
+        );
+        assert!(matches!(revised_ocean.get("opaque_ocean"), Some(Tag::Int(92))));
+        batch.ocean_starts.get_mut(&ocean_key).unwrap().source = Arc::new((*source).clone());
+        assert!(
+            actual
+                .draft_captured_saved_lit_chunk(&batch, &staged, saved_second)
+                .is_err()
+        );
+        batch.ocean_starts.remove(&ocean_key);
+        assert!(source
+            .value
+            .get("structures")
+            .and_then(|value| value.get("starts"))
+            .and_then(|value| value.get("minecraft:ocean_ruin_warm"))
+            .is_some_and(|value| value.exact_eq(&ocean_start)));
         actual.generate_structures = false;
         assert!(
             source
@@ -29009,6 +29271,7 @@ mod tests {
             generated_starts: BTreeMap::new(),
             treasure_starts: BTreeMap::new(),
             mineshaft_starts: BTreeMap::new(),
+            ocean_starts: BTreeMap::new(),
             shipwreck_starts: BTreeMap::new(),
             feature_entity_sources: ResumedFeatureEntitySources::default(),
             revision: Arc::new(()),
@@ -29191,6 +29454,13 @@ mod tests {
                 },
             ),
         ]);
+        let ocean_template = native_persistence::structure_template::StructureTemplate::load(
+            &mut structured.resources,
+            &ResourceId::parse("minecraft:underwater_ruin/warm_1")?,
+        )?
+        .context("ocean ruin fixture template missing")?;
+        let (original_ocean, ocean_placement) =
+            saved_ocean_tests::fixture(center, 2, Arc::new(ocean_template))?;
         let original_document = &structured.context.inputs().sources().chunks()[&saved_center]
             .terrain
             .as_ref()
@@ -29219,6 +29489,7 @@ mod tests {
                     Tag::Compound(vec![
                         ("minecraft:buried_treasure".into(), original_start.clone()),
                         ("minecraft:mineshaft".into(), original_mine.clone()),
+                        ("minecraft:ocean_ruin_warm".into(), original_ocean.clone()),
                     ]),
                 ),
                 (
@@ -29385,6 +29656,7 @@ mod tests {
             generated_starts: BTreeMap::new(),
             treasure_starts: BTreeMap::new(),
             mineshaft_starts: BTreeMap::new(),
+            ocean_starts: BTreeMap::new(),
             shipwreck_starts: BTreeMap::new(),
             feature_entity_sources: ResumedFeatureEntitySources::default(),
             revision: Arc::new(()),
@@ -29472,6 +29744,18 @@ mod tests {
         mine.placement.pieces[0].placed_spider = true;
         let mine_key = (mine_id, center);
         captured.mineshaft_starts.insert(mine_key.clone(), mine);
+        let ocean_key = (ResourceId::parse("minecraft:ocean_ruin_warm")?, center);
+        let mut moved_ocean = ocean_placement.clone();
+        saved_ocean_tests::move_fixture(&mut moved_ocean, 120)?;
+        captured.ocean_starts.insert(
+            ocean_key.clone(),
+            ResumedOceanStart {
+                source: Arc::clone(&treasure.source),
+                original: Arc::new(original_ocean.clone()),
+                references: 2,
+                placement: moved_ocean.clone(),
+            },
+        );
         let mixed_sources = restored.draft_captured_structure_sources(&captured)?;
         let mine_draft = mixed_sources[&center]
             .document()
@@ -29485,6 +29769,23 @@ mod tests {
         };
         assert!(matches!(values[0].get("hps"), Some(Tag::Byte(1))));
         assert!(matches!(mine_draft.get("opaque_mine"), Some(Tag::Int(91))));
+        let ocean_draft = mixed_sources[&center]
+            .document()
+            .value
+            .get("structures")
+            .and_then(|tag| tag.get("starts"))
+            .and_then(|tag| tag.get("minecraft:ocean_ruin_warm"))
+            .context("ocean ruin draft missing")?;
+        let Some(Tag::List { values, .. }) = ocean_draft.get("Children") else {
+            bail!("ocean ruin draft pieces missing")
+        };
+        assert_eq!(values[0].get("TPY"), Some(&Tag::Int(120)));
+        let bounds = moved_ocean.pieces[0].bounds;
+        assert_eq!(
+            values[0].get("BB"),
+            Some(&Tag::IntArray(bounds.min.into_iter().chain(bounds.max).collect()))
+        );
+        assert!(matches!(ocean_draft.get("opaque_ocean"), Some(Tag::Int(92))));
         let mut mixed_plan = native_persistence::save::WorldSavePlan::new();
         mixed_plan.add_generation_context(&restored.context)?;
         restored.stage_captured_external_structure_sources(
@@ -29494,10 +29795,15 @@ mod tests {
             10,
         )?;
         assert_eq!(mixed_plan.chunk_count(), 1);
+        let retained_ocean = captured.ocean_starts.get_mut(&ocean_key).unwrap();
+        retained_ocean.source = Arc::new((*retained_ocean.source).clone());
+        assert!(restored.draft_captured_structure_sources(&captured).is_err());
+        captured.ocean_starts.get_mut(&ocean_key).unwrap().source = Arc::clone(&treasure.source);
         let retained = captured.mineshaft_starts.get_mut(&mine_key).unwrap();
         retained.source = Arc::new((*retained.source).clone());
         assert!(restored.draft_captured_structure_sources(&captured).is_err());
         captured.mineshaft_starts.clear();
+        captured.ocean_starts.clear();
         let mut source_plan = native_persistence::save::WorldSavePlan::new();
         source_plan.add_generation_context(&restored.context)?;
         restored.stage_captured_external_structure_sources(

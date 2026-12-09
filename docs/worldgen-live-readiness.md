@@ -21,8 +21,10 @@ Java 26.3에서 구조물과 청크를 읽어 다시 쓰는 검사를 통과했�
 변경과 원본 불일치 거부를 검사했다. 저장된 광산 복도의 거미 생성기 배치 상태도
 원본 구조물 NBT에 보존해 청크 초안과 외부 원본 저장 계획에 포함한다. 복도 순서나
 원본이 달라지면 거부하며, 다른 구조물 필드와 알 수 없는 시작점 필드는 유지한다.
-해저 유적의 변경은 아직 이 초안에 통합되지 않았다. 광산 블록 엔티티와 조명 등
-다른 효과까지 실시간 세션에 안전하게 반영하고 저장하는 검증은 별도로 남아 있다.
+해저 유적의 조각별 높이와 경계 변경도 같은 초안과 외부 원본 저장 계획에 담는다.
+조각이 원래 높이로 돌아가면 보류한 변경을 제거하며, 조각 순서·템플릿·원본이
+달라진 경우에는 거부한다. 광산과 해저 유적의 블록 엔티티·엔티티·조명 등 다른
+효과까지 실시간 세션에 안전하게 반영하고 저장하는 검증은 별도로 남아 있다.
 
 저장된 `STRUCTURE_STARTS` 단계 청크는 구조물 생성이 켜져 있어도 주변 시작점과
 참조를 확인한 뒤 지형·조명·스폰 초안으로 재개할 수 있다. 합성 데이터팩과 임시
@@ -650,6 +652,12 @@ Java 26.3의 폐광과 따뜻한·차가운 해저 유적에서 15개 경계 조
 생성을 검증하지 않는다. 실제 게임 루프와 관측된 조명 문맥을 연결하고 저장을
 검증하는 작업이 남았다.
 
+저장할 조각의 높이와 경계는 Java 26.3의 실제 후처리를 32가지 조건에서 각각
+세 번 호출한 결과와 비교했다. 높이 변경 및 원래 높이로의 복귀, 변경하지 않은
+조각과 알 수 없는 시작점 필드의 보존을 확인했다. 혼합 구조물 저장은 임시 월드의
+복사된 원본으로 원자성과 오래된 원본 거부를 검사한다. 이는 조각 상태와 저장
+초안에 대한 검증이며 전체 유적 생성이나 실시간 월드 저장의 호환성을 뜻하지 않는다.
+
 격리된 저장 월드 장식 경로에 실제 유적 템플릿과 익사자 생성 문맥을 연결했다.
 현재 조각과 같은 장식 단계에서 변경된 조각의 경계로 구조물 변종 조건을
 판정하며, 필요한 경우 활성 데이터팩의 주변 블록·유체 갱신 태그도 준비한다.
@@ -1042,6 +1050,14 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib star
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib mineshaft_structure_data_round_trips_java_chunk_serializer -- --ignored
 cargo test --locked --target x86_64-pc-windows-msvc -p native-persistence --lib captured_mixed_structure_sources_commit_atomically
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client captured_vanilla_world_prepares_each_noise_dimension -- --ignored
+```
+
+저장된 해저 유적의 조각 높이 변경은 설치된 26.3과 Java 25로 다음처럼 비교한다.
+
+```powershell
+cargo test --locked --target x86_64-pc-windows-msvc -p native-persistence --test vanilla_ocean_ruin_source -- --ignored
+cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib saved_ocean_ruin_draft_tests
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client saved_ocean_state_tracks_multiple_moves_and_a_return_to_source
 ```
 
 `converted_feature_input_heightmaps_match_java`는 설치된 26.3과 Java 25를 사용해

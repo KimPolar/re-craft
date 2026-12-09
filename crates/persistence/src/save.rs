@@ -1334,6 +1334,7 @@ pub struct SavedStructureSource<'a> {
     pub treasure_moves: &'a [SavedTreasureMove],
     pub shipwreck_moves: &'a [crate::shipwreck_source::SavedShipwreckMove],
     pub mineshaft_changes: &'a [crate::mineshaft_source::SavedMineshaftChange],
+    pub ocean_ruin_moves: &'a [crate::ocean_ruin_source::SavedOceanRuinMove],
     pub expected: &'a nbt::NamedTag,
     pub region_timestamp_seconds: u32,
 }
@@ -1601,9 +1602,13 @@ fn draft_structure_source(
     treasure_moves: &[SavedTreasureMove],
     shipwreck_moves: &[crate::shipwreck_source::SavedShipwreckMove],
     mineshaft_changes: &[crate::mineshaft_source::SavedMineshaftChange],
+    ocean_ruin_moves: &[crate::ocean_ruin_source::SavedOceanRuinMove],
 ) -> Result<nbt::NamedTag> {
     ensure!(
-        !treasure_moves.is_empty() || !shipwreck_moves.is_empty() || !mineshaft_changes.is_empty(),
+        !treasure_moves.is_empty()
+            || !shipwreck_moves.is_empty()
+            || !mineshaft_changes.is_empty()
+            || !ocean_ruin_moves.is_empty(),
         "no saved structure changes provided"
     );
     validate_generation_chunk(&source.value, position.x, position.z)?;
@@ -1613,6 +1618,7 @@ fn draft_structure_source(
         .map(|change| &change.structure_id)
         .chain(shipwreck_moves.iter().map(|change| &change.structure_id))
         .chain(mineshaft_changes.iter().map(|change| &change.structure_id))
+        .chain(ocean_ruin_moves.iter().map(|change| &change.structure_id))
     {
         ensure!(seen.insert(id), "duplicate saved structure change");
     }
@@ -1637,6 +1643,15 @@ fn draft_structure_source(
             let name = format!("{}:{}", change.structure_id.namespace, change.structure_id.path);
             let start = unique_treasure_field_mut(starts, &name)?;
             *start = crate::mineshaft_source::draft_saved_mineshaft_start(start, position, change)?;
+        }
+    }
+    if !ocean_ruin_moves.is_empty() {
+        let structures = unique_treasure_field_mut(&mut document.value, "structures")?;
+        let starts = unique_treasure_field_mut(structures, "starts")?;
+        for change in ocean_ruin_moves {
+            let name = format!("{}:{}", change.structure_id.namespace, change.structure_id.path);
+            let start = unique_treasure_field_mut(starts, &name)?;
+            *start = crate::ocean_ruin_source::draft_saved_ocean_ruin_start(start, position, change)?;
         }
     }
     Ok(document)
@@ -2200,6 +2215,7 @@ impl WorldSavePlan {
                 treasure_moves: source.moves,
                 shipwreck_moves: &[],
                 mineshaft_changes: &[],
+                ocean_ruin_moves: &[],
                 expected: source.expected,
                 region_timestamp_seconds: source.region_timestamp_seconds,
             })
@@ -2240,6 +2256,7 @@ impl WorldSavePlan {
                 source.treasure_moves,
                 source.shipwreck_moves,
                 source.mineshaft_changes,
+                source.ocean_ruin_moves,
             )?;
             ensure!(
                 document.name == source.expected.name
@@ -2281,6 +2298,7 @@ impl WorldSavePlan {
                 treasure_moves: source.moves,
                 shipwreck_moves: &[],
                 mineshaft_changes: &[],
+                ocean_ruin_moves: &[],
                 expected: source.expected,
                 region_timestamp_seconds: source.region_timestamp_seconds,
             })
@@ -11083,6 +11101,7 @@ mod tests {
     #[test]
     fn captured_mixed_structure_sources_commit_atomically() -> Result<()> {
         use crate::mineshaft_source::SavedMineshaftChange;
+        use crate::ocean_ruin_source::{SavedOceanRuinMove, SavedOceanRuinPieceMove};
         use crate::shipwreck_source::SavedShipwreckMove;
         use native_resources::packs::ResourceId;
 
@@ -11159,6 +11178,23 @@ mod tests {
                 ("Num".into(), Tag::Int(2)),
             ]),
         );
+        let ocean = start(
+            "minecraft:ocean_ruin_warm",
+            Tag::Compound(vec![
+                ("id".into(), Tag::String("minecraft:orp".into())),
+                ("BB".into(), Tag::IntArray(vec![16, 90, 0, 22, 93, 4])),
+                ("O".into(), Tag::Int(2)),
+                ("GD".into(), Tag::Int(0)),
+                ("TPX".into(), Tag::Int(16)),
+                ("TPY".into(), Tag::Int(90)),
+                ("TPZ".into(), Tag::Int(0)),
+                ("Template".into(), Tag::String("minecraft:underwater_ruin/warm_1".into())),
+                ("Rot".into(), Tag::String("NONE".into())),
+                ("Integrity".into(), Tag::Float(0.7)),
+                ("BiomeType".into(), Tag::String("WARM".into())),
+                ("IsLarge".into(), Tag::Byte(0)),
+            ]),
+        );
         root.push((
             "structures".into(),
             Tag::Compound(vec![(
@@ -11167,6 +11203,7 @@ mod tests {
                     ("minecraft:buried_treasure".into(), treasure),
                     ("minecraft:shipwreck".into(), wreck),
                     ("minecraft:mineshaft".into(), mine),
+                    ("minecraft:ocean_ruin_warm".into(), ocean),
                 ]),
             )]),
         ));
@@ -11202,6 +11239,14 @@ mod tests {
             structure_id: ResourceId::parse("minecraft:mineshaft")?,
             spawner_pieces: vec![0],
         }];
+        let ocean_ruin_moves = [SavedOceanRuinMove {
+            structure_id: ResourceId::parse("minecraft:ocean_ruin_warm")?,
+            pieces: vec![SavedOceanRuinPieceMove {
+                index: 0,
+                template_size: [7, 4, 5],
+                new_y: 51,
+            }],
+        }];
         let mut expected = source.clone();
         let starts = unique_treasure_field_mut(
             unique_treasure_field_mut(&mut expected.value, "structures")?,
@@ -11230,12 +11275,20 @@ mod tests {
             unreachable!()
         };
         *unique_treasure_field_mut(&mut values[0], "hps")? = Tag::Byte(1);
+        let ocean = unique_treasure_field_mut(starts, "minecraft:ocean_ruin_warm")?;
+        let Tag::List { values, .. } = unique_treasure_field_mut(ocean, "Children")? else {
+            unreachable!()
+        };
+        *unique_treasure_field_mut(&mut values[0], "TPY")? = Tag::Int(51);
+        *unique_treasure_field_mut(&mut values[0], "BB")? =
+            Tag::IntArray(vec![16, 51, 0, 22, 54, 4]);
         let entry = || SavedStructureSource {
             position: source_pos,
             source: &source,
             treasure_moves: &treasure_moves,
             shipwreck_moves: &shipwreck_moves,
             mineshaft_changes: &mineshaft_changes,
+            ocean_ruin_moves: &ocean_ruin_moves,
             expected: &expected,
             region_timestamp_seconds: 10,
         };
@@ -11304,6 +11357,25 @@ mod tests {
                 dimension.clone(),
                 &[SavedStructureSource {
                     mineshaft_changes: &invalid_mineshaft,
+                    ..entry()
+                }]
+            )
+            .is_err()
+        );
+        assert_eq!(plan.chunk_count(), 1);
+        let invalid_ocean = [SavedOceanRuinMove {
+            structure_id: ocean_ruin_moves[0].structure_id.clone(),
+            pieces: vec![SavedOceanRuinPieceMove {
+                index: 3,
+                template_size: [7, 4, 5],
+                new_y: 51,
+            }],
+        }];
+        assert!(
+            plan.add_captured_structure_sources(
+                dimension.clone(),
+                &[SavedStructureSource {
+                    ocean_ruin_moves: &invalid_ocean,
                     ..entry()
                 }]
             )

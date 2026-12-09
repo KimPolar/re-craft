@@ -281,6 +281,7 @@ pub(super) fn exercise_captured_shipwreck_execution(
         generated_starts: batch.generated_starts.clone(),
         treasure_starts: batch.treasure_starts.clone(),
         mineshaft_starts: batch.mineshaft_starts.clone(),
+        ocean_starts: batch.ocean_starts.clone(),
         shipwreck_starts: batch.shipwreck_starts.clone(),
         feature_entity_sources: ResumedFeatureEntitySources::default(),
         revision: Arc::clone(&batch.revision),
@@ -631,6 +632,7 @@ fn captured_saved_shipwreck_plan_uses_copied_world() -> Result<()> {
         &BTreeMap::new(),
         &retained,
         &BTreeMap::new(),
+        &BTreeMap::new(),
         unaligned_pos,
     )?;
     let saved = draft
@@ -672,6 +674,7 @@ fn captured_saved_shipwreck_plan_uses_copied_world() -> Result<()> {
             .draft_saved_structure_starts(
                 &BTreeMap::new(),
                 &stale,
+                &BTreeMap::new(),
                 &BTreeMap::new(),
                 unaligned_pos,
             )
@@ -738,6 +741,7 @@ fn captured_saved_shipwreck_plan_uses_copied_world() -> Result<()> {
         generated_starts: BTreeMap::new(),
         treasure_starts: BTreeMap::from([((treasure_id, unaligned), treasure)]),
         mineshaft_starts: BTreeMap::new(),
+        ocean_starts: BTreeMap::new(),
         shipwreck_starts: retained.clone(),
         feature_entity_sources: ResumedFeatureEntitySources::default(),
         revision: Arc::new(()),

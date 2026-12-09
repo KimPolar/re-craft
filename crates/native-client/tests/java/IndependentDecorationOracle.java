@@ -129,11 +129,17 @@ public class IndependentDecorationOracle {
         output = System.out;
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
-        long seed = Long.parseLong(args[1]);
-        int cx = Integer.parseInt(args[2]), cz = Integer.parseInt(args[3]);
+        var dimension = switch (args[1]) {
+            case "overworld" -> LevelStem.OVERWORLD;
+            case "nether" -> LevelStem.NETHER;
+            case "end" -> LevelStem.END;
+            default -> throw new IllegalArgumentException("unknown dimension " + args[1]);
+        };
+        long seed = Long.parseLong(args[2]);
+        int cx = Integer.parseInt(args[3]), cz = Integer.parseInt(args[4]);
         var center = new ChunkPos(cx, cz);
-        int biomeCount = Integer.parseInt(args[4]);
-        int index = 5;
+        int biomeCount = Integer.parseInt(args[5]);
+        int index = 6;
         var biomeOrder = new ArrayList<ChunkPos>();
         for (int n = 0; n < biomeCount; n++)
             biomeOrder.add(new ChunkPos(Integer.parseInt(args[index++]), Integer.parseInt(args[index++])));
@@ -163,7 +169,7 @@ public class IndependentDecorationOracle {
             var access = new RegistryAccess.ImmutableRegistryAccess(List.of(
                     BuiltInRegistries.BLOCK, BuiltInRegistries.FLUID,
                     copyRegistry(lookup, Registries.STRUCTURE), copyRegistry(lookup, Registries.PLACED_FEATURE)));
-            var stem = WorldPresets.createNormalWorldDimensions(lookup).get(LevelStem.OVERWORLD).orElseThrow();
+            var stem = WorldPresets.createNormalWorldDimensions(lookup).get(dimension).orElseThrow();
             var generator = (NoiseBasedChunkGenerator) stem.generator();
             var settings = generator.generatorSettings().value();
             var random = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), seed, settings);
@@ -241,6 +247,14 @@ public class IndependentDecorationOracle {
                         if (found == null) throw new AssertionError("missing chunk " + cp);
                         return found;
                     case "getBiome": return biomeManager.getBiome((BlockPos) a[0]);
+                    case "getRawBrightness":
+                        // This comparison uses an uninitialized, undrained
+                        // Nether light engine, matching the Rust batch's
+                        // fresh no-skylight snapshot. Other light states
+                        // require a real light-engine oracle.
+                        if (!dimension.equals(LevelStem.NETHER) || ((int) a[1]) != 0)
+                            throw new UnsupportedOperationException("uncaptured raw brightness");
+                        return 0;
                     case "isStateAtPosition":
                     case "isFluidAtPosition":
                         var atTest = (BlockPos) a[0];

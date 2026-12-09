@@ -13,6 +13,28 @@ use serde_json::Value;
 
 use super::{FreshGenerationSettings, prepare};
 
+#[derive(Clone, Copy)]
+struct Dimension {
+    native: &'static str,
+    java: &'static str,
+    min_y: i32,
+    height: i32,
+}
+
+const OVERWORLD: Dimension = Dimension {
+    native: "minecraft:overworld",
+    java: "overworld",
+    min_y: -64,
+    height: 384,
+};
+
+const NETHER: Dimension = Dimension {
+    native: "minecraft:the_nether",
+    java: "nether",
+    min_y: 0,
+    height: 256,
+};
+
 fn run(command: &mut Command) -> Result<String> {
     let output = command.output().context("start Java oracle")?;
     ensure!(
@@ -41,7 +63,16 @@ fn independent_terrain_and_single_decoration_match_java() -> Result<()> {
         (-1, ChunkPos { x: 20, z: 19 }),
         (0, ChunkPos { x: -3, z: 0 }),
     ] {
-        compare(&game, &java, temp.path(), &classpath, seed, center)?;
+        compare(
+            &game,
+            &java,
+            temp.path(),
+            &classpath,
+            OVERWORLD,
+            seed,
+            center,
+            None,
+        )?;
     }
     Ok(())
 }
@@ -55,7 +86,47 @@ fn independent_neighbor_decoration_matches_java() -> Result<()> {
         (0, ChunkPos { x: -3, z: 0 }),
         (-1, ChunkPos { x: 20, z: 19 }),
     ] {
-        compare_neighbors(&game, &java, temp.path(), &classpath, seed, center)?;
+        compare_neighbors(
+            &game,
+            &java,
+            temp.path(),
+            &classpath,
+            OVERWORLD,
+            seed,
+            center,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and a Java 25 JDK"]
+fn independent_nether_decoration_matches_java() -> Result<()> {
+    let (game, java, temp, classpath) = prepare_java()?;
+    for (seed, center, expected) in [
+        (42, ChunkPos { x: -64, z: -64 }, Some("minecraft:fire")),
+        (
+            42,
+            ChunkPos { x: -60, z: -64 },
+            Some("minecraft:glowstone"),
+        ),
+        (
+            0,
+            ChunkPos { x: -20, z: -64 },
+            Some("minecraft:glowstone"),
+        ),
+        (-1, ChunkPos { x: -64, z: -64 }, None),
+    ] {
+        compare(
+            &game,
+            &java,
+            temp.path(),
+            &classpath,
+            NETHER,
+            seed,
+            center,
+            expected,
+        )?;
     }
     Ok(())
 }
@@ -65,19 +136,24 @@ fn compare_neighbors(
     java: &Path,
     temp: &Path,
     classpath: &OsStr,
+    dimension: Dimension,
     seed: i64,
     center: ChunkPos,
 ) -> Result<()> {
     let (mut batch, mut resources, mut classify, mut resolve) = prepare(FreshGenerationSettings {
         minecraft_dir: game.to_path_buf(),
         preset: "minecraft:normal".into(),
-        dimension: "minecraft:overworld".into(),
+        dimension: dimension.native.into(),
         seed,
         bonus_chest: false,
         structures_enabled: false,
         data_packs: None,
     })?
     .into_worker_inputs();
+    ensure!(
+        batch.build_bounds()? == (dimension.min_y, dimension.min_y + dimension.height),
+        "dimension bounds differ"
+    );
     let mut targets = BTreeSet::new();
     for dz in -1..=1 {
         for dx in -1..=1 {
@@ -126,6 +202,7 @@ fn compare_neighbors(
         java,
         temp,
         classpath,
+        dimension,
         seed,
         center,
         &biome_order,
@@ -136,15 +213,21 @@ fn compare_neighbors(
         &java_output,
         edge,
         edge_before.as_deref().context("edge terrain missing")?,
+        dimension,
     )?;
-    compare_output(&java_output, center, 2, None, &after, &terrain)?;
+    compare_output(&java_output, center, 2, None, &after, &terrain, dimension)?;
     eprintln!(
         "seed {seed} chunk {center:?}: compared 25 independently generated chunks after 9 feature passes in order {feature_order:?}"
     );
     Ok(())
 }
 
-fn compare_baseline_chunk(output: &str, pos: ChunkPos, world: &World) -> Result<()> {
+fn compare_baseline_chunk(
+    output: &str,
+    pos: ChunkPos,
+    world: &World,
+    dimension: Dimension,
+) -> Result<()> {
     let mut palette = Vec::new();
     let mut rows = BTreeSet::new();
     let mut in_result = false;
@@ -186,11 +269,14 @@ fn compare_baseline_chunk(output: &str, pos: ChunkPos, world: &World) -> Result<
                 let indices = parts.next().context("baseline states")?;
                 let mut count = 0;
                 for (offset, index) in indices.split(',').enumerate() {
-                    ensure!(offset < 384, "oversized baseline column");
+                    ensure!(
+                        offset < usize::try_from(dimension.height)?,
+                        "oversized baseline column"
+                    );
                     let expected = palette
                         .get(index.parse::<usize>()?)
                         .context("baseline palette missing")?;
-                    let y = -64 + i32::try_from(offset)?;
+                    let y = dimension.min_y + i32::try_from(offset)?;
                     let actual = world
                         .block(cx * 16 + x, y, cz * 16 + z)
                         .context("baseline block missing")?;
@@ -207,7 +293,10 @@ fn compare_baseline_chunk(output: &str, pos: ChunkPos, world: &World) -> Result<
                     }
                     count += 1;
                 }
-                ensure!(count == 384, "incomplete baseline column");
+                ensure!(
+                    count == usize::try_from(dimension.height)?,
+                    "incomplete baseline column"
+                );
             }
             _ => {}
         }
@@ -269,19 +358,25 @@ fn compare(
     java: &Path,
     temp: &Path,
     classpath: &OsStr,
+    dimension: Dimension,
     seed: i64,
     center: ChunkPos,
+    expected: Option<&str>,
 ) -> Result<()> {
     let (mut batch, mut resources, mut classify, mut resolve) = prepare(FreshGenerationSettings {
         minecraft_dir: game.to_path_buf(),
         preset: "minecraft:normal".into(),
-        dimension: "minecraft:overworld".into(),
+        dimension: dimension.native.into(),
         seed,
         bonus_chest: false,
         structures_enabled: false,
         data_packs: None,
     })?
     .into_worker_inputs();
+    ensure!(
+        batch.build_bounds()? == (dimension.min_y, dimension.min_y + dimension.height),
+        "dimension bounds differ"
+    );
     batch.request_features(center)?;
     let mut biome_order = Vec::new();
     while batch.schedule().next_ready() != Some((center, GenerationStage::Features)) {
@@ -303,20 +398,48 @@ fn compare(
     ensure!(batch.is_complete(), "more generation work remains");
     let (_, _, terrain, _) = batch.into_parts()?;
     let terrain = terrain.context("generated terrain missing")?;
-    let java_output = run_java(java, temp, classpath, seed, center, &biome_order, &[center])
-        .with_context(|| format!("Java seed {seed} chunk {center:?}"))?;
-    compare_output(&java_output, center, 1, Some(&before), &after, &terrain)?;
+    let java_output = run_java(
+        java,
+        temp,
+        classpath,
+        dimension,
+        seed,
+        center,
+        &biome_order,
+        &[center],
+    )
+    .with_context(|| format!("Java seed {seed} chunk {center:?}"))?;
+    compare_output(
+        &java_output,
+        center,
+        1,
+        Some(&before),
+        &after,
+        &terrain,
+        dimension,
+    )?;
     let mut changed = 0usize;
+    let mut expected_found = expected.is_none();
     for z in (center.z - 1) * 16..(center.z + 2) * 16 {
         for x in (center.x - 1) * 16..(center.x + 2) * 16 {
-            for y in -64..320 {
-                changed += usize::from(before.block(x, y, z) != after.block(x, y, z));
+            for y in dimension.min_y..dimension.min_y + dimension.height {
+                let block = after.block(x, y, z);
+                changed += usize::from(before.block(x, y, z) != block);
+                if !expected_found {
+                    expected_found =
+                        block.is_some_and(|block| Some(block.name.as_str()) == expected);
+                }
             }
         }
     }
     ensure!(changed > 0, "features made no changes");
+    ensure!(
+        expected_found,
+        "expected feature block {expected:?} was not generated"
+    );
     eprintln!(
-        "seed {seed} chunk {center:?}: compared 9 chunks before and after one feature pass; changed {changed} blocks"
+        "{} seed {seed} chunk {center:?}: compared 9 chunks before and after one feature pass; changed {changed} blocks",
+        dimension.native
     );
     Ok(())
 }
@@ -325,6 +448,7 @@ fn run_java(
     java: &Path,
     temp: &Path,
     classpath: &OsStr,
+    dimension: Dimension,
     seed: i64,
     center: ChunkPos,
     biomes: &[ChunkPos],
@@ -337,6 +461,7 @@ fn run_java(
         .arg(classpath)
         .arg("IndependentDecorationOracle")
         .arg(temp)
+        .arg(dimension.java)
         .arg(seed.to_string())
         .arg(center.x.to_string())
         .arg(center.z.to_string())
@@ -358,6 +483,7 @@ fn compare_output(
     before: Option<&World>,
     after: &World,
     terrain: &CarvedTerrainWorld,
+    dimension: Dimension,
 ) -> Result<()> {
     let mut postprocessing = BTreeMap::new();
     for dz in -radius..=radius {
@@ -450,11 +576,14 @@ fn compare_output(
                 };
                 let mut count = 0;
                 for (offset, index) in indices.split(',').enumerate() {
-                    ensure!(offset < 384, "oversized oracle column");
+                    ensure!(
+                        offset < usize::try_from(dimension.height)?,
+                        "oversized oracle column"
+                    );
                     let expected = palette
                         .get(index.parse::<usize>()?)
                         .context("unknown palette state")?;
-                    let y = -64 + i32::try_from(offset)?;
+                    let y = dimension.min_y + i32::try_from(offset)?;
                     let actual = world
                         .block(cx * 16 + x, y, cz * 16 + z)
                         .context("native block missing")?;
@@ -474,7 +603,10 @@ fn compare_output(
                     }
                     count += 1;
                 }
-                ensure!(count == 384, "incomplete oracle column");
+                ensure!(
+                    count == usize::try_from(dimension.height)?,
+                    "incomplete oracle column"
+                );
             }
             Some("Q") => {
                 let phase = match parts.next() {
@@ -506,8 +638,11 @@ fn compare_output(
                 };
                 let mut count = 0;
                 for (offset, expected) in values.split(',').enumerate() {
-                    ensure!(offset < 96, "oversized biome column");
-                    let y = -64 + i32::try_from(offset)? * 4;
+                    ensure!(
+                        offset < usize::try_from(dimension.height / 4)?,
+                        "oversized biome column"
+                    );
+                    let y = dimension.min_y + i32::try_from(offset)? * 4;
                     let actual = world
                         .biome(cx * 16 + x * 4, y, cz * 16 + z * 4)
                         .context("native biome missing")?;
@@ -519,7 +654,10 @@ fn compare_output(
                     );
                     count += 1;
                 }
-                ensure!(count == 96, "incomplete biome column");
+                ensure!(
+                    count == usize::try_from(dimension.height / 4)?,
+                    "incomplete biome column"
+                );
             }
             Some("M") => {
                 let phase = match parts.next() {
@@ -599,7 +737,7 @@ fn compare_output(
             && !in_result
             && rows.len() == phases * chunks * 256
             && biome_rows.len() == phases * chunks * 16
-            && mark_rows.len() == phases * chunks * 24,
+            && mark_rows.len() == phases * chunks * usize::try_from(dimension.height / 16)?,
         "incomplete oracle result"
     );
     ensure!(

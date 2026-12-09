@@ -1,5 +1,30 @@
 # 초기 월드 생성: 현재 검증과 다음 단계
 
+네더의 일반 불과 영혼 불은 Java 26.3 블록 상태 및 발광 특성과 비교했다.
+월드 생성 중 일반 불은 단단한 바닥이 확인된 경우에만 배치하고, 영혼 불은
+활성 데이터팩의 `soul_fire_base_blocks` 태그를 사용한다. 가연성 이웃에 의존하는
+일반 불의 생존과 이미 완성된 청크에 배치할 때의 효과는 아직 지원하지 않으며,
+해당 조건에서는 생성 결과를 반영하지 않는다.
+
+발광석의 `random_neighbor_spread`는 Java의 별도 실행과 36개 합성 조건에서
+배치 좌표와 순서, 최종 난수 상태를 비교했다. 단일 블록과 여러 블록의 이웃
+조건, 쓰기 제한을 포함한다. 데이터팩 태그에 의한 이웃 조건도 별도 검사했다.
+현재 생성 청크에 대한 쓰기는 공기 또는 기존 발광석에서 발광석으로 바꾸는
+경우만 지원하며, 다른 블록의 쓰기 효과는 확인될 때까지 중단한다.
+
+구조물을 끈 네더 황무지에서는 Java와 Rust가 각각 지형을 생성한 뒤 가운데
+청크의 `FEATURES`를 한 번 실행해 비교했다. 시드 `42`의 `(-64, -64)`와
+`(-60, -64)`, 시드 `0`의 `(-20, -64)`, 시드 `-1`의 `(-64, -64)`에서
+각각 주변 9개 청크의 블록 589,824개와 바이옴 9,216개를 장식 전후에 비교했다.
+변경된 블록은 순서대로 1,142개, 957개, 487개, 617개였고 후처리 표시와
+블록·유체 예약 틱도 일치했다. 첫 조건에는 불, 두 번째와 세 번째에는 발광석이
+실제로 생성됐다. 양쪽 모두 아직 초기화되지 않은 네더 조명 값을 0으로 두었으므로
+조명 전파의 일치는 확인하지 않았다.
+
+네더의 `FEATURES` 단계에서 붉은 숲의 덩굴은 아직 `overlay` 구현이 없어
+중단된다. 다른 바이옴의 전체 장식, 인접 청크를 연속 장식하는 순서와 실제
+게임에서의 저장·재열기는 위 검사에 포함되지 않는다.
+
 2026-12-10에는 구조물을 끈 오버월드에서 Java 26.3과 Rust가 각각 지형을 생성한 뒤,
 가운데 청크의 `FEATURES` 단계를 한 번 실행해 비교했다. 시드 `42`의 `(0, 0)`,
 시드 `-1`의 `(20, 19)`, 시드 `0`의 `(-3, 0)`을 검사했으며, 각 조건에서 주변을
@@ -16,6 +41,7 @@ Java 측은 설치된 클라이언트의 기본 태그와 실제 지형·장식 
 ```powershell
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_terrain_and_single_decoration_match_java -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_neighbor_decoration_matches_java -j 2 -- --ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_nether_decoration_matches_java -j 2 -- --ignored --nocapture
 ```
 
 기존 Java 지형 검사에서는 표면 규칙의 바이옴을 미캐시 기후 검색으로 직접

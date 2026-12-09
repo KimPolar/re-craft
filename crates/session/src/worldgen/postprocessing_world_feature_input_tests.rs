@@ -94,7 +94,10 @@ fn converted_maps_at(height: i32) -> FullHeightmaps {
         .unwrap()
 }
 
-fn fixture(primed: bool, edit: &str) -> (CarvedTerrainWorld, GeneratedPostprocessing, ChunkPos) {
+pub(super) fn fixture(
+    primed: bool,
+    edit: &str,
+) -> (CarvedTerrainWorld, GeneratedPostprocessing, ChunkPos) {
     let (mut terrain, mut stage, pos) = tests::captured_append_fixture();
     let world = Arc::make_mut(&mut terrain.world);
     let stone = world.block_id(0, 0, 0).unwrap();
@@ -404,7 +407,7 @@ fn converted_ore_trace_with_reconciliation(reconcile: bool) -> Vec<String> {
     ]
 }
 
-fn fixture_state(state: &BlockState) -> Option<(bool, bool)> {
+pub(super) fn fixture_state(state: &BlockState) -> Option<(bool, bool)> {
     match state.name.as_str() {
         "minecraft:air" => Some((true, false)),
         "minecraft:stone" | "minecraft:diamond_ore" | "minecraft:ancient_debris" => {
@@ -2440,7 +2443,7 @@ fn mixed_ore_feature_reconciles_across_chunk_conversion() -> Result<()> {
     mixed_ore_feature_trace().map(|_| ())
 }
 
-fn stone_feature_neighbor(position: ChunkPos) -> crate::worldgen::MaterializedTerrain {
+pub(super) fn stone_feature_neighbor(position: ChunkPos) -> crate::worldgen::MaterializedTerrain {
     let mut added = tests::append_chunk(position, 42);
     let stone = added.world.intern_state(BlockState {
         name: "minecraft:stone".into(),
@@ -3279,7 +3282,7 @@ fn observed_feature_light(
     })
 }
 
-fn observed_feature_light_using(
+pub(super) fn observed_feature_light_using(
     terrain: &CarvedTerrainWorld,
     registered: &[ChunkPos],
     retained: ChunkPos,

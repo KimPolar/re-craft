@@ -109,8 +109,15 @@ Java 26.3과 비교했다. 생성된 월드를 실험 플레이로 다시 열었
 대기열에 기록한다. 조명이 실제로 처리되기 전에는 이전 밝기를 유지한다. Java의
 실제 `LevelChunk`를 사용해 버섯 색, 빈 섹션 여부, 연속 배치, 하늘빛과 저장 조명
 유무의 32가지 조합에서 높이맵과 25개 청크의 조명 배열을 비교했다. 다른 원본
-블록의 교체와 미변환 청크의 버섯 변경 등 확인되지 않은 효과는 계속 거부하며,
+블록의 교체 등 확인되지 않은 효과는 계속 거부하며,
 라이브 청크 반영과 저장까지 완료된 것은 아니다.
+후처리 중 새로 추가된 `TERRAIN` 프로토청크가 아직 조명에 등록되지 않았고 저장
+조명도 보류하지 않은 경우에는 공기에서 빨간색·갈색 버섯으로 바꾸는 특징을
+합친다. 조명 초기화 전에는 검사나 섹션 변경을 예약하지 않고 버섯의 후처리
+표시를 순서와 중복까지 보존한다. Java 26.3의 `SimpleBlockFeature`와 실제
+`ProtoChunk`에서 16가지 배치 조건을 비교하고, 이후 조명 초기화 시 블록 조명과
+하늘빛의 대상 위치 값을 8가지 조건으로 비교했다. 이미 조명에 등록됐거나 출처를
+확인할 수 없는 프로토청크는 계속 거부한다.
 현재 작업 트리에서 구조물을 켠 시드 `1`의 초기 월드를 다시 생성해 임시 저장한
 35개 청크와 구조물 시작점 2개·참조 항목 26개를 검사했고, 플레이 세션으로 다시
 열었다. 이 실행의 전체 지형과 게임 동작을 Java와 비교한 것은 아니다.
@@ -957,6 +964,7 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin nativ
 ```powershell
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib section_postprocessing_feature_light_matches_java -- --ignored
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib converted_mushroom_writes_match_java -- --ignored
+cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib proto_mushroom_tests::unlit_proto_mushroom_ -- --ignored
 ```
 
 `converted_feature_input_heightmaps_match_java`는 설치된 26.3과 Java 25를 사용해

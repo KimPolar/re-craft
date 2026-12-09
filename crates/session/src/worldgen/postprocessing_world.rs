@@ -46,6 +46,10 @@ mod feature_input_tests;
 mod section_feature_tests;
 
 #[cfg(test)]
+#[path = "postprocessing_world_proto_mushroom_tests.rs"]
+mod proto_mushroom_tests;
+
+#[cfg(test)]
 #[path = "postprocessing_world_tall_tests.rs"]
 mod tall_shape_tests;
 
@@ -771,8 +775,9 @@ pub struct ObservedMixedFeatureEffects<R> {
 
 /// A detached view of terrain after the captured LevelChunk conversions.
 /// Only explicitly supported feature effects can be reconciled into a new
-/// postprocessing draft. Light-changing callbacks require an observed engine
-/// and a proven uninitialized protochunk; publication needs further validation.
+/// postprocessing draft. Light-changing effects require an observed engine;
+/// converted callbacks remain in the stage, while uninitialized protochunks
+/// require separate provenance. Publication needs further validation.
 pub struct CapturedPostprocessingFeatureInput {
     terrain: super::CarvedTerrainWorld,
     source: Arc<World>,
@@ -1599,16 +1604,12 @@ impl CapturedPostprocessingFeatureInput {
                     )
                 )
                 && native_world::block_light::skips_light_check_for_edit(old, new) == Some(true);
-            // WorldGenRegion delegates these writes to LevelChunk.
-            // Both mushroom onPlace and air removal callbacks are inert; the
-            // section status and light check must still be recorded below.
-            let mushroom_write = record_converted_mushroom_light
-                && write.converted
-                && matches!(
-                    old.name.as_str(),
-                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                )
-                && old.properties.is_empty()
+            // On a converted LevelChunk, mushroom onPlace and air removal
+            // callbacks are inert; section status and light checks still apply.
+            let mushroom_transition = matches!(
+                old.name.as_str(),
+                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+            ) && old.properties.is_empty()
                 && matches!(
                     new.name.as_str(),
                     "minecraft:brown_mushroom" | "minecraft:red_mushroom"
@@ -1622,6 +1623,12 @@ impl CapturedPostprocessingFeatureInput {
                 )
                 && native_world::block_light::skips_light_check_for_edit(old, new)
                     == Some(new.name == "minecraft:red_mushroom");
+            let mushroom_write =
+                record_converted_mushroom_light && write.converted && mushroom_transition;
+            // Before INITIALIZE_LIGHT, ProtoChunk does not report section
+            // changes or enqueue block checks, even for an emitting mushroom.
+            let unlit_mushroom_write =
+                !write.converted && unlit_arrivals.contains(&position) && mushroom_transition;
             let unlit_liquid_write = !write.converted
                 && unlit_arrivals.contains(&position)
                 && known_solid
@@ -1731,6 +1738,7 @@ impl CapturedPostprocessingFeatureInput {
                 || unlit_air_variant_write
                 || unlit_lichen_write
                 || unlit_cobweb_write
+                || unlit_mushroom_write
                 || unlit_spawner_write;
             if unlit_write {
                 let chunk = before
@@ -1855,6 +1863,7 @@ impl CapturedPostprocessingFeatureInput {
                     || (unlit_cave_air_write && !old_air && new_air)
                     || ((dry_spike_write
                         || mushroom_write
+                        || unlit_mushroom_write
                         || unlit_lichen_write
                         || unlit_cobweb_write
                         || unlit_spawner_write)
@@ -1863,10 +1872,13 @@ impl CapturedPostprocessingFeatureInput {
                     && (!unlit_write
                         || !old_air
                         || (unlit_air_variant_write && new_air)
-                        || ((unlit_lichen_write || unlit_cobweb_write || unlit_spawner_write)
+                        || ((unlit_lichen_write
+                            || unlit_cobweb_write
+                            || unlit_mushroom_write
+                            || unlit_spawner_write)
                             && !new_air))
                     && native_world::block_light::same_light_behavior(old, new)
-                        == Some(if mushroom_write {
+                        == Some(if mushroom_write || unlit_mushroom_write {
                             new.name == "minecraft:red_mushroom"
                         } else {
                             !unlit_write

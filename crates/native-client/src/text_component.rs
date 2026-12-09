@@ -167,8 +167,20 @@ fn append_formatted(out: &mut Vec<Span>, input: &[u16], base: Style) {
     append(out, &buffer, style);
 }
 
-fn append_formatted_str(out: &mut Vec<Span>, text: &str, style: Style) {
-    append_formatted(out, &text.encode_utf16().collect::<Vec<_>>(), style);
+fn append_fragment(out: &mut Vec<Span>, text: &[u16], style: Style, formatted: bool) {
+    if formatted {
+        append_formatted(out, text, style);
+    } else {
+        append(out, &String::from_utf16_lossy(text), style);
+    }
+}
+
+fn append_fragment_str(out: &mut Vec<Span>, text: &str, style: Style, formatted: bool) {
+    if formatted {
+        append_formatted(out, &text.encode_utf16().collect::<Vec<_>>(), style);
+    } else {
+        append(out, text, style);
+    }
 }
 
 fn unwrap(tag: &Tag) -> &Tag {
@@ -194,37 +206,54 @@ pub fn resolve_with_style(
     base: Style,
     translate: impl Fn(&str, &str) -> String,
 ) -> Option<Vec<Span>> {
+    resolve_mode(tag, base, translate, true)
+}
+
+/// Component.getString() retains legacy formatting codes even though the
+/// renderer interprets them. Pack search uses this plain component text.
+pub fn resolve_plain(tag: &Tag, translate: impl Fn(&str, &str) -> String) -> Option<String> {
+    let spans = resolve_mode(tag, Style::default(), translate, false)?;
+    Some(spans.into_iter().map(|span| span.text).collect())
+}
+
+fn resolve_mode(
+    tag: &Tag,
+    base: Style,
+    translate: impl Fn(&str, &str) -> String,
+    formatted: bool,
+) -> Option<Vec<Span>> {
     fn visit(
         tag: &Tag,
         parent: Style,
         translate: &impl Fn(&str, &str) -> String,
         out: &mut Vec<Span>,
         depth: usize,
+        formatted: bool,
     ) -> Option<()> {
         if depth > 64 || out.len() > 4096 {
             return None;
         }
         match unwrap(tag) {
-            Tag::String(value) => append_formatted(out, &value.0, parent),
+            Tag::String(value) => append_fragment(out, &value.0, parent, formatted),
             Tag::Int(value) => append(out, &value.to_string(), parent),
             Tag::Long(value) => append(out, &value.to_string(), parent),
             Tag::Float(value) if value.is_finite() => append(out, &value.to_string(), parent),
             Tag::Double(value) if value.is_finite() => append(out, &value.to_string(), parent),
             Tag::List { values, .. } => {
                 let (first, rest) = values.split_first()?;
-                visit(first, parent, translate, out, depth + 1)?;
+                visit(first, parent, translate, out, depth + 1, formatted)?;
                 let inherited = match unwrap(first) {
                     Tag::Compound(_) => apply_style(unwrap(first), parent)?,
                     _ => parent,
                 };
                 for value in rest {
-                    visit(value, inherited, translate, out, depth + 1)?;
+                    visit(value, inherited, translate, out, depth + 1, formatted)?;
                 }
             }
             tag @ Tag::Compound(_) => {
                 let style = apply_style(tag, parent)?;
                 if let Some(Tag::String(value)) = tag.get("text") {
-                    append_formatted(out, &value.0, style);
+                    append_fragment(out, &value.0, style, formatted);
                 } else if let Some(Tag::String(key)) = tag.get("translate") {
                     let key = String::from_utf16(&key.0).ok()?;
                     let fallback = match tag.get("fallback") {
@@ -244,23 +273,30 @@ pub fn resolve_with_style(
                         for part in parts {
                             match part {
                                 Part::Text(text) => {
-                                    append_formatted_str(&mut fragments, &text, style)
+                                    append_fragment_str(&mut fragments, &text, style, formatted)
                                 }
                                 Part::Argument(index) => {
                                     let Some(arg) = args.get(index) else {
                                         valid = false;
                                         break;
                                     };
-                                    visit(arg, style, translate, &mut fragments, depth + 1)?;
+                                    visit(
+                                        arg,
+                                        style,
+                                        translate,
+                                        &mut fragments,
+                                        depth + 1,
+                                        formatted,
+                                    )?;
                                 }
                             }
                         }
                         if !valid {
                             fragments.clear();
-                            append_formatted_str(&mut fragments, &template, style);
+                            append_fragment_str(&mut fragments, &template, style, formatted);
                         }
                     } else {
-                        append_formatted_str(&mut fragments, &template, style);
+                        append_fragment_str(&mut fragments, &template, style, formatted);
                     }
                     for fragment in fragments {
                         append(out, &fragment.text, fragment.style);
@@ -273,7 +309,7 @@ pub fn resolve_with_style(
                         return None;
                     };
                     for child in values {
-                        visit(child, style, translate, out, depth + 1)?;
+                        visit(child, style, translate, out, depth + 1, formatted)?;
                     }
                 }
             }
@@ -285,7 +321,7 @@ pub fn resolve_with_style(
         Some(())
     }
     let mut spans = Vec::new();
-    visit(tag, base, &translate, &mut spans, 0)?;
+    visit(tag, base, &translate, &mut spans, 0, formatted)?;
     Some(spans)
 }
 
@@ -451,6 +487,10 @@ mod tests {
         assert!(!spans[1].style.bold && !spans[1].style.italic);
         assert_eq!(spans[2].style.color, Some([255, 170, 0]));
         assert!(spans[2].style.italic);
+        assert_eq!(
+            resolve_plain(&component, |_, fallback| fallback.into()).unwrap(),
+            "§lBold§cRed§rBase§Z?§"
+        );
     }
 
     #[test]

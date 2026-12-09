@@ -143,6 +143,7 @@ enum ButtonId {
     #[cfg(debug_assertions)]
     WorldSettings,
     Packs,
+    PackSearch,
     AddPackFile,
     AddPackFolder,
     RemovePack,
@@ -294,6 +295,10 @@ struct State {
     language: Option<String>,
     available_packs: Vec<PathBuf>,
     pack_icons: Option<crate::pack_icon::PackIcons>,
+    pack_search: crate::chat_input::ChatInput,
+    pack_filter_query: String,
+    available_pack_rows: Vec<usize>,
+    selected_pack_rows: Vec<Option<usize>>,
     selected_pack: Option<usize>,
     available_pack_scroll: usize,
     selected_pack_scroll: usize,
@@ -518,6 +523,10 @@ impl State {
             language,
             available_packs: Vec::new(),
             pack_icons: None,
+            pack_search: crate::chat_input::ChatInput::field(""),
+            pack_filter_query: String::new(),
+            available_pack_rows: Vec::new(),
+            selected_pack_rows: Vec::new(),
             selected_pack: None,
             available_pack_scroll: 0,
             selected_pack_scroll: 0,
@@ -841,6 +850,7 @@ impl State {
             .min(self.available_packs.len().saturating_sub(1));
         self.selected_pack_scroll = self.selected_pack_scroll.min(self.selected_packs().len());
         self.request_pack_icons();
+        self.rebuild_pack_rows();
         true
     }
 
@@ -869,6 +879,69 @@ impl State {
 
     fn pack_description(&self, path: &Path) -> Option<&[crate::text_component::Span]> {
         self.pack_icons.as_ref()?.description(path)
+    }
+
+    fn rebuild_pack_rows(&mut self) {
+        use crate::pack_search::{PackQuery, PackSearchText};
+        let query = PackQuery::new(self.pack_search.value());
+        let matches_path = |path: &Path| {
+            if query.is_blank() {
+                return true;
+            }
+            if let Some(text) = self
+                .pack_icons
+                .as_ref()
+                .and_then(|icons| icons.search_text(path))
+            {
+                query.matches(text)
+            } else {
+                let title = path.file_name().unwrap_or_default().to_string_lossy();
+                query.matches(&PackSearchText::new(&format!("file/{title}"), &title, ""))
+            }
+        };
+        let available = self
+            .available_packs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, path)| matches_path(path).then_some(index))
+            .collect();
+        let mut selected: Vec<_> = self
+            .selected_packs()
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(index, path)| matches_path(path).then_some(Some(index)))
+            .collect();
+        let name = self.assets.as_ref().map_or("Default", |assets| {
+            assets.translate("resourcePack.vanilla.name", "Default")
+        });
+        let description =
+            self.assets
+                .as_ref()
+                .map_or("The default look and feel of Minecraft", |assets| {
+                    assets.translate(
+                        "resourcePack.vanilla.description",
+                        "The default look and feel of Minecraft",
+                    )
+                });
+        if query.is_blank() || query.matches(&PackSearchText::new("vanilla", name, description)) {
+            selected.push(None);
+        }
+        self.available_pack_rows = available;
+        self.selected_pack_rows = selected;
+        self.pack_filter_query = self.pack_search.value().to_owned();
+        self.available_pack_scroll = self
+            .available_pack_scroll
+            .min(self.available_pack_rows.len().saturating_sub(1));
+        self.selected_pack_scroll = self
+            .selected_pack_scroll
+            .min(self.selected_pack_rows.len().saturating_sub(1));
+        if self
+            .selected_pack
+            .is_some_and(|index| !self.selected_pack_rows.contains(&Some(index)))
+        {
+            self.selected_pack = None;
+        }
     }
 
     fn chosen_world(&self) -> Option<&Path> {
@@ -930,6 +1003,7 @@ impl State {
     fn begin_pack_selection(&mut self) {
         self.clear_pack_icons();
         self.pack_icons = crate::pack_icon::PackIcons::start(self.assets.clone()).ok();
+        self.pack_search = crate::chat_input::ChatInput::field("");
         self.pack_draft = Some(self.packs.clone());
         self.selected_pack = None;
         self.available_pack_scroll = 0;
@@ -938,6 +1012,7 @@ impl State {
         self.selected_pack_scroll_remainder = 0.0;
         self.refresh_packs();
         self.request_pack_icons();
+        self.rebuild_pack_rows();
     }
 
     fn finish_pack_selection(&mut self) {
@@ -974,6 +1049,7 @@ impl State {
         if let Some(icons) = &mut self.pack_icons {
             icons.request(&path);
         }
+        self.rebuild_pack_rows();
     }
 
     fn remove_selected_pack(&mut self) {
@@ -989,6 +1065,7 @@ impl State {
         }
         self.selected_pack = None;
         self.selected_pack_scroll = self.selected_pack_scroll.min(packs.len());
+        self.rebuild_pack_rows();
     }
 
     fn move_selected_pack(&mut self, up: bool) {
@@ -1003,6 +1080,7 @@ impl State {
         if let Some(other) = other {
             packs.swap(index, other);
             self.selected_pack = Some(other);
+            self.rebuild_pack_rows();
         }
     }
 }
@@ -1363,6 +1441,9 @@ impl<'a> Menu<'a> {
     }
 
     fn new(state: &'a mut State) -> Self {
+        if state.screen == Screen::Packs {
+            state.rebuild_pack_rows();
+        }
         let video_ui = VideoUi::new(state.video);
         let fov_ui = FovSlider::new(state.video.fov);
         let mut panorama = PanoramaClock::new(Instant::now(), state.video.panorama_speed.value());
@@ -1686,6 +1767,7 @@ impl<'a> Menu<'a> {
             {
                 Some(ButtonId::GameRuleSearch)
             }
+            (Screen::Packs, _, Some(ButtonId::PackSearch)) => Some(ButtonId::PackSearch),
             (Screen::GameRules, _, Some(ButtonId::GameRule(index)))
                 if self
                     .game_rules_ui
@@ -1713,6 +1795,7 @@ impl<'a> Menu<'a> {
                         ui.search.reset_focus_at(now);
                     }
                 }
+                Some(ButtonId::PackSearch) => self.state.pack_search.reset_focus_at(now),
                 Some(ButtonId::GameRule(index)) => {
                     if let Some(input) = self
                         .game_rules_ui
@@ -1730,6 +1813,7 @@ impl<'a> Menu<'a> {
             Some(ButtonId::CreationSeed) => Some(&self.state.creation.seed),
             Some(ButtonId::LanguageSearch) => self.language_ui.as_ref().map(|ui| &ui.search),
             Some(ButtonId::GameRuleSearch) => self.game_rules_ui.as_ref().map(|ui| &ui.search),
+            Some(ButtonId::PackSearch) => Some(&self.state.pack_search),
             Some(ButtonId::GameRule(index)) => {
                 self.game_rules_ui.as_ref().and_then(|ui| ui.input(index))
             }
@@ -1765,6 +1849,18 @@ impl<'a> Menu<'a> {
         (size.0 as i32, size.1 as i32)
     }
 
+    fn clamp_pack_scrolls(&mut self) {
+        let visible = ((self.logical_size().1 - 148) / 36).max(1) as usize;
+        self.state.available_pack_scroll = self
+            .state
+            .available_pack_scroll
+            .min(self.state.available_pack_rows.len().saturating_sub(visible));
+        self.state.selected_pack_scroll = self
+            .state
+            .selected_pack_scroll
+            .min(self.state.selected_pack_rows.len().saturating_sub(visible));
+    }
+
     fn hover_buttons(&mut self) -> Rc<[Button]> {
         if let Some(buttons) = &self.hover_buttons {
             return Rc::clone(buttons);
@@ -1794,20 +1890,20 @@ impl<'a> Menu<'a> {
                 .and_then(|ui| ui.hovered_rule(w, h, cursor));
             return (button, rule.map(|index| (false, index, None)));
         }
-        if self.state.screen != Screen::Packs || cursor.1 < 43 {
+        if self.state.screen != Screen::Packs || cursor.1 < 66 {
             return (button, None);
         }
         let (w, h) = self.logical_size();
-        let row = (cursor.1 - 43) / 36;
-        let row_y = (cursor.1 - 43) % 36;
-        let visible = (h - 125).max(0) / 36;
+        let row = (cursor.1 - 66) / 36;
+        let row_y = (cursor.1 - 66) % 36;
+        let visible = (h - 148).max(0) / 36;
         if row >= visible || row_y >= 34 {
             return (button, None);
         }
         let row = row as usize;
-        let hovered = if (w / 2 - 153..w / 2 - 5).contains(&cursor.0) {
+        let hovered = if (w / 2 - 213..w / 2 - 17).contains(&cursor.0) {
             let index = self.state.available_pack_scroll + row;
-            (index < self.state.available_packs.len()).then(|| {
+            (index < self.state.available_pack_rows.len()).then(|| {
                 let icon = pack_icon_rect(pack_row_rect(w, row, true));
                 (
                     true,
@@ -1815,18 +1911,22 @@ impl<'a> Menu<'a> {
                     pack_icon_action(PackControls::Available, icon, cursor),
                 )
             })
-        } else if (w / 2 + 5..w / 2 + 153).contains(&cursor.0) {
+        } else if (w / 2 + 17..w / 2 + 213).contains(&cursor.0) {
             let index = self.state.selected_pack_scroll + row;
             let count = self.state.selected_packs().len();
-            (index < count).then(|| {
-                let actual = count - 1 - index;
-                let controls = PackControls::Selected {
-                    can_move_up: actual + 1 < count,
-                    can_move_down: actual > 0,
-                };
-                let icon = pack_icon_rect(pack_row_rect(w, row, false));
-                (false, index, pack_icon_action(controls, icon, cursor))
-            })
+            self.state
+                .selected_pack_rows
+                .get(index)
+                .copied()
+                .flatten()
+                .map(|actual| {
+                    let controls = PackControls::Selected {
+                        can_move_up: actual + 1 < count,
+                        can_move_down: actual > 0,
+                    };
+                    let icon = pack_icon_rect(pack_row_rect(w, row, false));
+                    (false, index, pack_icon_action(controls, icon, cursor))
+                })
         } else {
             None
         };
@@ -1834,18 +1934,24 @@ impl<'a> Menu<'a> {
     }
 
     fn click_pack_row(&mut self, cursor: (i32, i32)) -> bool {
-        if self.state.screen != Screen::Packs || self.state.asset_load.is_some() || cursor.1 < 43 {
+        if self.state.screen != Screen::Packs || self.state.asset_load.is_some() || cursor.1 < 66 {
             return false;
         }
         let (width, height) = self.logical_size();
-        let row = ((cursor.1 - 43) / 36) as usize;
-        if row >= (height - 125).max(0) as usize / 36 {
+        let row = ((cursor.1 - 66) / 36) as usize;
+        if row >= (height - 148).max(0) as usize / 36 {
             return false;
         }
         let available = pack_row_rect(width, row, true);
         if available.contains(cursor.0, cursor.1) {
             let index = self.state.available_pack_scroll + row;
-            if let Some(path) = self.state.available_packs.get(index).cloned() {
+            if let Some(path) = self
+                .state
+                .available_pack_rows
+                .get(index)
+                .and_then(|index| self.state.available_packs.get(*index))
+                .cloned()
+            {
                 if pack_icon_action(PackControls::Available, pack_icon_rect(available), cursor)
                     == Some(PackIconAction::Select)
                 {
@@ -1863,15 +1969,14 @@ impl<'a> Menu<'a> {
             return false;
         }
         let visual = self.state.selected_pack_scroll + row;
-        let count = self.state.selected_packs().len();
-        if visual == count {
+        let Some(index) = self.state.selected_pack_rows.get(visual).copied() else {
+            return false;
+        };
+        let Some(index) = index else {
             self.focus_pack(PackFocus::Default);
             return true;
-        }
-        if visual > count {
-            return false;
-        }
-        let index = count - 1 - visual;
+        };
+        let count = self.state.selected_packs().len();
         let path = self.state.selected_packs()[index].clone();
         self.state.selected_pack = Some(index);
         let controls = PackControls::Selected {
@@ -1898,27 +2003,28 @@ impl<'a> Menu<'a> {
     }
 
     fn focus_pack(&mut self, focus: PackFocus) {
-        let visible = ((self.logical_size().1 - 125) / 36).max(1) as usize;
+        let visible = ((self.logical_size().1 - 148) / 36).max(1) as usize;
         let location = match &focus {
             PackFocus::Available(path) => self
                 .state
-                .available_packs
+                .available_pack_rows
                 .iter()
-                .position(|candidate| candidate == path)
+                .position(|index| self.state.available_packs[*index] == *path)
                 .map(|index| (true, index, None)),
             PackFocus::Selected(path) => self
                 .state
-                .selected_packs()
+                .selected_pack_rows
                 .iter()
-                .position(|candidate| candidate == path)
-                .map(|index| {
-                    (
-                        false,
-                        self.state.selected_packs().len() - 1 - index,
-                        Some(index),
-                    )
-                }),
-            PackFocus::Default => Some((false, self.state.selected_packs().len(), None)),
+                .position(|index| {
+                    index.is_some_and(|index| self.state.selected_packs()[index] == *path)
+                })
+                .map(|row| (false, row, self.state.selected_pack_rows[row])),
+            PackFocus::Default => self
+                .state
+                .selected_pack_rows
+                .iter()
+                .position(Option::is_none)
+                .map(|row| (false, row, None)),
         };
         let Some((available, row, selected)) = location else {
             self.pack_focus = None;
@@ -1935,8 +2041,13 @@ impl<'a> Menu<'a> {
             *scroll = row + 1 - visible;
         }
         self.state.selected_pack = selected;
+        self.state.pack_search.set_preedit(String::new());
+        self.state.pack_search.end_drag();
         self.focused = None;
         self.pack_focus = Some(focus);
+        if let Some(window) = &self.window {
+            window.set_ime_allowed(false);
+        }
     }
 
     fn pack_key(&mut self, code: Option<KeyCode>, shift: bool) -> bool {
@@ -1971,18 +2082,35 @@ impl<'a> Menu<'a> {
                         if let Some(index) =
                             self.state.available_packs.iter().position(|p| p == &path)
                         {
-                            let other = if up {
-                                index.checked_sub(1)
-                            } else {
-                                (index + 1 < self.state.available_packs.len()).then_some(index + 1)
-                            };
-                            if let Some(other) = other {
-                                if shift {
-                                    self.state.available_packs.swap(index, other);
-                                    self.focus_pack(PackFocus::Available(path));
+                            if shift {
+                                let other = if up {
+                                    index.checked_sub(1)
                                 } else {
+                                    (index + 1 < self.state.available_packs.len())
+                                        .then_some(index + 1)
+                                };
+                                if let Some(other) = other {
+                                    self.state.available_packs.swap(index, other);
+                                    self.state.rebuild_pack_rows();
+                                    self.focus_pack(PackFocus::Available(path));
+                                }
+                            } else if let Some(row) = self
+                                .state
+                                .available_pack_rows
+                                .iter()
+                                .position(|item| *item == index)
+                            {
+                                let next = if up {
+                                    row.checked_sub(1)
+                                } else {
+                                    (row + 1 < self.state.available_pack_rows.len())
+                                        .then_some(row + 1)
+                                };
+                                if let Some(next) = next {
                                     self.focus_pack(PackFocus::Available(
-                                        self.state.available_packs[other].clone(),
+                                        self.state.available_packs
+                                            [self.state.available_pack_rows[next]]
+                                            .clone(),
                                     ));
                                 }
                             }
@@ -1996,28 +2124,45 @@ impl<'a> Menu<'a> {
                                 self.state.selected_pack = Some(index);
                                 self.state.move_selected_pack(up);
                                 self.focus_pack(PackFocus::Selected(path));
-                            } else {
-                                let count = self.state.selected_packs().len();
-                                let row = count - 1 - index;
+                            } else if let Some(row) = self
+                                .state
+                                .selected_pack_rows
+                                .iter()
+                                .position(|item| *item == Some(index))
+                            {
                                 let next = if up {
-                                    row.saturating_sub(1)
+                                    row.checked_sub(1)
                                 } else {
-                                    (row + 1).min(count)
+                                    (row + 1 < self.state.selected_pack_rows.len())
+                                        .then_some(row + 1)
                                 };
-                                if next == count {
-                                    self.focus_pack(PackFocus::Default);
-                                } else {
-                                    self.focus_pack(PackFocus::Selected(
-                                        self.state.selected_packs()[count - 1 - next].clone(),
-                                    ));
+                                if let Some(next) = next {
+                                    let focus = match self.state.selected_pack_rows[next] {
+                                        Some(index) => PackFocus::Selected(
+                                            self.state.selected_packs()[index].clone(),
+                                        ),
+                                        None => PackFocus::Default,
+                                    };
+                                    self.focus_pack(focus);
                                 }
                             }
                         }
                     }
                     PackFocus::Default => {
-                        if !shift && up && !self.state.selected_packs().is_empty() {
+                        if !shift
+                            && up
+                            && let Some(row) = self
+                                .state
+                                .selected_pack_rows
+                                .iter()
+                                .position(Option::is_none)
+                            && let Some(Some(index)) = row
+                                .checked_sub(1)
+                                .and_then(|row| self.state.selected_pack_rows.get(row))
+                                .copied()
+                        {
                             self.focus_pack(PackFocus::Selected(
-                                self.state.selected_packs()[0].clone(),
+                                self.state.selected_packs()[index].clone(),
                             ));
                         }
                     }
@@ -2032,15 +2177,19 @@ impl<'a> Menu<'a> {
         if self.state.screen != Screen::Packs {
             return false;
         }
-        let mut targets = Vec::new();
-        if !self.state.available_packs.is_empty() {
+        self.state.pack_search.set_preedit(String::new());
+        self.state.pack_search.end_drag();
+        let mut targets = vec![PackTabTarget::Button(ButtonId::PackSearch)];
+        if !self.state.available_pack_rows.is_empty() {
             targets.push(PackTabTarget::Available);
         }
-        targets.push(PackTabTarget::Selected);
+        if !self.state.selected_pack_rows.is_empty() {
+            targets.push(PackTabTarget::Selected);
+        }
         targets.extend(
             self.buttons()
                 .into_iter()
-                .filter(|button| button.active)
+                .filter(|button| button.active && button.id != ButtonId::PackSearch)
                 .map(|button| PackTabTarget::Button(button.id)),
         );
         let current = self
@@ -2064,16 +2213,21 @@ impl<'a> Menu<'a> {
                 },
             );
         match targets[next] {
-            PackTabTarget::Available => {
-                self.focus_pack(PackFocus::Available(self.state.available_packs[0].clone()))
-            }
-            PackTabTarget::Selected => match self.state.selected_packs().last().cloned() {
-                Some(path) => self.focus_pack(PackFocus::Selected(path)),
+            PackTabTarget::Available => self.focus_pack(PackFocus::Available(
+                self.state.available_packs[self.state.available_pack_rows[0]].clone(),
+            )),
+            PackTabTarget::Selected => match self.state.selected_pack_rows[0] {
+                Some(index) => self.focus_pack(PackFocus::Selected(
+                    self.state.selected_packs()[index].clone(),
+                )),
                 None => self.focus_pack(PackFocus::Default),
             },
             PackTabTarget::Button(id) => {
                 self.pack_focus = None;
                 self.focused = Some(id);
+                if let Some(window) = &self.window {
+                    window.set_ime_allowed(id == ButtonId::PackSearch);
+                }
             }
         }
         true
@@ -2822,6 +2976,14 @@ impl<'a> Menu<'a> {
                 let packs = self.state.selected_packs();
                 let selected = self.state.selected_pack.is_some_and(|i| i < packs.len());
                 add(
+                    ButtonId::PackSearch,
+                    w / 2 - 100,
+                    30,
+                    200,
+                    String::new(),
+                    true,
+                );
+                add(
                     ButtonId::AddPackFile,
                     w / 2 - 154,
                     h - 76,
@@ -2894,7 +3056,7 @@ impl<'a> Menu<'a> {
         if let Some(search) = result.iter_mut().find(|button| {
             matches!(
                 button.id,
-                ButtonId::LanguageSearch | ButtonId::GameRuleSearch
+                ButtonId::LanguageSearch | ButtonId::GameRuleSearch | ButtonId::PackSearch
             )
         }) {
             search.rect.h = 15;
@@ -2939,6 +3101,7 @@ impl<'a> Menu<'a> {
                 }
             }
             ButtonId::LanguageSearch => self.focused = Some(ButtonId::LanguageSearch),
+            ButtonId::PackSearch => self.focused = Some(ButtonId::PackSearch),
             ButtonId::FontSettings => self.state.screen = Screen::Font,
             ButtonId::ForceUnicodeFont | ButtonId::JapaneseGlyphVariants => {
                 let mut font: crate::menu_assets::FontOptions = self.state.video.into();
@@ -3259,6 +3422,7 @@ impl<'a> Menu<'a> {
                 self.state.begin_pack_selection();
                 self.pack_focus = None;
                 self.state.screen = Screen::Packs;
+                self.focused = Some(ButtonId::PackSearch);
             }
             #[cfg(debug_assertions)]
             ButtonId::WorldSettings => self.state.screen = Screen::WorldSettings,
@@ -3388,6 +3552,8 @@ impl<'a> Menu<'a> {
                 | ButtonId::CreationSeed
                 | ButtonId::Language
                 | ButtonId::LanguageSearch
+                | ButtonId::Packs
+                | ButtonId::PackSearch
                 | ButtonId::CreationGameRules
                 | ButtonId::GameRuleSearch
                 | ButtonId::GameRule(_)
@@ -3399,6 +3565,8 @@ impl<'a> Menu<'a> {
                 | ButtonId::CreationSeed
                 | ButtonId::Language
                 | ButtonId::LanguageSearch
+                | ButtonId::Packs
+                | ButtonId::PackSearch
                 | ButtonId::CreationGameRules
                 | ButtonId::GameRuleSearch
                 | ButtonId::GameRule(_)
@@ -3437,6 +3605,8 @@ impl<'a> Menu<'a> {
             window.set_ime_allowed(
                 (self.state.screen == Screen::Language
                     && self.focused == Some(ButtonId::LanguageSearch))
+                    || (self.state.screen == Screen::Packs
+                        && self.focused == Some(ButtonId::PackSearch))
                     || self.state.screen == Screen::CreateWorld
                         && matches!(
                             self.focused,
@@ -3530,6 +3700,7 @@ impl<'a> Menu<'a> {
         match (self.state.screen, self.focused?) {
             (Screen::CreateWorld, ButtonId::CreationName) => Some(&mut self.state.creation.name),
             (Screen::CreateWorld, ButtonId::CreationSeed) => Some(&mut self.state.creation.seed),
+            (Screen::Packs, ButtonId::PackSearch) => Some(&mut self.state.pack_search),
             (Screen::GameRules, ButtonId::GameRuleSearch) => {
                 Some(&mut self.game_rules_ui.as_mut()?.search)
             }
@@ -4050,28 +4221,43 @@ impl<'a> Menu<'a> {
                 canvas.text_centered(
                     assets,
                     lw / 2,
-                    15,
+                    4,
                     assets.map_or("Select Resource Packs", |a| {
                         a.translate("resourcePack.title", "Select Resource Packs")
                     }),
                     [255, 255, 255],
                 );
+                if let Some(assets) = assets {
+                    self.state.pack_search.draw_field(
+                        &mut canvas,
+                        assets,
+                        Rect {
+                            x: lw / 2 - 100,
+                            y: 30,
+                            w: 200,
+                            h: 15,
+                        },
+                        self.focused == Some(ButtonId::PackSearch),
+                        caret.is_some_and(|(id, visible)| id == ButtonId::PackSearch && visible),
+                        assets.translate("gui.packSelection.search", "Search..."),
+                    );
+                }
                 let left = Rect {
-                    x: lw / 2 - 154,
-                    y: 43,
-                    w: 150,
-                    h: (lh - 125).max(0),
+                    x: lw / 2 - 215,
+                    y: 66,
+                    w: 200,
+                    h: (lh - 148).max(0),
                 };
                 let right = Rect {
-                    x: lw / 2 + 4,
-                    y: 43,
-                    w: 150,
-                    h: (lh - 125).max(0),
+                    x: lw / 2 + 15,
+                    y: 66,
+                    w: 200,
+                    h: (lh - 148).max(0),
                 };
                 canvas.text_centered(
                     assets,
                     left.x + left.w / 2,
-                    32,
+                    53,
                     assets.map_or("Available", |a| {
                         a.translate("pack.available.title", "Available")
                     }),
@@ -4080,7 +4266,7 @@ impl<'a> Menu<'a> {
                 canvas.text_centered(
                     assets,
                     right.x + right.w / 2,
-                    32,
+                    53,
                     assets.map_or("Selected", |a| {
                         a.translate("pack.selected.title", "Selected")
                     }),
@@ -4089,14 +4275,15 @@ impl<'a> Menu<'a> {
                 canvas.fill(left, [0, 0, 0, 130]);
                 canvas.fill(right, [0, 0, 0, 130]);
                 let visible = (left.h / 36).max(0) as usize;
-                for (row, path) in self
+                for (row, index) in self
                     .state
-                    .available_packs
+                    .available_pack_rows
                     .iter()
                     .skip(self.state.available_pack_scroll)
                     .take(visible)
                     .enumerate()
                 {
+                    let path = &self.state.available_packs[*index];
                     let rect = pack_row_rect(lw, row, true);
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     let description = self.state.pack_description(path);
@@ -4117,13 +4304,47 @@ impl<'a> Menu<'a> {
                     );
                 }
                 let packs = self.state.selected_packs();
-                for (row, index) in (0..packs.len())
-                    .rev()
+                for (row, index) in self
+                    .state
+                    .selected_pack_rows
+                    .iter()
                     .skip(self.state.selected_pack_scroll)
                     .take(visible)
                     .enumerate()
                 {
                     let rect = pack_row_rect(lw, row, false);
+                    let Some(index) = *index else {
+                        let name = assets.map_or("Default", |a| {
+                            a.translate("resourcePack.vanilla.name", "Default")
+                        });
+                        let description = [crate::text_component::Span {
+                            text: assets
+                                .map_or("The default look and feel of Minecraft", |a| {
+                                    a.translate(
+                                        "resourcePack.vanilla.description",
+                                        "The default look and feel of Minecraft",
+                                    )
+                                })
+                                .to_owned(),
+                            style: crate::text_component::Style {
+                                color: Some([128, 128, 128]),
+                                ..Default::default()
+                            },
+                        }];
+                        draw_pack_row(
+                            &mut canvas,
+                            assets,
+                            rect,
+                            name,
+                            Some(&description),
+                            assets.map(|assets| &assets.vanilla_pack),
+                            false,
+                            self.pack_focus == Some(PackFocus::Default),
+                            self.cursor,
+                            PackControls::Fixed,
+                        );
+                        continue;
+                    };
                     let name = packs[index]
                         .file_name()
                         .unwrap_or_default()
@@ -4148,39 +4369,6 @@ impl<'a> Menu<'a> {
                         },
                     );
                 }
-                let default_row = packs.len().saturating_sub(self.state.selected_pack_scroll);
-                if default_row < visible {
-                    let rect = pack_row_rect(lw, default_row, false);
-                    let name = assets.map_or("Default", |a| {
-                        a.translate("resourcePack.vanilla.name", "Default")
-                    });
-                    let description = [crate::text_component::Span {
-                        text: assets
-                            .map_or("The default look and feel of Minecraft", |a| {
-                                a.translate(
-                                    "resourcePack.vanilla.description",
-                                    "The default look and feel of Minecraft",
-                                )
-                            })
-                            .to_owned(),
-                        style: crate::text_component::Style {
-                            color: Some([128, 128, 128]),
-                            ..Default::default()
-                        },
-                    }];
-                    draw_pack_row(
-                        &mut canvas,
-                        assets,
-                        rect,
-                        name,
-                        Some(&description),
-                        assets.map(|assets| &assets.vanilla_pack),
-                        false,
-                        self.pack_focus == Some(PackFocus::Default),
-                        self.cursor,
-                        PackControls::Fixed,
-                    );
-                }
             }
             #[cfg(debug_assertions)]
             Screen::WorldSettings => {
@@ -4190,7 +4378,7 @@ impl<'a> Menu<'a> {
         for button in self.buttons() {
             if matches!(
                 button.id,
-                ButtonId::LanguageSearch | ButtonId::GameRuleSearch
+                ButtonId::LanguageSearch | ButtonId::GameRuleSearch | ButtonId::PackSearch
             ) || matches!(button.id, ButtonId::GameRule(index) if self.game_rules_ui.as_ref().is_some_and(|ui| ui.is_integer(index)))
             {
                 continue;
@@ -4558,6 +4746,7 @@ impl ApplicationHandler for Menu<'_> {
                                     ButtonId::CreationName
                                         | ButtonId::CreationSeed
                                         | ButtonId::GameRuleSearch
+                                        | ButtonId::PackSearch
                                         | ButtonId::GameRule(_)
                                 )
                         })
@@ -4657,7 +4846,7 @@ impl ApplicationHandler for Menu<'_> {
                         );
                     let edit_button = matches!(
                         button.id,
-                        ButtonId::LanguageSearch | ButtonId::GameRuleSearch
+                        ButtonId::LanguageSearch | ButtonId::GameRuleSearch | ButtonId::PackSearch
                     ) || matches!(button.id, ButtonId::GameRule(index) if self.game_rules_ui.as_ref().is_some_and(|ui| ui.is_integer(index)));
                     if !self.slider_mouse_pressed && !edit_button {
                         self.play_button_sound();
@@ -4711,6 +4900,7 @@ impl ApplicationHandler for Menu<'_> {
                         ButtonId::CreationName
                             | ButtonId::CreationSeed
                             | ButtonId::GameRuleSearch
+                            | ButtonId::PackSearch
                             | ButtonId::GameRule(_)
                     ) && let Some(assets) = self.state.assets.clone()
                     {
@@ -4767,8 +4957,13 @@ impl ApplicationHandler for Menu<'_> {
                         }
                     } else if self.state.screen == Screen::Packs {
                         if !self.click_pack_row(self.cursor) {
+                            self.state.pack_search.set_preedit(String::new());
+                            self.state.pack_search.end_drag();
                             self.focused = None;
                             self.pack_focus = None;
+                            if let Some(window) = &self.window {
+                                window.set_ime_allowed(false);
+                            }
                         }
                     } else {
                         if let Some(field) = self.creation_field() {
@@ -4915,8 +5110,9 @@ impl ApplicationHandler for Menu<'_> {
             {
                 let amount =
                     crate::mouse_scroll::scaled_delta(crate::scroll_lines(delta), self.state.video);
-                let (w, _) = self.logical_size();
+                let (w, h) = self.logical_size();
                 let available = self.cursor.0 < w / 2;
+                let visible = ((h - 148) / 36).max(1) as usize;
                 let steps = if available {
                     take_scroll_steps(&mut self.state.available_pack_scroll_remainder, amount)
                 } else {
@@ -4925,11 +5121,11 @@ impl ApplicationHandler for Menu<'_> {
                 let (scroll, max) = if available {
                     (
                         &mut self.state.available_pack_scroll,
-                        self.state.available_packs.len().saturating_sub(1),
+                        self.state.available_pack_rows.len().saturating_sub(visible),
                     )
                 } else {
-                    let count = self.state.selected_packs().len();
-                    (&mut self.state.selected_pack_scroll, count)
+                    let max = self.state.selected_pack_rows.len().saturating_sub(visible);
+                    (&mut self.state.selected_pack_scroll, max)
                 };
                 if steps > 0 {
                     *scroll = scroll.saturating_sub(steps as usize);
@@ -4962,16 +5158,20 @@ impl ApplicationHandler for Menu<'_> {
                 }
             }
             WindowEvent::Ime(winit::event::Ime::Preedit(text, _))
-                if matches!(self.state.screen, Screen::CreateWorld | Screen::GameRules)
-                    && self.creation_field().is_some() =>
+                if matches!(
+                    self.state.screen,
+                    Screen::CreateWorld | Screen::GameRules | Screen::Packs
+                ) && self.creation_field().is_some() =>
             {
                 if let Some(field) = self.creation_field() {
                     field.set_preedit(text);
                 }
             }
             WindowEvent::Ime(winit::event::Ime::Commit(text))
-                if matches!(self.state.screen, Screen::CreateWorld | Screen::GameRules)
-                    && self.creation_field().is_some() =>
+                if matches!(
+                    self.state.screen,
+                    Screen::CreateWorld | Screen::GameRules | Screen::Packs
+                ) && self.creation_field().is_some() =>
             {
                 if let Some(field) = self.creation_field() {
                     field.insert_limited(&text, 32);
@@ -5004,7 +5204,7 @@ impl ApplicationHandler for Menu<'_> {
                     PhysicalKey::Code(code) => Some(code),
                     _ => None,
                 };
-                if self.state.screen == Screen::GameRules
+                if matches!(self.state.screen, Screen::GameRules | Screen::Packs)
                     && self.creation_field().is_some_and(|field| field.composing())
                 {
                     // IME composition is handled by the preedit and commit events.
@@ -5093,8 +5293,10 @@ impl ApplicationHandler for Menu<'_> {
                         ui.search.insert_limited(text, 32);
                         ui.changed_search(h);
                     }
-                } else if matches!(self.state.screen, Screen::CreateWorld | Screen::GameRules)
-                    && self.creation_field().is_some()
+                } else if matches!(
+                    self.state.screen,
+                    Screen::CreateWorld | Screen::GameRules | Screen::Packs
+                ) && self.creation_field().is_some()
                     && self.modifiers.control_key()
                     && matches!(code, Some(KeyCode::KeyC | KeyCode::KeyX | KeyCode::KeyV))
                 {
@@ -5125,8 +5327,10 @@ impl ApplicationHandler for Menu<'_> {
                         self.do_button(ButtonId::Done, event_loop);
                     }
                 } else if self.pack_key(code, self.modifiers.shift_key()) {
-                } else if matches!(self.state.screen, Screen::CreateWorld | Screen::GameRules)
-                    && self.creation_field().is_some()
+                } else if matches!(
+                    self.state.screen,
+                    Screen::CreateWorld | Screen::GameRules | Screen::Packs
+                ) && self.creation_field().is_some()
                     && (matches!(
                         code,
                         Some(
@@ -5330,7 +5534,9 @@ impl ApplicationHandler for Menu<'_> {
                         if let Some(window) = &self.window {
                             window.set_ime_allowed(
                                 (self.state.screen == Screen::Language
-                                    && self.focused == Some(ButtonId::LanguageSearch))
+                            && self.focused == Some(ButtonId::LanguageSearch))
+                            || (self.state.screen == Screen::Packs
+                                && self.focused == Some(ButtonId::PackSearch))
                                     || self.state.screen == Screen::CreateWorld
                                         && matches!(
                                             self.focused,
@@ -5428,7 +5634,10 @@ impl ApplicationHandler for Menu<'_> {
                         field.pop();
                     }
                 } else if code == Some(KeyCode::Space)
-                    && matches!(self.state.screen, Screen::CreateWorld | Screen::GameRules)
+                    && matches!(
+                        self.state.screen,
+                        Screen::CreateWorld | Screen::GameRules | Screen::Packs
+                    )
                     && self.creation_field().is_some()
                 {
                     if let Some(field) = self.creation_field() {
@@ -5550,6 +5759,16 @@ impl ApplicationHandler for Menu<'_> {
                 }
             }
         }
+        if self.state.screen == Screen::Packs
+            && self.state.pack_filter_query != self.state.pack_search.value()
+        {
+            self.state.rebuild_pack_rows();
+            self.pack_focus = None;
+            request_redraw = true;
+        }
+        if self.state.screen == Screen::Packs {
+            self.clamp_pack_scrolls();
+        }
         if request_redraw {
             if hover_only {
                 self.invalidate_overlay();
@@ -5594,15 +5813,24 @@ impl ApplicationHandler for Menu<'_> {
         }
         self.receive_dialog();
         let old_unicode = self.state.video.force_unicode_font;
+        let icons_changed = self
+            .state
+            .pack_icons
+            .as_mut()
+            .is_some_and(crate::pack_icon::PackIcons::poll);
+        if icons_changed
+            && !crate::pack_search::PackQuery::new(self.state.pack_search.value()).is_blank()
+        {
+            self.state.rebuild_pack_rows();
+        }
         if self.state.poll_asset_load()
             | self.state.poll_world_load()
             | self.state.poll_pack_load()
-            | self
-                .state
-                .pack_icons
-                .as_mut()
-                .is_some_and(crate::pack_icon::PackIcons::poll)
+            | icons_changed
         {
+            if self.state.screen == Screen::Packs {
+                self.clamp_pack_scrolls();
+            }
             if old_unicode != self.state.video.force_unicode_font {
                 self.update_gui_scale();
             }
@@ -5839,9 +6067,9 @@ enum PackControls {
 
 fn pack_row_rect(width: i32, row: usize, available: bool) -> Rect {
     Rect {
-        x: width / 2 + if available { -153 } else { 5 },
-        y: 43 + row as i32 * 36,
-        w: 148,
+        x: width / 2 + if available { -213 } else { 17 },
+        y: 66 + row as i32 * 36,
+        w: 196,
         h: 34,
     }
 }
@@ -8328,7 +8556,7 @@ public class GuiScaleOracle {
         state.available_packs = vec![d.clone()];
         state.screen = Screen::Packs;
         let mut menu = Menu::new(&mut state);
-        menu.size = (320, 240);
+        menu.size = (320, 280);
         menu.scale = 1;
 
         let available = pack_row_rect(320, 0, true);
@@ -8472,6 +8700,76 @@ public class GuiScaleOracle {
         let lines = pack_description_lines(&canvas, None, &trailing_newline, 100);
         assert_eq!(lines[0][0].text, "one");
         assert!(lines[1].is_empty());
+    }
+
+    #[test]
+    fn pack_search_keeps_unfiltered_order_when_selecting_and_reordering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = ["first", "second", "third", "fourth"]
+            .iter()
+            .map(|name| tmp.path().join(name))
+            .collect();
+        for (index, path) in paths.iter().enumerate() {
+            std::fs::create_dir(path).unwrap();
+            let description = if index == 1 || index == 3 {
+                "Blue Stone"
+            } else {
+                "Grass"
+            };
+            std::fs::write(
+                path.join("pack.mcmeta"),
+                format!("{{\"pack\":{{\"description\":\"{description}\"}}}}"),
+            )
+            .unwrap();
+        }
+        let mut state = State::new(tmp.path().to_path_buf(), Vec::new());
+        state.asset_load = None;
+        state.packs = vec![paths[0].clone(), paths[3].clone()];
+        state.pack_draft = Some(state.packs.clone());
+        state.available_packs = vec![paths[1].clone(), paths[2].clone()];
+        state.pack_icons = Some(crate::pack_icon::PackIcons::start(None).unwrap());
+        state.request_pack_icons();
+        state.pack_search.insert("stone");
+        state.rebuild_pack_rows();
+        assert!(state.available_pack_rows.is_empty());
+        assert!(state.selected_pack_rows.is_empty());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.pack_icons.as_ref().unwrap().pending() && Instant::now() < deadline {
+            state.pack_icons.as_mut().unwrap().poll();
+            std::thread::yield_now();
+        }
+        assert!(!state.pack_icons.as_ref().unwrap().pending());
+        state.screen = Screen::Packs;
+        let mut menu = Menu::new(&mut state);
+        menu.size = (640, 360);
+        menu.scale = 1;
+        menu.state.available_pack_scroll = 9;
+        menu.state.selected_pack_scroll = 9;
+        menu.clamp_pack_scrolls();
+        assert_eq!(menu.state.available_pack_scroll, 0);
+        assert_eq!(menu.state.selected_pack_scroll, 0);
+        assert_eq!(menu.state.available_pack_rows, [0]);
+        assert_eq!(menu.state.selected_pack_rows, [Some(1)]);
+        let icon = pack_icon_rect(pack_row_rect(640, 0, true));
+        assert!(menu.click_pack_row((icon.x + 1, icon.y + 1)));
+        assert_eq!(
+            menu.state.selected_packs(),
+            &[paths[0].clone(), paths[3].clone(), paths[1].clone()]
+        );
+        assert_eq!(menu.state.selected_pack_rows, [Some(2), Some(1)]);
+        assert!(menu.pack_key(Some(KeyCode::ArrowDown), true));
+        assert_eq!(
+            menu.state.selected_packs(),
+            &[paths[0].clone(), paths[1].clone(), paths[3].clone()]
+        );
+        assert_eq!(menu.pack_focus, Some(PackFocus::Selected(paths[1].clone())));
+        menu.state.pack_search.key(KeyCode::KeyA, true, false);
+        menu.state.pack_search.insert("vanilla");
+        menu.state.rebuild_pack_rows();
+        assert!(menu.state.available_pack_rows.is_empty());
+        assert_eq!(menu.state.selected_pack_rows, [None]);
+        assert!(menu.click_pack_row((pack_row_rect(640, 0, false).x + 40, 70)));
+        assert_eq!(menu.pack_focus, Some(PackFocus::Default));
     }
 
     #[test]
@@ -8660,6 +8958,7 @@ public class GuiScaleOracle {
         let mut menu = Menu::new(&mut state);
         menu.size = (320, 240);
         menu.scale = 1;
+        menu.focused = Some(ButtonId::PackSearch);
 
         assert!(menu.pack_tab(false));
         assert_eq!(menu.pack_focus, Some(PackFocus::Available(d.clone())));
@@ -8713,8 +9012,9 @@ public class GuiScaleOracle {
         state.pack_draft = Some(state.packs.clone());
         state.screen = Screen::Packs;
         let mut menu = Menu::new(&mut state);
-        menu.size = (320, 240);
+        menu.size = (320, 280);
         menu.scale = 1;
+        menu.focused = Some(ButtonId::PackSearch);
 
         assert!(menu.pack_tab(false));
         assert_eq!(

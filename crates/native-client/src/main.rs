@@ -63,6 +63,7 @@ mod mouse_scroll;
 mod mouse_ui;
 mod orb_render;
 mod pack_icon;
+mod pack_search;
 mod particle_sprites;
 mod play_save;
 mod player_inventory;

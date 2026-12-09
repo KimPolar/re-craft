@@ -18,6 +18,7 @@ const MAX_RESULTS_PER_POLL: usize = 64;
 struct PackDisplay {
     icon: Option<RgbaImage>,
     description: Option<Vec<crate::text_component::Span>>,
+    search: Option<crate::pack_search::PackSearchText>,
 }
 
 pub(crate) struct PackIcons {
@@ -93,6 +94,12 @@ impl PackIcons {
             .get(path)
             .and_then(|display| display.description.as_deref())
     }
+
+    pub fn search_text(&self, path: &Path) -> Option<&crate::pack_search::PackSearchText> {
+        self.icons
+            .get(path)
+            .and_then(|display| display.search.as_ref())
+    }
 }
 
 fn read_limited(reader: impl Read, limit: u64) -> Option<Vec<u8>> {
@@ -126,26 +133,38 @@ fn read_display(path: &Path, assets: Option<&crate::menu_assets::MenuAssets>) ->
     } else {
         return PackDisplay::default();
     };
-    let description = metadata
+    let component = metadata
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .and_then(|json| {
             crate::enchantment_tooltip::component(json.get("pack")?.get("description")?)
-        })
-        .and_then(|component| {
-            let base = crate::text_component::Style {
-                color: Some([128, 128, 128]),
-                ..Default::default()
-            };
-            crate::text_component::resolve_with_style(&component, base, |key, fallback| {
-                assets.map_or_else(
-                    || fallback.to_owned(),
-                    |assets| assets.translate(key, fallback).to_owned(),
-                )
-            })
         });
+    let translate = |key: &str, fallback: &str| {
+        assets.map_or_else(
+            || fallback.to_owned(),
+            |assets| assets.translate(key, fallback).to_owned(),
+        )
+    };
+    let text = component
+        .as_ref()
+        .and_then(|component| crate::text_component::resolve_plain(component, translate))
+        .unwrap_or_default();
+    let description = component.as_ref().and_then(|component| {
+        let base = crate::text_component::Style {
+            color: Some([128, 128, 128]),
+            ..Default::default()
+        };
+        crate::text_component::resolve_with_style(component, base, translate)
+    });
+    let title = path.file_name().unwrap_or_default().to_string_lossy();
+    let search = Some(crate::pack_search::PackSearchText::new(
+        &format!("file/{title}"),
+        &title,
+        &text,
+    ));
     PackDisplay {
         icon: icon.and_then(decode_icon),
         description,
+        search,
     }
 }
 
@@ -255,6 +274,28 @@ mod tests {
     }
 
     #[test]
+    fn search_keeps_legacy_codes_from_the_component_text() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("pack.mcmeta"),
+            "{\"pack\":{\"description\":\"Before §aGreen\"}}",
+        )
+        .unwrap();
+        let display = read_display(temp.path(), None);
+        let search = display.search.unwrap();
+        assert!(crate::pack_search::PackQuery::new("agreen").matches(&search));
+        assert_eq!(
+            display
+                .description
+                .unwrap()
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>(),
+            "Before Green"
+        );
+    }
+
+    #[test]
     fn oversized_metadata_does_not_hide_a_valid_icon() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("pack.png"), png([1, 2, 3, 255])).unwrap();
@@ -282,6 +323,7 @@ mod tests {
                     PackDisplay {
                         icon: Some(RgbaImage::new(32, 32)),
                         description: None,
+                        search: None,
                     },
                 ))
                 .unwrap();

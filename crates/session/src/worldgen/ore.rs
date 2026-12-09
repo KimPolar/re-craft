@@ -957,6 +957,7 @@ enum ConfiguredDecoration {
     RootSystem(RootSystemFeature<BlockState>, Box<PlacedDecorationFeature>),
     Template(super::template_feature::PreparedTemplateFeature),
     Sequence(Vec<PlacedDecorationFeature>),
+    Overlay(Vec<PlacedDecorationFeature>),
     Selector(Vec<PlacedDecorationFeature>),
     BooleanSelector(Box<PlacedDecorationFeature>, Box<PlacedDecorationFeature>),
     WeightedSelector(
@@ -979,7 +980,7 @@ impl ConfiguredDecoration {
             Self::VegetationPatch(_, nested) | Self::RootSystem(_, nested) => {
                 nested.feature.needs_template()
             }
-            Self::Sequence(values) | Self::Selector(values) => {
+            Self::Sequence(values) | Self::Overlay(values) | Self::Selector(values) => {
                 values.iter().any(|v| v.feature.needs_template())
             }
             Self::BooleanSelector(a, b) => a.feature.needs_template() || b.feature.needs_template(),
@@ -1034,7 +1035,7 @@ impl ConfiguredDecoration {
             .into_iter()
             .map(|v| ResourceId::parse(v).unwrap())
             .collect(),
-            Self::Sequence(values) | Self::Selector(values) => values
+            Self::Sequence(values) | Self::Overlay(values) | Self::Selector(values) => values
                 .iter()
                 .flat_map(PlacedDecorationFeature::required_blocks)
                 .collect(),
@@ -1072,7 +1073,7 @@ impl ConfiguredDecoration {
                 v.needs_survival(name) || nested.needs_survival(name)
             }
             Self::RootSystem(v, nested) => v.needs_survival(name) || nested.needs_survival(name),
-            Self::Sequence(values) | Self::Selector(values) => {
+            Self::Sequence(values) | Self::Overlay(values) | Self::Selector(values) => {
                 values.iter().any(|v| v.needs_survival(name))
             }
             Self::BooleanSelector(a, b) => a.needs_survival(name) || b.needs_survival(name),
@@ -1098,7 +1099,7 @@ impl ConfiguredDecoration {
             }),
             Self::VegetationPatch(_, nested) => nested.needs_water_fluids(),
             Self::RootSystem(_, _) => true,
-            Self::Sequence(values) | Self::Selector(values) => values
+            Self::Sequence(values) | Self::Overlay(values) | Self::Selector(values) => values
                 .iter()
                 .any(PlacedDecorationFeature::needs_water_fluids),
             Self::BooleanSelector(a, b) => a.needs_water_fluids() || b.needs_water_fluids(),
@@ -1133,7 +1134,7 @@ impl ConfiguredDecoration {
             }),
             Self::VegetationPatch(_, nested) => nested.needs_freeze(water_fluids),
             Self::RootSystem(_, nested) => nested.needs_freeze(water_fluids),
-            Self::Sequence(values) | Self::Selector(values) => {
+            Self::Sequence(values) | Self::Overlay(values) | Self::Selector(values) => {
                 values.iter().any(|v| v.needs_freeze(water_fluids))
             }
             Self::BooleanSelector(a, b) => {
@@ -1155,7 +1156,7 @@ impl ConfiguredDecoration {
             Self::VegetationPatch(_, nested) | Self::RootSystem(_, nested) => {
                 nested.feature.needs_snow_support()
             }
-            Self::Sequence(values) | Self::Selector(values) => {
+            Self::Sequence(values) | Self::Overlay(values) | Self::Selector(values) => {
                 values.iter().any(|v| v.feature.needs_snow_support())
             }
             Self::BooleanSelector(a, b) => {
@@ -1175,7 +1176,7 @@ impl ConfiguredDecoration {
         match self {
             Self::RootSystem(_, _) => true,
             Self::VegetationPatch(_, nested) => nested.feature.needs_root_system(),
-            Self::Sequence(values) | Self::Selector(values) => {
+            Self::Sequence(values) | Self::Overlay(values) | Self::Selector(values) => {
                 values.iter().any(|v| v.feature.needs_root_system())
             }
             Self::BooleanSelector(a, b) => {
@@ -1197,7 +1198,7 @@ impl ConfiguredDecoration {
             Self::VegetationPatch(_, nested) | Self::RootSystem(_, nested) => {
                 nested.feature.needs_tree_edges()
             }
-            Self::Sequence(values) | Self::Selector(values) => {
+            Self::Sequence(values) | Self::Overlay(values) | Self::Selector(values) => {
                 values.iter().any(|v| v.feature.needs_tree_edges())
             }
             Self::BooleanSelector(a, b) => {
@@ -1297,7 +1298,7 @@ impl ConfiguredDecoration {
                     value, provider,
                 )?,
             )),
-            ("minecraft", "sequence" | "simple_random_selector") => {
+            ("minecraft", "sequence" | "overlay" | "simple_random_selector") => {
                 let features = value.get("features").context("missing selector features")?;
                 let entries = PlacedDecorationFeature::load_holder_set(
                     provider,
@@ -1307,11 +1308,11 @@ impl ConfiguredDecoration {
                     depth + 1,
                 )?;
                 ensure!(!entries.is_empty(), "empty selector feature set");
-                if id.path == "sequence" {
-                    Ok(Self::Sequence(entries))
-                } else {
-                    Ok(Self::Selector(entries))
-                }
+                Ok(match id.path.as_str() {
+                    "sequence" => Self::Sequence(entries),
+                    "overlay" => Self::Overlay(entries),
+                    _ => Self::Selector(entries),
+                })
             }
             ("minecraft", "random_boolean_selector") => {
                 let a = PlacedDecorationFeature::load_nested(
@@ -1455,7 +1456,7 @@ impl ConfiguredDecoration {
             Self::MonsterRoom => {
                 BTreeSet::from([ResourceId::parse("minecraft:features_cannot_replace").unwrap()])
             }
-            Self::Sequence(values) | Self::Selector(values) => values
+            Self::Sequence(values) | Self::Overlay(values) | Self::Selector(values) => values
                 .iter()
                 .flat_map(PlacedDecorationFeature::required_tags)
                 .collect(),
@@ -1605,6 +1606,19 @@ impl ConfiguredDecoration {
                     }
                 }
                 Ok(true)
+            }
+            Self::Overlay(values) => {
+                let mut placed = false;
+                for feature in values {
+                    placed |= world.place_nested(
+                        feature,
+                        random,
+                        pos,
+                        generator_min_y,
+                        generator_height,
+                    )?;
+                }
+                Ok(placed)
             }
             Self::Selector(values) => {
                 let index = random
@@ -21249,32 +21263,34 @@ mod tests {
     }
 
     #[test]
-    fn sequence_rejects_empty_and_collects_nested_dependencies() {
-        let placed = |features| json!({"feature":{"type":"minecraft:sequence","features":features},"placement":[]});
-        assert!(
-            PlacedDecorationFeature::from_placement(
+    fn sequence_and_overlay_reject_empty_and_collect_nested_dependencies() {
+        for kind in ["minecraft:sequence", "minecraft:overlay"] {
+            let placed = |features| json!({"feature":{"type":kind,"features":features},"placement":[]});
+            assert!(
+                PlacedDecorationFeature::from_placement(
+                    &mut Data,
+                    PlacedFeature::decode(&placed(json!([]))).unwrap(),
+                    &mut resolve_test,
+                )
+                .is_err()
+            );
+            let feature = PlacedDecorationFeature::from_placement(
                 &mut Data,
-                PlacedFeature::decode(&placed(json!([]))).unwrap(),
+                PlacedFeature::decode(&placed(json!([
+                    {"feature":{"type":"minecraft:vines"},"placement":[]},
+                    {"feature":{"type":"minecraft:simple_block","to_place":{"id":"minecraft:red_mushroom"}},"placement":[]}
+                ]))).unwrap(),
                 &mut resolve_test,
-            )
-            .is_err()
-        );
-        let feature = PlacedDecorationFeature::from_placement(
-            &mut Data,
-            PlacedFeature::decode(&placed(json!([
-                {"feature":{"type":"minecraft:vines"},"placement":[]},
-                {"feature":{"type":"minecraft:simple_block","to_place":{"id":"minecraft:red_mushroom"}},"placement":[]}
-            ]))).unwrap(),
-            &mut resolve_test,
-        ).unwrap();
-        assert!(
-            feature
-                .required_blocks()
-                .contains(&ResourceId::parse("minecraft:vine").unwrap())
-        );
-        assert!(feature.required_tags().contains(
-            &ResourceId::parse("minecraft:overrides_mushroom_light_requirement").unwrap()
-        ));
+            ).unwrap();
+            assert!(
+                feature
+                    .required_blocks()
+                    .contains(&ResourceId::parse("minecraft:vine").unwrap())
+            );
+            assert!(feature.required_tags().contains(
+                &ResourceId::parse("minecraft:overrides_mushroom_light_requirement").unwrap()
+            ));
+        }
     }
 
     #[test]
@@ -21354,6 +21370,12 @@ mod tests {
                 json!({"type":"minecraft:sequence","features":[a,b,inner]})
             } else if kind == 9 {
                 json!({"type":"minecraft:sequence","features":[a,leaf("melon",0,false),b]})
+            } else if kind == 10 {
+                json!({"type":"minecraft:overlay","features":[a,b,inner]})
+            } else if kind == 11 {
+                json!({"type":"minecraft:overlay","features":[a,leaf("melon",0,false),b]})
+            } else if kind == 12 {
+                json!({"type":"minecraft:overlay","features":[leaf("melon",0,false),leaf("melon",0,false)]})
             } else {
                 let entries = match kind {
                     3 => json!([{"weight":80,"data":a},{"weight":20,"data":b}]),
@@ -21452,7 +21474,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(cases.len(), 10 * 2 * 2 * 16);
+        assert_eq!(cases.len(), 13 * 2 * 2 * 16);
         let mut registry = batch_registry();
         registry.extend(["minecraft:melon".into(), "minecraft:pumpkin".into()]);
         let tags = OreBlockTags::load(&mut SelectorData, &registry, &BTreeSet::new()).unwrap();

@@ -330,6 +330,7 @@ pub(super) fn exercise_captured_shipwreck_execution(
     );
     let aligned = draft.shipwreck_starts[&key].clone();
     assert!(aligned.changed && aligned.placement.height_adjusted);
+    assert!(draft.has_retained_structure_sources());
     let height = aligned.placement.piece.position[1];
     assert_ne!(height, 90);
     let mut second_biomes = generator.generator.biome_neighborhood()?;

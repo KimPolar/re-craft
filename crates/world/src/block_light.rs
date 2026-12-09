@@ -173,6 +173,15 @@ fn properties(state: &BlockState) -> Option<(u8, u8)> {
         {
             (0, 0)
         }
+        "minecraft:crimson_fungus"
+        | "minecraft:warped_fungus"
+        | "minecraft:crimson_roots"
+        | "minecraft:warped_roots"
+        | "minecraft:nether_sprouts"
+            if state.properties.is_empty() =>
+        {
+            (0, 0)
+        }
         "minecraft:red_mushroom_block"
         | "minecraft:brown_mushroom_block"
         | "minecraft:mushroom_stem"
@@ -758,6 +767,10 @@ fn properties(state: &BlockState) -> Option<(u8, u8)> {
         | "minecraft:packed_ice"
         | "minecraft:blue_ice"
         | "minecraft:bamboo_mosaic"
+        | "minecraft:crimson_nylium"
+        | "minecraft:warped_nylium"
+        | "minecraft:nether_wart_block"
+        | "minecraft:warped_wart_block"
         | "minecraft:soul_sand"
         | "minecraft:soul_soil"
         | "minecraft:snow_block"
@@ -2821,6 +2834,15 @@ mod tests {
             "weeping_vines_plant",
             "twisting_vines",
             "twisting_vines_plant",
+            "crimson_fungus",
+            "warped_fungus",
+            "crimson_roots",
+            "warped_roots",
+            "nether_sprouts",
+            "crimson_nylium",
+            "warped_nylium",
+            "nether_wart_block",
+            "warped_wart_block",
             "bee_nest",
             "beehive",
             "red_mushroom_block",

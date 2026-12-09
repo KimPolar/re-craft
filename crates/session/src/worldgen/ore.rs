@@ -1469,6 +1469,9 @@ impl ConfiguredDecoration {
             Self::Simple(v) => {
                 let mut tags = v.required_tags();
                 for state in v.possible_states() {
+                    if state.name == "minecraft:soul_fire" {
+                        tags.insert(ResourceId::parse("minecraft:soul_fire_base_blocks").unwrap());
+                    }
                     if matches!(simple_plant_kind(state), Ok(SimplePlantKind::SmallDripleaf)) {
                         tags.insert(
                             ResourceId::parse("minecraft:supports_small_dripleaf").unwrap(),
@@ -8840,6 +8843,54 @@ impl SimpleBlockWorld for DecorationRegion<'_> {
         let result = (|| {
             if state.name == "minecraft:potent_sulfur" {
                 return self.write_potent_sulfur(pos, state);
+            }
+            if matches!(
+                state.name.as_str(),
+                "minecraft:fire" | "minecraft:soul_fire"
+            ) {
+                if state.name == "minecraft:fire" {
+                    let age = state.properties.get("age").context("fire age is missing")?;
+                    let parsed = age.parse::<u8>().context("invalid fire age")?;
+                    ensure!(
+                        state.properties.len() == 6
+                            && parsed <= 15
+                            && parsed.to_string() == *age
+                            && ["up", "north", "south", "east", "west"]
+                                .iter()
+                                .all(|name| matches!(
+                                    state.properties.get(*name).map(String::as_str),
+                                    Some("true" | "false")
+                                )),
+                        "invalid fire state"
+                    );
+                } else {
+                    ensure!(state.properties.is_empty(), "invalid soul fire state");
+                }
+                let below = [pos[0], pos[1].wrapping_sub(1), pos[2]];
+                let support = self.block(below)?;
+                let survives = if state.name == "minecraft:soul_fire" {
+                    self.tags.contains(
+                        &ResourceId::parse("minecraft:soul_fire_base_blocks")?,
+                        &support.name,
+                    )?
+                } else {
+                    ensure!(
+                        DiskWorld::face_sturdy(self, &support, below, [0, 1, 0])?,
+                        "fire survival with a non-sturdy base requires flammable-neighbor checks"
+                    );
+                    true
+                };
+                if !survives {
+                    return Ok(false);
+                }
+                ensure!(
+                    !self.writable.contains(&chunk(pos))
+                        || self.is_outside(pos[1])
+                        || !self.target.converted_feature_chunks.contains(&chunk(pos)),
+                    "fire placement effects in converted chunks are unsupported"
+                );
+                self.write_simple_block(pos, state)?;
+                return Ok(true);
             }
             let kind = simple_plant_kind(state)?;
             let below = [pos[0], pos[1].wrapping_sub(1), pos[2]];
@@ -28469,6 +28520,86 @@ mod tests {
                     "minecraft:cactus_flower"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn fire_generation_uses_active_tag_and_rejects_unknown_effects() {
+        struct SoulFireData(bool);
+        impl ResourceProvider for SoulFireData {
+            fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+                if path == "data/minecraft/worldgen/biome/plains.json" {
+                    return Ok(Some(serde_json::to_vec(&json!({"features":[[{
+                        "feature":{"type":"minecraft:simple_block","to_place":{"id":"minecraft:soul_fire"}},
+                        "placement":[{"type":"minecraft:offset","x":8,"y":8,"z":8}]
+                    }]]}))?));
+                }
+                if path == "data/minecraft/tags/block/soul_fire_base_blocks.json" {
+                    return Ok(Some(serde_json::to_vec(&json!({
+                        "values": if self.0 { vec!["minecraft:stone"] } else { vec![] }
+                    }))?));
+                }
+                Data.read_data(path)
+            }
+        }
+        let plains = ResourceId::parse("minecraft:plains").unwrap();
+        let schedule = FeatureSchedule::load(
+            &mut SoulFireData(true),
+            std::slice::from_ref(&plains),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let (_, _, neighborhood) = scheduled_fixture(None);
+        let plan = fixture_plan(&schedule, &neighborhood);
+        let mut registry = batch_registry();
+        registry.insert("minecraft:soul_fire".into());
+        for supported in [false, true] {
+            let prepared = PreparedDecoration::load(
+                &mut SoulFireData(supported),
+                &plan,
+                &registry,
+                &mut resolve_test,
+            )
+            .unwrap();
+            let (mut terrain, _, _, _) = fixture();
+            assert_eq!(prepared.execute(&mut terrain, false).unwrap(), [supported]);
+            assert_eq!(
+                terrain.snapshot().block(8, 8, 8).unwrap().name,
+                if supported {
+                    "minecraft:soul_fire"
+                } else {
+                    "minecraft:air"
+                }
+            );
+        }
+
+        let mut fire = state("fire");
+        fire.properties.insert("age".into(), "0".into());
+        for name in ["up", "north", "south", "east", "west"] {
+            fire.properties.insert(name.into(), "false".into());
+        }
+        let center = ChunkPos { x: 0, z: 0 };
+        for converted in [false, true] {
+            let (mut terrain, tags, motion, _) = fixture();
+            if converted {
+                Arc::make_mut(&mut terrain.converted_feature_chunks).insert(center);
+            } else {
+                let mut setup = terrain
+                    .decoration_region(&tags, &motion, BTreeSet::from([center]))
+                    .unwrap();
+                setup.set_section_block([8, 7, 8], &state("air")).unwrap();
+                setup.finish().unwrap();
+            }
+            let before = terrain.snapshot();
+            let mut region = terrain
+                .decoration_region(&tags, &motion, BTreeSet::from([center]))
+                .unwrap();
+            assert!(region.place_simple_state([8, 8, 8], &fire).is_err());
+            assert!(region.finish().is_err());
+            assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
         }
     }
 

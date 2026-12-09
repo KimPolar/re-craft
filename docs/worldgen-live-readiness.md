@@ -2,6 +2,13 @@
 
 ## 확인한 범위
 
+시드 `-1` 오버월드에서 실제 생성된 `ruined_portal/portal_8`의 배치 직전 지형과
+난수 상태를 캡처해 Java 26.3의 포털 배치에 넘겼다. 19개 청크의 동일한 입력에서
+변경 블록 787개, 블록 엔티티 1개, 예약된 유체 틱 185개와 배치 후 난수 상태가
+일치했다. 예약 블록 틱도 비교했다. 이는 Rust가 만든 지형을 공통 입력으로 사용한
+포털 한 조각의 비교이며, Java가 독립적으로 생성한 지형이나 전체 월드·플레이의
+동일성을 검증한 것은 아니다.
+
 기존 조명에 등록된 청크에서 자수정 정동이 마른 또는 물에 잠긴 자수정 봉오리·
 송이를 공기로 바꿀 때 해당 위치의 조명을 다시 계산한다. 네 종류, 여섯 방향과
 물 잠김을 조합한 48개 상태를 검사했고, 일반 조명 12조건과 저장된 조명 8조건에서
@@ -902,6 +909,13 @@ Java 결과 비교는 아니다.
    열어 비교하기 전에는 전체 왕복 호환성으로 표시하지 않는다.
 
 ## 회귀 검사
+
+Windows에서 설치된 26.3과 Java 25를 사용해 위 자연 지형 포털 배치를 재검사한다.
+게임 파일과 캡처한 지형은 저장소에 포함하지 않는다.
+
+```powershell
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client fresh_generation::natural_portal_oracle_tests::generated_portal_matches_java_on_natural_terrain -- --ignored --exact --nocapture
+```
 
 `converted_feature_input_heightmaps_match_java`는 설치된 26.3과 Java 25를 사용해
 FULL 청크의 높이맵과 광맥 블록 85개의 위치·쓰기 순서·난수 상태를 비교한다. 조명

@@ -867,6 +867,10 @@ impl State {
         }
     }
 
+    fn pack_description(&self, path: &Path) -> Option<&[crate::text_component::Span]> {
+        self.pack_icons.as_ref()?.description(path)
+    }
+
     fn chosen_world(&self) -> Option<&Path> {
         self.selected_world
             .and_then(|i| self.worlds.get(i))
@@ -925,7 +929,7 @@ impl State {
 
     fn begin_pack_selection(&mut self) {
         self.clear_pack_icons();
-        self.pack_icons = crate::pack_icon::PackIcons::start().ok();
+        self.pack_icons = crate::pack_icon::PackIcons::start(self.assets.clone()).ok();
         self.pack_draft = Some(self.packs.clone());
         self.selected_pack = None;
         self.available_pack_scroll = 0;
@@ -4095,11 +4099,13 @@ impl<'a> Menu<'a> {
                 {
                     let rect = pack_row_rect(lw, row, true);
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    let description = self.state.pack_description(path);
                     draw_pack_row(
                         &mut canvas,
                         assets,
                         rect,
                         &name,
+                        description,
                         self.state
                             .pack_icons
                             .as_ref()
@@ -4122,11 +4128,13 @@ impl<'a> Menu<'a> {
                         .file_name()
                         .unwrap_or_default()
                         .to_string_lossy();
+                    let description = self.state.pack_description(&packs[index]);
                     draw_pack_row(
                         &mut canvas,
                         assets,
                         rect,
                         &name,
+                        description,
                         self.state
                             .pack_icons
                             .as_ref()
@@ -4146,11 +4154,26 @@ impl<'a> Menu<'a> {
                     let name = assets.map_or("Default", |a| {
                         a.translate("resourcePack.vanilla.name", "Default")
                     });
+                    let description = [crate::text_component::Span {
+                        text: assets
+                            .map_or("The default look and feel of Minecraft", |a| {
+                                a.translate(
+                                    "resourcePack.vanilla.description",
+                                    "The default look and feel of Minecraft",
+                                )
+                            })
+                            .to_owned(),
+                        style: crate::text_component::Style {
+                            color: Some([128, 128, 128]),
+                            ..Default::default()
+                        },
+                    }];
                     draw_pack_row(
                         &mut canvas,
                         assets,
                         rect,
                         name,
+                        Some(&description),
                         assets.map(|assets| &assets.vanilla_pack),
                         false,
                         self.pack_focus == Some(PackFocus::Default),
@@ -5861,6 +5884,7 @@ fn draw_pack_row(
     assets: Option<&MenuAssets>,
     rect: Rect,
     name: &str,
+    description: Option<&[crate::text_component::Span]>,
     pack_icon: Option<&image::RgbaImage>,
     selected: bool,
     focused: bool,
@@ -5925,11 +5949,114 @@ fn draw_pack_row(
     }
     canvas.text(
         assets,
-        rect.x + 37,
-        rect.y + 6,
-        &clip_text(canvas, assets, name, rect.w - 40),
+        rect.x + 35,
+        rect.y + 2,
+        &clip_text(canvas, assets, name, rect.w - 38),
         [255, 255, 255],
     );
+    if let Some(description) = description {
+        for (line, spans) in pack_description_lines(canvas, assets, description, rect.w - 38)
+            .into_iter()
+            .enumerate()
+        {
+            canvas.component_shadow_alpha(
+                assets,
+                rect.x + 35,
+                rect.y + 13 + line as i32 * 9,
+                &spans,
+                255,
+            );
+        }
+    }
+}
+
+/// Preserve component styling while fitting at most two description lines.
+fn pack_description_lines(
+    canvas: &Canvas,
+    assets: Option<&MenuAssets>,
+    spans: &[crate::text_component::Span],
+    max_width: i32,
+) -> Vec<Vec<crate::text_component::Span>> {
+    use crate::text_component::{Span, Style};
+    use std::collections::VecDeque;
+
+    fn convert(chars: &[(char, Style)]) -> Vec<Span> {
+        let mut result: Vec<Span> = Vec::new();
+        for &(ch, style) in chars {
+            if let Some(last) = result.last_mut().filter(|last| last.style == style) {
+                last.text.push(ch);
+            } else {
+                result.push(Span {
+                    text: ch.to_string(),
+                    style,
+                });
+            }
+        }
+        result
+    }
+    let mut lines = Vec::new();
+    let mut current: Vec<(char, Style)> = Vec::new();
+    let mut remaining = VecDeque::new();
+    let mut input = spans
+        .iter()
+        .flat_map(|span| span.text.chars().map(move |ch| (ch, span.style)));
+    let mut width = 0;
+    let mut had_nonzero_width = false;
+    let mut last_space = None;
+    let mut ended_with_newline = false;
+    let max_width = i64::from(max_width.max(1));
+    while let Some((ch, style)) = remaining.pop_front().or_else(|| input.next()) {
+        ended_with_newline = false;
+        if ch == '\n' {
+            lines.push(convert(&current));
+            if lines.len() == 2 {
+                return lines;
+            }
+            current.clear();
+            width = 0;
+            had_nonzero_width = false;
+            last_space = None;
+            ended_with_newline = true;
+            continue;
+        }
+        if ch == ' ' {
+            last_space = Some(current.len());
+        }
+        let mut encoded = [0; 4];
+        let glyph_width = i64::from(
+            canvas.text_width(assets, ch.encode_utf8(&mut encoded)) + i32::from(style.bold),
+        );
+        if had_nonzero_width && width + glyph_width > max_width {
+            if let Some(index) = last_space {
+                if index < current.len() {
+                    remaining.push_front((ch, style));
+                    let tail = current.split_off(index + 1);
+                    current.pop();
+                    for item in tail.into_iter().rev() {
+                        remaining.push_front(item);
+                    }
+                }
+            } else {
+                remaining.push_front((ch, style));
+            }
+            lines.push(convert(&current));
+            if lines.len() == 2 {
+                return lines;
+            }
+            current.clear();
+            width = 0;
+            had_nonzero_width = false;
+            last_space = None;
+            continue;
+        }
+        current.push((ch, style));
+        width += glyph_width;
+        had_nonzero_width |= glyph_width != 0;
+    }
+    if !current.is_empty() || ended_with_newline {
+        lines.push(convert(&current));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -8250,6 +8377,272 @@ public class GuiScaleOracle {
     }
 
     #[test]
+    fn pack_description_uses_metadata_and_retains_component_styles() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("pack.mcmeta"),
+            br#"{"pack":{"description":{"text":"First ","extra":[{"text":"red","color":"red","bold":true}]}}}"#,
+        )
+        .unwrap();
+        let mut state = State::new(tmp.path().to_path_buf(), Vec::new());
+        state.asset_load = None;
+        state.assets = None;
+        state.pack_icons = Some(crate::pack_icon::PackIcons::start(None).unwrap());
+        let icons = state.pack_icons.as_mut().unwrap();
+        icons.request(tmp.path());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while icons.pending() && Instant::now() < deadline {
+            icons.poll();
+            std::thread::yield_now();
+        }
+        assert!(!icons.pending());
+        let description = state.pack_description(tmp.path()).unwrap();
+        assert_eq!(description.len(), 2);
+        assert_eq!(description[0].text, "First ");
+        assert_eq!(description[0].style.color, Some([128, 128, 128]));
+        assert_eq!(description[1].text, "red");
+        assert_eq!(description[1].style.color, Some([255, 85, 85]));
+        assert!(description[1].style.bold);
+    }
+
+    #[test]
+    fn pack_description_wraps_at_words_and_keeps_two_styled_lines() {
+        use crate::text_component::{Span, Style};
+        let canvas = Canvas::new(300, 100);
+        let gray = Style {
+            color: Some([128, 128, 128]),
+            ..Default::default()
+        };
+        let red = Style {
+            color: Some([255, 85, 85]),
+            bold: true,
+            ..Default::default()
+        };
+        let spans = [
+            Span {
+                text: "one ".into(),
+                style: gray,
+            },
+            Span {
+                text: "two three".into(),
+                style: red,
+            },
+        ];
+        let width = canvas.text_width(None, "one ") + canvas.bold_text_width(None, "two");
+        let lines = pack_description_lines(&canvas, None, &spans, width);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0],
+            vec![
+                spans[0].clone(),
+                Span {
+                    text: "two".into(),
+                    style: red
+                }
+            ]
+        );
+        assert_eq!(
+            lines[1],
+            vec![Span {
+                text: "three".into(),
+                style: red
+            }]
+        );
+        let multiline = [Span {
+            text: "one\ntwo\nthree".into(),
+            style: gray,
+        }];
+        let lines = pack_description_lines(&canvas, None, &multiline, 100);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0][0].text, "one");
+        assert_eq!(lines[1][0].text, "two");
+
+        let spaces = [Span {
+            text: "  hello   world ".into(),
+            style: gray,
+        }];
+        let lines = pack_description_lines(&canvas, None, &spaces, 46);
+        assert_eq!(lines[0][0].text, "  hello  ");
+        assert_eq!(lines[1][0].text, "world ");
+
+        let trailing_newline = [Span {
+            text: "one\n".into(),
+            style: gray,
+        }];
+        let lines = pack_description_lines(&canvas, None, &trailing_newline, 100);
+        assert_eq!(lines[0][0].text, "one");
+        assert!(lines[1].is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    #[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
+    fn pack_description_wrapping_matches_java_string_splitter() {
+        use crate::text_component::{Span, Style};
+        use std::process::Command;
+
+        let gray = Style {
+            color: Some([128, 128, 128]),
+            ..Default::default()
+        };
+        let red = Style {
+            color: Some([255, 85, 85]),
+            bold: true,
+            ..Default::default()
+        };
+        let span = |text: &str, style| Span {
+            text: text.into(),
+            style,
+        };
+        let samples = [
+            vec![span("", gray)],
+            vec![span(" ", gray)],
+            vec![span("\n", gray)],
+            vec![span("\n\n", gray)],
+            vec![span("   ", gray)],
+            vec![span("one two three", gray)],
+            vec![span("  hello   world ", gray)],
+            vec![span("123456789", gray)],
+            vec![span("alpha\nbeta\ngamma", gray)],
+            vec![span("first\tsecond", gray)],
+            vec![span("abc-def ghi", gray)],
+            vec![span("one two ", gray)],
+            vec![span("one\r\ntwo", gray)],
+            vec![span("한글 😀Z\u{a0}next", gray)],
+            vec![span("one ", gray), span("two three", red)],
+            vec![span("  a", red), span("\t bb\n ", gray), span("red", red)],
+            vec![
+                span("", gray),
+                span("first ", red),
+                span("", gray),
+                span("last", gray),
+            ],
+        ];
+        let widths = [-1, 0, 1, 4, 6, 12, 18, 30, 46, 80, 200];
+        let cases: Vec<_> = samples
+            .iter()
+            .flat_map(|sample| {
+                widths.into_iter().map(move |width| {
+                    serde_json::json!({
+                        "width": width,
+                        "spans": sample.iter().map(|span| {
+                            let color = span.style.color.unwrap();
+                            serde_json::json!({
+                                "text": span.text,
+                                "bold": span.style.bold,
+                                "color": (u32::from(color[0]) << 16)
+                                    | (u32::from(color[1]) << 8)
+                                    | u32::from(color[2]),
+                            })
+                        }).collect::<Vec<_>>(),
+                    })
+                })
+            })
+            .collect();
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_minecraft_dir().unwrap());
+        let version = game.join("versions/26.3");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(version.join("26.3.json")).unwrap()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+        for library in manifest["libraries"].as_array().unwrap() {
+            if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+                let path = game.join("libraries").join(path);
+                if path.is_file() {
+                    paths.push(path);
+                }
+            }
+        }
+        let classpath = std::env::join_paths(paths).unwrap();
+        let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+            .or_else(|| std::env::var_os("JAVA_HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
+                    "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon",
+                )
+            })
+            .join("bin");
+        let source = temp.path().join("PackDescriptionWrapOracle.java");
+        let input = temp.path().join("input.json");
+        let output = temp.path().join("output.json");
+        std::fs::write(
+            &source,
+            include_str!("../tests/java/PackDescriptionWrapOracle.java"),
+        )
+        .unwrap();
+        std::fs::write(&input, serde_json::to_vec(&cases).unwrap()).unwrap();
+        for command in [
+            Command::new(java.join("javac.exe"))
+                .arg("-cp")
+                .arg(&classpath)
+                .arg(&source),
+            Command::new(java.join("java.exe"))
+                .arg("-cp")
+                .arg(&classpath)
+                .arg("PackDescriptionWrapOracle")
+                .arg(&input)
+                .arg(&output),
+        ] {
+            let result = command.output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        let expected: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+        assert_eq!(expected.len(), cases.len());
+        let canvas = Canvas::new(300, 100);
+        for (index, expected_lines) in expected.iter().enumerate() {
+            let sample = &samples[index / widths.len()];
+            let width = widths[index % widths.len()];
+            let actual = pack_description_lines(&canvas, None, sample, width);
+            let actual: Vec<Vec<_>> = actual
+                .iter()
+                .map(|line| {
+                    line.iter()
+                        .flat_map(|span| {
+                            let color = span.style.color.unwrap();
+                            let color = (u32::from(color[0]) << 16)
+                                | (u32::from(color[1]) << 8)
+                                | u32::from(color[2]);
+                            span.text
+                                .chars()
+                                .map(move |ch| (ch, span.style.bold, color))
+                        })
+                        .collect()
+                })
+                .collect();
+            let expected: Vec<Vec<_>> = expected_lines
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|line| {
+                    line.as_array()
+                        .unwrap()
+                        .iter()
+                        .flat_map(|span| {
+                            let bold = span["bold"].as_bool().unwrap();
+                            let color = span["color"].as_u64().unwrap() as u32;
+                            span["text"]
+                                .as_str()
+                                .unwrap()
+                                .chars()
+                                .map(move |ch| (ch, bold, color))
+                        })
+                        .collect()
+                })
+                .collect();
+            assert_eq!(actual, expected, "sample={sample:?}, width={width}");
+        }
+    }
+
+    #[test]
     fn pack_keyboard_selects_reorders_and_keeps_focus_on_the_same_pack() {
         let tmp = tempfile::tempdir().unwrap();
         let mut state = State::new(tmp.path().to_path_buf(), Vec::new());
@@ -8404,6 +8797,7 @@ public class GuiScaleOracle {
                 h: 34,
             },
             "test",
+            None,
             Some(&custom),
             false,
             false,
@@ -8424,6 +8818,7 @@ public class GuiScaleOracle {
                 Some(&assets),
                 rect,
                 "test",
+                None,
                 None,
                 false,
                 false,
@@ -8449,6 +8844,7 @@ public class GuiScaleOracle {
             Some(&assets),
             rect,
             "test",
+            None,
             None,
             false,
             true,

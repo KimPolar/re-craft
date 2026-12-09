@@ -9,6 +9,7 @@ import net.minecraft.server.Bootstrap;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -21,6 +22,10 @@ import net.minecraft.world.level.lighting.LayerLightSectionStorage;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.lighting.LightEngine;
 import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.level.levelgen.WorldgenRandom;
+import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
+import net.minecraft.world.level.levelgen.feature.SimpleBlockFeature;
+import net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider;
 
 // Compare the complete visible light storage before and after the last torch
 // is removed from a section. All propagation is performed by Java 26.3.
@@ -71,6 +76,30 @@ public class GeneratedTorchSectionLightOracle implements LightChunkGetter, Block
         if (check) engine.checkBlock(pos);
     }
 
+    static void sampleFeature(GeneratedTorchSectionLightOracle world, LevelLightEngine engine,
+                              BlockPos pos, String label) {
+        int[] reads = {0}, writes = {0};
+        var level = (WorldGenLevel) java.lang.reflect.Proxy.newProxyInstance(
+            WorldGenLevel.class.getClassLoader(), new Class[]{WorldGenLevel.class}, (proxy, method, args) -> {
+                if (method.getName().equals("getBlockState")) return world.getBlockState((BlockPos) args[0]);
+                if (method.getName().equals("getRawBrightness")) {
+                    if ((int) args[1] != 0) throw new AssertionError("unexpected sky subtraction");
+                    reads[0]++; return engine.getRawBrightness((BlockPos) args[0], 0);
+                }
+                if (method.getName().equals("setBlock")) {
+                    if ((int) args[2] != 2) throw new AssertionError("unexpected feature flags");
+                    writes[0]++; return true;
+                }
+                throw new UnsupportedOperationException(method.toString());
+            });
+        var feature = new SimpleBlockFeature(BlockStateProvider.of(Blocks.BROWN_MUSHROOM));
+        boolean placed = feature.place(level, null, new WorldgenRandom(new XoroshiroRandomSource(33)), pos);
+        OUT.printf("F %s %d %d %d %s %d %d%n", label,
+            engine.getLayerListener(LightLayer.BLOCK).getLightValue(pos),
+            engine.getLayerListener(LightLayer.SKY).getLightValue(pos),
+            engine.getRawBrightness(pos, 0), placed, reads[0], writes[0]);
+    }
+
     static void capture(LevelLightEngine engine, String stage, boolean sky) throws Exception {
         var storageField = LightEngine.class.getDeclaredField("storage");
         storageField.setAccessible(true);
@@ -108,11 +137,17 @@ public class GeneratedTorchSectionLightOracle implements LightChunkGetter, Block
         var options = java.util.Arrays.asList(args);
         boolean sky = !options.contains("no-sky");
         boolean saved = options.contains("saved");
+        boolean feature = options.contains("feature");
         var world = new GeneratedTorchSectionLightOracle();
         for (int x = -3; x <= 3; x++) for (int z = -3; z <= 3; z++)
             world.chunks.put(new ChunkPos(x, z), world.new TestChunk(x, z));
-        var pos = new BlockPos(8, 8, 8);
+        var pos = new BlockPos(feature ? 15 : 8, 8, 8);
         world.blocks.put(pos, Blocks.TORCH.defaultBlockState());
+        if (feature) {
+            world.blocks.put(pos.east().below(), Blocks.STONE.defaultBlockState());
+            var east = world.chunks.get(new ChunkPos(1, 0));
+            east.sources.update(east, 0, 7, 8);
+        }
         var engine = new LevelLightEngine(world, true, sky);
         if (saved) {
             engine.retainData(new ChunkPos(0, 0), true);
@@ -126,9 +161,27 @@ public class GeneratedTorchSectionLightOracle implements LightChunkGetter, Block
             if (sky) engine.queueSectionData(LightLayer.SKY, SectionPos.of(0, 0, 0), new DataLayer(skyData));
         }
         engine.updateSectionStatus(SectionPos.of(0, 0, 0), false);
+        if (feature) engine.updateSectionStatus(SectionPos.of(1, 0, 0), false);
         drain(engine);
         engine.propagateLightSources(new ChunkPos(0, 0));
         drain(engine);
+        if (feature) {
+            engine.propagateLightSources(new ChunkPos(1, 0));
+            drain(engine);
+            var bind = net.minecraft.core.Holder.Reference.class.getDeclaredMethod("bindTags", java.util.Collection.class);
+            bind.setAccessible(true);
+            bind.invoke(Blocks.STONE.builtInRegistryHolder(), java.util.List.of());
+            OUT.println("BEGIN_RESULT");
+            sampleFeature(world, engine, pos.east(), "before");
+            world.blocks.remove(pos);
+            engine.updateSectionStatus(SectionPos.of(pos), true);
+            engine.checkBlock(pos);
+            sampleFeature(world, engine, pos.east(), "pending");
+            drain(engine);
+            sampleFeature(world, engine, pos.east(), "drained");
+            OUT.println("END_RESULT");
+            return;
+        }
         OUT.println("BEGIN_RESULT");
         capture(engine, "before", sky);
         world.blocks.remove(pos);

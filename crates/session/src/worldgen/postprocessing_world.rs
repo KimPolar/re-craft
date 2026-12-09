@@ -42,6 +42,10 @@ mod kelp_shape_tests;
 mod feature_input_tests;
 
 #[cfg(test)]
+#[path = "postprocessing_world_section_feature_tests.rs"]
+mod section_feature_tests;
+
+#[cfg(test)]
 #[path = "postprocessing_world_tall_tests.rs"]
 mod tall_shape_tests;
 
@@ -2327,10 +2331,15 @@ impl CapturedPostprocessingFeatureInput {
             &dyn Fn(&World, [i32; 3]) -> Result<u8>,
         ) -> Result<T>,
     ) -> Result<T> {
-        ensure!(
-            self.source_light_checkpoint.is_none(),
-            "postprocessing light drain needs separate reconciliation"
-        );
+        if let Some(checkpoint) = &self.source_light_checkpoint {
+            ensure!(
+                checkpoint.origin.is_some()
+                    && checkpoint.drained_checks <= self.source_light_checks.len()
+                    && checkpoint.drained_statuses <= self.source_light_section_statuses.len()
+                    && light.contains_visible_snapshot(&checkpoint.visible),
+                "postprocessing light drain needs separate reconciliation"
+            );
+        }
         ensure!(
             self.source_light
                 .as_ref()
@@ -2665,12 +2674,8 @@ impl CapturedPostprocessingFeatureInput {
                     .is_some_and(|journal| journal.len == 0),
             "feature input is stale or already executed"
         );
-        ensure!(
-            stage.light_checkpoint.is_none(),
-            "postprocessing light drain needs separate reconciliation"
-        );
         engine.verify_terrain(terrain)?;
-        let visible = engine.tracker().snapshot();
+        let visible = stage.observed_feature_light(engine)?;
         ensure!(
             stage
                 .light
@@ -2823,7 +2828,7 @@ impl CapturedPostprocessingFeatureInput {
             .feature_context
             .as_ref()
             .map_or(&empty_arrivals, |context| &context.unlit_arrivals);
-        let (next_terrain, next_stage, proof) = self
+        let (next_terrain, mut next_stage, proof) = self
             .reconcile_features_without_light_tasks_with_minecarts(
                 terrain,
                 stage,
@@ -2842,6 +2847,30 @@ impl CapturedPostprocessingFeatureInput {
         // cloning or returning any updated engine state.
         let rebound =
             engine.rebase_after_features_without_light_tasks(&proof, terrain, &next_terrain)?;
+        if stage.light_checkpoint.is_none()
+            && (!stage.light_section_statuses.is_empty() || !stage.light_checks.is_empty())
+        {
+            // The feature observed the old visible revision while section
+            // callbacks were still pending. Bind that exact engine history
+            // before a later caller is allowed to drain those callbacks.
+            let queued = Arc::new(rebound.tracker().clone());
+            let origin = PostprocessingLightOrigin {
+                registered: rebound.registered.keys().copied().collect(),
+                sections: queued.data_sections().clone(),
+                active: queued.active_chunks().clone(),
+                sky_sources: rebound.sky_sources().clone(),
+                queued: Some(Arc::clone(&queued)),
+            };
+            next_stage.light_checkpoint = Some(PostprocessingLightCheckpoint {
+                world: Arc::clone(&next_terrain.world),
+                visible: queued.snapshot().clone(),
+                sky_sources: rebound.sky_sources().clone(),
+                drained_checks: 0,
+                drained_statuses: 0,
+                origin: Some(Arc::new(origin)),
+                queued: Some(queued),
+            });
+        }
         Ok((next_terrain, next_stage, rebound, effects, proof))
     }
 }
@@ -2999,10 +3028,6 @@ impl super::CarvedTerrainWorld {
         stage: &GeneratedPostprocessing,
     ) -> Result<CapturedPostprocessingFeatureInput> {
         ensure!(!stage.failed, "postprocessing attempt failed");
-        ensure!(
-            stage.light_section_statuses.is_empty(),
-            "postprocessing section light changes need feature reconciliation"
-        );
         ensure!(
             stage.batch_revision.is_none(),
             "postprocessing belongs to a fresh batch"
@@ -3375,11 +3400,61 @@ pub(super) struct PostprocessingLightOrigin {
     sections: BTreeSet<(ChunkPos, i32)>,
     active: BTreeSet<ChunkPos>,
     sky_sources: BTreeMap<ChunkPos, Arc<[i32; 256]>>,
-    queued: Option<native_world::generation_light::QueuedSectionLightTracker>,
+    queued: Option<Arc<native_world::generation_light::QueuedSectionLightTracker>>,
 }
 
-/// A completed explicit light drain and the world revision it covered.
-/// Checks and section callbacks before the saved offsets are already applied.
+impl PostprocessingLightOrigin {
+    fn validate(
+        &self,
+        context: super::PostprocessingSectionLightContext<'_>,
+        active: &BTreeSet<ChunkPos>,
+        initial_sources: &BTreeMap<ChunkPos, Arc<[i32; 256]>>,
+    ) -> Result<()> {
+        let same_sources = self.sky_sources.len() == initial_sources.len()
+            && self.sky_sources.iter().zip(initial_sources).all(
+                |((a_pos, a), (b_pos, b))| {
+                    a_pos == b_pos && (Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref())
+                },
+            );
+        let same_queue = match (&self.queued, context.queued) {
+            (Some(a), Some(b)) => a.as_ref() == b,
+            (None, None) => true,
+            _ => false,
+        };
+        ensure!(
+            self.registered.iter().copied().eq(context.registered.keys().copied())
+                && &self.sections == context.data_sections
+                && &self.active == active
+                && same_sources
+                && same_queue,
+            "postprocessing light history changed"
+        );
+        Ok(())
+    }
+
+    fn update_sections(
+        &self,
+        sections: &mut BTreeSet<(ChunkPos, i32)>,
+        updates: &[(ChunkPos, i32, bool)],
+    ) -> Result<()> {
+        for &(chunk, y, nonempty) in updates {
+            ensure!(
+                self.registered.contains(&chunk),
+                "light section chunk is not registered"
+            );
+            let changed = if nonempty {
+                sections.insert((chunk, y))
+            } else {
+                sections.remove(&(chunk, y))
+            };
+            ensure!(changed, "light section status history differs");
+        }
+        Ok(())
+    }
+}
+
+/// An observed light revision and the world revision it covered. Checks and
+/// section callbacks before the saved offsets have already been applied.
 #[derive(Clone)]
 pub(super) struct PostprocessingLightCheckpoint {
     pub(super) world: Arc<World>,
@@ -3389,6 +3464,22 @@ pub(super) struct PostprocessingLightCheckpoint {
     pub(super) drained_statuses: usize,
     pub(super) origin: Option<Arc<PostprocessingLightOrigin>>,
     pub(super) queued: Option<Arc<native_world::generation_light::QueuedSectionLightTracker>>,
+}
+
+impl PostprocessingLightCheckpoint {
+    fn is_undrained_observed_baseline(&self, source: &Arc<World>) -> bool {
+        let (Some(origin), Some(queued)) = (&self.origin, &self.queued) else {
+            return false;
+        };
+        self.drained_checks == 0
+            && self.drained_statuses == 0
+            && Arc::ptr_eq(&self.world, source)
+            && origin.queued.as_ref().is_some_and(|initial| Arc::ptr_eq(initial, queued))
+            && queued.data_sections() == &origin.sections
+            && queued.active_chunks() == &origin.active
+            && queued.snapshot() == &self.visible
+            && same_shared_map(&self.sky_sources, &origin.sky_sources)
+    }
 }
 
 impl PostprocessedGeneratedRegion {
@@ -3735,29 +3826,7 @@ pub(super) fn drain_postprocessing_light_with_sections(
         Some(context) => match checkpoint {
             Some(saved) => match &saved.origin {
                 Some(origin) => {
-                    let same_sources = origin.sky_sources.len() == initial_sources.len()
-                        && origin.sky_sources.iter().zip(initial_sources).all(
-                            |((a_pos, a), (b_pos, b))| {
-                                a_pos == b_pos && (Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref())
-                            },
-                        );
-                    let same_queue = match (&origin.queued, context.queued) {
-                        (Some(a), Some(b)) => a == b,
-                        (None, None) => true,
-                        _ => false,
-                    };
-                    ensure!(
-                        origin
-                            .registered
-                            .iter()
-                            .copied()
-                            .eq(context.registered.keys().copied())
-                            && &origin.sections == context.data_sections
-                            && &origin.active == active
-                            && same_sources
-                            && same_queue,
-                        "postprocessing light history changed"
-                    );
+                    origin.validate(context, active, initial_sources)?;
                     Some(Arc::clone(origin))
                 }
                 None => {
@@ -3770,7 +3839,7 @@ pub(super) fn drain_postprocessing_light_with_sections(
                 sections: context.data_sections.clone(),
                 active: active.clone(),
                 sky_sources: initial_sources.clone(),
-                queued: context.queued.cloned(),
+                queued: context.queued.map(|queued| Arc::new(queued.clone())),
             })),
         },
         None => {
@@ -3780,25 +3849,6 @@ pub(super) fn drain_postprocessing_light_with_sections(
             );
             None
         }
-    };
-
-    let update_sections = |sections: &mut BTreeSet<(ChunkPos, i32)>,
-                           updates: &[(ChunkPos, i32, bool)],
-                           origin: &PostprocessingLightOrigin|
-     -> Result<()> {
-        for &(chunk, y, nonempty) in updates {
-            ensure!(
-                origin.registered.contains(&chunk),
-                "light section chunk is not registered"
-            );
-            let changed = if nonempty {
-                sections.insert((chunk, y))
-            } else {
-                sections.remove(&(chunk, y))
-            };
-            ensure!(changed, "light section status history differs");
-        }
-        Ok(())
     };
 
     if let (Some(context), Some(origin)) = (context, origin.as_ref()) {
@@ -3820,7 +3870,7 @@ pub(super) fn drain_postprocessing_light_with_sections(
                     "queued light revision differs from postprocessing"
                 );
                 let mut sections = tracker.data_sections().clone();
-                update_sections(&mut sections, pending, origin)?;
+                origin.update_sections(&mut sections, pending)?;
                 let events: Vec<_> = pending
                     .iter()
                     .map(|&(position, section_y, nonempty)| {
@@ -3851,9 +3901,9 @@ pub(super) fn drain_postprocessing_light_with_sections(
             }
         } else if !statuses.is_empty() {
             let mut sections = origin.sections.clone();
-            update_sections(&mut sections, prior, origin)?;
+            origin.update_sections(&mut sections, prior)?;
             let mut expected = sections.clone();
-            update_sections(&mut expected, pending, origin)?;
+            origin.update_sections(&mut expected, pending)?;
             let mut tracker = native_world::generation_light::SectionLightTracker::new(
                 before.clone(),
                 sections,
@@ -3872,6 +3922,47 @@ pub(super) fn drain_postprocessing_light_with_sections(
 }
 
 impl GeneratedPostprocessing {
+    /// Select the visible revision at the feature's caller-supplied drain
+    /// boundary, retaining and validating the original observed engine.
+    fn observed_feature_light<'a>(
+        &'a self,
+        engine: &'a super::QueuedGenerationLightEngine,
+    ) -> Result<&'a VisibleLightSnapshot> {
+        let Some(checkpoint) = &self.light_checkpoint else {
+            return Ok(engine.tracker().snapshot());
+        };
+        let origin = checkpoint
+            .origin
+            .as_ref()
+            .context("postprocessing light history is missing")?;
+        let context = super::PostprocessingSectionLightContext {
+            registered: &engine.registered,
+            data_sections: engine.tracker().data_sections(),
+            queued: Some(engine.tracker()),
+        };
+        origin.validate(context, engine.tracker().active_chunks(), engine.sky_sources())?;
+        self.light_checks
+            .get(..checkpoint.drained_checks)
+            .context("invalid postprocessing light checkpoint")?;
+        let prior = self
+            .light_section_statuses
+            .get(..checkpoint.drained_statuses)
+            .context("invalid section light checkpoint")?;
+        let queued = checkpoint
+            .queued
+            .as_deref()
+            .context("queued postprocessing light history is missing")?;
+        let mut sections = origin.sections.clone();
+        origin.update_sections(&mut sections, prior)?;
+        ensure!(
+            queued.data_sections() == &sections
+                && queued.active_chunks() == &origin.active
+                && queued.snapshot().contains_visible_snapshot(&checkpoint.visible),
+            "postprocessing light checkpoint differs"
+        );
+        Ok(queued.snapshot())
+    }
+
     /// The private queues accumulated by completed callbacks so far.
     pub fn ticks(&self) -> &RegionTicks {
         &self.region.ticks
@@ -3901,7 +3992,12 @@ impl GeneratedPostprocessing {
     /// a light drain occurs, queued checks do not alter published light. A
     /// caller must additionally bind the guard to the same captured engine.
     pub fn creature_spawn_terrain_guard(&self) -> Option<super::GeneratedCreatureTerrainGuard> {
-        if self.failed || self.light_checkpoint.is_some() {
+        if self.failed
+            || self
+                .light_checkpoint
+                .as_ref()
+                .is_some_and(|checkpoint| !checkpoint.is_undrained_observed_baseline(&self.source))
+        {
             return None;
         }
         let mut changed_heights = BTreeMap::new();

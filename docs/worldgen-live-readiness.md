@@ -104,8 +104,12 @@ Java 26.3과 비교했다. 생성된 월드를 실험 플레이로 다시 열었
 전 대기열과 등록 상태를 보존하며, 다른 대기열이나 잘못된 섹션 이력이 들어오면
 원본을 유지하고 중단한다. 인접 청크의 버섯 특징이 경계에 놓인 횃불의 제거 전,
 조명 처리 전과 처리 후에 읽는 밝기와 배치 판단을 하늘빛·저장 조명 유무의 네
-조건으로 Java 26.3과 비교했다. 특징의 블록 변경은 기존에 검증된 조명 불변 쓰기만
-합친다. 실제 버섯 배치처럼 아직 부수효과를 합칠 수 없는 변경은 계속 거부하며,
+조건으로 Java 26.3과 비교한다. 변환된 `FULL` 청크에서 공기를 빨간색 또는 갈색
+버섯으로 바꾸는 특징은 높이맵과 섹션 상태를 유지하고, 갈색 버섯의 조명 검사를
+대기열에 기록한다. 조명이 실제로 처리되기 전에는 이전 밝기를 유지한다. Java의
+실제 `LevelChunk`를 사용해 버섯 색, 빈 섹션 여부, 연속 배치, 하늘빛과 저장 조명
+유무의 32가지 조합에서 높이맵과 25개 청크의 조명 배열을 비교했다. 다른 원본
+블록의 교체와 미변환 청크의 버섯 변경 등 확인되지 않은 효과는 계속 거부하며,
 라이브 청크 반영과 저장까지 완료된 것은 아니다.
 현재 작업 트리에서 구조물을 켠 시드 `1`의 초기 월드를 다시 생성해 임시 저장한
 35개 청크와 구조물 시작점 2개·참조 항목 26개를 검사했고, 플레이 세션으로 다시
@@ -952,6 +956,7 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin nativ
 
 ```powershell
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib section_postprocessing_feature_light_matches_java -- --ignored
+cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib converted_mushroom_writes_match_java -- --ignored
 ```
 
 `converted_feature_input_heightmaps_match_java`는 설치된 26.3과 Java 25를 사용해

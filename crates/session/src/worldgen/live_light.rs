@@ -287,9 +287,11 @@ impl QueuedGenerationLightEngine {
         Ok(rebound)
     }
 
-    /// Continue an observed revision across validated feature writes that did
-    /// not enqueue a light task. Light-changing callbacks are limited to the
-    /// previously proven, uninitialized arrivals held by this engine.
+    /// Continue an observed revision across validated terrain-baseline writes
+    /// that did not enqueue a light task. Light-changing baseline callbacks
+    /// are limited to previously proven, uninitialized arrivals. Converted
+    /// chunk writes and their pending light tasks remain in the separate
+    /// postprocessing history and are not drained by this method.
     pub fn rebase_after_features_without_light_tasks(
         &self,
         proof: &super::GeneratedNoLightTaskFeatureProof,

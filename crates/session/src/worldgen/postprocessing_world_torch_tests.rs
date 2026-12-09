@@ -423,7 +423,7 @@ fn last_torch_removal_records_section_and_light_changes() -> Result<()> {
     Ok(())
 }
 
-fn visible_light_rows(
+pub(super) fn visible_light_rows(
     light: &VisibleLightSnapshot,
     queued: Option<&native_world::generation_light::QueuedSectionLightTracker>,
     stage: &str,

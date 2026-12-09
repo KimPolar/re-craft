@@ -2511,6 +2511,7 @@ fn minecart_candidate_validation_preserves_order_and_rejects_conflicts() -> Resu
             &no_chunks,
             &no_chunks,
             &mut fixture_state,
+            false,
             Some(checks),
         )?;
     assert_eq!(
@@ -2541,6 +2542,7 @@ fn minecart_candidate_validation_preserves_order_and_rejects_conflicts() -> Resu
                 &no_chunks,
                 &no_chunks,
                 &mut fixture_state,
+                false,
                 Some(super::FeatureMinecartChecks {
                     allowed: &allowed,
                     known_ids: &conflict,
@@ -2556,6 +2558,7 @@ fn minecart_candidate_validation_preserves_order_and_rejects_conflicts() -> Resu
                 &allowed,
                 &no_chunks,
                 &mut fixture_state,
+                false,
                 Some(checks),
             )
             .is_err()

@@ -733,10 +733,11 @@ pub struct GeneratedLightInvariantFeatureProof {
     pub(super) changed_protochunks: BTreeSet<ChunkPos>,
 }
 
-/// Evidence for feature effects that require no new light task. In addition
-/// to light-invariant writes, this can include explicitly validated writes to
-/// newly generated protochunks before light initialization. The originating
-/// observed light engine must independently validate those protochunks.
+/// Evidence for terrain changes that require no new light task in the
+/// returned terrain baseline. Converted chunk changes remain in the separate
+/// postprocessing history, including any pending light callbacks. This can
+/// include explicitly validated writes to newly generated protochunks before
+/// light initialization; the observed engine must validate those separately.
 pub struct GeneratedNoLightTaskFeatureProof {
     pub(super) before: Arc<World>,
     pub(super) after: Arc<World>,
@@ -1204,6 +1205,7 @@ impl CapturedPostprocessingFeatureInput {
             light_only,
             unlit_arrivals,
             classify,
+            false,
             None,
         )
     }
@@ -1216,6 +1218,7 @@ impl CapturedPostprocessingFeatureInput {
         light_only: &BTreeSet<ChunkPos>,
         unlit_arrivals: &BTreeSet<ChunkPos>,
         classify: &mut impl FnMut(&BlockState) -> Option<(bool, bool)>,
+        record_converted_mushroom_light: bool,
         minecarts: Option<FeatureMinecartChecks<'_>>,
     ) -> Result<(
         super::CarvedTerrainWorld,
@@ -1497,6 +1500,8 @@ impl CapturedPostprocessingFeatureInput {
         let mut changed_protochunks = BTreeSet::new();
         let mut unlit_callbacks = BTreeSet::new();
         let mut section_counts = BTreeMap::new();
+        let mut feature_light_checks = Vec::new();
+        let mut feature_light_statuses = Vec::new();
         for write in combined.into_iter().skip(stage.edits.len()) {
             let [x, _, z] = write.position;
             let position = ChunkPos {
@@ -1594,6 +1599,29 @@ impl CapturedPostprocessingFeatureInput {
                     )
                 )
                 && native_world::block_light::skips_light_check_for_edit(old, new) == Some(true);
+            // WorldGenRegion delegates these writes to LevelChunk.
+            // Both mushroom onPlace and air removal callbacks are inert; the
+            // section status and light check must still be recorded below.
+            let mushroom_write = record_converted_mushroom_light
+                && write.converted
+                && matches!(
+                    old.name.as_str(),
+                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                )
+                && old.properties.is_empty()
+                && matches!(
+                    new.name.as_str(),
+                    "minecraft:brown_mushroom" | "minecraft:red_mushroom"
+                )
+                && new.properties.is_empty()
+                && matches!(
+                    write.kind,
+                    CapturedGenerationWriteKind::Feature(
+                        super::CapturedFeatureWriteKind::ChunkSetBlock
+                    )
+                )
+                && native_world::block_light::skips_light_check_for_edit(old, new)
+                    == Some(new.name == "minecraft:red_mushroom");
             let unlit_liquid_write = !write.converted
                 && unlit_arrivals.contains(&position)
                 && known_solid
@@ -1724,6 +1752,7 @@ impl CapturedPostprocessingFeatureInput {
             if unlit_cave_air_write
                 || unlit_air_variant_write
                 || dry_spike_write
+                || mushroom_write
                 || unlit_lichen_write
                 || unlit_cobweb_write
                 || unlit_spawner_write
@@ -1764,6 +1793,16 @@ impl CapturedPostprocessingFeatureInput {
                         "feature would empty an unlit protochunk section"
                     );
                     *count -= 1;
+                } else if mushroom_write {
+                    ensure!(*count < 4096, "feature section is already full");
+                    if *count == 0 {
+                        feature_light_statuses.push((position, i32::from(section_y), true));
+                    }
+                    *count += 1;
+                    if new.name == "minecraft:brown_mushroom" {
+                        let [x, y, z] = write.position;
+                        feature_light_checks.push(BlockPosition { x, y, z });
+                    }
                 } else if dry_spike_write
                     || unlit_lichen_write
                     || unlit_cobweb_write
@@ -1787,6 +1826,7 @@ impl CapturedPostprocessingFeatureInput {
                     || waterlogged_spike_write
                     || water_aquatic_write
                     || dry_spike_write
+                    || mushroom_write
                     || lichen_face_write
                     || unlit_write
                     || matches!(
@@ -1814,6 +1854,7 @@ impl CapturedPostprocessingFeatureInput {
                 }) && (old_air == new_air
                     || (unlit_cave_air_write && !old_air && new_air)
                     || ((dry_spike_write
+                        || mushroom_write
                         || unlit_lichen_write
                         || unlit_cobweb_write
                         || unlit_spawner_write)
@@ -1825,11 +1866,13 @@ impl CapturedPostprocessingFeatureInput {
                         || ((unlit_lichen_write || unlit_cobweb_write || unlit_spawner_write)
                             && !new_air))
                     && native_world::block_light::same_light_behavior(old, new)
-                        == Some(
+                        == Some(if mushroom_write {
+                            new.name == "minecraft:red_mushroom"
+                        } else {
                             !unlit_write
                                 || unlit_air_variant_write
                                 || (unlit_spawner_write && !old_air)
-                        )
+                        })
                     && native_world::poi::change(old, new).is_none(),
                 "feature transition needs light, POI or block-entity reconciliation"
             );
@@ -2087,6 +2130,8 @@ impl CapturedPostprocessingFeatureInput {
             result.edits.push(BlockPosition { x, y, z });
             result.edit_states.push((write.before, write.after));
         }
+        result.light_checks.extend(feature_light_checks);
+        result.light_section_statuses.extend(feature_light_statuses);
         result.read_chunks.borrow_mut().extend(
             before
                 .chunks
@@ -2428,7 +2473,10 @@ impl CapturedPostprocessingFeatureInput {
     /// heightmap priming. The returned proof lets the caller validate earlier
     /// spawn and heightmap revisions against the new terrain. Scheduling,
     /// structure placement and the real light-event order remain the caller's
-    /// responsibility; failures leave the source terrain and pass untouched.
+    /// responsibility. Converted mushroom writes may add pending light tasks
+    /// to the returned postprocessing stage. The returned engine remains at
+    /// its earlier revision; callers must explicitly drain the stage before
+    /// reading the newer light. Failures leave both inputs untouched.
     pub fn execute_prepared_with_observed_light_and_proof(
         self,
         terrain: &super::CarvedTerrainWorld,
@@ -2835,6 +2883,7 @@ impl CapturedPostprocessingFeatureInput {
                 &light_only,
                 arrivals,
                 classify,
+                true,
                 minecarts,
             )?;
         // Retain the original generation dependencies, including any biome
@@ -2848,7 +2897,8 @@ impl CapturedPostprocessingFeatureInput {
         let rebound =
             engine.rebase_after_features_without_light_tasks(&proof, terrain, &next_terrain)?;
         if stage.light_checkpoint.is_none()
-            && (!stage.light_section_statuses.is_empty() || !stage.light_checks.is_empty())
+            && (!next_stage.light_section_statuses.is_empty()
+                || !next_stage.light_checks.is_empty())
         {
             // The feature observed the old visible revision while section
             // callbacks were still pending. Bind that exact engine history

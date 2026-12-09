@@ -4867,6 +4867,12 @@ impl DecorationRegion<'_> {
                     Some(true)
                 } else if is_air(block) {
                     Some(false)
+                } else if matches!(
+                    block.name.as_str(),
+                    "minecraft:brown_mushroom" | "minecraft:red_mushroom"
+                ) && block.properties.is_empty()
+                {
+                    Some(false)
                 } else {
                     self.template_registry
                         .and_then(|registry| registry.has_block_entity(&block.name))

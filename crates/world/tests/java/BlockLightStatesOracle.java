@@ -47,6 +47,10 @@ public class BlockLightStatesOracle {
                 entry.addProperty("opacity", state.getLightDampening());
                 entry.addProperty("emission", state.getLightEmission());
                 entry.addProperty("shaped", state.useShapeForLightOcclusion());
+                if (name.equals("minecraft:brown_mushroom") || name.equals("minecraft:red_mushroom")) {
+                    entry.addProperty("diff_air", LightEngine.hasDifferentLightProperties(
+                        net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), state));
+                }
                 if (name.equals("minecraft:redstone_lamp")) {
                     var property = net.minecraft.world.level.block.state.properties.BlockStateProperties.LIT;
                     var lamp = net.minecraft.world.level.block.Blocks.REDSTONE_LAMP.defaultBlockState();

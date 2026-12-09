@@ -938,6 +938,8 @@ pub fn skips_light_check_for_edit(a: &BlockState, b: &BlockState) -> Option<bool
                 | "minecraft:kelp_plant"
                 | "minecraft:cauldron"
                 | "minecraft:potted_red_mushroom"
+                | "minecraft:brown_mushroom"
+                | "minecraft:red_mushroom"
                 | "minecraft:cave_vines"
                 | "minecraft:cave_vines_plant"
                 | "minecraft:stone"
@@ -2393,6 +2395,19 @@ mod tests {
             None
         );
         let air = state("air", None);
+        assert_eq!(
+            skips_light_check_for_edit(&air, &state("red_mushroom", None)),
+            Some(true)
+        );
+        assert_eq!(
+            skips_light_check_for_edit(&air, &state("brown_mushroom", None)),
+            Some(false)
+        );
+        let mut invalid_mushroom = state("red_mushroom", None);
+        invalid_mushroom
+            .properties
+            .insert("invalid".into(), "true".into());
+        assert_eq!(skips_light_check_for_edit(&air, &invalid_mushroom), None);
         for color in [
             "white",
             "orange",
@@ -3208,6 +3223,16 @@ mod tests {
                     "minecraft:dirt_path" | "minecraft:farmland" | "minecraft:snow"
                 );
             assert_eq!(row["shaped"], shaped, "{s:?}");
+            if matches!(
+                s.name.as_str(),
+                "minecraft:brown_mushroom" | "minecraft:red_mushroom"
+            ) {
+                assert_eq!(
+                    row["diff_air"].as_bool(),
+                    skips_light_check_for_edit(&state("air", None), &s).map(|skip| !skip),
+                    "{s:?}"
+                );
+            }
             if s.name == "minecraft:redstone_lamp" {
                 for (key, original) in [
                     ("diff_air", state("air", None)),

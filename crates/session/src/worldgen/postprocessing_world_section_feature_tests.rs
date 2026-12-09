@@ -21,6 +21,14 @@ use super::super::{
 
 const TARGET: [i32; 3] = [16, 8, 8];
 
+#[cfg(target_os = "windows")]
+fn assert_trace_matches(rust: &[String], java: &[String], case: &str) {
+    assert_eq!(rust.len(), java.len(), "{case}: row count differs");
+    if let Some(index) = rust.iter().zip(java).position(|(a, b)| a != b) {
+        assert_eq!(rust[index], java[index], "{case}: row {index}");
+    }
+}
+
 struct FeatureData;
 
 impl ResourceProvider for FeatureData {
@@ -74,6 +82,7 @@ fn registry() -> BTreeSet<String> {
         "torch",
         "glass",
         "brown_mushroom",
+        "red_mushroom",
     ]
     .into_iter()
     .map(|name| format!("minecraft:{name}"))
@@ -90,7 +99,8 @@ fn classify(state: &BlockState) -> Option<(bool, bool)> {
         | "minecraft:diamond_ore"
         | "minecraft:torch"
         | "minecraft:glass"
-        | "minecraft:brown_mushroom" => Some((false, false)),
+        | "minecraft:brown_mushroom"
+        | "minecraft:red_mushroom" => Some((false, false)),
         _ => None,
     }
 }
@@ -99,6 +109,7 @@ fn fixture(
     sky: bool,
     saved: bool,
     keep_center_nonempty: bool,
+    east_support: bool,
 ) -> Result<(
     CarvedTerrainWorld,
     GeneratedPostprocessing,
@@ -149,7 +160,9 @@ fn fixture(
         }
     }
     world.set_block_id(15, 8, 8, torch)?;
-    world.set_block_id(16, 7, 8, stone)?;
+    if east_support {
+        world.set_block_id(16, 7, 8, stone)?;
+    }
     if keep_center_nonempty {
         world.set_block_id(0, 0, 0, stone)?;
     }
@@ -189,8 +202,10 @@ fn fixture(
     );
     let mut east_maps = super::tests::fixture_maps(0);
     let mut east_heights = [[0; 256]; 4];
-    for map in &mut east_heights {
-        map[8 * 16] = 8;
+    if east_support {
+        for map in &mut east_heights {
+            map[8 * 16] = 8;
+        }
     }
     east_maps.replace_first_available(&east_heights)?;
     stage.register_retry_neighbor(
@@ -249,7 +264,10 @@ fn fixture(
             });
         }
     }
-    for position in [center, east] {
+    for position in [center, east]
+        .into_iter()
+        .filter(|pos| *pos != east || east_support)
+    {
         events.push(QueuedLightEvent::SectionStatus {
             position,
             section_y: 0,
@@ -338,11 +356,9 @@ fn sample(
     ))
 }
 
-fn section_feature_trace(
-    sky: bool,
-    saved: bool,
-    game_registry: Option<&native_resources::block_registry::GeneratedBlockRegistry>,
-) -> Result<Vec<String>> {
+fn with_prepared<T>(
+    run: impl FnOnce(&super::super::PreparedDecoration<'_, '_>) -> Result<T>,
+) -> Result<T> {
     let plains = ResourceId::parse("minecraft:plains")?;
     let schedule = FeatureSchedule::load(&mut FeatureData, &[plains.clone()], &BTreeSet::new())?;
     let mut biomes = super::super::BiomeNeighborhood::new(42, 0, 16)?;
@@ -383,20 +399,29 @@ fn section_feature_trace(
             })
         },
     )?;
-    let (terrain, original, engine) = fixture(sky, saved, false)?;
+    run(&prepared)
+}
+
+fn section_feature_trace(
+    sky: bool,
+    saved: bool,
+    game_registry: Option<&native_resources::block_registry::GeneratedBlockRegistry>,
+) -> Result<Vec<String>> {
+    with_prepared(|prepared| section_feature_trace_with(sky, saved, game_registry, prepared))
+}
+
+fn section_feature_trace_with(
+    sky: bool,
+    saved: bool,
+    game_registry: Option<&native_resources::block_registry::GeneratedBlockRegistry>,
+    prepared: &super::super::PreparedDecoration<'_, '_>,
+) -> Result<Vec<String>> {
+    let (terrain, original, engine) = fixture(sky, saved, false, true)?;
     let center = ChunkPos { x: 0, z: 0 };
     let before_world = Arc::clone(&terrain.world);
     let mut lines = Vec::new();
     let mut before = terrain.captured_postprocessing_feature_input(&original)?;
-    lines.push(
-        sample(
-            &mut before,
-            &prepared,
-            engine.tracker().snapshot(),
-            "before",
-        )?
-        .0,
-    );
+    lines.push(sample(&mut before, prepared, engine.tracker().snapshot(), "before")?.0);
 
     let mut pending = original.clone();
     assert!(matches!(
@@ -408,7 +433,7 @@ fn section_feature_trace(
     let mut pending_input = terrain.captured_postprocessing_feature_input(&pending)?;
     let (pending_line, pending_placed) = sample(
         &mut pending_input,
-        &prepared,
+        prepared,
         engine.tracker().snapshot(),
         "pending",
     )?;
@@ -417,7 +442,7 @@ fn section_feature_trace(
     let (after, mut processed, rebound, placements) = terrain
         .execute_postprocessing_features_with_observed_light_using(
             &pending,
-            &prepared,
+            prepared,
             false,
             &engine,
             &mut classify,
@@ -481,23 +506,72 @@ fn section_feature_trace(
     let mut drained_input = terrain.captured_postprocessing_feature_input(&immediate)?;
     let drained_light = immediate.observed_feature_light(&engine)?;
     let (drained_line, drained_placed) =
-        sample(&mut drained_input, &prepared, drained_light, "drained")?;
+        sample(&mut drained_input, prepared, drained_light, "drained")?;
     lines.push(drained_line);
     let outcome = terrain.execute_postprocessing_features_with_observed_light_using(
         &immediate,
-        &prepared,
+        prepared,
         false,
         &engine,
         &mut classify,
     );
-    if drained_placed {
-        assert!(
-            outcome.is_err(),
-            "mushroom callbacks are not yet reconciled"
-        );
-    } else {
-        assert_eq!(outcome?.3, [false]);
-    }
+    let (mushroom_terrain, mut mushroom_stage, mushroom_engine, placements) = outcome?;
+    assert_eq!(placements, [drained_placed]);
+    assert_eq!(
+        mushroom_stage
+            .world
+            .block(TARGET[0], TARGET[1], TARGET[2])
+            .unwrap()
+            .name,
+        if drained_placed {
+            "minecraft:brown_mushroom"
+        } else {
+            "minecraft:air"
+        }
+    );
+    assert_eq!(
+        mushroom_stage.light_checks.len(),
+        immediate.light_checks.len() + usize::from(drained_placed)
+    );
+    assert_eq!(
+        mushroom_stage.light_section_statuses,
+        immediate.light_section_statuses
+    );
+    assert_eq!(
+        mushroom_stage
+            .light_checkpoint
+            .as_ref()
+            .unwrap()
+            .drained_checks,
+        immediate.light_checks.len()
+    );
+    assert!(mushroom_stage.observed_feature_light(&mushroom_engine)? == drained_light);
+    assert_eq!(
+        drain(
+            &mushroom_terrain,
+            &mut mushroom_stage,
+            &mushroom_engine,
+            game_registry
+        )?,
+        drained_placed
+    );
+    let final_light = mushroom_stage.light_checkpoint.as_ref().unwrap();
+    lines.push(format!(
+        "P {drained_placed} {} {} {}",
+        if drained_placed {
+            "minecraft:brown_mushroom"
+        } else {
+            "minecraft:air"
+        },
+        usize::from(drained_placed),
+        0,
+    ));
+    lines.extend(super::torch_shape_tests::visible_light_rows(
+        &final_light.visible,
+        final_light.queued.as_deref(),
+        "mushroom",
+        sky,
+    ));
 
     let mut changed = engine.clone();
     changed
@@ -512,7 +586,7 @@ fn section_feature_trace(
     let error = terrain
         .execute_postprocessing_features_with_observed_light_using(
             &immediate,
-            &prepared,
+            prepared,
             false,
             &changed,
             &mut classify,
@@ -526,7 +600,7 @@ fn section_feature_trace(
         terrain
             .execute_postprocessing_features_with_observed_light_using(
                 &invalid,
-                &prepared,
+                prepared,
                 false,
                 &engine,
                 &mut classify,
@@ -552,7 +626,7 @@ fn section_feature_trace(
     let error = terrain
         .execute_postprocessing_features_with_observed_light_using(
             &wrong_section,
-            &prepared,
+            prepared,
             false,
             &engine,
             &mut classify,
@@ -639,7 +713,7 @@ fn section_feature_trace(
         .execute_with_observed_light_using(
             &next,
             &resumed,
-            &prepared,
+            prepared,
             false,
             &rebound,
             &mut classify,
@@ -676,7 +750,7 @@ fn section_feature_trace(
 
     // The same baseline is needed when a block check is pending but another
     // block keeps the section allocated.
-    let (check_terrain, mut check_stage, check_engine) = fixture(sky, saved, true)?;
+    let (check_terrain, mut check_stage, check_engine) = fixture(sky, saved, true, true)?;
     assert!(matches!(
         check_stage.try_poll(center, 1)?,
         PostprocessingAttempt::Progress { .. }
@@ -686,7 +760,7 @@ fn section_feature_trace(
     let (check_after, mut checked, check_rebound, placements) = check_terrain
         .execute_postprocessing_features_with_observed_light_using(
             &check_stage,
-            &prepared,
+            prepared,
             false,
             &check_engine,
             &mut classify,
@@ -712,8 +786,205 @@ fn feature_reads_observed_light_across_postprocessing_drains() -> Result<()> {
     for sky in [false, true] {
         for saved in [false, true] {
             let trace = section_feature_trace(sky, saved, None)?;
-            assert_eq!(trace.len(), 3);
+            assert!(trace.len() > 3);
             assert_eq!(trace[0].replace("before", "pending"), trace[1]);
+        }
+    }
+    Ok(())
+}
+
+fn section_mushroom_write_trace(
+    sky: bool,
+    saved: bool,
+    empty: bool,
+    red: bool,
+    two: bool,
+    game_registry: Option<&native_resources::block_registry::GeneratedBlockRegistry>,
+) -> Result<Vec<String>> {
+    with_prepared(|prepared| {
+        let (terrain, stage, engine) = fixture(sky, saved, false, !empty)?;
+        let original_world = Arc::clone(&stage.world);
+        let east = ChunkPos { x: 1, z: 0 };
+        let tags = OreBlockTags::load(&mut FeatureData, &registry(), &BTreeSet::new())?;
+        let height_tags = HeightmapTags::load(&mut FeatureData, &registry())?;
+        let name = if red {
+            "minecraft:red_mushroom"
+        } else {
+            "minecraft:brown_mushroom"
+        };
+        let mushroom = BlockState {
+            name: name.into(),
+            properties: BTreeMap::new(),
+        };
+        let input = terrain.captured_postprocessing_feature_input(&stage)?;
+        let (next, mut changed, rebound, (), _) = input.execute_with_observed_light_using(
+            &terrain,
+            &stage,
+            prepared,
+            false,
+            &engine,
+            &mut classify,
+            None,
+            |input, _| {
+                let mut region =
+                    input.decoration_region(&tags, &height_tags, BTreeSet::from([east]))?;
+                region.set_proto_block_for_test(TARGET, &mushroom)?;
+                if two {
+                    region.set_proto_block_for_test([17, 8, 8], &mushroom)?;
+                }
+                region.finish()?;
+                Ok(())
+            },
+        )?;
+        let writes = if two { 2 } else { 1 };
+        assert_eq!(changed.light_checks.len(), if red { 0 } else { writes });
+        assert_eq!(changed.light_section_statuses.len(), usize::from(empty));
+        assert_eq!(changed.edits.len(), writes);
+        assert_eq!(stage.world.block(16, 8, 8).unwrap().name, "minecraft:air");
+        assert!(Arc::ptr_eq(&stage.world, &original_world));
+        assert_eq!(next.world.block(16, 8, 8).unwrap().name, "minecraft:air");
+        let heights = changed
+            .heightmaps
+            .get(&east)
+            .context("heightmaps missing")?;
+        let a = heights.first_available_heights(16, 8);
+        let b = heights.first_available_heights(17, 8);
+        let mut lines = vec![format!(
+            "P {name} {} {} {} {} {} {} {} {} {} {}",
+            if red { 0 } else { writes },
+            usize::from(empty),
+            a[0],
+            a[1],
+            a[2],
+            a[3],
+            b[0],
+            b[1],
+            b[2],
+            b[3]
+        )];
+        assert_eq!(
+            drain(&next, &mut changed, &rebound, game_registry)?,
+            !red || empty
+        );
+        let (visible, queued) = if let Some(checkpoint) = &changed.light_checkpoint {
+            (&checkpoint.visible, checkpoint.queued.as_deref())
+        } else {
+            (rebound.tracker().snapshot(), Some(rebound.tracker()))
+        };
+        lines.extend(super::torch_shape_tests::visible_light_rows(
+            visible, queued, "write", sky,
+        ));
+        Ok(lines)
+    })
+}
+
+#[test]
+fn converted_mushroom_writes_record_checks_and_section_statuses() -> Result<()> {
+    for empty in [false, true] {
+        for red in [false, true] {
+            for two in [false, true] {
+                let rows = section_mushroom_write_trace(false, false, empty, red, two, None)?;
+                assert!(rows.len() > 1);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unsupported_mushroom_transition_rolls_back_prior_writes() -> Result<()> {
+    with_prepared(|prepared| {
+        let (terrain, stage, engine) = fixture(false, false, false, true)?;
+        let before = Arc::clone(&stage.world);
+        let east = ChunkPos { x: 1, z: 0 };
+        let tags = OreBlockTags::load(&mut FeatureData, &registry(), &BTreeSet::new())?;
+        let height_tags = HeightmapTags::load(&mut FeatureData, &registry())?;
+        let mushroom = BlockState {
+            name: "minecraft:brown_mushroom".into(),
+            properties: BTreeMap::new(),
+        };
+        let input = terrain.captured_postprocessing_feature_input(&stage)?;
+        let result = input.execute_with_observed_light_using(
+            &terrain,
+            &stage,
+            prepared,
+            false,
+            &engine,
+            &mut classify,
+            None,
+            |input, _| {
+                let mut region =
+                    input.decoration_region(&tags, &height_tags, BTreeSet::from([east]))?;
+                region.set_proto_block_for_test(TARGET, &mushroom)?;
+                // Replacing the stone support is outside the reconciled subset.
+                region.set_proto_block_for_test([16, 7, 8], &mushroom)?;
+                region.finish()?;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(Arc::ptr_eq(&stage.world, &before));
+        assert!(Arc::ptr_eq(&terrain.world, &before));
+        assert!(stage.edits.is_empty() && stage.light_checks.is_empty());
+        assert!(stage.light_section_statuses.is_empty());
+        assert_eq!(stage.world.block(16, 8, 8).unwrap().name, "minecraft:air");
+        assert_eq!(stage.world.block(16, 7, 8).unwrap().name, "minecraft:stone");
+        engine.verify_terrain(&terrain)?;
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn converted_mushroom_writes_match_java() -> Result<()> {
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let mut resources = native_resources::packs::ResourceStack::open(&game)?;
+    let registry = resources.vanilla_generated_block_registry()?;
+    for sky in [false, true] {
+        for saved in [false, true] {
+            for empty in [false, true] {
+                for red in [false, true] {
+                    for two in [false, true] {
+                        let mut args = vec!["write"];
+                        if !sky {
+                            args.push("no-sky");
+                        }
+                        if saved {
+                            args.push("saved");
+                        }
+                        if empty {
+                            args.push("empty-east");
+                        }
+                        if red {
+                            args.push("red");
+                        }
+                        if two {
+                            args.push("two");
+                        }
+                        let java = super::tests::java_results_with_args(
+                            "GeneratedTorchSectionLightOracle",
+                            include_str!("../../tests/java/GeneratedTorchSectionLightOracle.java"),
+                            &args,
+                        );
+                        let rust = section_mushroom_write_trace(
+                            sky,
+                            saved,
+                            empty,
+                            red,
+                            two,
+                            Some(&registry),
+                        )?;
+                        assert_trace_matches(
+                            &rust,
+                            &java,
+                            &format!("sky={sky} saved={saved} empty={empty} red={red} two={two}"),
+                        );
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -742,10 +1013,10 @@ fn section_postprocessing_feature_light_matches_java() -> Result<()> {
                 include_str!("../../tests/java/GeneratedTorchSectionLightOracle.java"),
                 &args,
             );
-            assert_eq!(
-                section_feature_trace(sky, saved, Some(&registry))?,
-                java,
-                "sky={sky} saved={saved}"
+            assert_trace_matches(
+                &section_feature_trace(sky, saved, Some(&registry))?,
+                &java,
+                &format!("sky={sky} saved={saved}"),
             );
         }
     }

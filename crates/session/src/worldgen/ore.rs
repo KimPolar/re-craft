@@ -25,6 +25,7 @@ use native_resources::{
     ore_feature::{ConfiguredOre, OreBlockTags, OreVein, OreVeinWorld, OreWorld},
     packs::{ResourceId, ResourceProvider},
     placed_feature::{PlacedFeature, PlacementEnvironment},
+    random_neighbor_spread::{NeighborSpreadWorld, RandomNeighborSpread},
     root_system_feature::{RootSystemFeature, RootSystemWorld},
     simple_block_feature::{SimpleBlockFeature, SimpleBlockWorld},
     speleothem::{SpeleothemClusterFeature, SpeleothemFeature},
@@ -937,6 +938,7 @@ enum ConfiguredDecoration {
     Disk(DiskFeature<BlockState>),
     Pile(BlockPileFeature<BlockState>),
     Simple(SimpleBlockFeature<BlockState>),
+    NeighborSpread(RandomNeighborSpread<BlockState>),
     Spring(SpringFeature<BlockState>),
     Magma(UnderwaterMagma<BlockState>),
     Speleothem(SpeleothemClusterFeature<BlockState>),
@@ -996,6 +998,7 @@ impl ConfiguredDecoration {
             Self::Disk(v) => v.required_blocks(),
             Self::Pile(v) => v.required_blocks(),
             Self::Simple(v) => v.required_blocks(),
+            Self::NeighborSpread(v) => v.required_blocks(),
             Self::Spring(v) => v.required_blocks(),
             Self::Speleothem(v) => v.required_blocks(),
             Self::SingleSpeleothem(v) => v.blocks.required_blocks(),
@@ -1059,6 +1062,7 @@ impl ConfiguredDecoration {
             Self::Disk(v) => v.needs_survival(name),
             Self::Pile(v) => v.needs_survival(name),
             Self::Simple(v) => v.needs_survival(name),
+            Self::NeighborSpread(v) => v.needs_survival(name),
             Self::Column(v) => v.needs_survival(name),
             Self::Lake(v) => v.needs_survival(name),
             Self::Geode(v) => v.needs_survival(name),
@@ -1232,6 +1236,9 @@ impl ConfiguredDecoration {
             )?)),
             ("minecraft", "simple_block") => Ok(Self::Simple(
                 SimpleBlockFeature::decode_with_resources(provider, value, resolve)?,
+            )),
+            ("minecraft", "random_neighbor_spread") => Ok(Self::NeighborSpread(
+                RandomNeighborSpread::decode(provider, value, resolve)?,
             )),
             ("minecraft", "spring_feature") => {
                 Ok(Self::Spring(SpringFeature::decode(value, resolve)?))
@@ -1407,6 +1414,7 @@ impl ConfiguredDecoration {
             Self::Pile(v) => v.required_tags(),
             Self::Spring(v) => v.required_tags(),
             Self::Magma(_) => BTreeSet::new(),
+            Self::NeighborSpread(v) => v.required_tags(),
             Self::Speleothem(v) => v.required_tags(),
             Self::SingleSpeleothem(v) => v.blocks.required_tags(),
             Self::Column(v) => v.required_tags(),
@@ -1518,6 +1526,7 @@ impl ConfiguredDecoration {
             Self::Disk(v) => v.place(world, random, pos),
             Self::Pile(v) => v.place(world, random, pos),
             Self::Simple(v) => v.place(world, random, pos),
+            Self::NeighborSpread(v) => v.place(world, random, pos),
             Self::Spring(v) => v.place(world, pos),
             Self::Magma(v) => v.place(world, random, pos),
             Self::Speleothem(v) => speleothem::place_cluster(world, v, random, pos),
@@ -5177,7 +5186,10 @@ impl OreWorld for DecorationRegion<'_> {
         self.read(p)
     }
     fn block_is(&mut self, state: &BlockState, id: &ResourceId) -> Result<bool> {
-        Ok(state.name == format!("{}:{}", id.namespace, id.path))
+        Ok(state
+            .name
+            .split_once(':')
+            .is_some_and(|(namespace, path)| namespace == id.namespace && path == id.path))
     }
     fn in_tag(&mut self, state: &BlockState, tag: &ResourceId) -> Result<bool> {
         self.tags.contains(tag, &state.name)
@@ -7553,6 +7565,7 @@ fn disk_safe_solid(name: &str) -> Option<bool> {
         | "minecraft:netherrack"
         | "minecraft:basalt"
         | "minecraft:blackstone"
+        | "minecraft:glowstone"
         | "minecraft:ancient_debris"
         | "minecraft:dirt"
         | "minecraft:grass_block"
@@ -8835,6 +8848,39 @@ impl DecorationRegion<'_> {
             DiskWorld::mark_postprocessing(self, p)?;
         }
         Ok(true)
+    }
+}
+
+impl NeighborSpreadWorld for DecorationRegion<'_> {
+    fn set_spread_block(&mut self, pos: [i32; 3], state: &BlockState) -> Result<bool> {
+        let result = (|| {
+            if !self.writable.contains(&chunk(pos)) {
+                return Ok(false);
+            }
+            ensure!(
+                self.world.chunks.contains_key(&chunk(pos)),
+                "generation block chunk is missing"
+            );
+            if self.is_outside(pos[1]) {
+                return Ok(true);
+            }
+            ensure!(
+                state.name == "minecraft:glowstone" && state.properties.is_empty(),
+                "unsupported neighbor-spread block effects"
+            );
+            let old = self.read(pos)?;
+            ensure!(
+                (is_air(&old) || old.name == "minecraft:glowstone")
+                    && old.properties.is_empty(),
+                "unsupported neighbor-spread source effects"
+            );
+            self.set_proto_block(pos, state)?;
+            Ok(true)
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
     }
 }
 
@@ -28520,6 +28566,40 @@ mod tests {
                     "minecraft:cactus_flower"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn neighbor_spread_limits_writes_and_rolls_back_unknown_effects() {
+        let center = ChunkPos { x: 0, z: 0 };
+        let glowstone = state("glowstone");
+        let (mut terrain, tags, _, _) = fixture();
+        let mut registry = batch_registry();
+        registry.insert("minecraft:glowstone".into());
+        let motion = HeightmapTags::load(&mut Data, &registry).unwrap();
+        let mut region = terrain
+            .decoration_region(&tags, &motion, BTreeSet::from([center]))
+            .unwrap();
+        assert!(region.set_spread_block([8, 8, 8], &glowstone).unwrap());
+        assert!(!region.set_spread_block([24, 8, 8], &glowstone).unwrap());
+        region.finish().unwrap();
+        assert_eq!(terrain.snapshot().block(8, 8, 8).unwrap(), &glowstone);
+        assert_eq!(
+            terrain.snapshot().block(24, 8, 8).unwrap().name,
+            "minecraft:air"
+        );
+
+        for (pos, replacement) in [
+            ([8, 7, 8], glowstone.clone()),
+            ([8, 8, 9], state("stone")),
+        ] {
+            let before = terrain.snapshot();
+            let mut region = terrain
+                .decoration_region(&tags, &motion, BTreeSet::from([center]))
+                .unwrap();
+            assert!(region.set_spread_block(pos, &replacement).is_err());
+            assert!(region.finish().is_err());
+            assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
         }
     }
 

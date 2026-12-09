@@ -17,6 +17,13 @@ public class BiomeZoomOracle {
         row.add(selected[0]); row.add(selected[1]); row.add(selected[2]); output.add(row);
       }
     }
+    long seed=42, zoom=BiomeManager.obfuscateSeed(seed); int[] selected=new int[3];
+    var manager=new BiomeManager((x,y,z)->{selected[0]=x;selected[1]=y;selected[2]=z;return null;},zoom);
+    for(int x=32;x<48;x++)for(int z=0;z<16;z++)for(int y=54;y<66;y++) {
+      manager.getBiome(x,y,z);
+      var row=new JsonArray();row.add(seed);row.add(zoom);row.add(x);row.add(y);row.add(z);
+      row.add(selected[0]);row.add(selected[1]);row.add(selected[2]);output.add(row);
+    }
     Files.writeString(Path.of(args[0]),new Gson().toJson(output));
   }
 }

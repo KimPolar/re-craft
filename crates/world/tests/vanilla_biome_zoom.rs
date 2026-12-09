@@ -49,7 +49,7 @@ fn biome_zoom_matches_java() {
         );
     }
     let rows: Vec<Vec<i64>> = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
-    assert_eq!(rows.len(), 3500);
+    assert_eq!(rows.len(), 3500 + 16 * 16 * 12);
     let mut cache = None;
     for row in rows {
         let seed = obfuscate_seed(row[0]);

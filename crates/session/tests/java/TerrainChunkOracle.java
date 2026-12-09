@@ -11,6 +11,7 @@ import net.minecraft.world.level.biome.*;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.*;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.*;
 import net.minecraft.world.level.levelgen.blending.Blender;
 import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
@@ -102,12 +103,24 @@ public class TerrainChunkOracle {
     long seed=Long.parseLong(args[arg+1]);int cx=Integer.parseInt(args[arg+2]),cz=Integer.parseInt(args[arg+3]);
     var random=RandomState.create(registries.lookupOrThrow(Registries.NOISE),seed,settings);
     var resolver=generator.getBiomeSource().createUncachedResolver(random);
-    var biomeManager=new BiomeManager(resolver,BiomeManager.obfuscateSeed(seed));
     var plains=registries.lookupOrThrow(Registries.BIOME).getOrThrow(Biomes.PLAINS);
-    var ids=new IdMapper<Holder<Biome>>();ids.add(plains);
+    var ids=new IdMapper<Holder<Biome>>();registries.lookupOrThrow(Registries.BIOME).listElements().forEach(ids::add);
     var palette=new PalettedContainerFactory(Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),Blocks.AIR.defaultBlockState(),null,Strategy.createForBiomes(ids),plains,null);
     var dim=stem.type().value();var height=LevelHeightAccessor.create(dim.minY(),dim.height());
-    var chunk=new ProtoChunk(new ChunkPos(cx,cz),UpgradeData.EMPTY,height,palette,null);
+    var biomeChunks=new HashMap<ChunkPos,ProtoChunk>();
+    // Match the caller's X-then-Z biome generation order. Surface generation
+    // must read those stored palettes, just like WorldGenRegion's manager.
+    for(int x=cx-1;x<=cx+1;x++)for(int z=cz-1;z<=cz+1;z++) {
+      var pos=new ChunkPos(x,z);var biomeChunk=new ProtoChunk(pos,UpgradeData.EMPTY,height,palette,null);
+      biomeChunk.fillBiomesFromNoise(resolver);biomeChunk.setPersistedStatus(ChunkStatus.BIOMES);biomeChunks.put(pos,biomeChunk);
+    }
+    var biomeManager=new BiomeManager((x,y,z)-> {
+      var pos=new ChunkPos(Math.floorDiv(x,4),Math.floorDiv(z,4));
+      var biomeChunk=biomeChunks.get(pos);
+      if(biomeChunk==null)throw new AssertionError("missing biome chunk "+pos);
+      return biomeChunk.getNoiseBiome(x,y,z);
+    },BiomeManager.obfuscateSeed(seed));
+    var chunk=biomeChunks.get(new ChunkPos(cx,cz));
     var probe=new ProtoChunk(new ChunkPos(cx,cz),UpgradeData.EMPTY,height,palette,null);
     int bx=cx*16,bz=cz*16,lo=dim.minY(),hi=lo+dim.height();
     for(var p:List.of(new BlockPos(bx-1,lo,bz-1),new BlockPos(bx,lo+15,bz),

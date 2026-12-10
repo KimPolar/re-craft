@@ -714,14 +714,12 @@ struct Frame {
     layer: Option<LayerFrame>,
 }
 
-#[derive(Default)]
 struct LayerFrame {
-    index: i32,
-    attempt: i32,
-    found: bool,
+    positions: std::vec::IntoIter<[i32; 3]>,
 }
-/// A depth-first cursor matching Java's nested placement callbacks. The caller
-/// executes each feature before requesting the next position, using the same RNG.
+/// A depth-first cursor matching Java's per-modifier position batches. A
+/// modifier finishes collecting its positions before any of its outputs are
+/// passed to the next modifier or feature.
 pub struct PlacementPositions<'a> {
     feature: &'a PlacedFeature,
     min_y: i32,
@@ -774,49 +772,59 @@ impl PlacementPositions<'_> {
             let position = frame.position;
             let output = match &self.feature.modifiers[depth] {
                 Modifier::CountOnEveryLayer(provider) => {
-                    let layer = frame.layer.get_or_insert_with(LayerFrame::default);
-                    loop {
-                        // Java samples the provider at every loop condition,
-                        // including the condition that ends a layer.
-                        if layer.attempt >= provider.sample(random) {
-                            if !layer.found {
-                                break None;
-                            }
-                            layer.index = layer
-                                .index
-                                .checked_add(1)
-                                .context("layer index overflow")?;
-                            layer.attempt = 0;
-                            layer.found = false;
-                            continue;
-                        }
-                        layer.attempt += 1;
-                        let x = position[0].wrapping_add(random.next_int_bound(16).unwrap());
-                        let z = position[2].wrapping_add(random.next_int_bound(16).unwrap());
-                        let mut y = env.heightmap("MOTION_BLOCKING", x, z)?;
-                        let mut above = env.layer_block([x, y, z])?;
-                        let mut found = 0;
-                        let mut result = None;
-                        while y > env.min_y() {
-                            y -= 1;
-                            let below = env.layer_block([x, y, z])?;
-                            if below != LayerBlock::Empty
-                                && above == LayerBlock::Empty
-                                && below != LayerBlock::Bedrock
-                            {
-                                if found == layer.index {
-                                    result = Some([x, y + 1, z]);
-                                    break;
+                    if frame.layer.is_none() {
+                        let mut positions = Vec::new();
+                        let mut layer_index = 0i32;
+                        loop {
+                            let mut attempt = 0;
+                            let mut found_layer = false;
+                            // Java samples the provider on every loop condition,
+                            // including the condition that ends a layer.
+                            while attempt < provider.sample(random) {
+                                attempt += 1;
+                                let x =
+                                    position[0].wrapping_add(random.next_int_bound(16).unwrap());
+                                let z =
+                                    position[2].wrapping_add(random.next_int_bound(16).unwrap());
+                                let mut y = env.heightmap("MOTION_BLOCKING", x, z)?;
+                                let mut above = env.layer_block([x, y, z])?;
+                                let mut found = 0;
+                                while y > env.min_y() {
+                                    y -= 1;
+                                    let below = env.layer_block([x, y, z])?;
+                                    if below != LayerBlock::Empty
+                                        && above == LayerBlock::Empty
+                                        && below != LayerBlock::Bedrock
+                                    {
+                                        if found == layer_index {
+                                            positions
+                                                .try_reserve(1)
+                                                .context("too many layered positions")?;
+                                            positions.push([x, y + 1, z]);
+                                            found_layer = true;
+                                            break;
+                                        }
+                                        found += 1;
+                                    }
+                                    above = below;
                                 }
-                                found += 1;
                             }
-                            above = below;
+                            if !found_layer {
+                                break;
+                            }
+                            layer_index =
+                                layer_index.checked_add(1).context("layer index overflow")?;
                         }
-                        if let Some(result) = result {
-                            layer.found = true;
-                            break Some(result);
-                        }
+                        frame.layer = Some(LayerFrame {
+                            positions: positions.into_iter(),
+                        });
                     }
+                    frame
+                        .layer
+                        .as_mut()
+                        .expect("layer positions initialized")
+                        .positions
+                        .next()
                 }
                 modifier @ (Modifier::Count(_)
                 | Modifier::NoiseThreshold { .. }

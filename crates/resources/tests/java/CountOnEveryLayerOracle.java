@@ -2,12 +2,19 @@ import java.lang.reflect.Field;
 import java.util.*;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.core.Holder;
 import net.minecraft.core.BlockPos;
+import net.minecraft.data.registries.VanillaRegistries;
+import net.minecraft.world.level.WorldGenLevel;
+import net.minecraft.world.level.dimension.LevelStem;
 import net.minecraft.util.valueproviders.*;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.*;
+import net.minecraft.world.level.levelgen.feature.Feature;
 import net.minecraft.world.level.levelgen.placement.*;
+import net.minecraft.world.level.levelgen.presets.WorldPresets;
+import com.mojang.serialization.MapCodec;
 
 public class CountOnEveryLayerOracle {
   static class Context extends PlacementContext {
@@ -38,9 +45,11 @@ public class CountOnEveryLayerOracle {
   }
   public static void main(String[] args) throws Exception {
     var out=System.out; SharedConstants.tryDetectVersion(); Bootstrap.bootStrap();
+    var generator=WorldPresets.createNormalWorldDimensions(VanillaRegistries.createWorldLookup())
+      .get(LevelStem.NETHER).orElseThrow().generator();
     Field field=sun.misc.Unsafe.class.getDeclaredField("theUnsafe");field.setAccessible(true);
     var unsafe=(sun.misc.Unsafe)field.get(null);
-    for(int profile=0;profile<3;profile++)for(int kind=0;kind<4;kind++)
+    for(int profile=0;profile<3;profile++)for(int kind=0;kind<4;kind++)for(int pipeline=0;pipeline<3;pipeline++)
       for(int mutate=0;mutate<2;mutate++)for(long seed:new long[]{0,42,-1}) {
         var world=(Context)unsafe.allocateInstance(Context.class);
         world.profile=profile;world.changes=new HashMap<>();
@@ -52,11 +61,29 @@ public class CountOnEveryLayerOracle {
         };
         var random=new WorldgenRandom(new XoroshiroRandomSource(seed));
         var positions=new ArrayList<String>();int currentMutation=mutate;
-        new CountOnEveryLayerPlacement(count).modify(world,random,new BlockPos(8,0,8),p->{
-          positions.add(p.getX()+" "+p.getY()+" "+p.getZ()+" "+random.nextInt(101));
-          if(currentMutation!=0)world.changes.put(p.immutable(),Blocks.STONE.defaultBlockState());
-        });
-        out.printf("C %d %d %d %d %d%n",profile,kind,mutate,seed,random.nextLong());
+        var level=(WorldGenLevel)java.lang.reflect.Proxy.newProxyInstance(WorldGenLevel.class.getClassLoader(),
+          new Class[]{WorldGenLevel.class},(object,method,a)->switch(method.getName()) {
+            case "getMinY" -> 0;
+            case "getHeight" -> a==null || a.length==0 ? 16 : world.getHeight((Heightmap.Types)a[0],(int)a[1],(int)a[2]);
+            case "getBlockState" -> world.getBlockState((BlockPos)a[0]);
+            default -> throw new UnsupportedOperationException(method.toString());
+          });
+        Feature feature=new Feature() {
+          public MapCodec<? extends Feature> codec(){return null;}
+          public boolean place(WorldGenLevel level,net.minecraft.world.level.chunk.ChunkGenerator generator,
+                               net.minecraft.util.RandomSource rng,BlockPos p) {
+            positions.add(p.getX()+" "+p.getY()+" "+p.getZ()+" "+rng.nextInt(101));
+            if(currentMutation!=0)world.changes.put(p.immutable(),Blocks.STONE.defaultBlockState());
+            return true;
+          }
+        };
+        var modifiers=new ArrayList<PlacementModifier>();
+        modifiers.add(new CountOnEveryLayerPlacement(count));
+        if(pipeline==1)modifiers.add(InSquarePlacement.spread());
+        if(pipeline==2)modifiers.add(new CountOnEveryLayerPlacement(ConstantInt.of(1)));
+        var placed=new PlacedFeature(Holder.direct(feature),modifiers);
+        new FeaturePlacer(level,generator).place(placed,random,new BlockPos(8,0,8));
+        out.printf("C %d %d %d %d %d %d%n",profile,kind,pipeline,mutate,seed,random.nextLong());
         for(var position:positions)out.println("P "+position);
       }
   }

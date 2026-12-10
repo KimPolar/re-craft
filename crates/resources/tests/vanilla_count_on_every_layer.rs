@@ -73,11 +73,15 @@ fn count(kind: i32) -> Value {
         _ => unreachable!(),
     }
 }
-fn feature(kind: i32) -> PlacedFeature {
-    PlacedFeature::decode(&json!({"feature":"minecraft:test","placement":[
-        {"type":"minecraft:count_on_every_layer","count":count(kind)}
-    ]}))
-    .unwrap()
+fn feature(kind: i32, pipeline: i32) -> PlacedFeature {
+    let mut placement = vec![json!({"type":"minecraft:count_on_every_layer","count":count(kind)})];
+    match pipeline {
+        0 => {}
+        1 => placement.push(json!({"type":"minecraft:in_square"})),
+        2 => placement.push(json!({"type":"minecraft:count_on_every_layer","count":1})),
+        _ => unreachable!(),
+    }
+    PlacedFeature::decode(&json!({"feature":"minecraft:test","placement":placement})).unwrap()
 }
 
 #[test]
@@ -102,18 +106,50 @@ fn layered_placement_rejects_invalid_counts_and_unavailable_blocks() {
             Ok(true)
         }
     }
-    let feature = feature(0);
+    let feature = feature(0, 0);
     let mut positions = feature.positions([8, 0, 8], 0, 16).unwrap();
     let mut random = DecorationRandom::new(42);
     assert!(positions.next(&mut random, &mut Missing).is_err());
     assert!(positions.next(&mut random, &mut Missing).is_err());
 }
+
+#[test]
+fn layered_modifier_collects_candidates_before_features_mutate_world_or_rng() {
+    let collect = |mutate: bool| {
+        let feature = feature(1, 0);
+        let mut env = Environment {
+            profile: 0,
+            changes: BTreeMap::new(),
+        };
+        let mut random = DecorationRandom::new(42);
+        let mut positions = feature.positions([8, 0, 8], 0, 16).unwrap();
+        let mut result = Vec::new();
+        while let Some(pos) = positions.next(&mut random, &mut env).unwrap() {
+            result.push(pos);
+            if mutate {
+                random.next_int_bound(101).unwrap();
+                env.changes.insert(pos, Block::Stone);
+            }
+        }
+        result
+    };
+    let expected = collect(false);
+    assert_eq!(expected.len(), 3);
+    assert_eq!(collect(true), expected);
+}
+
 fn run(command: &mut Command) -> String {
     let out = command.output().unwrap();
     assert!(
         out.status.success(),
-        "Java layer oracle failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+        "Java layer oracle failed: {}\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .rev()
+            .take(25)
+            .collect::<Vec<_>>()
+            .join("\n")
     );
     String::from_utf8(out.stdout).unwrap()
 }
@@ -122,6 +158,7 @@ fn run(command: &mut Command) -> String {
 struct Case {
     profile: i32,
     kind: i32,
+    pipeline: i32,
     mutate: bool,
     seed: i64,
     next: i64,
@@ -129,7 +166,7 @@ struct Case {
 }
 #[test]
 #[ignore = "requires Minecraft Java Edition 26.3 and a Java 25 JDK"]
-fn layered_positions_and_interleaved_mutations_match_java() {
+fn layered_feature_placer_batches_match_java() {
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
@@ -165,9 +202,10 @@ fn layered_positions_and_interleaved_mutations_match_java() {
     for line in output.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
         match fields.as_slice() {
-            ["C", profile, kind, mutate, seed, next] => cases.push(Case {
+            ["C", profile, kind, pipeline, mutate, seed, next] => cases.push(Case {
                 profile: profile.parse().unwrap(),
                 kind: kind.parse().unwrap(),
+                pipeline: pipeline.parse().unwrap(),
                 mutate: *mutate == "1",
                 seed: seed.parse().unwrap(),
                 next: next.parse().unwrap(),
@@ -180,9 +218,9 @@ fn layered_positions_and_interleaved_mutations_match_java() {
             _ => {}
         }
     }
-    assert_eq!(cases.len(), 72);
+    assert_eq!(cases.len(), 216);
     for (index, case) in cases.iter().enumerate() {
-        let feature = feature(case.kind);
+        let feature = feature(case.kind, case.pipeline);
         let mut env = Environment {
             profile: case.profile,
             changes: BTreeMap::new(),

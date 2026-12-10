@@ -49,6 +49,8 @@ enum StateSchema {
     Axis,
     DoublePlant,
     BerryBush,
+    ChorusPlant,
+    Age5,
     Fire,
     Age7,
     Farmland,
@@ -332,6 +334,12 @@ impl StateSchema {
                     .map(|name| (name.into(), "true".into()))
                     .collect();
             }
+            Self::ChorusPlant => {
+                return ["down", "up", "north", "south", "west", "east"]
+                    .into_iter()
+                    .map(|name| (name.into(), "false".into()))
+                    .collect();
+            }
             Self::LeafLitter => {
                 return BTreeMap::from([
                     ("facing".into(), "north".into()),
@@ -373,7 +381,7 @@ impl StateSchema {
             Self::HangingRoots => ("waterlogged", "false"),
             Self::DoublePlant => ("half", "lower"),
             Self::BerryBush => ("age", "0"),
-            Self::Age7 | Self::Age15 | Self::Age25 => ("age", "0"),
+            Self::Age5 | Self::Age7 | Self::Age15 | Self::Age25 => ("age", "0"),
             Self::Farmland => ("moisture", "0"),
             Self::Sapling => ("stage", "0"),
         };
@@ -656,7 +664,7 @@ impl StateSchema {
             {
                 Some(value.to_owned())
             }
-            Self::HugeMushroom
+            Self::HugeMushroom | Self::ChorusPlant
                 if matches!(name, "down" | "up" | "north" | "south" | "west" | "east")
                     && matches!(value, "true" | "false") =>
             {
@@ -710,6 +718,9 @@ impl StateSchema {
             }
             Self::BerryBush if name == "age" => java_decimal(value)
                 .filter(|n| (0..=3).contains(n))
+                .map(|n| n.to_string()),
+            Self::Age5 if name == "age" => java_decimal(value)
+                .filter(|n| (0..=5).contains(n))
                 .map(|n| n.to_string()),
             Self::Age7 if name == "age" => java_decimal(value)
                 .filter(|n| (0..=7).contains(n))
@@ -1228,6 +1239,10 @@ impl GeneratedBlockRegistry {
                 "net/minecraft/world/level/block/HugeMushroomBlock" => {
                     Some(StateSchema::HugeMushroom)
                 }
+                "net/minecraft/world/level/block/ChorusPlantBlock" => {
+                    Some(StateSchema::ChorusPlant)
+                }
+                "net/minecraft/world/level/block/ChorusFlowerBlock" => Some(StateSchema::Age5),
                 "net/minecraft/world/level/block/LeafLitterBlock" => Some(StateSchema::LeafLitter),
                 "net/minecraft/world/level/block/CaveVinesPlantBlock" => {
                     Some(StateSchema::CaveVinesBody)

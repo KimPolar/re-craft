@@ -278,6 +278,109 @@ public class SoilPushOracle {
     );
 }
 
+#[test]
+#[ignore = "requires the user's Minecraft Java Edition 26.3 installation and Java 25 JDK"]
+fn snow_layer_expansion_teleport_matches_java() {
+    use glam::{DVec3, IVec3};
+    use native_world::movement::{BoundingBox, snow_layer_expansion_push};
+
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("APPDATA").unwrap()).join(".minecraft"));
+    let _verified = native_resources::packs::ResourceStack::open(&game).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("SnowPushOracle.java");
+    std::fs::write(&source, include_str!("java/SnowPushOracle.java")).unwrap();
+    let mut cases = Vec::new();
+    for block in [
+        IVec3::ZERO,
+        IVec3::new(10, 64, -12),
+        IVec3::new(16_000_008, 1, -16_000_008),
+    ] {
+        for layers in 1..=7 {
+            let low = f64::from(layers - 1) / 8.0;
+            let high = f64::from(layers) / 8.0;
+            for x in [-0.61, -0.25, -0.00000001, 0.0, 0.99999999, 1.0] {
+                for z in [-0.25, 0.0, 0.5, 1.0] {
+                    for y in [
+                        low - 1.8,
+                        low - 0.25,
+                        low - 0.00000001,
+                        low,
+                        high - 0.00000001,
+                        high,
+                        high + 0.00000001,
+                    ] {
+                        for (width, height) in [(0.25, 0.25), (0.6, 1.8)] {
+                            let min = block.as_dvec3() + DVec3::new(x, y, z);
+                            cases.push((
+                                block,
+                                layers as u8,
+                                BoundingBox {
+                                    min,
+                                    max: min + DVec3::new(width, height, width),
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let values: Vec<_> = cases
+        .iter()
+        .map(|(block, layers, bounds)| {
+            serde_json::json!([
+                block.x,
+                block.y,
+                block.z,
+                layers,
+                bounds.min.x,
+                bounds.min.y,
+                bounds.min.z,
+                bounds.max.x,
+                bounds.max.y,
+                bounds.max.z
+            ])
+        })
+        .collect();
+    let input = temp.path().join("snow-boxes.json");
+    let output = temp.path().join("snow-results.json");
+    std::fs::write(&input, serde_json::to_vec(&values).unwrap()).unwrap();
+    let java = java_bin();
+    let cp = classpath(&game, temp.path());
+    run(Command::new(java.join("javac.exe"))
+        .arg("-classpath")
+        .arg(&cp)
+        .arg(&source));
+    run(Command::new(java.join("java.exe"))
+        .arg("-classpath")
+        .arg(&cp)
+        .arg("SnowPushOracle")
+        .arg(&input)
+        .arg(&output));
+    let expected: Vec<Option<f64>> =
+        serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    assert_eq!(expected.len(), cases.len());
+    for (index, ((block, layers, bounds), expected)) in cases.iter().zip(expected).enumerate() {
+        let actual = snow_layer_expansion_push(*bounds, *block, *layers);
+        match (actual, expected) {
+            (None, None) => {}
+            (Some(a), Some(b)) if (a - b).abs() < 1.0e-10 => {}
+            _ => panic!(
+                "case {index}: {block:?} layers {layers} {bounds:?}: native {actual:?}, Java {expected:?}"
+            ),
+        }
+    }
+    for layers in [0, 8, 9, u8::MAX] {
+        assert!(snow_layer_expansion_push(cases[0].2, IVec3::ZERO, layers).is_none());
+    }
+    println!(
+        "Compared {} snow growth entity displacements with Java",
+        cases.len()
+    );
+}
+
 fn same_volume(actual: &[Aabb], expected: &serde_json::Value) -> bool {
     let a: Vec<[f64; 6]> = actual
         .iter()

@@ -104,6 +104,24 @@ pub fn soil_expansion_push(bounds: BoundingBox, block: IVec3) -> Option<f64> {
         min: base + DVec3::new(0.0, 15.0 / 16.0, 0.0),
         max: base + DVec3::ONE,
     };
+    block_expansion_push(bounds, added)
+}
+
+/// Relative teleport for an existing snow layer growing by one layer.
+/// A snow layer's collision shape is one eighth lower than its outline.
+pub fn snow_layer_expansion_push(bounds: BoundingBox, block: IVec3, layers: u8) -> Option<f64> {
+    if !(1..=7).contains(&layers) {
+        return None;
+    }
+    let base = block.as_dvec3();
+    let added = BoundingBox {
+        min: base + DVec3::new(0.0, f64::from(layers - 1) / 8.0, 0.0),
+        max: base + DVec3::new(1.0, f64::from(layers) / 8.0, 1.0),
+    };
+    block_expansion_push(bounds, added)
+}
+
+fn block_expansion_push(bounds: BoundingBox, added: BoundingBox) -> Option<f64> {
     if !bounds.max.cmpgt(added.min).all() || !bounds.min.cmplt(added.max).all() {
         return None;
     }

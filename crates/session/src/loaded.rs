@@ -56645,7 +56645,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn fixture_snow_tags(
+    pub(super) fn fixture_snow_tags(
         cannot: &[&str],
         can: &[&str],
     ) -> Arc<native_resources::respawn_tags::SnowSupportTags> {
@@ -56675,6 +56675,8 @@ pub(crate) mod tests {
             "minecraft:stone",
             "minecraft:dirt",
             "minecraft:ice",
+            "minecraft:water",
+            "minecraft:lava",
             "minecraft:oak_leaves",
         ]
         .into_iter()

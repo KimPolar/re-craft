@@ -6,6 +6,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.flag.FeatureFlags;
@@ -100,6 +101,36 @@ public class PrecipitationRainOracle {
                             world.tickPrecipitation(new BlockPos(8, 0, 8));
                             System.out.printf("R %d %d %d %s %s %d %d%n", temperature, snowHeight, seed,
                                 name, variant, world.writes, random.nextInt());
+                        }
+                    }
+                }
+            }
+        }
+        world.brightness = 0;
+        world.biome = Holder.direct(new Biome.BiomeBuilder().temperature(0.0f)
+            .downfall(0.5f).hasPrecipitation(true)
+            .specialEffects(new BiomeSpecialEffects.Builder().waterColor(0).build())
+            .generationSettings(BiomeGenerationSettings.EMPTY).build());
+        for (int mask = 0; mask < 4; mask++) {
+            var tags = new java.util.ArrayList<net.minecraft.tags.TagKey<Block>>();
+            if ((mask & 1) != 0) tags.add(BlockTags.SUPPORT_OVERRIDE_SNOW_LAYER);
+            if ((mask & 2) != 0) tags.add(BlockTags.CANNOT_SUPPORT_SNOW_LAYER);
+            for (var block : List.of(Blocks.WATER, Blocks.LAVA)) {
+                bind.invoke(block.builtInRegistryHolder(), tags);
+            }
+            for (int snowHeight : new int[] {0, 1, 8}) {
+                world.rules.set(GameRules.MAX_SNOW_ACCUMULATION_HEIGHT, snowHeight, null);
+                for (long seed : new long[] {0, 42}) {
+                    for (String name : new String[] {"water", "lava"}) {
+                        var block = BuiltInRegistries.BLOCK.getValue(Identifier.parse("minecraft:" + name));
+                        for (var state : block.getStateDefinition().getPossibleStates()) {
+                            var random = RandomSource.create(seed);
+                            randomField.set(world, random);
+                            world.surface = state;
+                            world.writes = 0;
+                            world.tickPrecipitation(new BlockPos(8, 0, 8));
+                            System.out.printf("S %d %d %d %s %d %d %d%n", mask, snowHeight, seed,
+                                name, state.getValue(LiquidBlock.LEVEL), world.writes, random.nextInt());
                         }
                     }
                 }

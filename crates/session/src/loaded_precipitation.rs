@@ -219,10 +219,18 @@ impl LoadedSession {
                     .world
                     .light(sample.x, top, sample.z, false)
                     .context("snow block light is unavailable")?;
-                ensure!(
-                    light >= 10,
-                    "snow accumulation effects are not yet supported"
-                );
+                if light < 10 {
+                    let surface = subtract(IVec3::new(sample.x, below, sample.z), self.origin)
+                        .context("snow support position overflow")?;
+                    let support = self.plant_update_block(surface, &[])?;
+                    let target = add(surface, IVec3::Y).context("snow position overflow")?;
+                    ensure!(
+                        matches!(support.name.as_str(), "minecraft:water" | "minecraft:lava")
+                            && valid_liquid_level(&support)
+                            && self.snow_can_survive(target) == Some(false),
+                        "snow accumulation effects are not yet supported"
+                    );
+                }
             }
             let relative = subtract(IVec3::new(sample.x, below, sample.z), self.origin)
                 .context("precipitation position overflow")?;
@@ -548,6 +556,34 @@ mod tests {
     }
 
     #[test]
+    fn dark_liquid_rejects_snow_only_when_active_support_tags_allow_it() -> Result<()> {
+        let mut cold = session(0.0, true, true);
+        cold.set_snow_accumulation_limit(1)?;
+        let position = sample(&cold);
+        for name in ["minecraft:water", "minecraft:lava"] {
+            cold.set_vanilla_block_ids(Arc::new(BTreeSet::from([name.into()])));
+            let liquid = cold.intern_block(state(name, &[("level", "1")]));
+            Arc::make_mut(&mut cold.world)
+                .set_block_id(position.x, position.y, position.z, liquid)?;
+            cold.snow_support_tags = None;
+            assert!(cold.certify_precipitation_no_effect(position).is_err());
+            cold.set_snow_support_tags(super::super::tests::fixture_snow_tags(&[], &[]));
+            cold.certify_precipitation_no_effect(position)?;
+            cold.set_snow_support_tags(super::super::tests::fixture_snow_tags(&[], &[name]));
+            assert!(cold.certify_precipitation_no_effect(position).is_err());
+            cold.set_snow_support_tags(super::super::tests::fixture_snow_tags(&[name], &[name]));
+            cold.certify_precipitation_no_effect(position)?;
+        }
+        let mut expected_position = force_center_precipitation(&mut cold);
+        // The section also consumes one random-block sample for lava.
+        expected_position.next_section_offset();
+        cold.advance_chunk_random_ticks(true);
+        assert_eq!(cold.random_block_position, expected_position);
+        assert!(cold.validate_precipitation_for_save().is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn surrounded_water_requires_known_neighbors_and_active_fluid_tags() -> Result<()> {
         let mut cold = session(0.0, false, true);
         let position = sample(&cold);
@@ -841,6 +877,80 @@ mod tests {
             );
             assert!(
                 warm.certify_precipitation_no_effect(position).is_ok(),
+                "{row}"
+            );
+        }
+
+        let liquid_rows: Vec<_> = output
+            .lines()
+            .filter(|line| line.starts_with("S "))
+            .collect();
+        ensure!(
+            liquid_rows.len() == 768,
+            "unexpected snow support row count"
+        );
+        let mut cold_sessions = Vec::new();
+        for mask in 0..4 {
+            let mut cold = session(0.0, true, true);
+            cold.set_vanilla_block_ids(Arc::new(BTreeSet::from([
+                "minecraft:water".into(),
+                "minecraft:lava".into(),
+            ])));
+            cold.set_farmland_water_tag(Arc::new(BTreeSet::from([
+                "minecraft:water".into(),
+                "minecraft:flowing_water".into(),
+            ])));
+            let names = ["minecraft:water", "minecraft:lava"];
+            let cannot = if mask & 2 != 0 { &names[..] } else { &[] };
+            let can = if mask & 1 != 0 { &names[..] } else { &[] };
+            cold.set_snow_support_tags(super::super::tests::fixture_snow_tags(cannot, can));
+            cold_sessions.push(cold);
+        }
+        let mut seen = BTreeSet::new();
+        for row in liquid_rows {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            ensure!(fields.len() == 8, "invalid snow support row: {row}");
+            let mask: usize = fields[1].parse()?;
+            let snow_height: i32 = fields[2].parse()?;
+            let seed: i64 = fields[3].parse()?;
+            let name = fields[4];
+            let level: u8 = fields[5].parse()?;
+            let writes: u32 = fields[6].parse()?;
+            ensure!(
+                ["water", "lava"].contains(&name)
+                    && [0, 1, 8].contains(&snow_height)
+                    && [0, 42].contains(&seed)
+                    && level <= 15
+                    && writes <= 1,
+                "invalid snow support settings: {row}"
+            );
+            ensure!(
+                seen.insert((mask, snow_height, seed, name.to_owned(), level)),
+                "duplicate snow support row: {row}"
+            );
+            let cold = cold_sessions
+                .get_mut(mask)
+                .context("invalid snow support mask")?;
+            cold.set_snow_accumulation_limit(snow_height)?;
+            let position = sample(cold);
+            let id = cold.intern_block(state(
+                &format!("minecraft:{name}"),
+                &[("level", &level.to_string())],
+            ));
+            let world = Arc::make_mut(&mut cold.world);
+            world.set_block_id(position.x, position.y, position.z, id)?;
+            for direction in [IVec3::NEG_X, IVec3::X, IVec3::NEG_Z, IVec3::Z] {
+                let neighbor = position + direction;
+                world.set_block_id(neighbor.x, neighbor.y, neighbor.z, id)?;
+            }
+            assert_eq!(
+                fields[7].parse::<i32>()?,
+                LegacyRandom::new(seed).next_int(),
+                "{row}"
+            );
+            assert_eq!(
+                cold.certify_precipitation_no_effect(position).is_ok(),
+                writes == 0,
                 "{row}"
             );
         }

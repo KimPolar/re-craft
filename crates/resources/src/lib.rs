@@ -68,6 +68,7 @@ pub mod noise_stage;
 pub mod ocean_ruin;
 pub mod ore_feature;
 pub mod packs;
+pub mod pillar_feature;
 pub mod placed_feature;
 pub mod random_enchantment;
 pub mod random_neighbor_spread;

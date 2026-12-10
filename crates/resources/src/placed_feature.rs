@@ -398,6 +398,7 @@ impl HeightProvider {
 enum Modifier {
     Count(IntProvider),
     CountOnEveryLayer(IntProvider),
+    Fixed(Vec<[i32; 3]>),
     NoiseThreshold {
         level: f64,
         below: i32,
@@ -551,6 +552,26 @@ impl PlacedFeature {
                         "invalid layer count range"
                     );
                     Modifier::CountOnEveryLayer(p)
+                }
+                "fixed_placement" => {
+                    let entries = entry
+                        .get("positions")
+                        .and_then(Value::as_array)
+                        .context("missing fixed positions")?;
+                    ensure!(entries.len() <= i32::MAX as usize, "too many fixed positions");
+                    let mut positions = Vec::with_capacity(entries.len());
+                    for value in entries {
+                        let values = value.as_array().context("invalid fixed position")?;
+                        ensure!(values.len() == 3, "invalid fixed position length");
+                        let coordinate = |index: usize| -> Result<i32> {
+                            values[index]
+                                .as_i64()
+                                .and_then(|number| i32::try_from(number).ok())
+                                .context("invalid fixed position coordinate")
+                        };
+                        positions.push([coordinate(0)?, coordinate(1)?, coordinate(2)?]);
+                    }
+                    Modifier::Fixed(positions)
                 }
                 "noise_threshold_count" => Modifier::NoiseThreshold {
                     level: entry
@@ -771,6 +792,20 @@ impl PlacementPositions<'_> {
             };
             let position = frame.position;
             let output = match &self.feature.modifiers[depth] {
+                Modifier::Fixed(positions) => {
+                    let index = frame.remaining.get_or_insert(0);
+                    let mut found = None;
+                    while let Some(candidate) = positions.get(*index as usize) {
+                        *index += 1;
+                        if candidate[0].div_euclid(16) == position[0].div_euclid(16)
+                            && candidate[2].div_euclid(16) == position[2].div_euclid(16)
+                        {
+                            found = Some(*candidate);
+                            break;
+                        }
+                    }
+                    found
+                }
                 Modifier::CountOnEveryLayer(provider) => {
                     if frame.layer.is_none() {
                         let mut positions = Vec::new();
@@ -938,6 +973,7 @@ impl PlacementPositions<'_> {
                             ]),
                             Modifier::Count(_)
                             | Modifier::CountOnEveryLayer(_)
+                            | Modifier::Fixed(_)
                             | Modifier::NoiseThreshold { .. }
                             | Modifier::NoiseBased { .. } => unreachable!(),
                         }

@@ -90,6 +90,7 @@ pub mod speleothem;
 pub mod spawn_origin;
 pub mod spring_feature;
 pub mod sprites;
+pub mod stepped_column_feature;
 pub mod structure_biomes;
 pub mod structure_decoration;
 pub mod structure_piece;

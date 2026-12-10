@@ -1406,6 +1406,148 @@ fn resumed_mark_fixture() -> Result<(
 }
 
 #[test]
+fn unlit_gateway_features_reconcile_generated_block_entities() -> Result<()> {
+    use native_persistence::nbt::Tag;
+    use native_resources::end_gateway_feature::EndGatewayFeature;
+
+    let origin = [20, 7, 5];
+    for (exit, nonempty) in [(None, true), (Some([100, 50, 0]), true), (None, false)] {
+        let (base, stage, original) = fixture(true, "none");
+        let engine = observed_feature_light(&base, &[original], original, false)?;
+        let neighbor = ChunkPos { x: 1, z: 0 };
+        let mut added = tests::append_chunk(neighbor, 42);
+        let air = added.world.intern_state(BlockState {
+            name: "minecraft:air".into(),
+            properties: Default::default(),
+        });
+        let stone = added.world.intern_state(BlockState {
+            name: "minecraft:stone".into(),
+            properties: Default::default(),
+        });
+        let chunk = Arc::make_mut(added.world.chunks.get_mut(&neighbor).unwrap());
+        chunk.status = Some("minecraft:terrain".into());
+        Arc::make_mut(chunk.sections.get_mut(&0).unwrap())
+            .blocks
+            .as_mut()
+            .unwrap()
+            .fill(air);
+        if nonempty {
+            added.world.set_block_id(31, 1, 15, stone).unwrap();
+        }
+        let mut append = base.begin_captured_postprocessing_append(&stage)?;
+        append.insert(&added)?;
+        let (terrain, stage, append_proof) = append.finish()?;
+        let engine = engine.rebase_after_unlit_terrain_append(
+            &append_proof,
+            &base,
+            &terrain,
+            &BTreeSet::from([neighbor]),
+            || Ok(()),
+        )?;
+        let before = terrain.snapshot();
+
+        let registry = [
+            "air", "stone", "bedrock", "end_gateway", "bee_nest", "beehive",
+        ]
+        .into_iter()
+        .map(|name| format!("minecraft:{name}"))
+        .collect();
+        let motion = HeightmapTags::load(&mut Tags, &registry)?;
+        let tags = ore_tags();
+        let mut input = terrain.captured_postprocessing_feature_input(&stage)?;
+        let mut region = input.decoration_region(&tags, &motion, BTreeSet::from([neighbor]))?;
+        assert!(
+            EndGatewayFeature {
+                exit,
+                exact: exit.is_some(),
+            }
+            .place(&mut region, origin)?
+        );
+        region.finish()?;
+
+        let mut classify = |state: &BlockState| match state.name.as_str() {
+            "minecraft:bedrock" => Some((false, false)),
+            "minecraft:end_gateway" => Some((false, true)),
+            _ => fixture_state(state),
+        };
+        assert!(
+            input
+                .reconcile_features_without_light_tasks_proved_with(
+                    &terrain,
+                    &stage,
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                    &mut classify,
+                )
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+        let result = input.reconcile_features_without_light_tasks_proved_with(
+            &terrain,
+            &stage,
+            &BTreeSet::new(),
+            &BTreeSet::from([neighbor]),
+            &mut classify,
+        );
+        if !nonempty {
+            let error = result.err().expect("empty light section must be rejected");
+            assert!(error.to_string().contains("empty or full protochunk section"));
+            assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+            continue;
+        }
+        let (after, resumed, proof) = result?;
+        assert_eq!(proof.unlit_callbacks, BTreeSet::from([neighbor]));
+        let rebound = engine.rebase_after_features_without_light_tasks(&proof, &terrain, &after)?;
+        assert!(rebound.verify_terrain(&after).is_ok());
+        assert!(rebound.tracker().snapshot() == engine.tracker().snapshot());
+        assert_eq!(
+            after.world.block(origin[0], origin[1], origin[2]).unwrap().name,
+            "minecraft:end_gateway"
+        );
+        assert_eq!(
+            resumed.world.block(origin[0], origin[1], origin[2]).unwrap().name,
+            "minecraft:end_gateway"
+        );
+        assert_eq!(resumed.light_checks, stage.light_checks);
+        let data = after.generated_block_entity_data_with(neighbor, |state| {
+            classify(state).map(|(_, entity)| entity)
+        })?;
+        let Tag::List { values, .. } = data else {
+            anyhow::bail!("gateway block entity list is missing")
+        };
+        assert_eq!(values.len(), 1);
+        let expected = if let Some(exit) = exit {
+            native_persistence::generated_end_gateway::live(origin, Some(exit), true)
+        } else {
+            native_persistence::generated_end_gateway::pending(origin)
+        };
+        assert!(values[0].exact_eq(&expected));
+        assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+
+        if exit.is_some() {
+            Arc::make_mut(input.terrain.generated_entity_order.get_mut(&neighbor).unwrap())
+                .remove(origin);
+        } else {
+            Arc::make_mut(input.terrain.generated_pending_order.get_mut(&neighbor).unwrap())
+                .remove(origin);
+        }
+        let error = input
+            .reconcile_features_without_light_tasks_proved_with(
+                &terrain,
+                &stage,
+                &BTreeSet::new(),
+                &BTreeSet::from([neighbor]),
+                &mut classify,
+            )
+            .err()
+            .expect("incomplete gateway entity history must be rejected");
+        assert!(error.to_string().contains("gateway block entity order differs"));
+        assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+    }
+    Ok(())
+}
+
+#[test]
 fn resumed_feature_marks_preserve_protochunk_order_and_conversion() -> Result<()> {
     use crate::worldgen::{
         chunk_ticks::{ChunkTicks, ConvertedChunkTicks},
@@ -4699,6 +4841,20 @@ fn proto_feature_light_trace() -> Vec<String> {
         ("stone_water", state("stone"), state("water"), false),
         ("sulfur_stone", state("sulfur"), state("stone"), false),
         ("air_stone", state("air"), state("stone"), true),
+        ("air_bedrock", state("air"), state("bedrock"), true),
+        (
+            "air_bedrock_nonempty",
+            state("air"),
+            state("bedrock"),
+            false,
+        ),
+        ("air_gateway", state("air"), state("end_gateway"), true),
+        (
+            "air_gateway_nonempty",
+            state("air"),
+            state("end_gateway"),
+            false,
+        ),
         ("air_spawner", state("air"), state("spawner"), true),
         (
             "air_spawner_nonempty",

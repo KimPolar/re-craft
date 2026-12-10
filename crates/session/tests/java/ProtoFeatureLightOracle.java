@@ -55,6 +55,16 @@ public class ProtoFeatureLightOracle {
                 || after.getPostProcessPos(chunk, position) != null)) {
             throw new AssertionError("unexpected spawner block side effect");
         }
+        if (after.is(Blocks.END_GATEWAY)) {
+            var sources = new ArrayList<BlockPos>();
+            chunk.findBlockLightSources((p, state) -> {
+                if (state == after) sources.add(p.immutable());
+            });
+            if (before.hasBlockEntity() || !after.hasBlockEntity() || after.getLightEmission() != 15
+                    || after.getPostProcessPos(chunk, position) != null || !sources.equals(List.of(position))) {
+                throw new AssertionError("unexpected gateway block side effect or source");
+            }
+        }
         if (after.is(Blocks.COBWEB) && (before.hasBlockEntity() || after.hasBlockEntity()
                 || after.getPostProcessPos(chunk, position) != null)) {
             throw new AssertionError("unexpected cobweb block side effect");
@@ -136,6 +146,10 @@ public class ProtoFeatureLightOracle {
             lines.add(probe(name, status, "stone_water", stone, water));
             lines.add(probe(name, status, "sulfur_stone", sulfur, stone));
             lines.add(probe(name, status, "air_stone", air, stone));
+            lines.add(probe(name, status, "air_bedrock", air, Blocks.BEDROCK.defaultBlockState()));
+            lines.add(probe(name, status, "air_bedrock_nonempty", air, Blocks.BEDROCK.defaultBlockState(), true));
+            lines.add(probe(name, status, "air_gateway", air, Blocks.END_GATEWAY.defaultBlockState()));
+            lines.add(probe(name, status, "air_gateway_nonempty", air, Blocks.END_GATEWAY.defaultBlockState(), true));
             lines.add(probe(name, status, "air_spawner", air, spawner));
             lines.add(probe(name, status, "air_spawner_nonempty", air, spawner, true));
             lines.add(probe(name, status, "cave_air_spawner_nonempty", caveAir, spawner, true));

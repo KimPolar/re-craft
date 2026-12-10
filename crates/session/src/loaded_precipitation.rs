@@ -117,10 +117,12 @@ impl LoadedSession {
                     let fluid = FluidState::from_block(&block)
                         .map_err(anyhow::Error::msg)?
                         .context("invalid precipitation water")?;
-                    ensure!(
-                        !fluid.source,
-                        "water freezing effects are not yet supported"
-                    );
+                    if fluid.source {
+                        ensure!(
+                            self.precipitation_water_is_surrounded(relative)?,
+                            "water freezing effects are not yet supported"
+                        );
+                    }
                 }
             }
         }
@@ -129,6 +131,67 @@ impl LoadedSession {
             "rain and snow block effects are not yet supported"
         );
         Ok(())
+    }
+
+    /// Only certify known liquid-water neighbors. Other blocks may contain a
+    /// tagged fluid, but their full state must be proven before accepting them.
+    fn precipitation_water_is_surrounded(&self, relative: IVec3) -> Result<bool> {
+        let water_tag = self
+            .farmland_water_tag
+            .context("precipitation water fluid tag is unavailable")?;
+        for direction in [IVec3::NEG_X, IVec3::X, IVec3::NEG_Z, IVec3::Z] {
+            let neighbor = add(relative, direction).context("precipitation neighbor overflow")?;
+            let Cell::State(id) = cell(
+                &self.world,
+                self.origin,
+                self.bounds,
+                neighbor,
+                self.states[0],
+            ) else {
+                anyhow::bail!("precipitation neighbor is unavailable")
+            };
+            let block = self
+                .world
+                .state(id)
+                .context("invalid precipitation neighbor")?;
+            if block.name != "minecraft:water" {
+                return Ok(false);
+            }
+            ensure!(
+                block.properties.len() == 1,
+                "invalid neighboring water state"
+            );
+            let level = block
+                .properties
+                .get("level")
+                .context("missing water level")?;
+            ensure!(
+                matches!(
+                    level.as_str(),
+                    "0" | "1"
+                        | "2"
+                        | "3"
+                        | "4"
+                        | "5"
+                        | "6"
+                        | "7"
+                        | "8"
+                        | "9"
+                        | "10"
+                        | "11"
+                        | "12"
+                        | "13"
+                        | "14"
+                        | "15"
+                ),
+                "invalid neighboring water level"
+            );
+            let fluid = FluidState::from_block(block).map_err(anyhow::Error::msg)?;
+            if water_tag & fluid_state_tag_bit(fluid) == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn validate_precipitation_for_save(&self) -> Result<()> {
@@ -240,6 +303,169 @@ mod tests {
                 .certify_precipitation_no_effect(sample(&rainy))
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn surrounded_water_requires_known_neighbors_and_active_fluid_tags() -> Result<()> {
+        let mut cold = session(0.0, false, true);
+        let position = sample(&cold);
+        let source = cold.intern_block(state("minecraft:water", &[("level", "0")]));
+        let flowing = cold.intern_block(state("minecraft:water", &[("level", "8")]));
+        let world = Arc::make_mut(&mut cold.world);
+        world.set_block_id(position.x, position.y, position.z, source)?;
+        for direction in [IVec3::NEG_X, IVec3::X, IVec3::NEG_Z, IVec3::Z] {
+            let neighbor = position + direction;
+            world.set_block_id(neighbor.x, neighbor.y, neighbor.z, flowing)?;
+        }
+        cold.certify_precipitation_no_effect(position)?;
+        let seed = (0..1_000)
+            .find(|&seed| LegacyRandom::new(seed).next_int_bound(48) == Some(0))
+            .unwrap();
+        let position_seed = (0..100_000)
+            .find(|&seed| {
+                let [x, _, z] = BlockRandomPosition::new(seed).next_section_offset();
+                x == 8 && z == 8
+            })
+            .unwrap();
+        cold.level_random = LegacyRandom::new(seed);
+        cold.random_block_position = BlockRandomPosition::new(position_seed);
+        let mut expected_position = cold.random_block_position;
+        expected_position.next_section_offset();
+        cold.set_random_tick_speed(1);
+        cold.update(TICK);
+        assert_eq!(cold.random_block_position, expected_position);
+        assert!(cold.validate_precipitation_for_save().is_ok());
+        assert_eq!(
+            cold.world.block_id(position.x, position.y, position.z),
+            Some(source)
+        );
+        cold.set_farmland_water_tag(Arc::new(BTreeSet::from(["minecraft:water".into()])));
+        assert!(cold.certify_precipitation_no_effect(position).is_err());
+        cold.set_farmland_water_tag(Arc::new(BTreeSet::from(["minecraft:flowing_water".into()])));
+        cold.certify_precipitation_no_effect(position)?;
+
+        let invalid = cold.intern_block(state("minecraft:water", &[("level", "01")]));
+        let neighbor = position + IVec3::X;
+        Arc::make_mut(&mut cold.world).set_block_id(neighbor.x, neighbor.y, neighbor.z, invalid)?;
+        assert!(cold.certify_precipitation_no_effect(position).is_err());
+        cold.farmland_water_tag = None;
+        assert!(cold.certify_precipitation_no_effect(position).is_err());
+
+        cold.set_farmland_water_tag(Arc::new(BTreeSet::from(["minecraft:water".into()])));
+        let boundary = IVec3::new(0, 0, 8);
+        assert!(
+            cold.precipitation_water_is_surrounded(boundary)
+                .unwrap_err()
+                .to_string()
+                .contains("neighbor is unavailable")
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn surrounded_water_freezing_matches_java() -> Result<()> {
+        use std::{path::PathBuf, process::Command};
+
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let version = game.join("versions/26.3");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(version.join("26.3.json"))?)?;
+        ensure!(manifest["id"] == "26.3", "unexpected Minecraft version");
+        let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+            .or_else(|| std::env::var_os("JAVA_HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
+                "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon"))
+            .join("bin");
+        let temp = tempfile::tempdir()?;
+        let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+        for library in manifest["libraries"]
+            .as_array()
+            .context("libraries missing")?
+        {
+            if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+                let path = game.join("libraries").join(path);
+                if path.is_file() {
+                    paths.push(path);
+                }
+            }
+        }
+        let classpath = std::env::join_paths(paths)?;
+        let source = temp.path().join("PrecipitationWaterOracle.java");
+        std::fs::write(
+            &source,
+            include_str!("../tests/java/PrecipitationWaterOracle.java"),
+        )?;
+        let compiled = Command::new(java.join("javac.exe"))
+            .arg("-classpath")
+            .arg(&classpath)
+            .arg(&source)
+            .output()?;
+        ensure!(
+            compiled.status.success(),
+            "water oracle compilation failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let output = Command::new(java.join("java.exe"))
+            .arg("-classpath")
+            .arg(classpath)
+            .arg("PrecipitationWaterOracle")
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "water oracle failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = String::from_utf8(output.stdout)?;
+        let rows: Vec<_> = output
+            .lines()
+            .filter(|line| line.starts_with("F "))
+            .collect();
+        ensure!(rows.len() == 324, "unexpected water oracle row count");
+
+        let mut sessions = Vec::new();
+        for mask in 0..4 {
+            let mut cold = session(0.0, false, true);
+            let mut tag = BTreeSet::new();
+            if mask & 1 != 0 {
+                tag.insert("minecraft:water".into());
+            }
+            if mask & 2 != 0 {
+                tag.insert("minecraft:flowing_water".into());
+            }
+            cold.set_farmland_water_tag(Arc::new(tag));
+            let ids = ["0", "1", "8"]
+                .map(|level| cold.intern_block(state("minecraft:water", &[("level", level)])));
+            let position = sample(&cold);
+            Arc::make_mut(&mut cold.world)
+                .set_block_id(position.x, position.y, position.z, ids[0])?;
+            sessions.push((cold, ids));
+        }
+        for row in rows {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            ensure!(fields.len() == 4, "invalid water oracle row: {row}");
+            let mask: usize = fields[1].parse()?;
+            let mut combination: usize = fields[2].parse()?;
+            let freeze: bool = fields[3].parse()?;
+            let (cold, ids) = sessions.get_mut(mask).context("invalid water tag mask")?;
+            let position = sample(cold);
+            let world = Arc::make_mut(&mut cold.world);
+            for direction in [IVec3::NEG_X, IVec3::X, IVec3::NEG_Z, IVec3::Z] {
+                let neighbor = position + direction;
+                world.set_block_id(neighbor.x, neighbor.y, neighbor.z, ids[combination % 3])?;
+                combination /= 3;
+            }
+            assert_eq!(
+                cold.certify_precipitation_no_effect(position).is_ok(),
+                !freeze,
+                "{row}"
+            );
+        }
         Ok(())
     }
 

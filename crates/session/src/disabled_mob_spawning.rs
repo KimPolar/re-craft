@@ -9,12 +9,16 @@ pub(crate) fn tick(
     chunks: &mut [ChunkPos],
     random: &mut LegacyRandom,
     positions: &mut BlockRandomPosition,
+    mut enter_chunk: impl FnMut(ChunkPos),
     mut entity_ticking: impl FnMut(ChunkPos) -> bool,
     mut weather: impl FnMut() -> Result<(bool, bool)>,
     mut lightning: impl FnMut(IVec3) -> Result<()>,
 ) -> Result<()> {
     crate::simulation_player::PlayerSimulation::shuffle_spawning_chunks(chunks, random);
     for &chunk in chunks.iter() {
+        // ServerChunkCache.tickSpawningChunk increments inhabited time even
+        // when the chunk is outside the entity-ticking range.
+        enter_chunk(chunk);
         if !entity_ticking(chunk) {
             continue;
         }
@@ -48,6 +52,105 @@ mod tests {
 
     fn coords(position: IVec3) -> String {
         format!("{},{},{}", position.x, position.y, position.z)
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn inhabited_time_and_dirty_state_match_java_chunk_ticks() -> Result<()> {
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let version = game.join("versions/26.3");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(version.join("26.3.json"))?)?;
+        ensure!(manifest["id"] == "26.3", "unexpected Minecraft version");
+        let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+            .or_else(|| std::env::var_os("JAVA_HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
+                "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon"))
+            .join("bin");
+        let temp = tempfile::tempdir()?;
+        let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+        for library in manifest["libraries"]
+            .as_array()
+            .context("libraries missing")?
+        {
+            if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+                let path = game.join("libraries").join(path);
+                if path.is_file() {
+                    paths.push(path);
+                }
+            }
+        }
+        let classpath = std::env::join_paths(paths)?;
+        let source = temp.path().join("InhabitedTimeOracle.java");
+        std::fs::write(
+            &source,
+            include_str!("../tests/java/InhabitedTimeOracle.java"),
+        )?;
+        let compiled = Command::new(java.join("javac.exe"))
+            .arg("-classpath")
+            .arg(&classpath)
+            .arg(&source)
+            .output()?;
+        ensure!(
+            compiled.status.success(),
+            "inhabited-time oracle compilation failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let output = Command::new(java.join("java.exe"))
+            .arg("-classpath")
+            .arg(classpath)
+            .arg("InhabitedTimeOracle")
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "inhabited-time oracle failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = String::from_utf8(output.stdout)?;
+        let rows: Vec<_> = output
+            .lines()
+            .filter(|line| line.starts_with("S "))
+            .collect();
+        ensure!(
+            rows.len() == 80,
+            "unexpected inhabited-time oracle row count"
+        );
+        for row in rows {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            ensure!(fields.len() == 9, "invalid oracle row: {row}");
+            let initial: i64 = fields[1].parse()?;
+            let ticks: usize = fields[2].parse()?;
+            let ticking: bool = fields[3].parse()?;
+            let dirty: bool = fields[4].parse()?;
+            let expected: i64 = fields[5].parse()?;
+            let mut chunks = [ChunkPos { x: 0, z: 0 }];
+            let mut random = LegacyRandom::new(42);
+            let mut positions = BlockRandomPosition::new(0);
+            let mut inhabited = 0_i64;
+            let mut weather_calls = 0;
+            for _ in 0..ticks {
+                tick(
+                    &mut chunks,
+                    &mut random,
+                    &mut positions,
+                    |_| inhabited = inhabited.wrapping_add(1),
+                    |_| ticking,
+                    || {
+                        weather_calls += 1;
+                        Ok((false, false))
+                    },
+                    |_| anyhow::bail!("unexpected lightning"),
+                )?;
+            }
+            assert_eq!(initial.wrapping_add(inhabited), expected, "{row}");
+            assert_eq!(fields[6].parse::<bool>()?, dirty, "{row}");
+            assert_eq!(fields[7].parse::<bool>()?, dirty, "{row}");
+            assert_eq!(weather_calls, fields[8].parse::<usize>()?, "{row}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -134,6 +237,7 @@ mod tests {
                 &mut chunks,
                 &mut random,
                 &mut positions,
+                |_| {},
                 |chunk| {
                     let index = original.iter().position(|&value| value == chunk).unwrap();
                     let active = mask & (1 << index) != 0;

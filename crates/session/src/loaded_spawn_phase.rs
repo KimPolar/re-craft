@@ -57,15 +57,22 @@ impl LoadedSession {
             .context("spawning chunk order is not ready")?;
         let mut random = self.level_random.clone();
         let mut positions = self.random_block_position;
+        let inhabited = &mut self.inhabited_time_deltas;
+        let can_have_weather = self.can_have_weather;
+        let saved_weather = self.weather.as_ref();
         let result = crate::disabled_mob_spawning::tick(
             &mut chunks,
             &mut random,
             &mut positions,
+            |chunk| {
+                let ticks = inhabited.entry(chunk).or_default();
+                *ticks = ticks.wrapping_add(1);
+            },
             |chunk| simulation.player.tracker().in_entity_ticking_range(chunk),
-            || match self.can_have_weather {
+            || match can_have_weather {
                 Some(false) => Ok((false, false)),
                 Some(true) => {
-                    let weather = self.weather.as_ref().context("weather is unavailable")?;
+                    let weather = saved_weather.context("weather is unavailable")?;
                     Ok((weather.is_raining(true), weather.is_thundering(true)))
                 }
                 None => anyhow::bail!("weather capability is unavailable"),
@@ -164,6 +171,78 @@ mod tests {
     }
 
     #[test]
+    fn inhabited_time_follows_spawning_chunks_and_is_saved_only_with_other_changes() -> Result<()> {
+        use native_persistence::nbt::Tag;
+
+        let mut session = session(false)?;
+        let chunks = session
+            .collect_spawning_chunks(&session.holder_block_ticking)
+            .unwrap();
+        let home = session.player_chunk().unwrap();
+        assert!(chunks.contains(&home));
+        let dirty_before = session.dirty_chunk_positions();
+        session.advance_disabled_mob_spawning()?;
+        session.advance_disabled_mob_spawning()?;
+        assert_eq!(session.dirty_chunk_positions(), dirty_before);
+        for chunk in chunks {
+            assert_eq!(session.inhabited_time_deltas.get(&chunk), Some(&2));
+        }
+
+        let mut source = super::super::tests::fixture_chunk_document(home);
+        let Tag::Compound(fields) = &mut source.value else {
+            unreachable!()
+        };
+        fields.push(("InhabitedTime".into(), Tag::Long(123)));
+        let before = native_persistence::nbt::write(&source)?;
+        session.dirty_chunks.insert(home);
+        let tags = super::super::tests::test_heightmap_tags();
+        let draft = session.draft_dirty_chunk_with_heightmaps_and_simulated_ticks(
+            home,
+            &source,
+            &tags,
+            |_| Ok((true, false)),
+        )?;
+        assert_eq!(
+            draft.document().value.get("InhabitedTime"),
+            Some(&Tag::Long(125))
+        );
+        assert_eq!(native_persistence::nbt::write(&source)?, before);
+        assert!(draft.matches_source(&source)?);
+
+        session.dirty_chunks.remove(&home);
+        session.forget_clean_streamed_ticks(home);
+        assert!(!session.inhabited_time_deltas.contains_key(&home));
+        Ok(())
+    }
+
+    #[test]
+    fn inhabited_time_is_discarded_on_clean_unload_and_kept_for_dirty_chunks() -> Result<()> {
+        for dirty in [false, true] {
+            let mut session = session(false)?;
+            let home = session.player_chunk().unwrap();
+            session.advance_disabled_mob_spawning()?;
+            if dirty {
+                session.dirty_chunks.insert(home);
+            }
+            session.queue_chunk_window(
+                ChunkPos {
+                    x: home.x + 3,
+                    z: home.z,
+                },
+                0,
+            );
+            session.apply_streaming();
+            assert!(!session.world.chunks.contains_key(&home));
+            assert_eq!(session.parked_chunks.contains_key(&home), dirty);
+            assert_eq!(
+                session.inhabited_time_deltas.get(&home).copied(),
+                dirty.then_some(1)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn enabled_or_unknown_spawning_blocks_saving_after_a_tick() -> Result<()> {
         let mut enabled = session(false)?;
         let home = enabled.player_chunk().unwrap();
@@ -248,6 +327,7 @@ mod tests {
                 &mut expected_chunks,
                 &mut expected_random,
                 &mut expected_position,
+                |_| {},
                 |_| true,
                 || Ok((true, true)),
                 |position| {

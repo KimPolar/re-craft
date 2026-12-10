@@ -8232,6 +8232,35 @@ fn verify_portal_play_save_scenario(
             holder_states.insert(position, holder_runtime.block_state(position)?);
         }
     }
+    #[cfg(debug_assertions)]
+    let inhabited_times = {
+        use native_persistence::nbt::Tag;
+        let mut times = std::collections::BTreeMap::new();
+        for position in session.dirty_chunk_positions() {
+            let Some(delta) = session.debug_inhabited_time_delta(position) else {
+                continue;
+            };
+            let source = reader
+                .read_chunk(position.x, position.z)?
+                .context("inhabited chunk source missing")?;
+            let initial = match source.document.value.get("InhabitedTime") {
+                None => 0,
+                Some(Tag::Long(value)) => *value,
+                _ => anyhow::bail!("unexpected inhabited-time fixture format"),
+            };
+            times.insert(position, initial.wrapping_add(delta));
+        }
+        if random_seed == Some((42, 1234))
+            && additional_ticks == 40
+            && mining == MiningScenario::None
+        {
+            ensure!(
+                !times.is_empty(),
+                "no dirty spawning chunk was available to verify inhabited time"
+            );
+        }
+        times
+    };
     drop(holder_runtime);
     drop(streamer);
     let expected = session.snapshot();
@@ -8373,6 +8402,17 @@ fn verify_portal_play_save_scenario(
     drop(frozen);
     let mut reader =
         WorldReader::open_with_session(&path, DimensionId::parse("overworld")?, lock.clone())?;
+    #[cfg(debug_assertions)]
+    for (position, expected_time) in &inhabited_times {
+        let chunk = reader
+            .read_chunk(position.x, position.z)?
+            .context("saved inhabited chunk missing")?;
+        ensure!(
+            chunk.document.value.get("InhabitedTime")
+                == Some(&native_persistence::nbt::Tag::Long(*expected_time)),
+            "saved inhabited time differs at {position:?}"
+        );
+    }
     let portal_after = reader.read_chunk(20, 19)?.context("portal chunk lost")?;
     assert_eq!(
         native_persistence::nbt::write(&portal_after.document)?,

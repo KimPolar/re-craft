@@ -78,6 +78,9 @@ public class ResumedLightOracle {
             for (var key : new String[]{"structures", "block_entities", "block_ticks", "fluid_ticks", "Heightmaps", "PostProcessing"})
                 if (!Objects.equals(original.get(key), rewritten.get(key)))
                     throw new AssertionError("chunk field changed during Java round trip: " + key);
+            if (original.get("InhabitedTime") != null
+                    && !Objects.equals(original.get("InhabitedTime"), rewritten.get("InhabitedTime")))
+                throw new AssertionError("inhabited time changed during Java round trip");
             var cases = JsonParser.parseString(Files.readString(Path.of(args[5]))).getAsJsonArray();
             if (cases.size() == 0) throw new AssertionError("no played block edits");
             for (var element : cases) {

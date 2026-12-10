@@ -2332,6 +2332,9 @@ pub struct LoadedSession {
     max_snow_accumulation: Option<u8>,
     unresolved_precipitation: Option<String>,
     unresolved_spawn_phase: Option<String>,
+    // Java increments this for spawning chunks without marking them unsaved.
+    // Apply the delta only if another effect causes the chunk to be saved.
+    inhabited_time_deltas: BTreeMap<ChunkPos, i64>,
     #[cfg(test)]
     isolate_spawning_for_test: bool,
     unresolved_fluid_reaction: Option<String>,
@@ -4278,6 +4281,12 @@ impl LoadedSession {
             .iter()
             .map(|(position, section, _)| (*position, *section))
             .collect()
+    }
+
+    /// Inspect a captured chunk's elapsed spawning ticks in integration tests.
+    #[cfg(debug_assertions)]
+    pub fn debug_inhabited_time_delta(&self, position: ChunkPos) -> Option<i64> {
+        self.inhabited_time_deltas.get(&position).copied()
     }
 
     /// Produce an ordinary block change and its neighbor notifications for a
@@ -7456,6 +7465,9 @@ impl LoadedSession {
         self.stage_chest_lifecycle(position, original, &mut draft)?;
         self.stage_banner_lifecycle(position, original, &mut draft)?;
         self.stage_sculk_listeners(position, original, &mut draft)?;
+        if let Some(&delta) = self.inhabited_time_deltas.get(&position) {
+            draft.stage_inhabited_time(delta)?;
+        }
         Ok(draft)
     }
 
@@ -9157,6 +9169,7 @@ impl LoadedSession {
     fn forget_clean_streamed_ticks(&mut self, position: ChunkPos) {
         debug_assert!(!self.has_unsaved_chunk_changes(position));
         debug_assert!(self.empty_streamed_tick_containers(position));
+        self.inhabited_time_deltas.remove(&position);
         for order in [
             &mut self.generated_block_order,
             &mut self.generated_fluid_order,
@@ -11792,6 +11805,7 @@ impl LoadedSession {
             max_snow_accumulation: None,
             unresolved_precipitation: None,
             unresolved_spawn_phase: None,
+            inhabited_time_deltas: BTreeMap::new(),
             #[cfg(test)]
             isolate_spawning_for_test: false,
             unresolved_fluid_reaction: None,

@@ -66,6 +66,7 @@ pub struct ChunkDraft {
     document: NamedTag,
     position: ChunkPos,
     heightmaps_rebuilt: bool,
+    inhabited_time_staged: bool,
     changed_block_states: Vec<BlockChange>,
     uncoordinated_block_entities: bool,
     uncoordinated_postprocessing: bool,
@@ -86,6 +87,38 @@ impl ChunkDraft {
     /// This is an incomplete draft and must not yet be saved as a playable chunk.
     pub fn document(&self) -> &NamedTag {
         &self.document
+    }
+
+    /// Apply a session's inhabited-tick delta to a chunk already being saved.
+    /// This alone does not mark a clean chunk dirty or authorize a world write.
+    pub fn stage_inhabited_time(&mut self, ticks: i64) -> Result<()> {
+        ensure!(
+            !self.inhabited_time_staged,
+            "inhabited time is already staged"
+        );
+        let previous = match unique_field(&self.document.value, "InhabitedTime")? {
+            None => 0,
+            Some(Tag::Byte(value)) => i64::from(*value),
+            Some(Tag::Short(value)) => i64::from(*value),
+            Some(Tag::Int(value)) => i64::from(*value),
+            Some(Tag::Long(value)) => *value,
+            // NumericTag.longValue truncates floats but floors doubles.
+            Some(Tag::Float(value)) => *value as i64,
+            Some(Tag::Double(value)) => value.floor() as i64,
+            Some(_) => bail!("unsupported InhabitedTime tag"),
+        };
+        let replacement = Tag::Long(previous.wrapping_add(ticks));
+        match unique_field_mut(&mut self.document.value, "InhabitedTime")? {
+            Some(value) => *value = replacement,
+            None => {
+                let Tag::Compound(fields) = &mut self.document.value else {
+                    bail!("chunk must be a compound")
+                };
+                fields.push(("InhabitedTime".into(), replacement));
+            }
+        }
+        self.inhabited_time_staged = true;
+        Ok(())
     }
 
     pub(crate) fn source_nbt(&self) -> &[u8] {
@@ -1235,6 +1268,7 @@ pub fn draft_chunk_blocks(
             document,
             position,
             heightmaps_rebuilt: false,
+            inhabited_time_staged: false,
             changed_block_states,
             uncoordinated_block_entities: false,
             uncoordinated_postprocessing: false,
@@ -1379,6 +1413,7 @@ pub fn draft_chunk_blocks(
         document,
         position,
         heightmaps_rebuilt: false,
+        inhabited_time_staged: false,
         changed_block_states,
         uncoordinated_block_entities: false,
         uncoordinated_postprocessing: false,
@@ -1397,6 +1432,57 @@ mod tests {
         BlockState {
             name: name.into(),
             properties: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn inhabited_time_drafts_preserve_source_and_reject_unrepresentable_data() {
+        let pos = ChunkPos { x: -1, z: 2 };
+        for (tag, delta, expected) in [
+            (None, 3, 3),
+            (Some(Tag::Long(17)), 5, 22),
+            (Some(Tag::Long(i64::MAX)), 1, i64::MIN),
+            (Some(Tag::Byte(-7)), 1, -6),
+            (Some(Tag::Short(-7)), 1, -6),
+            (Some(Tag::Int(-7)), 1, -6),
+            (Some(Tag::Float(-2.7)), 1, -1),
+            (Some(Tag::Double(-2.7)), 1, -2),
+        ] {
+            let mut original = fixture(1, false);
+            if let Some(tag) = tag {
+                let Tag::Compound(fields) = &mut original.value else {
+                    unreachable!()
+                };
+                fields.push(("InhabitedTime".into(), tag));
+            }
+            let mut draft = draft_chunk_blocks(&original, pos, &[]).unwrap();
+            draft.stage_inhabited_time(delta).unwrap();
+            assert_eq!(
+                draft.document().value.get("InhabitedTime"),
+                Some(&Tag::Long(expected))
+            );
+            assert_eq!(
+                draft.document().value.get("unknown_chunk"),
+                original.value.get("unknown_chunk")
+            );
+            assert!(draft.matches_source(&original).unwrap());
+            let before = draft.document().clone();
+            assert!(draft.stage_inhabited_time(1).is_err());
+            assert_eq!(draft.document(), &before);
+        }
+        for tags in [
+            vec![Tag::String("invalid".into())],
+            vec![Tag::Long(1), Tag::Long(2)],
+        ] {
+            let mut original = fixture(1, false);
+            let Tag::Compound(fields) = &mut original.value else {
+                unreachable!()
+            };
+            fields.extend(tags.into_iter().map(|tag| ("InhabitedTime".into(), tag)));
+            let mut draft = draft_chunk_blocks(&original, pos, &[]).unwrap();
+            let before = draft.document().clone();
+            assert!(draft.stage_inhabited_time(1).is_err());
+            assert_eq!(draft.document(), &before);
         }
     }
 

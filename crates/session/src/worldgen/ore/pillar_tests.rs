@@ -832,3 +832,47 @@ fn end_platform_chunks_and_heightmaps_match_java() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn end_spike_skips_unrelated_chunks_and_rolls_back_selected_chunks() {
+    for (configuration, unrelated, matching) in [
+        (
+            json!({"type":"minecraft:end_spike","spikes":[]}),
+            [100, 0, 0],
+            [42, 0, 0],
+        ),
+        (
+            json!({"type":"minecraft:end_spike","spikes":[{"centerX":8,"centerZ":8}]}),
+            [32, 0, 0],
+            [8, 0, 8],
+        ),
+    ] {
+        let feature = placed(configuration);
+        let (mut terrain, tags, motion) = setup();
+        let mut random = DecorationRandom::new(42);
+        let mut region = terrain
+            .decoration_region(&tags, &motion, BTreeSet::from([ChunkPos { x: 0, z: 0 }]))
+            .unwrap();
+        assert!(
+            region
+                .place_placed(&feature, &mut random, unrelated, 0, 16, &mut EmptyPlacement)
+                .unwrap()
+        );
+        assert_eq!(random.next_long(), DecorationRandom::new(42).next_long());
+        region.finish().unwrap();
+
+        let before = terrain.snapshot();
+        let mut random = DecorationRandom::new(42);
+        let mut region = terrain
+            .decoration_region(&tags, &motion, BTreeSet::from([ChunkPos { x: 0, z: 0 }]))
+            .unwrap();
+        assert!(
+            region
+                .place_placed(&feature, &mut random, matching, 0, 16, &mut EmptyPlacement)
+                .is_err()
+        );
+        assert_eq!(random.next_long(), DecorationRandom::new(42).next_long());
+        assert!(region.finish().is_err());
+        assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+    }
+}

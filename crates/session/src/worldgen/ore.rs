@@ -17,6 +17,7 @@ use native_resources::{
     disk_feature::{BlockPredicate, DiskFeature, DiskWorld, is_simple_carpet_id},
     end_island_feature::{EndIslandWorld, place_end_island},
     end_platform_feature::{EndPlatformBlock, EndPlatformWorld, place_end_platform},
+    end_spike_feature::EndSpikeFeature,
     feature_order::{FeatureHolderIndex, FeatureKey, FeatureSchedule, FeatureTags},
     freeze_feature::freeze_top_layer,
     geode_feature::{Direction as GeodeDirection, GeodeEnvironment, GeodeFeature},
@@ -964,6 +965,7 @@ enum ConfiguredDecoration {
     Delta(DeltaFeature<BlockState>),
     EndIsland,
     EndPlatform,
+    EndSpike(EndSpikeFeature),
     ReplaceBlobs(ReplaceBlobs<BlockState>),
     SteppedColumn(SteppedColumnCluster<BlockState>),
     Pillar(
@@ -1040,6 +1042,10 @@ impl ConfiguredDecoration {
                 ResourceId::parse("minecraft:air").unwrap(),
                 ResourceId::parse("minecraft:obsidian").unwrap(),
             ]),
+            Self::EndSpike(_) => ["air", "obsidian", "iron_bars", "bedrock", "fire"]
+                .into_iter()
+                .map(|name| ResourceId::parse(&format!("minecraft:{name}")).unwrap())
+                .collect(),
             Self::Pillar(v, nested) => {
                 let mut blocks = v.required_blocks();
                 if let Some(nested) = nested {
@@ -1333,6 +1339,7 @@ impl ConfiguredDecoration {
             ("minecraft", "delta_feature") => Ok(Self::Delta(DeltaFeature::decode(value, resolve)?)),
             ("minecraft", "end_island") => Ok(Self::EndIsland),
             ("minecraft", "end_platform") => Ok(Self::EndPlatform),
+            ("minecraft", "end_spike") => Ok(Self::EndSpike(EndSpikeFeature::decode(value)?)),
             ("minecraft", "stepped_column_cluster") => Ok(Self::SteppedColumn(
                 SteppedColumnCluster::decode(provider, value, resolve)?,
             )),
@@ -1550,7 +1557,8 @@ impl ConfiguredDecoration {
             | Self::ReplaceBlobs(_)
             | Self::Delta(_)
             | Self::EndIsland
-            | Self::EndPlatform => BTreeSet::new(),
+            | Self::EndPlatform
+            | Self::EndSpike(_) => BTreeSet::new(),
             Self::MonsterRoom => {
                 BTreeSet::from([ResourceId::parse("minecraft:features_cannot_replace").unwrap()])
             }
@@ -1643,6 +1651,13 @@ impl ConfiguredDecoration {
             Self::Delta(v) => v.place(world, random, pos),
             Self::EndIsland => place_end_island(world, random, pos),
             Self::EndPlatform => place_end_platform(world, pos),
+            Self::EndSpike(feature) => {
+                ensure!(
+                    !feature.has_spike_in_chunk(world.target.seed, pos),
+                    "End spike crystal and block effects are not yet supported in generation chunks"
+                );
+                Ok(true)
+            }
             Self::ReplaceBlobs(v) => v.place(world, random, pos),
             Self::SteppedColumn(v) => v.place(world, random, pos),
             Self::Pillar(v, nested) => v.place(world, random, pos, |world, random, origin| {

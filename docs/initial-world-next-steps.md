@@ -81,6 +81,12 @@ Java와 비교했다.
 순서와 중복을 보존하며 검증되지 않은 쓰기는 롤백한다. 조명 전파와 이미 변환된
 청크에 대한 웅덩이 배치는 아직 검증되지 않았다.
 
+현무암 기둥 군집에 필요한 `height_range` 블록 조건은 절대 높이, 바닥·꼭대기·
+해수면 기준 높이를 지원한다. Java 26.3과 5,184조건을 비교하고, 같은 조건의
+값 기반 동등성도 확인했다. 실제 네더 생성기는 차원 높이 256에 대해 생성 높이
+128과 해수면 32를 사용한다. 생성 청크에는 차원과 생성기의 높이 제한을 반영한
+문맥을 전달하며, 문맥이 없을 때는 판정을 중단한다. 기둥 군집 자체는 아직 미구현이다.
+
 `count_on_every_layer`는 `MOTION_BLOCKING` 높이부터 아래로 내려가 공기·물·용암
 아래의 비어 있지 않은 바닥을 찾으며 기반암은 제외한다. 각 시도의 반복 조건에서
 개수 공급자를 다시 표본하며, 한 층에서 위치를 하나도 찾지 못하면 탐색을 끝낸다.
@@ -114,6 +120,7 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin nativ
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_count_on_every_layer -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_replace_blobs -j 2 -- --include-ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_delta -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_height_range -j 2 -- --include-ignored --nocapture
 ```
 
 기존 Java 지형 검사에서는 표면 규칙의 바이옴을 미캐시 기후 검색으로 직접

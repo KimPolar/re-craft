@@ -1430,6 +1430,9 @@ impl CapturedPostprocessingFeatureInput {
                     Some(super::GeneratedMonsterRoomEntity::PendingChest { .. }) => "pending chest",
                     Some(super::GeneratedMonsterRoomEntity::PendingPotentSulfur { .. }) =>
                         "pending potent sulfur",
+                    Some(super::GeneratedMonsterRoomEntity::Gateway { .. }) => "gateway",
+                    Some(super::GeneratedMonsterRoomEntity::PendingGateway { .. }) =>
+                        "pending gateway",
                 })
         );
         ensure!(

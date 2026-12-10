@@ -175,6 +175,14 @@ pub enum GeneratedMonsterRoomEntity {
         position: [i32; 3],
         state: native_world::loaded::BlockState,
     },
+    /// A freshly generated End gateway that has been materialized.
+    Gateway {
+        position: [i32; 3],
+        exit: Option<[i32; 3]>,
+        exact: bool,
+    },
+    /// A protochunk gateway placeholder awaiting materialization.
+    PendingGateway { position: [i32; 3] },
 }
 
 /// Result of serializing one generation-time entity. Java does not add a
@@ -3398,6 +3406,28 @@ impl CarvedTerrainWorld {
                         "generated trial spawner position mismatch"
                     );
                     (spawner.state.clone(), spawner.block_entity())
+                }
+                GeneratedMonsterRoomEntity::Gateway { position, exit, exact } => {
+                    ensure!(p == *position, "generated gateway position mismatch");
+                    ensure!(exit.is_some() || !exact, "gateway exact flag has no exit");
+                    (
+                        BlockState {
+                            name: "minecraft:end_gateway".into(),
+                            properties: BTreeMap::new(),
+                        },
+                        native_persistence::generated_end_gateway::live(p, *exit, *exact),
+                    )
+                }
+                GeneratedMonsterRoomEntity::PendingGateway { position } => {
+                    ensure!(p == *position, "pending gateway position mismatch");
+                    pending_positions.insert(p);
+                    (
+                        BlockState {
+                            name: "minecraft:end_gateway".into(),
+                            properties: BTreeMap::new(),
+                        },
+                        native_persistence::generated_end_gateway::pending(p),
+                    )
                 }
                 GeneratedMonsterRoomEntity::EmptyChest(chest) => {
                     ensure!(

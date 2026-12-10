@@ -15,6 +15,7 @@ use native_resources::{
     block_pile::{BlockPileFeature, BlockPileWorld},
     delta_feature::{DeltaFeature, DeltaWorld},
     disk_feature::{BlockPredicate, DiskFeature, DiskWorld, is_simple_carpet_id},
+    end_gateway_feature::{EndGatewayBlock, EndGatewayFeature, EndGatewayWorld},
     end_island_feature::{EndIslandWorld, place_end_island},
     end_platform_feature::{EndPlatformBlock, EndPlatformWorld, place_end_platform},
     end_spike_feature::{EndSpikeBlock, EndSpikeCrystal, EndSpikeFeature, EndSpikeWorld},
@@ -965,6 +966,7 @@ enum ConfiguredDecoration {
     Delta(DeltaFeature<BlockState>),
     EndIsland,
     EndPlatform,
+    EndGateway(EndGatewayFeature),
     EndSpike {
         feature: EndSpikeFeature,
         crystal_enabled: Option<bool>,
@@ -1045,6 +1047,10 @@ impl ConfiguredDecoration {
                 ResourceId::parse("minecraft:air").unwrap(),
                 ResourceId::parse("minecraft:obsidian").unwrap(),
             ]),
+            Self::EndGateway(_) => ["air", "bedrock", "end_gateway"]
+                .into_iter()
+                .map(|name| ResourceId::parse(&format!("minecraft:{name}")).unwrap())
+                .collect(),
             Self::EndSpike { .. } => ["air", "obsidian", "iron_bars", "bedrock", "fire", "soul_fire"]
                 .into_iter()
                 .map(|name| ResourceId::parse(&format!("minecraft:{name}")).unwrap())
@@ -1342,6 +1348,7 @@ impl ConfiguredDecoration {
             ("minecraft", "delta_feature") => Ok(Self::Delta(DeltaFeature::decode(value, resolve)?)),
             ("minecraft", "end_island") => Ok(Self::EndIsland),
             ("minecraft", "end_platform") => Ok(Self::EndPlatform),
+            ("minecraft", "end_gateway") => Ok(Self::EndGateway(EndGatewayFeature::decode(value)?)),
             ("minecraft", "end_spike") => Ok(Self::EndSpike {
                 feature: EndSpikeFeature::decode(value)?,
                 crystal_enabled: provider
@@ -1565,7 +1572,8 @@ impl ConfiguredDecoration {
             | Self::ReplaceBlobs(_)
             | Self::Delta(_)
             | Self::EndIsland
-            | Self::EndPlatform => BTreeSet::new(),
+            | Self::EndPlatform
+            | Self::EndGateway(_) => BTreeSet::new(),
             Self::EndSpike { .. } => {
                 BTreeSet::from([ResourceId::parse("minecraft:soul_fire_base_blocks").unwrap()])
             }
@@ -1661,6 +1669,7 @@ impl ConfiguredDecoration {
             Self::Delta(v) => v.place(world, random, pos),
             Self::EndIsland => place_end_island(world, random, pos),
             Self::EndPlatform => place_end_platform(world, pos),
+            Self::EndGateway(feature) => feature.place(world, pos),
             Self::EndSpike { feature, crystal_enabled } => {
                 let seed = world.target.seed;
                 if !feature.has_spike_in_chunk(seed, pos) {
@@ -6692,6 +6701,142 @@ impl EndPlatformWorld for DecorationRegion<'_> {
     }
 }
 
+impl DecorationRegion<'_> {
+    // A gateway may replace ordinary terrain or another recorded gateway.
+    // Other block entities and unknown side effects need separate handling.
+    fn gateway_source(&mut self, pos: [i32; 3]) -> Result<BlockState> {
+        let state = self.read(pos)?;
+        let pending = self
+            .pending_order
+            .get(&chunk(pos))
+            .is_some_and(|order| order.members().contains(&pos));
+        let live = self
+            .entity_order
+            .get(&chunk(pos))
+            .is_some_and(|order| order.contains(pos));
+        if state.name == "minecraft:end_gateway" {
+            ensure!(state.properties.is_empty(), "invalid End gateway state");
+            let consistent = match self.monster_entities.get(&pos) {
+                Some(Some(super::GeneratedMonsterRoomEntity::Gateway { position, exit, exact })) => {
+                    *position == pos && live && !pending && (exit.is_some() || !exact)
+                }
+                Some(Some(super::GeneratedMonsterRoomEntity::PendingGateway { position })) => {
+                    *position == pos && pending && !live
+                }
+                _ => false,
+            };
+            ensure!(
+                consistent && !self.bee_nests.contains_key(&pos),
+                "End gateway block entity is unavailable"
+            );
+        } else {
+            ensure!(
+                !self.monster_entities.contains_key(&pos)
+                    && !self.bee_nests.contains_key(&pos)
+                    && !pending
+                    && !live,
+                "End gateway source has unhandled block entity data"
+            );
+            if matches!(state.name.as_str(), "minecraft:end_stone" | "minecraft:obsidian") {
+                ensure!(
+                    native_world::block_light::same_light_behavior(&state, &state) == Some(true),
+                    "unsupported End gateway source state: {state:?}"
+                );
+            } else {
+                fungus_known_replaceable(&state)?;
+            }
+        }
+        Ok(state)
+    }
+}
+
+impl EndGatewayWorld for DecorationRegion<'_> {
+    fn write_gateway_block(&mut self, pos: [i32; 3], block: EndGatewayBlock) -> Result<bool> {
+        let result = (|| {
+            if !self.writable.contains(&chunk(pos)) {
+                return Ok(false);
+            }
+            ensure!(
+                self.world.chunks.contains_key(&chunk(pos)),
+                "End gateway write chunk is missing"
+            );
+            ensure!(!self.is_outside(pos[1]), "End gateway write outside build height");
+            ensure!(
+                !self.target.converted_feature_chunks.contains(&chunk(pos)),
+                "End gateway writes to converted chunks are not supported"
+            );
+            let old = self.gateway_source(pos)?;
+            static AIR: OnceLock<BlockState> = OnceLock::new();
+            static BEDROCK: OnceLock<BlockState> = OnceLock::new();
+            static GATEWAY: OnceLock<BlockState> = OnceLock::new();
+            let make_state = |name: &str| BlockState {
+                name: format!("minecraft:{name}"),
+                properties: BTreeMap::new(),
+            };
+            let state = match block {
+                EndGatewayBlock::Air => AIR.get_or_init(|| make_state("air")),
+                EndGatewayBlock::Bedrock => BEDROCK.get_or_init(|| make_state("bedrock")),
+                EndGatewayBlock::Gateway => GATEWAY.get_or_init(|| make_state("end_gateway")),
+            };
+            if old.name == "minecraft:end_gateway" && block != EndGatewayBlock::Gateway {
+                // Clear the old block entity before the guarded block write.
+                // A failed draft is discarded together with this change.
+                Arc::make_mut(&mut self.monster_entities).remove(&pos);
+                if let Some(pending) = self.pending_order.get_mut(&chunk(pos)) {
+                    Arc::make_mut(pending).remove(pos);
+                }
+                if let Some(live) = self.entity_order.get_mut(&chunk(pos)) {
+                    Arc::make_mut(live).remove(pos);
+                }
+            }
+            self.set_proto_block(pos, state)?;
+            if old.name != "minecraft:end_gateway" && block == EndGatewayBlock::Gateway {
+                Arc::make_mut(&mut self.monster_entities).insert(
+                    pos,
+                    Some(super::GeneratedMonsterRoomEntity::PendingGateway { position: pos }),
+                );
+                Arc::make_mut(self.pending_order.entry(chunk(pos)).or_default()).insert(pos);
+            }
+            Ok(true)
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn configure_gateway_exit(&mut self, pos: [i32; 3], exit: [i32; 3], exact: bool) -> Result<()> {
+        let result = (|| {
+            ensure!(!self.is_outside(pos[1]), "End gateway query outside build height");
+            ensure!(
+                !self.target.converted_feature_chunks.contains(&chunk(pos)),
+                "End gateway queries in converted chunks are not supported"
+            );
+            let old = self.gateway_source(pos)?;
+            if old.name != "minecraft:end_gateway" {
+                return Ok(());
+            }
+            if let Some(pending) = self.pending_order.get_mut(&chunk(pos)) {
+                Arc::make_mut(pending).remove(pos);
+            }
+            Arc::make_mut(self.entity_order.entry(chunk(pos)).or_default()).insert(pos);
+            Arc::make_mut(&mut self.monster_entities).insert(
+                pos,
+                Some(super::GeneratedMonsterRoomEntity::Gateway {
+                    position: pos,
+                    exit: Some(exit),
+                    exact,
+                }),
+            );
+            Ok(())
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
 struct EndSpikeDecorationWorld<'a, 'b> {
     region: &'a mut DecorationRegion<'b>,
     crystal_enabled: bool,
@@ -10777,6 +10922,8 @@ impl OreVeinWorld for DecorationRegion<'_> {
 
 #[cfg(test)]
 mod disk_tests;
+#[cfg(test)]
+mod end_gateway_tests;
 #[cfg(test)]
 mod huge_fungus_tests;
 #[cfg(test)]
@@ -25168,6 +25315,8 @@ mod tests {
                         | super::super::GeneratedMonsterRoomEntity::PendingPotentSulfur {
                             ..
                         }
+                        | super::super::GeneratedMonsterRoomEntity::PendingGateway { .. }
+                        | super::super::GeneratedMonsterRoomEntity::Gateway { .. }
                         | super::super::GeneratedMonsterRoomEntity::EmptyChest(_)
                         | super::super::GeneratedMonsterRoomEntity::CaveSpiderSpawner(_)
                         | super::super::GeneratedMonsterRoomEntity::Vault(_)

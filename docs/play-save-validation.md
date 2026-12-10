@@ -23,6 +23,18 @@
 이 결과는 특정 조건의 부분 저장을 확인한 것이다. 사용자 월드의 모든 게임 상태나
 Java Edition과의 전체 왕복 호환성을 보증하지 않는다.
 
+별도로 시드 `-1` 전용 월드의 복사본에 기본 무작위 틱 속도를 적용하고, 위치·월드
+난수 시작값을 각각 `(0, 0)`, `(1, 1)`, `(-1, -1)`로 바꾸어 이동 두 틱 이후
+100틱씩 진행했다. 각 실행에서 무작위 틱 대상 블록을 105개, 97개, 98개 샘플링했고,
+변경 블록 103개를 저장해 다시 읽은 뒤 Java 26.3으로 확인했다. 원본 픽스처는
+변경되지 않았다. Java와 비교한 것은 저장된 변경 블록이며 무작위 틱의 전체 동작이나
+다른 월드의 저장 가능성을 검증한 것은 아니다.
+
+```powershell
+$env:RECRAFT_PLAY_SAVE_TEST_WORLD = '<target/region-test-temp 아래의 전용 월드>'
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client existing_generated_portal_world_saves_with_varied_random_ticks -j 2 -- --ignored --nocapture
+```
+
 ## 일반 월드 쓰기 전 필요한 작업
 
 1. 저장 경계에서 진행 중인 청크 홀더·후처리·조명 작업을 빠짐없이 확인하고,

@@ -184,9 +184,26 @@ fn independent_neighbor_decoration_matches_java() -> Result<()> {
             OVERWORLD,
             seed,
             center,
+            None,
         )?;
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and a Java 25 JDK"]
+fn independent_basalt_deltas_neighbor_decoration_matches_java() -> Result<()> {
+    let (game, java, temp, classpath) = prepare_java()?;
+    compare_neighbors(
+        &game,
+        &java,
+        temp.path(),
+        &classpath,
+        NETHER,
+        0,
+        ChunkPos { x: -40, z: 32 },
+        Some(("minecraft:basalt_deltas", 64)),
+    )
 }
 
 #[test]
@@ -230,6 +247,7 @@ fn compare_neighbors(
     dimension: Dimension,
     seed: i64,
     center: ChunkPos,
+    expected_biome: Option<(&str, i32)>,
 ) -> Result<()> {
     let (mut batch, mut resources, mut classify, mut resolve) = prepare(FreshGenerationSettings {
         minecraft_dir: game.to_path_buf(),
@@ -284,6 +302,13 @@ fn compare_neighbors(
     );
     ensure!(biome_order.len() == 49, "unexpected neighbor biome order");
     let after = batch.snapshot().context("decorated snapshot missing")?;
+    if let Some((biome, y)) = expected_biome {
+        let actual = after.biome(center.x * 16 + 8, y, center.z * 16 + 8);
+        ensure!(
+            actual == Some(biome),
+            "center biome at Y={y} was {actual:?}, expected {biome}"
+        );
+    }
     let (_, _, terrain, _) = batch.into_parts()?;
     let terrain = terrain.context("generated terrain missing")?;
 

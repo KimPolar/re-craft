@@ -1730,6 +1730,81 @@ fn existing_generated_world_saves_with_mob_spawning_disabled() -> Result<()> {
     result
 }
 
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "requires a private generated 26.3 test world and Java 25"]
+fn existing_generated_world_saves_during_rain() -> Result<()> {
+    let fixture = private_play_save_world()?;
+    let fixture_before = private_world_files(&fixture)?;
+    let (_copy, path) = private_play_save_copy()?;
+    enable_default_random_ticks(&path)?;
+    set_private_rain(&path)?;
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let reader = WorldReader::open_for_session(&path, DimensionId::parse("overworld")?)?;
+    ensure!(reader.saved_world_seed()? == Some(-1), "wrong test seed");
+    ensure!(reader.weather_data()?.raining, "test world must be raining");
+    let lock = reader
+        .session_guard()
+        .context("test world session lock is missing")?;
+    drop(reader);
+    let result = verify_portal_play_save_with_random_seed(
+        &path,
+        &game,
+        lock.clone(),
+        40,
+        Some((42, 1234)),
+    );
+    assert_eq!(private_world_files(&fixture)?, fixture_before);
+    result?;
+    let reader = WorldReader::open_with_session(&path, DimensionId::parse("overworld")?, lock)?;
+    let weather = reader.weather_data()?;
+    ensure!(
+        weather.raining && weather.rain_time > 0,
+        "rain was not preserved"
+    );
+    Ok(())
+}
+
+/// Change weather only in a private fixture copy before acquiring its lock.
+#[cfg(debug_assertions)]
+fn set_private_rain(path: &std::path::Path) -> Result<()> {
+    use std::io::Write;
+
+    use flate2::{Compression, write::GzEncoder};
+    use native_persistence::{nbt, world::SavedWeather};
+
+    let fixture = private_play_save_world()?;
+    let root = std::fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/region-test-temp"),
+    )?;
+    let copy = std::fs::canonicalize(path)?;
+    ensure!(
+        copy != fixture && copy != root && copy.starts_with(&root),
+        "weather test requires a private copy"
+    );
+    let weather_path = copy.join("data/minecraft/weather.dat");
+    let source = if weather_path.is_file() {
+        Some(nbt::read_gzip(std::fs::File::open(&weather_path)?)?)
+    } else {
+        None
+    };
+    let weather = SavedWeather {
+        clear_weather_time: 0,
+        rain_time: 2_000,
+        thunder_time: 2_000,
+        raining: true,
+        thundering: false,
+    };
+    let document = WorldReader::update_weather_document(source.as_ref(), weather)?;
+    let mut compressed = GzEncoder::new(Vec::new(), Compression::default());
+    compressed.write_all(&nbt::write(&document)?)?;
+    std::fs::create_dir_all(weather_path.parent().context("weather directory missing")?)?;
+    std::fs::write(weather_path, compressed.finish()?)?;
+    Ok(())
+}
+
 /// Change only the copied fixture, before acquiring its session lock.
 #[cfg(debug_assertions)]
 pub(crate) fn enable_default_random_ticks(path: &std::path::Path) -> Result<()> {

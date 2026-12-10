@@ -52,7 +52,7 @@ fn inert_precipitation_block(block: &BlockState) -> bool {
                 )
         }
         "minecraft:water" | "minecraft:lava" => valid_liquid_level(block),
-        _ => false,
+        _ => leaf_state_distance(block).is_some(),
     }
 }
 
@@ -386,6 +386,35 @@ mod tests {
         warm.advance_chunk_random_ticks(true);
         assert_eq!(warm.random_block_position, expected_position);
         assert!(warm.validate_precipitation_for_save().is_ok());
+        warm.set_vanilla_block_ids(Arc::new(BTreeSet::from([
+            "minecraft:stone".into(),
+            "minecraft:oak_leaves".into(),
+        ])));
+        let leaf = warm.intern_block(state(
+            "minecraft:oak_leaves",
+            &[
+                ("distance", "7"),
+                ("persistent", "false"),
+                ("waterlogged", "true"),
+            ],
+        ));
+        Arc::make_mut(&mut warm.world).set_block_id(position.x, position.y, position.z, leaf)?;
+        warm.certify_precipitation_no_effect(position)?;
+        let invalid_leaf = warm.intern_block(state(
+            "minecraft:oak_leaves",
+            &[
+                ("distance", "08"),
+                ("persistent", "false"),
+                ("waterlogged", "true"),
+            ],
+        ));
+        Arc::make_mut(&mut warm.world).set_block_id(
+            position.x,
+            position.y,
+            position.z,
+            invalid_leaf,
+        )?;
+        assert!(warm.certify_precipitation_no_effect(position).is_err());
         let invalid = warm.intern_block(state("minecraft:stone", &[("unknown", "true")]));
         Arc::make_mut(&mut warm.world).set_block_id(position.x, position.y, position.z, invalid)?;
         assert!(warm.certify_precipitation_no_effect(position).is_err());
@@ -561,7 +590,7 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with("R "))
             .collect();
-        ensure!(rows.len() == 624, "unexpected rain oracle row count");
+        ensure!(rows.len() == 5_328, "unexpected rain oracle row count");
         let names = [
             "stone",
             "granite",
@@ -582,6 +611,20 @@ mod tests {
             "podzol",
             "water",
             "lava",
+            "oak_leaves",
+            "spruce_leaves",
+            "birch_leaves",
+            "jungle_leaves",
+            "acacia_leaves",
+            "dark_oak_leaves",
+            "mangrove_leaves",
+            "cherry_leaves",
+            "pale_oak_leaves",
+            "red_poplar_leaves",
+            "orange_poplar_leaves",
+            "yellow_poplar_leaves",
+            "azalea_leaves",
+            "flowering_azalea_leaves",
         ];
         let registry: BTreeSet<_> = names
             .iter()
@@ -618,6 +661,18 @@ mod tests {
             let properties = match name {
                 "water" | "lava" => vec![("level", variant)],
                 "grass_block" | "mycelium" | "podzol" => vec![("snowy", variant)],
+                name if name.ends_with("_leaves") => {
+                    let mut values = variant.split(',');
+                    let distance = values.next().context("leaf distance missing")?;
+                    let persistent = values.next().context("leaf persistence missing")?;
+                    let waterlogged = values.next().context("leaf waterlogging missing")?;
+                    ensure!(values.next().is_none(), "extra leaf values: {row}");
+                    vec![
+                        ("distance", distance),
+                        ("persistent", persistent),
+                        ("waterlogged", waterlogged),
+                    ]
+                }
                 _ => {
                     ensure!(variant == "-", "unexpected surface property: {row}");
                     Vec::new()

@@ -15,6 +15,7 @@ import net.minecraft.world.level.biome.BiomeSpecialEffects;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LiquidBlock;
+import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.gamerules.GameRules;
@@ -47,7 +48,10 @@ public class PrecipitationRainOracle {
         randomField.setAccessible(true);
         String[] names = {"stone", "granite", "diorite", "andesite", "dirt", "coarse_dirt",
             "rooted_dirt", "sand", "red_sand", "gravel", "clay", "ice", "snow_block", "netherrack",
-            "grass_block", "mycelium", "podzol", "water", "lava"};
+            "grass_block", "mycelium", "podzol", "water", "lava", "oak_leaves", "spruce_leaves",
+            "birch_leaves", "jungle_leaves", "acacia_leaves", "dark_oak_leaves", "mangrove_leaves",
+            "cherry_leaves", "pale_oak_leaves", "red_poplar_leaves", "orange_poplar_leaves",
+            "yellow_poplar_leaves", "azalea_leaves", "flowering_azalea_leaves"};
         float[] temperatures = {0.15f, 0.8f};
         System.out.println("BEGIN_RESULT");
         for (int temperature = 0; temperature < temperatures.length; temperature++) {
@@ -69,6 +73,9 @@ public class PrecipitationRainOracle {
                                 variant = state.getValue(LiquidBlock.LEVEL).toString();
                             } else if (name.equals("grass_block") || name.equals("mycelium") || name.equals("podzol")) {
                                 variant = state.getValue(BlockStateProperties.SNOWY).toString();
+                            } else if (name.endsWith("_leaves")) {
+                                variant = state.getValue(LeavesBlock.DISTANCE) + "," + state.getValue(LeavesBlock.PERSISTENT)
+                                    + "," + state.getValue(LeavesBlock.WATERLOGGED);
                             } else {
                                 if (state.getValues().findAny().isPresent()) throw new AssertionError("unexpected properties: " + state);
                                 variant = "-";

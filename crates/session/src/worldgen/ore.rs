@@ -17,7 +17,7 @@ use native_resources::{
     disk_feature::{BlockPredicate, DiskFeature, DiskWorld, is_simple_carpet_id},
     end_island_feature::{EndIslandWorld, place_end_island},
     end_platform_feature::{EndPlatformBlock, EndPlatformWorld, place_end_platform},
-    end_spike_feature::EndSpikeFeature,
+    end_spike_feature::{EndSpikeBlock, EndSpikeCrystal, EndSpikeFeature, EndSpikeWorld},
     feature_order::{FeatureHolderIndex, FeatureKey, FeatureSchedule, FeatureTags},
     freeze_feature::freeze_top_layer,
     geode_feature::{Direction as GeodeDirection, GeodeEnvironment, GeodeFeature},
@@ -965,7 +965,10 @@ enum ConfiguredDecoration {
     Delta(DeltaFeature<BlockState>),
     EndIsland,
     EndPlatform,
-    EndSpike(EndSpikeFeature),
+    EndSpike {
+        feature: EndSpikeFeature,
+        crystal_enabled: Option<bool>,
+    },
     ReplaceBlobs(ReplaceBlobs<BlockState>),
     SteppedColumn(SteppedColumnCluster<BlockState>),
     Pillar(
@@ -1042,7 +1045,7 @@ impl ConfiguredDecoration {
                 ResourceId::parse("minecraft:air").unwrap(),
                 ResourceId::parse("minecraft:obsidian").unwrap(),
             ]),
-            Self::EndSpike(_) => ["air", "obsidian", "iron_bars", "bedrock", "fire"]
+            Self::EndSpike { .. } => ["air", "obsidian", "iron_bars", "bedrock", "fire", "soul_fire"]
                 .into_iter()
                 .map(|name| ResourceId::parse(&format!("minecraft:{name}")).unwrap())
                 .collect(),
@@ -1339,7 +1342,12 @@ impl ConfiguredDecoration {
             ("minecraft", "delta_feature") => Ok(Self::Delta(DeltaFeature::decode(value, resolve)?)),
             ("minecraft", "end_island") => Ok(Self::EndIsland),
             ("minecraft", "end_platform") => Ok(Self::EndPlatform),
-            ("minecraft", "end_spike") => Ok(Self::EndSpike(EndSpikeFeature::decode(value)?)),
+            ("minecraft", "end_spike") => Ok(Self::EndSpike {
+                feature: EndSpikeFeature::decode(value)?,
+                crystal_enabled: provider
+                    .enabled_world_features()
+                    .map(|features| features.contains("minecraft:vanilla")),
+            }),
             ("minecraft", "stepped_column_cluster") => Ok(Self::SteppedColumn(
                 SteppedColumnCluster::decode(provider, value, resolve)?,
             )),
@@ -1557,8 +1565,10 @@ impl ConfiguredDecoration {
             | Self::ReplaceBlobs(_)
             | Self::Delta(_)
             | Self::EndIsland
-            | Self::EndPlatform
-            | Self::EndSpike(_) => BTreeSet::new(),
+            | Self::EndPlatform => BTreeSet::new(),
+            Self::EndSpike { .. } => {
+                BTreeSet::from([ResourceId::parse("minecraft:soul_fire_base_blocks").unwrap()])
+            }
             Self::MonsterRoom => {
                 BTreeSet::from([ResourceId::parse("minecraft:features_cannot_replace").unwrap()])
             }
@@ -1651,12 +1661,19 @@ impl ConfiguredDecoration {
             Self::Delta(v) => v.place(world, random, pos),
             Self::EndIsland => place_end_island(world, random, pos),
             Self::EndPlatform => place_end_platform(world, pos),
-            Self::EndSpike(feature) => {
-                ensure!(
-                    !feature.has_spike_in_chunk(world.target.seed, pos),
-                    "End spike crystal and block effects are not yet supported in generation chunks"
-                );
-                Ok(true)
+            Self::EndSpike { feature, crystal_enabled } => {
+                let seed = world.target.seed;
+                if !feature.has_spike_in_chunk(seed, pos) {
+                    return Ok(true);
+                }
+                let crystal_enabled = (*crystal_enabled)
+                    .context("End spike entity feature flags are unavailable")?;
+                feature.place(
+                    &mut EndSpikeDecorationWorld { region: world, crystal_enabled },
+                    random,
+                    seed,
+                    pos,
+                )
             }
             Self::ReplaceBlobs(v) => v.place(world, random, pos),
             Self::SteppedColumn(v) => v.place(world, random, pos),
@@ -6672,6 +6689,156 @@ impl EndPlatformWorld for DecorationRegion<'_> {
             self.failed = true;
         }
         result
+    }
+}
+
+struct EndSpikeDecorationWorld<'a, 'b> {
+    region: &'a mut DecorationRegion<'b>,
+    crystal_enabled: bool,
+}
+
+impl EndSpikeDecorationWorld<'_, '_> {
+    fn write_state(&mut self, pos: [i32; 3], state: &BlockState) -> Result<bool> {
+        if !self.region.writable.contains(&chunk(pos)) {
+            return Ok(false);
+        }
+        ensure!(
+            self.region.world.chunks.contains_key(&chunk(pos)),
+            "End spike write chunk is missing"
+        );
+        if self.region.is_outside(pos[1]) {
+            return Ok(false);
+        }
+        ensure!(
+            !self.region.target.converted_feature_chunks.contains(&chunk(pos)),
+            "End spike writes to converted chunks are not supported"
+        );
+        let old = self.region.read(pos)?;
+        if matches!(
+            old.name.as_str(),
+            "minecraft:end_stone"
+                | "minecraft:obsidian"
+                | "minecraft:iron_bars"
+                | "minecraft:fire"
+                | "minecraft:soul_fire"
+        ) {
+            ensure!(
+                native_world::block_light::same_light_behavior(&old, &old) == Some(true),
+                "unsupported End spike source state: {old:?}"
+            );
+        } else {
+            fungus_known_replaceable(&old)?;
+        }
+        ensure!(
+            native_world::block_light::same_light_behavior(state, state) == Some(true),
+            "unsupported End spike destination state: {state:?}"
+        );
+        self.region.set_proto_block(pos, state)?;
+        Ok(true)
+    }
+}
+
+impl EndSpikeWorld for EndSpikeDecorationWorld<'_, '_> {
+    fn min_y(&self) -> i32 {
+        self.region.target.min_y
+    }
+
+    fn write_spike_block(&mut self, pos: [i32; 3], block: EndSpikeBlock) -> Result<bool> {
+        static AIR: OnceLock<BlockState> = OnceLock::new();
+        static OBSIDIAN: OnceLock<BlockState> = OnceLock::new();
+        static BEDROCK: OnceLock<BlockState> = OnceLock::new();
+        static BARS: OnceLock<[BlockState; 16]> = OnceLock::new();
+        let simple = |name: &str| BlockState {
+            name: format!("minecraft:{name}"),
+            properties: BTreeMap::new(),
+        };
+        let state = match block {
+            EndSpikeBlock::Air => AIR.get_or_init(|| simple("air")),
+            EndSpikeBlock::Obsidian => OBSIDIAN.get_or_init(|| simple("obsidian")),
+            EndSpikeBlock::Bedrock => BEDROCK.get_or_init(|| simple("bedrock")),
+            EndSpikeBlock::IronBars { north, south, west, east } => {
+                let index = usize::from(north)
+                    | (usize::from(south) << 1)
+                    | (usize::from(west) << 2)
+                    | (usize::from(east) << 3);
+                &BARS.get_or_init(|| {
+                    std::array::from_fn(|bits| BlockState {
+                        name: "minecraft:iron_bars".into(),
+                        properties: BTreeMap::from([
+                            ("north".into(), (bits & 1 != 0).to_string()),
+                            ("south".into(), (bits & 2 != 0).to_string()),
+                            ("west".into(), (bits & 4 != 0).to_string()),
+                            ("east".into(), (bits & 8 != 0).to_string()),
+                            ("waterlogged".into(), "false".into()),
+                        ]),
+                    })
+                })[index]
+            }
+        };
+        self.write_state(pos, state)
+    }
+
+    fn create_end_crystal(&mut self) -> Result<bool> {
+        Ok(self.crystal_enabled)
+    }
+
+    fn add_end_crystal(&mut self, crystal: EndSpikeCrystal) -> Result<bool> {
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("End crystal UUID: {error}"))?;
+        let record = native_persistence::generated_end_crystal::encode(
+            &crystal,
+            crate::items::uuid_v4(bytes),
+        )?;
+        let mut pos = [0; 3];
+        for (index, value) in crystal.position.into_iter().enumerate() {
+            let value = value.floor();
+            ensure!(
+                value.is_finite() && value >= f64::from(i32::MIN) && value <= f64::from(i32::MAX),
+                "End crystal position is unsupported"
+            );
+            pos[index] = value as i32;
+        }
+        self.region
+            .record_generated_entity(pos, super::GeneratedEntityRecord::Saved(record))?;
+        Ok(true)
+    }
+
+    fn write_spike_fire(&mut self, pos: [i32; 3]) -> Result<bool> {
+        let below = [pos[0], pos[1].wrapping_sub(1), pos[2]];
+        ensure!(
+            !self.region.is_outside(below[1]),
+            "End spike fire support is outside the world"
+        );
+        let support = self.region.read(below)?;
+        let soul = self.region.tags.contains(
+            &ResourceId::parse("minecraft:soul_fire_base_blocks")?,
+            &support.name,
+        )?;
+        static FIRE: OnceLock<BlockState> = OnceLock::new();
+        static SOUL_FIRE: OnceLock<BlockState> = OnceLock::new();
+        let state = if soul {
+            SOUL_FIRE.get_or_init(|| BlockState {
+                name: "minecraft:soul_fire".into(),
+                properties: BTreeMap::new(),
+            })
+        } else {
+            ensure!(
+                support.name == "minecraft:bedrock" && support.properties.is_empty(),
+                "End spike fire requires a verified support block"
+            );
+            FIRE.get_or_init(|| BlockState {
+                name: "minecraft:fire".into(),
+                properties: BTreeMap::from([
+                    ("age".into(), "0".into()),
+                    ("north".into(), "false".into()),
+                    ("south".into(), "false".into()),
+                    ("east".into(), "false".into()),
+                    ("west".into(), "false".into()),
+                    ("up".into(), "false".into()),
+                ]),
+            })
+        };
+        self.write_state(pos, state)
     }
 }
 

@@ -876,3 +876,408 @@ fn end_spike_skips_unrelated_chunks_and_rolls_back_selected_chunks() {
         assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
     }
 }
+
+struct SpikeData {
+    features: BTreeSet<String>,
+    soul_bedrock: bool,
+}
+
+impl ResourceProvider for SpikeData {
+    fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    fn enabled_world_features(&self) -> Option<&BTreeSet<String>> {
+        Some(&self.features)
+    }
+
+    fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+        if path == "data/minecraft/tags/block/soul_fire_base_blocks.json" {
+            let values = if self.soul_bedrock {
+                vec!["minecraft:bedrock"]
+            } else {
+                vec![]
+            };
+            return Ok(Some(serde_json::to_vec(&json!({"values":values}))?));
+        }
+        Data.read_data(path)
+    }
+}
+
+fn configured_spike_world(
+    enabled: bool,
+    soul_bedrock: bool,
+) -> (
+    CarvedTerrainWorld,
+    OreBlockTags,
+    HeightmapTags,
+    PlacedDecorationFeature,
+) {
+    let mut data = SpikeData {
+        features: if enabled {
+            BTreeSet::from(["minecraft:vanilla".into()])
+        } else {
+            BTreeSet::new()
+        },
+        soul_bedrock,
+    };
+    let placement = PlacedFeature::decode(&json!({
+        "feature":{"type":"minecraft:end_spike",
+            "spikes":[{"centerX":8,"centerZ":8,"radius":1,"height":12,"guarded":true}],
+            "crystal_invulnerable":true,"crystal_beam_target":[3,9,-11]},
+        "placement":[]
+    }))
+    .unwrap();
+    let feature =
+        PlacedDecorationFeature::from_placement(&mut data, placement, &mut resolve).unwrap();
+    let mut registry = tests::batch_registry();
+    registry.extend([
+        "minecraft:basalt".into(),
+        "minecraft:magma_block".into(),
+        "minecraft:end_stone".into(),
+        "minecraft:obsidian".into(),
+        "minecraft:bedrock".into(),
+        "minecraft:iron_bars".into(),
+        "minecraft:fire".into(),
+        "minecraft:soul_fire".into(),
+        "minecraft:chest".into(),
+    ]);
+    let tags = OreBlockTags::load(&mut data, &registry, &feature.required_tags()).unwrap();
+    let motion = HeightmapTags::load(&mut Data, &registry).unwrap();
+    let (terrain, _, _) = setup();
+    (terrain, tags, motion, feature)
+}
+
+#[test]
+fn end_spike_creates_crystal_and_uses_active_fire_tag() {
+    use native_persistence::nbt::Tag;
+
+    for (enabled, soul_bedrock) in [(true, false), (true, true), (false, false)] {
+        let (mut terrain, tags, motion, feature) = configured_spike_world(enabled, soul_bedrock);
+        let mut random = DecorationRandom::new(42);
+        let mut expected_random = random.clone();
+        if enabled {
+            expected_random.next_float();
+        }
+        let mut region = terrain
+            .decoration_region(&tags, &motion, BTreeSet::from([ChunkPos { x: 0, z: 0 }]))
+            .unwrap();
+        assert!(
+            region
+                .place_placed(&feature, &mut random, [8, 0, 8], 0, 16, &mut EmptyPlacement)
+                .unwrap()
+        );
+        assert_eq!(random.next_long(), expected_random.next_long());
+        region.finish().unwrap();
+        let snapshot = terrain.snapshot();
+        assert_eq!(snapshot.block(8, 11, 8).unwrap(), &state("obsidian"));
+        assert_eq!(
+            snapshot.block(6, 12, 6).unwrap().name,
+            "minecraft:iron_bars"
+        );
+        let entities = terrain
+            .recorded_generated_entities(ChunkPos { x: 0, z: 0 })
+            .unwrap();
+        assert_eq!(entities.len(), usize::from(enabled));
+        if enabled {
+            assert_eq!(snapshot.block(8, 12, 8).unwrap(), &state("bedrock"));
+            assert_eq!(
+                snapshot.block(8, 13, 8).unwrap().name,
+                if soul_bedrock {
+                    "minecraft:soul_fire"
+                } else {
+                    "minecraft:fire"
+                }
+            );
+            assert!(
+                matches!(entities[0].get("id"), Some(Tag::String(value)) if value.matches("minecraft:end_crystal"))
+            );
+            assert_eq!(entities[0].get("Invulnerable"), Some(&Tag::Byte(1)));
+            assert_eq!(
+                entities[0].get("beam_target"),
+                Some(&Tag::IntArray(vec![3, 9, -11]))
+            );
+            let Some(Tag::IntArray(uuid)) = entities[0].get("UUID") else {
+                panic!("crystal UUID missing")
+            };
+            assert_eq!(uuid.len(), 4);
+            assert_eq!((uuid[1] as u32) & 0x0000_f000, 0x0000_4000);
+            assert_eq!((uuid[2] as u32) & 0xc000_0000, 0x8000_0000);
+        } else {
+            assert_eq!(snapshot.block(8, 12, 8).unwrap(), &state("air"));
+        }
+    }
+}
+
+#[test]
+fn end_spike_unknown_sources_and_converted_chunks_roll_back() {
+    for converted in [false, true] {
+        let (mut terrain, tags, motion, feature) = configured_spike_world(true, false);
+        if converted {
+            terrain.converted_feature_chunks = Arc::new(BTreeSet::from([ChunkPos { x: 0, z: 0 }]));
+        } else {
+            let world = Arc::make_mut(&mut terrain.world);
+            let chest = world.intern_state(state("chest"));
+            world.set_block_id(7, 1, 7, chest).unwrap();
+        }
+        let before = terrain.snapshot();
+        let mut random = DecorationRandom::new(42);
+        let mut region = terrain
+            .decoration_region(&tags, &motion, BTreeSet::from([ChunkPos { x: 0, z: 0 }]))
+            .unwrap();
+        assert!(
+            region
+                .place_placed(&feature, &mut random, [8, 0, 8], 0, 16, &mut EmptyPlacement)
+                .is_err()
+        );
+        assert_eq!(random.next_long(), DecorationRandom::new(42).next_long());
+        assert!(region.finish().is_err());
+        assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+        assert!(
+            terrain
+                .recorded_generated_entities(ChunkPos { x: 0, z: 0 })
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Minecraft Java Edition 26.3 and a Java 25 JDK"]
+fn end_spike_chunks_entities_and_heightmaps_match_java() -> Result<()> {
+    use native_persistence::nbt::Tag;
+    use native_world::loaded::{BLOCK_COUNT, Section};
+    use std::{path::PathBuf, process::Command};
+
+    #[derive(Default)]
+    struct Case {
+        index: usize,
+        enabled: bool,
+        soul: bool,
+        restricted: bool,
+        placed: bool,
+        next: i64,
+        entity_count: usize,
+        blocks: Vec<([i32; 3], String)>,
+        heights: Vec<([i32; 2], [i32; 4])>,
+    }
+
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+        .or_else(|| std::env::var_os("JAVA_HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
+                "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon",
+            )
+        })
+        .join("bin");
+    let version = game.join("versions/26.3");
+    let manifest: Value = serde_json::from_slice(&std::fs::read(version.join("26.3.json"))?)?;
+    ensure!(manifest["id"] == "26.3", "wrong Minecraft version");
+    let temp = tempfile::tempdir()?;
+    let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+    for library in manifest["libraries"]
+        .as_array()
+        .context("libraries missing")?
+    {
+        if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+            let path = game.join("libraries").join(path);
+            if path.is_file() {
+                paths.push(path);
+            }
+        }
+    }
+    let classpath = std::env::join_paths(paths)?;
+    let source = temp.path().join("EndSpikeChunkOracle.java");
+    std::fs::write(
+        &source,
+        include_str!("../../../tests/java/EndSpikeChunkOracle.java"),
+    )?;
+    let compilation = Command::new(java.join("javac.exe"))
+        .arg("-classpath")
+        .arg(&classpath)
+        .arg(source)
+        .output()?;
+    ensure!(
+        compilation.status.success(),
+        "Java compilation failed: {}",
+        String::from_utf8_lossy(&compilation.stderr)
+    );
+    let output = Command::new(java.join("java.exe"))
+        .arg("-Xmx768m")
+        .arg("-classpath")
+        .arg(&classpath)
+        .arg("EndSpikeChunkOracle")
+        .arg(temp.path())
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "Java End spike oracle failed: {}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let output = String::from_utf8(output.stdout)?;
+    let mut cases = Vec::<Case>::new();
+    for line in output.lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        match fields.as_slice() {
+            ["C", index, enabled, soul, restricted, placed, next, count] => cases.push(Case {
+                index: index.parse()?,
+                enabled: enabled.parse()?,
+                soul: soul.parse()?,
+                restricted: restricted.parse()?,
+                placed: placed.parse()?,
+                next: next.parse()?,
+                entity_count: count.parse()?,
+                ..Case::default()
+            }),
+            ["B", x, y, z, state] => cases
+                .last_mut()
+                .context("block before case")?
+                .blocks
+                .push(([x.parse()?, y.parse()?, z.parse()?], (*state).to_owned())),
+            ["H", x, z, surface, ocean, motion, no_leaves] => cases
+                .last_mut()
+                .context("height before case")?
+                .heights
+                .push((
+                    [x.parse()?, z.parse()?],
+                    [
+                        surface.parse()?,
+                        ocean.parse()?,
+                        motion.parse()?,
+                        no_leaves.parse()?,
+                    ],
+                )),
+            _ => {}
+        }
+    }
+    assert_eq!(cases.len(), 8);
+    for case in cases {
+        assert_eq!(case.blocks.len(), 2200);
+        assert_eq!(case.heights.len(), 25);
+        let (mut terrain, tags, motion, _) = configured_spike_world(case.enabled, case.soul);
+        terrain.height = 128;
+        let world = Arc::make_mut(&mut terrain.world);
+        let air = world.intern_state(state("air"));
+        let end_stone = world.intern_state(state("end_stone"));
+        for chunk in world.chunks.values_mut() {
+            let chunk = Arc::make_mut(chunk);
+            for section_y in 1..8 {
+                chunk.sections.insert(
+                    section_y,
+                    Arc::new(Section {
+                        blocks: Some(Box::new([air; BLOCK_COUNT])),
+                        biomes: None,
+                        block_light: None,
+                        sky_light: None,
+                    }),
+                );
+            }
+        }
+        world.set_block_id(15, 10, 8, end_stone)?;
+        let mut data = SpikeData {
+            features: if case.enabled {
+                BTreeSet::from(["minecraft:vanilla".into()])
+            } else {
+                BTreeSet::new()
+            },
+            soul_bedrock: case.soul,
+        };
+        let placement = PlacedFeature::decode(&json!({
+            "feature":{"type":"minecraft:end_spike",
+                "spikes":[{"centerX":15,"centerZ":8,"radius":2,"height":76,"guarded":true}],
+                "crystal_invulnerable":true,"crystal_beam_target":[3,9,-11]},
+            "placement":[]
+        }))?;
+        let feature = PlacedDecorationFeature::from_placement(&mut data, placement, &mut resolve)?;
+        let mut writable = BTreeSet::from([ChunkPos { x: 0, z: 0 }]);
+        if !case.restricted {
+            writable.insert(ChunkPos { x: 1, z: 0 });
+        }
+        let mut region = terrain.decoration_region(&tags, &motion, writable)?;
+        for ([x, z], _) in &case.heights {
+            for kind in 0..4 {
+                region.final_height(kind, *x, *z)?;
+            }
+        }
+        let mut random = DecorationRandom::new(42);
+        assert_eq!(
+            region.place_placed(
+                &feature,
+                &mut random,
+                [15, 0, 8],
+                0,
+                128,
+                &mut EmptyPlacement
+            )?,
+            case.placed,
+            "case {}",
+            case.index
+        );
+        assert_eq!(random.next_long(), case.next, "random {}", case.index);
+        for ([x, z], expected) in &case.heights {
+            let mut actual = [0; 4];
+            for (kind, value) in actual.iter_mut().enumerate() {
+                *value = region.final_height(kind, *x, *z)?;
+            }
+            assert_eq!(actual, *expected, "height {x},{z}; case {}", case.index);
+        }
+        region.finish()?;
+        let snapshot = terrain.snapshot();
+        for (pos, expected) in &case.blocks {
+            let block = snapshot
+                .block(pos[0], pos[1], pos[2])
+                .context("generated block missing")?;
+            let mut actual = format!("{}|", block.name);
+            for (name, value) in &block.properties {
+                actual.push_str(&format!("{name}={value};"));
+            }
+            assert_eq!(&actual, expected, "block {pos:?}; case {}", case.index);
+        }
+        assert!(terrain.feature_postprocessing.is_empty());
+        let entities = terrain.recorded_generated_entities(ChunkPos { x: 0, z: 0 })?;
+        assert_eq!(entities.len(), case.entity_count, "entities {}", case.index);
+        if case.enabled {
+            let expected = native_persistence::nbt::read(&std::fs::read(
+                temp.path().join(format!("{}.nbt", case.index)),
+            )?)?;
+            let (Tag::Compound(actual), Tag::Compound(expected)) = (&entities[0], &expected.value)
+            else {
+                bail!("End crystal NBT is not a compound");
+            };
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "NBT field count {}",
+                case.index
+            );
+            for (name, expected) in expected {
+                let actual = &actual
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .context("crystal NBT field missing")?
+                    .1;
+                if name.matches("UUID") {
+                    let Tag::IntArray(uuid) = actual else {
+                        bail!("crystal UUID is invalid")
+                    };
+                    assert_eq!(uuid.len(), 4);
+                    assert_eq!((uuid[1] as u32) & 0x0000_f000, 0x0000_4000);
+                    assert_eq!((uuid[2] as u32) & 0xc000_0000, 0x8000_0000);
+                } else {
+                    assert!(
+                        actual.exact_eq(expected),
+                        "NBT {} differs in case {}",
+                        name.to_string_lossy(),
+                        case.index
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

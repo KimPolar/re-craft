@@ -65,6 +65,7 @@ mod movement;
 mod movement_events;
 pub mod mushroom_random_tick;
 pub mod natural_spawn;
+pub mod natural_spawn_attempt;
 pub mod observed_terrain;
 pub mod orbs;
 pub mod physics;

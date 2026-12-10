@@ -4,9 +4,14 @@ import com.mojang.serialization.JsonOps;
 import java.lang.reflect.Proxy;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
+import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.level.LevelAccessor;
+import net.minecraft.world.level.LevelHeightAccessor;
+import net.minecraft.world.level.dimension.LevelStem;
+import net.minecraft.world.level.levelgen.WorldGenerationContext;
 import net.minecraft.world.level.levelgen.blockpredicates.BlockPredicate;
+import net.minecraft.world.level.levelgen.presets.WorldPresets;
 
 public class HeightRangeOracle {
     static JsonObject anchor(int kind, int value) {
@@ -28,6 +33,10 @@ public class HeightRangeOracle {
     public static void main(String[] args) {
         var out = System.out;
         SharedConstants.tryDetectVersion(); Bootstrap.bootStrap();
+        var generator = WorldPresets.createNormalWorldDimensions(VanillaRegistries.createWorldLookup())
+            .get(LevelStem.NETHER).orElseThrow().generator();
+        var generated = new WorldGenerationContext(generator, LevelHeightAccessor.create(0, 256));
+        out.printf("G %d %d %d%n", generated.getMinGenY(), generated.getGenDepth(), generated.seaLevel());
         int[][] contexts = {{-64,384,63}, {0,128,32}, {-100,80,-5}};
         int[] values = {-3,0,7};
         int[] heights = {-100,-65,-64,0,31,32,63,64,127,128,255,320};

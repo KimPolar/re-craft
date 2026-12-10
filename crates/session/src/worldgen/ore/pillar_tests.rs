@@ -324,3 +324,89 @@ fn delta_rejects_unknown_or_converted_writes_transactionally() {
         assert!(terrain.feature_postprocessing.is_empty());
     }
 }
+
+#[test]
+fn height_range_uses_generator_bounds_and_sea_level_in_prepared_decoration() {
+    struct HeightFilterData {
+        min: Value,
+        max: Value,
+    }
+    impl ResourceProvider for HeightFilterData {
+        fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+            if path == "data/minecraft/worldgen/biome/plains.json" {
+                let feature = json!({"feature":{"type":"minecraft:simple_block",
+                    "to_place":{"id":"minecraft:basalt","properties":{"axis":"y"}}},
+                    "placement":[{"type":"minecraft:offset","x":8,"y":8,"z":8},
+                        {"type":"minecraft:block_predicate_filter","predicate":{
+                            "type":"minecraft:height_range", "min_inclusive":self.min,
+                            "max_inclusive":self.max}}]});
+                return Ok(Some(serde_json::to_vec(&json!({"features":[[feature]]}))?));
+            }
+            Data.read_data(path)
+        }
+    }
+
+    let cases = [
+        (
+            0,
+            8,
+            8,
+            json!({"above_bottom":0}),
+            json!({"below_top":0}),
+            false,
+        ),
+        (
+            0,
+            9,
+            8,
+            json!({"above_bottom":0}),
+            json!({"below_top":0}),
+            true,
+        ),
+        (
+            8,
+            16,
+            8,
+            json!({"above_bottom":0}),
+            json!({"relative_to_sea_level":0}),
+            true,
+        ),
+        (
+            9,
+            16,
+            8,
+            json!({"above_bottom":0}),
+            json!({"absolute":15}),
+            false,
+        ),
+        (
+            0,
+            16,
+            7,
+            json!({"above_bottom":0}),
+            json!({"relative_to_sea_level":0}),
+            false,
+        ),
+    ];
+    for (generator_min_y, generator_height, sea_level, min, max, expected) in cases {
+        let mut data = HeightFilterData { min, max };
+        let plains = ResourceId::parse("minecraft:plains").unwrap();
+        let schedule = FeatureSchedule::load(&mut data, &[plains], &BTreeSet::new()).unwrap();
+        let (_, _, neighborhood) = tests::scheduled_fixture(None);
+        let mut plan = tests::fixture_plan(&schedule, &neighborhood);
+        plan.generator_min_y = generator_min_y;
+        plan.generator_height = generator_height;
+        plan.sea_level = sea_level;
+        let mut registry = tests::batch_registry();
+        registry.extend(["minecraft:basalt".into(), "minecraft:magma_block".into()]);
+        let prepared = PreparedDecoration::load(&mut data, &plan, &registry, &mut resolve).unwrap();
+        let (mut terrain, _, _) = setup();
+        let results = prepared.execute(&mut terrain, false).unwrap();
+        assert_eq!(results, [expected]);
+        let block = terrain.snapshot().block(8, 8, 8).unwrap().clone();
+        assert_eq!(block, state(if expected { "basalt" } else { "air" }));
+    }
+}

@@ -828,6 +828,7 @@ pub struct DecorationRegion<'a> {
     template_registry: Option<&'a native_resources::block_registry::GeneratedBlockRegistry>,
     template_tags: Option<&'a ruined_portal::PortalUpdateTags>,
     jigsaw_feature_bounds: Option<(i32, i32)>,
+    predicate_height_context: Option<native_resources::height_provider::HeightContext>,
     heights: BTreeMap<ChunkPos, Arc<[i32; 256]>>,
     surface_heights: BTreeMap<ChunkPos, Arc<[i32; 256]>>,
     final_heights: BTreeMap<ChunkPos, Arc<FinalHeightmaps>>,
@@ -2953,6 +2954,11 @@ impl<'p, 's> PreparedDecoration<'p, 's> {
         }
         region.jigsaw_feature_bounds =
             Some((self.plan.generator_min_y, self.plan.generator_height));
+        region.predicate_height_context = Some(native_resources::height_provider::HeightContext {
+            min_y: region.target.min_y.max(self.plan.generator_min_y),
+            height: region.target.height.min(self.plan.generator_height),
+            sea_level: self.plan.sea_level,
+        });
         let guard_inputs = match &light_tracking {
             Some(DecorationLightTracking::Fresh(tracker, registry)) => {
                 Some((&tracker.registered, *registry, false))
@@ -4397,6 +4403,7 @@ impl CarvedTerrainWorld {
             template_registry: None,
             template_tags: None,
             jigsaw_feature_bounds: None,
+            predicate_height_context: None,
             heights,
             surface_heights,
             final_heights,
@@ -8639,6 +8646,10 @@ impl DiskWorld for DecorationRegion<'_> {
     }
     fn inside_build_height(&mut self, y: i32) -> Result<bool> {
         Ok(!self.is_outside(y))
+    }
+    fn generation_height_context(&mut self) -> Result<native_resources::height_provider::HeightContext> {
+        self.predicate_height_context
+            .context("generation height context is unavailable")
     }
     fn fluid_in_tag(&mut self, state: &BlockState, tag: &ResourceId) -> Result<bool> {
         let fluids = match (tag.namespace.as_str(), tag.path.as_str()) {

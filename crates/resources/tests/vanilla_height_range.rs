@@ -150,8 +150,16 @@ fn height_range_matches_java() {
         },
     ];
     let mut count = 0;
+    let mut java_generator = None;
     for line in output.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
+        if let ["G", min, height, sea] = fields.as_slice() {
+            java_generator = Some((
+                min.parse::<i32>().unwrap(),
+                height.parse::<i32>().unwrap(),
+                sea.parse::<i32>().unwrap(),
+            ));
+        }
         if let [
             "C",
             min_kind,
@@ -183,4 +191,9 @@ fn height_range_matches_java() {
         }
     }
     assert_eq!(count, 5184);
+    assert_eq!(java_generator, Some((0, 128, 32)));
+    let range = predicate(1, 0, 2, 0);
+    let mut world = World(Some(contexts[1]));
+    assert!(range.test(&mut world, [0, 127, 0]).unwrap());
+    assert!(!range.test(&mut world, [0, 128, 0]).unwrap());
 }

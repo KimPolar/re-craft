@@ -35,6 +35,22 @@ const NETHER: Dimension = Dimension {
     height: 256,
 };
 
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and a Java 25 JDK"]
+fn independent_crimson_forest_decoration_matches_java() -> Result<()> {
+    let (game, java, temp, classpath) = prepare_java()?;
+    compare(
+        &game,
+        &java,
+        temp.path(),
+        &classpath,
+        NETHER,
+        42,
+        ChunkPos { x: 0, z: 0 },
+        Some("minecraft:crimson_stem"),
+    )
+}
+
 fn run(command: &mut Command) -> Result<String> {
     let output = command.output().context("start Java oracle")?;
     ensure!(

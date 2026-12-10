@@ -153,6 +153,26 @@ fn independent_small_end_island_decoration_matches_java() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and a Java 25 JDK"]
+fn independent_end_platform_decoration_matches_java() -> Result<()> {
+    let (game, java, temp, classpath) = prepare_java()?;
+    for seed in [0, 42] {
+        compare(
+            &game,
+            &java,
+            temp.path(),
+            &classpath,
+            END,
+            seed,
+            ChunkPos { x: 6, z: 0 },
+            Some("minecraft:obsidian"),
+            Some(("minecraft:the_end", 64)),
+        )?;
+    }
+    Ok(())
+}
+
 fn run(command: &mut Command) -> Result<String> {
     let output = command.output().context("start Java oracle")?;
     ensure!(

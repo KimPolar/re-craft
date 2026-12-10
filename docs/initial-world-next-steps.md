@@ -142,14 +142,28 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin nativ
 수정의 위치·방향·빔 대상, 불과 난수 순서를 Java 48조건에서 비교했다. 엔티티
 생성이 비활성화되거나 추가가 거절되는 경우도 포함한다. 사용자 설정의 기본값과
 지원되는 정수 범위 처리도 Java 코덱과 비교했다. 소수형 숫자는 현재 중단한다.
-기둥이 선택되지 않은 청크는 난수를 소비하지 않고 통과하며, 기둥이 선택된 청크는
-실제 엔드 수정과 블록 효과의 저장 연결이 검증될 때까지 중단한다. 드래곤 생성과
-실제 게임 저장·재열기도 아직 확인되지 않았다.
+생성 청크에 연결한 뒤에는 Java `ProtoChunk`의 8조건에서 블록 17,600개, 높이 맵
+800개와 수정 NBT를 비교했다. UUID는 양쪽에서 독립적으로 생성되므로 형식만
+확인하고 나머지 필드를 비교한다. 월드 기능 플래그와 활성 영혼 불 태그, 이웃 청크
+쓰기 제한도 검사했다. 알 수 없는 기능 플래그·블록 효과나 이미 변환된 청크의
+쓰기는 중단한다. 조명이 활성화된 청크와 드래곤, 실제 게임 저장·재열기는 아직
+확인되지 않았다.
+
+구조물을 끈 엔드의 `(2, 0)`에서는 Java와 Rust가 각각 지형을 생성한 뒤 시드 `0`,
+`42`, `-1`, `2`의 장식을 한 번 수행했다. 각 조건에서 주변 9개 청크의 블록
+589,824개, 바이옴 9,216개, 후처리 표시, 예약 틱과 엔드 수정 한 개의 UUID를 제외한
+저장 필드가 일치했다. 장식으로 바뀐 블록은 순서대로 5,360개, 5,702개, 9,169개,
+1,734개였다. 시드 `2`에서는 철창도 실제로 생성됐다. 이 비교는 조명 전파와 구조물,
+게임 내 수정 동작 및 저장 왕복을 포함하지 않는다.
 
 ```powershell
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_end_spike_layout -j 2 -- --include-ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_end_spike_feature -j 2 -- --include-ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_end_spike_config -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-persistence --test vanilla_end_crystal_nbt -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-world --test vanilla_iron_bars_light -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib end_spike -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_end_spike_decoration_matches_java -j 2 -- --ignored --nocapture
 ```
 
 `count_on_every_layer`는 `MOTION_BLOCKING` 높이부터 아래로 내려가 공기·물·용암

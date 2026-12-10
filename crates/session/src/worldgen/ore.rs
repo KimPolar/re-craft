@@ -34,6 +34,7 @@ use native_resources::{
     simple_block_feature::{SimpleBlockFeature, SimpleBlockWorld},
     speleothem::{SpeleothemClusterFeature, SpeleothemFeature},
     spring_feature::{SpringFeature, SpringWorld},
+    stepped_column_feature::{SteppedColumnCluster, SteppedColumnWorld},
     tree_beehive::BeehiveWorld,
     tree_fallen_decorators::Direction as FallenDirection,
     tree_fallen_feature::{FallenFeatureWorld, FallenTreeFeature},
@@ -960,6 +961,7 @@ enum ConfiguredDecoration {
     HugeFungus(HugeFungusFeature<BlockState>),
     Delta(DeltaFeature<BlockState>),
     ReplaceBlobs(ReplaceBlobs<BlockState>),
+    SteppedColumn(SteppedColumnCluster<BlockState>),
     Pillar(
         SingleBlockPillar<BlockState>,
         Option<Box<PlacedDecorationFeature>>,
@@ -1028,6 +1030,7 @@ impl ConfiguredDecoration {
             Self::Vines(_) => BTreeSet::from([ResourceId::parse("minecraft:vine").unwrap()]),
             Self::HugeFungus(v) => v.required_blocks(),
             Self::ProjectedPatch(v) => v.required_blocks(),
+            Self::SteppedColumn(v) => v.required_blocks(),
             Self::Pillar(v, nested) => {
                 let mut blocks = v.required_blocks();
                 if let Some(nested) = nested {
@@ -1095,6 +1098,7 @@ impl ConfiguredDecoration {
             Self::Tree(v) => v.needs_survival(name),
             Self::HugeFungus(v) => v.needs_survival(name),
             Self::ProjectedPatch(v) => v.needs_survival(name),
+            Self::SteppedColumn(v) => v.needs_survival(name),
             Self::Pillar(v, nested) => {
                 v.needs_survival(name) || nested.as_ref().is_some_and(|v| v.needs_survival(name))
             }
@@ -1318,6 +1322,9 @@ impl ConfiguredDecoration {
                 Ok(Self::ReplaceBlobs(ReplaceBlobs::decode(value, resolve)?))
             }
             ("minecraft", "delta_feature") => Ok(Self::Delta(DeltaFeature::decode(value, resolve)?)),
+            ("minecraft", "stepped_column_cluster") => Ok(Self::SteppedColumn(
+                SteppedColumnCluster::decode(provider, value, resolve)?,
+            )),
             ("minecraft", "single_block_pillar") => {
                 let pillar = SingleBlockPillar::decode(provider, value, resolve)?;
                 let cap = pillar
@@ -1507,6 +1514,7 @@ impl ConfiguredDecoration {
             Self::Multiface(v) => v.required_tags(),
             Self::HugeFungus(v) => v.required_tags(),
             Self::ProjectedPatch(v) => v.required_tags(),
+            Self::SteppedColumn(v) => v.required_tags(),
             Self::Pillar(v, nested) => {
                 let mut tags = v.required_tags();
                 if let Some(nested) = nested {
@@ -1621,6 +1629,7 @@ impl ConfiguredDecoration {
             Self::HugeFungus(v) => v.place(world, random, pos, generator_height),
             Self::Delta(v) => v.place(world, random, pos),
             Self::ReplaceBlobs(v) => v.place(world, random, pos),
+            Self::SteppedColumn(v) => v.place(world, random, pos),
             Self::Pillar(v, nested) => v.place(world, random, pos, |world, random, origin| {
                 let nested = nested.as_ref().context("pillar cap is missing")?;
                 world.place_nested(nested, random, origin, generator_min_y, generator_height)
@@ -6458,6 +6467,51 @@ impl DeltaWorld for DecorationRegion<'_> {
                     [pos[0], pos[1].wrapping_add(1), pos[2]],
                 )?;
             }
+            Ok(true)
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+impl SteppedColumnWorld for DecorationRegion<'_> {
+    fn level_min_y(&mut self) -> Result<i32> {
+        Ok(self.target.min_y)
+    }
+
+    fn level_max_y(&mut self) -> Result<i32> {
+        self.target
+            .min_y
+            .checked_add(self.target.height)
+            .and_then(|y| y.checked_sub(1))
+            .context("invalid stepped column height range")
+    }
+
+    fn write_stepped_block(&mut self, pos: [i32; 3], state: &BlockState) -> Result<bool> {
+        let result = (|| {
+            if !self.writable.contains(&chunk(pos)) {
+                return Ok(false);
+            }
+            ensure!(
+                self.world.chunks.contains_key(&chunk(pos)),
+                "stepped column chunk is missing"
+            );
+            if self.is_outside(pos[1]) {
+                return Ok(false);
+            }
+            ensure!(
+                !self.target.converted_feature_chunks.contains(&chunk(pos)),
+                "stepped column writes to converted chunks are not supported"
+            );
+            ensure!(
+                fungus_inert_destination(state),
+                "unsupported stepped column destination: {state:?}"
+            );
+            let old = self.read(pos)?;
+            fungus_known_replaceable(&old)?;
+            self.set_proto_block(pos, state)?;
             Ok(true)
         })();
         if result.is_err() {

@@ -410,3 +410,104 @@ fn height_range_uses_generator_bounds_and_sea_level_in_prepared_decoration() {
         assert_eq!(block, state(if expected { "basalt" } else { "air" }));
     }
 }
+
+#[test]
+fn stepped_columns_use_height_context_and_active_support_tag() {
+    struct Tags(bool);
+    impl ResourceProvider for Tags {
+        fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn read_data(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+            if path == "data/minecraft/tags/block/cannot_place_basalt_pillar_on.json" {
+                let value = if self.0 {
+                    "minecraft:stone"
+                } else {
+                    "minecraft:bedrock"
+                };
+                return Ok(Some(serde_json::to_vec(&json!({"values":[value]}))?));
+            }
+            Data.read_data(path)
+        }
+    }
+    let feature = placed(json!({"type":"minecraft:stepped_column_cluster",
+        "block":{"id":"minecraft:basalt"},
+        "continue_through":{"type":"minecraft:matching_blocks","blocks":"minecraft:basalt"},
+        "can_replace":{"type":"minecraft:all_of","predicates":[
+            {"type":"minecraft:matching_blocks","blocks":"minecraft:air"},
+            {"type":"minecraft:height_range","min_inclusive":{"above_bottom":0},
+                "max_inclusive":{"relative_to_sea_level":0}}]},
+        "cannot_place_on":"#minecraft:cannot_place_basalt_pillar_on",
+        "cluster_reach":2,"column_count":20,"column_reach":1,"height":3}));
+    for forbidden in [false, true] {
+        let (mut terrain, _, motion) = setup();
+        let mut registry = tests::batch_registry();
+        registry.extend([
+            "minecraft:basalt".into(),
+            "minecraft:bedrock".into(),
+            "minecraft:magma_block".into(),
+        ]);
+        let tags =
+            OreBlockTags::load(&mut Tags(forbidden), &registry, &feature.required_tags()).unwrap();
+        let mut region = terrain
+            .decoration_region(&tags, &motion, BTreeSet::from([ChunkPos { x: 0, z: 0 }]))
+            .unwrap();
+        region.predicate_height_context = Some(native_resources::height_provider::HeightContext {
+            min_y: 0,
+            height: 16,
+            sea_level: 9,
+        });
+        let mut random = DecorationRandom::new(42);
+        let placed = region
+            .place_placed(&feature, &mut random, [8, 8, 8], 0, 16, &mut EmptyPlacement)
+            .unwrap();
+        assert_eq!(placed, !forbidden);
+        if forbidden {
+            assert_eq!(random.next_long(), DecorationRandom::new(42).next_long());
+        }
+        region.finish().unwrap();
+        let world = terrain.snapshot();
+        let mut count = 0;
+        for z in 0..16 {
+            for x in 0..16 {
+                for y in 8..16 {
+                    if world
+                        .block(x, y, z)
+                        .is_some_and(|block| block.name == "minecraft:basalt")
+                    {
+                        assert!(y <= 9);
+                        count += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(count > 0, !forbidden);
+    }
+}
+
+#[test]
+fn stepped_columns_reject_unknown_or_converted_writes_transactionally() {
+    for converted in [false, true] {
+        let (mut terrain, tags, motion) = setup();
+        if converted {
+            terrain.converted_feature_chunks = Arc::new(BTreeSet::from([ChunkPos { x: 0, z: 0 }]));
+        }
+        let before = terrain.snapshot();
+        let mut region = terrain
+            .decoration_region(&tags, &motion, BTreeSet::from([ChunkPos { x: 0, z: 0 }]))
+            .unwrap();
+        if !converted {
+            region
+                .write_stepped_block([8, 8, 8], &state("basalt"))
+                .unwrap();
+        }
+        let unsupported = if converted {
+            state("basalt")
+        } else {
+            state("chest")
+        };
+        assert!(region.write_stepped_block([8, 9, 8], &unsupported).is_err());
+        assert!(region.finish().is_err());
+        assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+    }
+}

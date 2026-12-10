@@ -186,6 +186,10 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin nativ
 했다. 같은 세 조건에서 인접 9개 청크의 장식을 차례로 수행한 뒤 영향 범위 25개
 청크의 블록 1,638,400개와 바이옴 25,600개, 관문 엔티티 NBT, 후처리 표시와 예약
 틱도 비교했다. 조명 전파, 실제 관문 이동과 월드 저장·재열기는 아직 검증되지 않았다.
+이미 캡처한 후처리 결과에 이웃 청크가 새 관문 엔티티를 추가하는 경우는 아직
+합치지 않고 중단한다. 이 경로를 연결하려면 대기·실제 엔티티의 생성과 제거 순서,
+조명 미등록 청크의 광원·섹션 상태, 기존 관문 교체 및 실패 시 복원을 Java와 비교해야
+한다. 조명이 등록되거나 변환된 청크의 변경도 별도 검증이 필요하다.
 
 ```powershell
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_end_gateway -j 2 -- --include-ignored --nocapture

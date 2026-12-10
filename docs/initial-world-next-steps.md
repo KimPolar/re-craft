@@ -72,7 +72,7 @@ Java와 비교했다.
 경우를 포함한 1,296조건에서 Java 26.3의 블록 쓰기와 반환값·난수 상태가
 일치했다. 생성 청크에 연결해 높이 맵 갱신과 미지원 쓰기 시 롤백을 검사했다.
 확인되지 않은 블록 효과와 이미 변환된 청크의 쓰기는 중단한다. 현무암 삼각주의
-기둥 군집은 아직 남아 있으므로 바이옴 전체의 생성 일치를 뜻하지 않는다.
+다른 시드와 조명 전파는 별도 검증이 필요하다.
 
 현무암 삼각주의 용암 웅덩이는 주변 공기·보호 블록 판정, 마그마 테두리와
 용암의 배치 순서를 구현했다. Java 26.3과 2,592조건에서 지형, 크기, 쓰기 제한,
@@ -85,7 +85,17 @@ Java와 비교했다.
 해수면 기준 높이를 지원한다. Java 26.3과 5,184조건을 비교하고, 같은 조건의
 값 기반 동등성도 확인했다. 실제 네더 생성기는 차원 높이 256에 대해 생성 높이
 128과 해수면 32를 사용한다. 생성 청크에는 차원과 생성기의 높이 제한을 반영한
-문맥을 전달하며, 문맥이 없을 때는 판정을 중단한다. 기둥 군집 자체는 아직 미구현이다.
+문맥을 전달하며, 문맥이 없을 때는 판정을 중단한다.
+
+현무암 기둥 군집은 위치별 지지 블록과 활성 데이터팩 태그, 후보 위치 및 블록
+공급자의 난수 소비 순서를 구현했다. Java의 216개 합성 조건을 직접 블록 목록과
+동일한 태그 구성 양쪽으로 비교했고, 쓰기 제한과 실패 시 롤백도 검사했다.
+시드 `0`의 `(-40, 32)`, 시드 `42`의 `(-40, -16)`, 시드 `-1`의 `(-25, 28)`에서는
+Java와 Rust가 지형을 각각 생성한 뒤 한 번의 장식 단계를 수행했다. 각 조건에서
+주변 9개 청크의 블록 589,824개, 바이옴 9,216개, 후처리 표시와 예약 틱이
+일치했다. 장식으로 바뀐 블록은 순서대로 24,854개, 17,032개, 11,273개이며,
+모든 조건에서 현무암이 새로 놓였다. 구조물을 끄고 초기화되지 않은 네더 조명을
+0으로 둔 검사이므로 조명 전파와 실제 게임 저장·재열기는 포함되지 않는다.
 
 `count_on_every_layer`는 `MOTION_BLOCKING` 높이부터 아래로 내려가 공기·물·용암
 아래의 비어 있지 않은 바닥을 찾으며 기반암은 제외한다. 각 시도의 반복 조건에서
@@ -117,10 +127,12 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin nativ
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_crimson_forest_decoration_matches_java -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_warped_forest_decoration_matches_java -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_soul_valley_decoration_matches_java -j 2 -- --ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_basalt_deltas_decoration_matches_java -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_count_on_every_layer -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_replace_blobs -j 2 -- --include-ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_delta -j 2 -- --include-ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_height_range -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_stepped_column -j 2 -- --include-ignored --nocapture
 ```
 
 기존 Java 지형 검사에서는 표면 규칙의 바이옴을 미캐시 기후 검색으로 직접

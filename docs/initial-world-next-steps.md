@@ -183,7 +183,9 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin nativ
 일치했다.
 장식으로 바뀐 블록은 각각 60개, 72개, 57개였다. 코러스 식물 64상태와 꽃
 6상태는 Java 레지스트리와 비교해 생성된 블록 엔티티 검사에서 판정할 수 있도록
-했다. 조명 전파, 실제 관문 이동과 월드 저장·재열기는 아직 검증되지 않았다.
+했다. 같은 세 조건에서 인접 9개 청크의 장식을 차례로 수행한 뒤 영향 범위 25개
+청크의 블록 1,638,400개와 바이옴 25,600개, 관문 엔티티 NBT, 후처리 표시와 예약
+틱도 비교했다. 조명 전파, 실제 관문 이동과 월드 저장·재열기는 아직 검증되지 않았다.
 
 ```powershell
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_end_gateway -j 2 -- --include-ignored --nocapture
@@ -192,6 +194,7 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-world --test vanil
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib end_gateway_tests -j 2 -- --include-ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_chorus_registry -j 2 -- --include-ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_end_gateway_decoration_matches_java -j 2 -- --ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_end_gateway_neighbor_decoration_matches_java -j 2 -- --ignored --nocapture
 ```
 
 코러스 식물의 세로 성장·재귀 분기와 여섯 방향 연결 상태를 구현했다. 활성

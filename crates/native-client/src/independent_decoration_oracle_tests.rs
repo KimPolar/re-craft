@@ -202,6 +202,30 @@ fn independent_end_gateway_decoration_matches_java() -> Result<()> {
 
 #[test]
 #[ignore = "requires installed Minecraft Java Edition 26.3 and a Java 25 JDK"]
+fn independent_end_gateway_neighbor_decoration_matches_java() -> Result<()> {
+    let (game, java, temp, classpath) = prepare_java()?;
+    for (seed, center) in [
+        (0, ChunkPos { x: 238, z: -169 }),
+        (42, ChunkPos { x: 151, z: -213 }),
+        (-1, ChunkPos { x: 66, z: -146 }),
+    ] {
+        compare_neighbors(
+            &game,
+            &java,
+            temp.path(),
+            &classpath,
+            END,
+            seed,
+            center,
+            Some(("minecraft:end_highlands", 64)),
+            true,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and a Java 25 JDK"]
 fn independent_end_highlands_decoration_matches_java() -> Result<()> {
     let (game, java, temp, classpath) = prepare_java()?;
     for (seed, center) in [
@@ -379,6 +403,7 @@ fn independent_neighbor_decoration_matches_java() -> Result<()> {
             seed,
             center,
             None,
+            false,
         )?;
     }
     Ok(())
@@ -397,6 +422,7 @@ fn independent_basalt_deltas_neighbor_decoration_matches_java() -> Result<()> {
         0,
         ChunkPos { x: -40, z: 32 },
         Some(("minecraft:basalt_deltas", 64)),
+        false,
     )
 }
 
@@ -442,6 +468,7 @@ fn compare_neighbors(
     seed: i64,
     center: ChunkPos,
     expected_biome: Option<(&str, i32)>,
+    check_block_entities: bool,
 ) -> Result<()> {
     let (mut batch, mut resources, mut classify, mut resolve) = prepare(FreshGenerationSettings {
         minecraft_dir: game.to_path_buf(),
@@ -453,6 +480,11 @@ fn compare_neighbors(
         data_packs: None,
     })?
     .into_worker_inputs();
+    let block_registry = if check_block_entities {
+        Some(resources.vanilla_generated_block_registry()?)
+    } else {
+        None
+    };
     ensure!(
         batch.build_bounds()? == (dimension.min_y, dimension.min_y + dimension.height),
         "dimension bounds differ"
@@ -533,7 +565,7 @@ fn compare_neighbors(
         &after,
         &terrain,
         dimension,
-        None,
+        block_registry.as_ref(),
     )?;
     eprintln!(
         "seed {seed} chunk {center:?}: compared 25 independently generated chunks after 9 feature passes in order {feature_order:?}"

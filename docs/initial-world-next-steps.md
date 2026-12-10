@@ -72,7 +72,14 @@ Java와 비교했다.
 경우를 포함한 1,296조건에서 Java 26.3의 블록 쓰기와 반환값·난수 상태가
 일치했다. 생성 청크에 연결해 높이 맵 갱신과 미지원 쓰기 시 롤백을 검사했다.
 확인되지 않은 블록 효과와 이미 변환된 청크의 쓰기는 중단한다. 현무암 삼각주의
-용암 웅덩이와 기둥 군집은 아직 남아 있으므로 바이옴 전체의 생성 일치를 뜻하지 않는다.
+기둥 군집은 아직 남아 있으므로 바이옴 전체의 생성 일치를 뜻하지 않는다.
+
+현무암 삼각주의 용암 웅덩이는 주변 공기·보호 블록 판정, 마그마 테두리와
+용암의 배치 순서를 구현했다. Java 26.3과 2,592조건에서 지형, 크기, 쓰기 제한,
+배치 결과와 난수 상태를 비교했다. 바닐라 블록 상태에서 용암은 후처리 표시를
+남기지 않고 마그마는 바로 위 위치를 표시하는 것도 확인했다. 생성 청크는 이 표시의
+순서와 중복을 보존하며 검증되지 않은 쓰기는 롤백한다. 조명 전파와 이미 변환된
+청크에 대한 웅덩이 배치는 아직 검증되지 않았다.
 
 `count_on_every_layer`는 `MOTION_BLOCKING` 높이부터 아래로 내려가 공기·물·용암
 아래의 비어 있지 않은 바닥을 찾으며 기반암은 제외한다. 각 시도의 반복 조건에서
@@ -106,6 +113,7 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin nativ
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_soul_valley_decoration_matches_java -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_count_on_every_layer -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_replace_blobs -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_delta -j 2 -- --include-ignored --nocapture
 ```
 
 기존 Java 지형 검사에서는 표면 규칙의 바이옴을 미캐시 기후 검색으로 직접

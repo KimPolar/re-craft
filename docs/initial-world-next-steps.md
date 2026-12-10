@@ -96,6 +96,10 @@ Java와 Rust가 지형을 각각 생성한 뒤 한 번의 장식 단계를 수�
 일치했다. 장식으로 바뀐 블록은 순서대로 24,854개, 17,032개, 11,273개이며,
 모든 조건에서 현무암이 새로 놓였다. 구조물을 끄고 초기화되지 않은 네더 조명을
 0으로 둔 검사이므로 조명 전파와 실제 게임 저장·재열기는 포함되지 않는다.
+시드 `0`의 같은 삼각주에서는 주변 9개 청크의 장식을 차례로 실행한 뒤 영향 범위
+25개 청크의 블록 1,638,400개, 바이옴 25,600개, 후처리 표시와 예약 틱도
+비교했다. Java와 Rust는 바이옴·장식 순서만 공유하고 지형과 장식을 각각 생성했으며,
+조명 전파와 구조물은 이 검사에 포함되지 않는다.
 
 `count_on_every_layer`는 `MOTION_BLOCKING` 높이부터 아래로 내려가 공기·물·용암
 아래의 비어 있지 않은 바닥을 찾으며 기반암은 제외한다. 각 시도의 반복 조건에서
@@ -128,6 +132,7 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin nativ
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_warped_forest_decoration_matches_java -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_soul_valley_decoration_matches_java -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_basalt_deltas_decoration_matches_java -j 2 -- --ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_basalt_deltas_neighbor_decoration_matches_java -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_count_on_every_layer -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_replace_blobs -j 2 -- --include-ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_delta -j 2 -- --include-ignored --nocapture

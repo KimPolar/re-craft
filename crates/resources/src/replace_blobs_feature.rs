@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use native_core::random::DecorationRandom;
 use serde_json::Value;
 
-use crate::{ore_feature::OreWorld, packs::ResourceId, placed_feature::IntProvider};
+use crate::{manhattan, ore_feature::OreWorld, packs::ResourceId, placed_feature::IntProvider};
 
 /// The caller must apply the generation region's flag-3 block effects.
 pub trait ReplaceBlobsWorld: OreWorld {
@@ -76,31 +76,15 @@ impl<S: Clone + Eq> ReplaceBlobs<S> {
         let reach_z = self.radius.sample(random);
         let max_depth = reach_x.max(reach_y).max(reach_z);
         let mut placed = false;
-        for depth in 0..=max_depth {
-            let max_x = reach_x.min(depth);
-            for x in -max_x..=max_x {
-                let max_y = reach_y.min(depth - x.abs());
-                for y in -max_y..=max_y {
-                    let z = depth - x.abs() - y.abs();
-                    if z > reach_z {
-                        continue;
-                    }
-                    for z in [Some(z), (z != 0).then_some(-z)].into_iter().flatten() {
-                        let pos = [
-                            center[0].wrapping_add(x),
-                            center[1].wrapping_add(y),
-                            center[2].wrapping_add(z),
-                        ];
-                        let state = world.block(pos)?;
-                        if world.block_is(&state, &self.target)? {
-                            // Java returns success even when setBlock rejects the write.
-                            world.write_blob_block(pos, &self.replacement)?;
-                            placed = true;
-                        }
-                    }
-                }
+        manhattan::visit(center, [reach_x, reach_y, reach_z], max_depth, |pos| {
+            let state = world.block(pos)?;
+            if world.block_is(&state, &self.target)? {
+                // Java returns success even when setBlock rejects the write.
+                world.write_blob_block(pos, &self.replacement)?;
+                placed = true;
             }
-        }
+            Ok(())
+        })?;
         Ok(placed)
     }
 }

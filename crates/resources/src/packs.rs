@@ -64,6 +64,11 @@ impl ResourceId {
 pub trait ResourceProvider {
     fn read_asset(&mut self, path: &str) -> Result<Option<Vec<u8>>>;
 
+    /// Active world feature flags, or None if the provider cannot establish them.
+    fn enabled_world_features(&self) -> Option<&BTreeSet<String>> {
+        None
+    }
+
     /// Item registrations come from the verified client classes, not data packs.
     fn builtin_item_registry(&mut self) -> Result<Option<crate::item_registry::ItemRegistry>> {
         Ok(None)
@@ -137,9 +142,12 @@ pub struct ResourceStack {
     world_data: Option<crate::datapacks::DataPackStack>,
     world_snapshot: Option<Arc<crate::datapack_snapshot::DataPackSnapshot>>,
     world_snapshot_selection: Option<crate::datapacks::DataPackSettings>,
+    enabled_world_features: BTreeSet<String>,
 }
 
 impl ResourceStack {
+    /// Open the default vanilla data stack. Configure a world selection before
+    /// interpreting flags or data from a different world.
     pub fn open(minecraft_dir: &Path) -> Result<Self> {
         Ok(Self {
             base: open_verified_client(minecraft_dir)?,
@@ -147,6 +155,7 @@ impl ResourceStack {
             world_data: None,
             world_snapshot: None,
             world_snapshot_selection: None,
+            enabled_world_features: BTreeSet::from(["minecraft:vanilla".into()]),
         })
     }
 
@@ -283,6 +292,7 @@ impl ResourceStack {
         self.world_data = Some(stack);
         self.world_snapshot = None;
         self.world_snapshot_selection = None;
+        self.enabled_world_features = settings.enabled_features.iter().cloned().collect();
         Ok(warnings)
     }
 
@@ -298,6 +308,7 @@ impl ResourceStack {
         self.world_data = Some(stack);
         self.world_snapshot = Some(snapshot);
         self.world_snapshot_selection = Some(settings.clone());
+        self.enabled_world_features = settings.enabled_features.iter().cloned().collect();
         Ok(warnings)
     }
 
@@ -498,6 +509,10 @@ fn collect_texture_tree(
 }
 
 impl ResourceProvider for ResourceStack {
+    fn enabled_world_features(&self) -> Option<&BTreeSet<String>> {
+        Some(&self.enabled_world_features)
+    }
+
     fn builtin_item_registry(&mut self) -> Result<Option<crate::item_registry::ItemRegistry>> {
         ResourceStack::vanilla_item_registry(self).map(Some)
     }

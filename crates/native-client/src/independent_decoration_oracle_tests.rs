@@ -177,6 +177,30 @@ fn independent_end_platform_decoration_matches_java() -> Result<()> {
 
 #[test]
 #[ignore = "requires installed Minecraft Java Edition 26.3 and a Java 25 JDK"]
+fn independent_end_highlands_decoration_matches_java() -> Result<()> {
+    let (game, java, temp, classpath) = prepare_java()?;
+    for (seed, center) in [
+        (0, ChunkPos { x: 78, z: -80 }),
+        (42, ChunkPos { x: 70, z: -80 }),
+        (-1, ChunkPos { x: 66, z: -77 }),
+    ] {
+        compare(
+            &game,
+            &java,
+            temp.path(),
+            &classpath,
+            END,
+            seed,
+            center,
+            Some("minecraft:chorus_plant"),
+            Some(("minecraft:end_highlands", 64)),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and a Java 25 JDK"]
 fn independent_end_spike_decoration_matches_java() -> Result<()> {
     let (game, java, temp, classpath) = prepare_java()?;
     for seed in [0, 42, -1, 2] {

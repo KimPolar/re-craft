@@ -260,6 +260,14 @@ fn properties(state: &BlockState) -> Option<(u8, u8)> {
             (15, 0)
         }
         "minecraft:barrier" => (u8::from(crate::collision::barrier_waterlogged(state)?), 0),
+        "minecraft:iron_bars"
+            if state.properties.len() == 5
+                && ["north", "south", "east", "west", "waterlogged"]
+                    .iter()
+                    .all(|name| boolean(name).is_some()) =>
+        {
+            (u8::from(boolean("waterlogged")?), 0)
+        }
         name if name.ends_with("_fence") => {
             (u8::from(crate::collision::fence_waterlogged(state)?), 0)
         }
@@ -986,6 +994,7 @@ pub fn skips_light_check_for_edit(a: &BlockState, b: &BlockState) -> Option<bool
                 | "minecraft:suspicious_sand"
                 | "minecraft:suspicious_gravel"
                 | "minecraft:iron_chain"
+                | "minecraft:iron_bars"
                 | "minecraft:torch"
                 | "minecraft:wall_torch"
                 | "minecraft:soul_torch"

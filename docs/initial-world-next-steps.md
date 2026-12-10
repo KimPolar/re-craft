@@ -185,14 +185,20 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin nativ
 6상태는 Java 레지스트리와 비교해 생성된 블록 엔티티 검사에서 판정할 수 있도록
 했다. 같은 세 조건에서 인접 9개 청크의 장식을 차례로 수행한 뒤 영향 범위 25개
 청크의 블록 1,638,400개와 바이옴 25,600개, 관문 엔티티 NBT, 후처리 표시와 예약
-틱도 비교했다. 조명 전파, 실제 관문 이동과 월드 저장·재열기는 아직 검증되지 않았다.
+틱도 비교했다. 이 실제 지형 조건의 조명 전파, 관문 이동과 월드 저장·재열기는
+아직 검증되지 않았다.
 이미 캡처한 후처리 결과에 이웃 청크의 새 관문을 합칠 때, 조명이 초기화되지 않은
 새 청크에서 공기를 기반암과 관문으로 바꾸고 기존 블록 엔티티가 없는 경우를
 지원한다. 대기·실제 관문 엔티티의 기록과 순서를 검증해 보존하고, 조명 엔진의
 관찰 상태를 이어 붙인다. Java `ProtoChunk`의 단계별 조명 콜백과 관문의 광원
 탐색을 비교했다. 빈 섹션의 첫 블록, 기존 관문 교체, 점등되거나 변환된 청크와
-확인되지 않은 엔티티 이력은 계속 보류한다. 조명 전파와 실제 월드 게시·재열기는
-별도 검증이 필요하다.
+확인되지 않은 엔티티 이력은 계속 보류한다. 실제 월드 게시·재열기는 별도 검증이
+필요하다.
+
+별도의 합성 장면에서는 서로 다른 세 청크에 관문 광원을 두고 청크를 차례로
+활성화했다. 초기 상태를 포함한 네 단계에서 중앙 청크의 블록 조명 값 65,536개를
+Java 엔진과 비교했으며 전체 계산과 증분 계산이 모두 일치했다. 이는 실제 생성
+지형의 관문 구조물이나 하늘빛 전파를 비교한 검사는 아니다.
 
 ```powershell
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_end_gateway -j 2 -- --include-ignored --nocapture
@@ -201,6 +207,7 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-world --test vanil
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib end_gateway_tests -j 2 -- --include-ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib unlit_gateway_features_reconcile_generated_block_entities -j 2
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib proto_feature_light_callbacks_match_java_chunk_status -j 2 -- --ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-world --test generation_block_light staged_gateway_sources_match_java_engine -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_chorus_registry -j 2 -- --include-ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_end_gateway_decoration_matches_java -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_end_gateway_neighbor_decoration_matches_java -j 2 -- --ignored --nocapture

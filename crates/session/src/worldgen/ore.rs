@@ -28,6 +28,7 @@ use native_resources::{
     pillar_feature::{PillarWorld, ProjectedPatch, SingleBlockPillar},
     placed_feature::{LayerBlock, PlacedFeature, PlacementEnvironment},
     random_neighbor_spread::{NeighborSpreadWorld, RandomNeighborSpread},
+    replace_blobs_feature::{ReplaceBlobs, ReplaceBlobsWorld},
     root_system_feature::{RootSystemFeature, RootSystemWorld},
     simple_block_feature::{SimpleBlockFeature, SimpleBlockWorld},
     speleothem::{SpeleothemClusterFeature, SpeleothemFeature},
@@ -955,6 +956,7 @@ enum ConfiguredDecoration {
     Multiface(MultifaceGrowth),
     Vines(VinesFeature<BlockState>),
     HugeFungus(HugeFungusFeature<BlockState>),
+    ReplaceBlobs(ReplaceBlobs<BlockState>),
     Pillar(
         SingleBlockPillar<BlockState>,
         Option<Box<PlacedDecorationFeature>>,
@@ -1309,6 +1311,9 @@ impl ConfiguredDecoration {
             ("minecraft", "huge_fungus") => Ok(Self::HugeFungus(
                 HugeFungusFeature::decode(value, resolve)?,
             )),
+            ("minecraft", "netherrack_replace_blobs") => {
+                Ok(Self::ReplaceBlobs(ReplaceBlobs::decode(value, resolve)?))
+            }
             ("minecraft", "single_block_pillar") => {
                 let pillar = SingleBlockPillar::decode(provider, value, resolve)?;
                 let cap = pillar
@@ -1516,7 +1521,9 @@ impl ConfiguredDecoration {
                 tags.extend(nested.required_tags());
                 tags
             }
-            Self::Freeze | Self::Vines(_) | Self::Template(_) => BTreeSet::new(),
+            Self::Freeze | Self::Vines(_) | Self::Template(_) | Self::ReplaceBlobs(_) => {
+                BTreeSet::new()
+            }
             Self::MonsterRoom => {
                 BTreeSet::from([ResourceId::parse("minecraft:features_cannot_replace").unwrap()])
             }
@@ -1606,6 +1613,7 @@ impl ConfiguredDecoration {
             Self::Multiface(v) => v.place(world, random, pos),
             Self::Vines(v) => v.place(world, pos),
             Self::HugeFungus(v) => v.place(world, random, pos, generator_height),
+            Self::ReplaceBlobs(v) => v.place(world, random, pos),
             Self::Pillar(v, nested) => v.place(world, random, pos, |world, random, origin| {
                 let nested = nested.as_ref().context("pillar cap is missing")?;
                 world.place_nested(nested, random, origin, generator_min_y, generator_height)
@@ -6358,6 +6366,48 @@ impl PillarWorld for DecorationRegion<'_> {
             let old = self.read(pos)?;
             fungus_known_replaceable(&old)?;
             self.set_proto_block(pos, state)
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+impl ReplaceBlobsWorld for DecorationRegion<'_> {
+    fn build_bounds(&mut self) -> Result<(i32, i32)> {
+        let min = self.target.min_y;
+        let max = min
+            .checked_add(self.target.height)
+            .and_then(|y| y.checked_sub(1))
+            .context("invalid replacement blob height range")?;
+        Ok((min, max))
+    }
+
+    fn write_blob_block(&mut self, pos: [i32; 3], state: &BlockState) -> Result<bool> {
+        let result = (|| {
+            if !self.writable.contains(&chunk(pos)) {
+                return Ok(false);
+            }
+            ensure!(
+                self.world.chunks.contains_key(&chunk(pos)),
+                "replacement blob chunk is missing"
+            );
+            if self.is_outside(pos[1]) {
+                return Ok(false);
+            }
+            ensure!(
+                !self.target.converted_feature_chunks.contains(&chunk(pos)),
+                "replacement blob writes to converted chunks are not supported"
+            );
+            ensure!(
+                fungus_inert_destination(state),
+                "unsupported replacement blob destination: {state:?}"
+            );
+            let old = self.read(pos)?;
+            fungus_known_replaceable(&old)?;
+            self.set_proto_block(pos, state)?;
+            Ok(true)
         })();
         if result.is_err() {
             self.failed = true;

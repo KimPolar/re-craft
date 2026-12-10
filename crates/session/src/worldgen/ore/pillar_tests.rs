@@ -166,3 +166,86 @@ fn pillar_rejects_unknown_or_converted_writes_transactionally() {
         assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
     }
 }
+
+#[test]
+fn replacement_blob_updates_generated_terrain() {
+    let feature = placed(json!({"type":"minecraft:netherrack_replace_blobs",
+        "target":"minecraft:stone","state":"minecraft:basalt","radius":1}));
+    let (mut terrain, tags, motion) = setup();
+    let mut region = terrain
+        .decoration_region(&tags, &motion, BTreeSet::from([ChunkPos { x: 0, z: 0 }]))
+        .unwrap();
+    assert!(
+        region
+            .place_placed(
+                &feature,
+                &mut DecorationRandom::new(42),
+                [8, 12, 8],
+                0,
+                16,
+                &mut EmptyPlacement
+            )
+            .unwrap()
+    );
+    assert_eq!(region.final_height(0, 8, 8).unwrap(), 8);
+    let air_feature = placed(json!({"type":"minecraft:netherrack_replace_blobs",
+        "target":"minecraft:stone","state":"minecraft:air","radius":0}));
+    assert_eq!(region.final_height(0, 4, 4).unwrap(), 8);
+    assert!(
+        region
+            .place_placed(
+                &air_feature,
+                &mut DecorationRandom::new(42),
+                [4, 12, 4],
+                0,
+                16,
+                &mut EmptyPlacement
+            )
+            .unwrap()
+    );
+    assert_eq!(region.final_height(0, 4, 4).unwrap(), 7);
+    region.finish().unwrap();
+    let after = terrain.snapshot();
+    for pos in [
+        [8, 7, 8],
+        [7, 7, 8],
+        [8, 6, 8],
+        [8, 7, 9],
+        [8, 7, 7],
+        [9, 7, 8],
+    ] {
+        assert_eq!(
+            after.block(pos[0], pos[1], pos[2]).unwrap(),
+            &state("basalt")
+        );
+    }
+    assert_eq!(after.block(8, 8, 8).unwrap(), &state("air"));
+    assert_eq!(after.block(4, 7, 4).unwrap(), &state("air"));
+}
+
+#[test]
+fn replacement_blob_rejects_unknown_or_converted_writes_transactionally() {
+    for converted in [false, true] {
+        let (mut terrain, tags, motion) = setup();
+        if converted {
+            terrain.converted_feature_chunks = Arc::new(BTreeSet::from([ChunkPos { x: 0, z: 0 }]));
+        }
+        let before = terrain.snapshot();
+        let mut region = terrain
+            .decoration_region(&tags, &motion, BTreeSet::from([ChunkPos { x: 0, z: 0 }]))
+            .unwrap();
+        if !converted {
+            region
+                .write_blob_block([8, 7, 8], &state("basalt"))
+                .unwrap();
+        }
+        let unsupported = if converted {
+            state("basalt")
+        } else {
+            state("chest")
+        };
+        assert!(region.write_blob_block([8, 6, 8], &unsupported).is_err());
+        assert!(region.finish().is_err());
+        assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+    }
+}

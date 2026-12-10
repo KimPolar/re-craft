@@ -11611,6 +11611,8 @@ mod tests {
             },
         )
         .unwrap();
+        // This fixture tests scheduled tick reloads and has no weather heightmaps.
+        session.set_random_tick_speed(0);
         for pos in [home, target] {
             session
                 .set_initial_entity_chunk(pos, SavedEntityData::Empty)

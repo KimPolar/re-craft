@@ -166,6 +166,16 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib end_
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_end_spike_decoration_matches_java -j 2 -- --ignored --nocapture
 ```
 
+엔드 관문은 3×5×3 범위의 공기·기반암·관문 쓰기 순서와 출구 설정을 구현했다.
+높이·청크 경계·쓰기 거절, 출구 좌표와 정확한 이동 설정을 바꾼 576조건에서 Java와
+비교했다. 관문 블록 쓰기가 거절되어도 기존 관문 블록 엔티티가 있으면 출구를
+갱신하는 경우를 포함한다. 이는 기능 자체의 검사이며 생성 청크에 관문과 블록
+엔티티를 기록하거나 실제 관문 이동을 검증한 것은 아니다.
+
+```powershell
+cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_end_gateway -j 2 -- --include-ignored --nocapture
+```
+
 `count_on_every_layer`는 `MOTION_BLOCKING` 높이부터 아래로 내려가 공기·물·용암
 아래의 비어 있지 않은 바닥을 찾으며 기반암은 제외한다. 각 시도의 반복 조건에서
 개수 공급자를 다시 표본하며, 한 층에서 위치를 하나도 찾지 못하면 탐색을 끝낸다.

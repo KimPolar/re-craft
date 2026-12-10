@@ -34,6 +34,12 @@ const NETHER: Dimension = Dimension {
     min_y: 0,
     height: 256,
 };
+const END: Dimension = Dimension {
+    native: "minecraft:the_end",
+    java: "end",
+    min_y: 0,
+    height: 256,
+};
 
 #[test]
 #[ignore = "requires installed Minecraft Java Edition 26.3 and a Java 25 JDK"]
@@ -119,6 +125,29 @@ fn independent_basalt_deltas_decoration_matches_java() -> Result<()> {
             center,
             Some("minecraft:basalt"),
             Some(("minecraft:basalt_deltas", 64)),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and a Java 25 JDK"]
+fn independent_small_end_island_decoration_matches_java() -> Result<()> {
+    let (game, java, temp, classpath) = prepare_java()?;
+    for (seed, center) in [
+        (0, ChunkPos { x: 65, z: -65 }),
+        (-1, ChunkPos { x: 65, z: -94 }),
+    ] {
+        compare(
+            &game,
+            &java,
+            temp.path(),
+            &classpath,
+            END,
+            seed,
+            center,
+            Some("minecraft:end_stone"),
+            Some(("minecraft:small_end_islands", 64)),
         )?;
     }
     Ok(())

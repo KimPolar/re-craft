@@ -100,10 +100,12 @@ fn fungus_block_states_match_java_effects() {
 
 #[derive(Default)]
 struct Case {
+    planted: bool,
     restricted: bool,
     seed: i64,
     placed: bool,
     next: i64,
+    destroyed: usize,
     blocks: BTreeMap<[i32; 3], String>,
     heights: BTreeMap<[i32; 2], [i32; 4]>,
 }
@@ -119,11 +121,13 @@ fn fungus_protochunk_matches_java_blocks_heights_and_rng() {
     for line in output.lines() {
         let parts: Vec<_> = line.split_whitespace().collect();
         match parts.as_slice() {
-            ["C", restricted, seed, placed, next] => cases.push(Case {
+            ["C", planted, restricted, seed, placed, next, destroyed] => cases.push(Case {
+                planted: planted.parse().unwrap(),
                 restricted: restricted.parse().unwrap(),
                 seed: seed.parse().unwrap(),
                 placed: placed.parse().unwrap(),
                 next: next.parse().unwrap(),
+                destroyed: destroyed.parse().unwrap(),
                 ..Default::default()
             }),
             ["B", x, y, z, block] => {
@@ -146,7 +150,8 @@ fn fungus_protochunk_matches_java_blocks_heights_and_rng() {
             _ => {}
         }
     }
-    assert_eq!(cases.len(), 10);
+    assert_eq!(cases.len(), 20);
+    assert!(cases.iter().any(|case| case.planted && case.destroyed > 0));
     assert!(
         cases
             .iter()
@@ -162,6 +167,11 @@ fn fungus_protochunk_matches_java_blocks_heights_and_rng() {
     for case in cases {
         let (mut terrain, tags, _, _) = tests::fixture();
         prepare_origin(&mut terrain, 15, "air");
+        if case.planted {
+            let world = Arc::make_mut(&mut terrain.world);
+            let roots = world.intern_state(state("crimson_roots"));
+            world.set_block_id(15, 9, 8, roots).unwrap();
+        }
         let writable = if case.restricted {
             BTreeSet::from([ChunkPos { x: 0, z: 0 }])
         } else {
@@ -173,7 +183,7 @@ fn fungus_protochunk_matches_java_blocks_heights_and_rng() {
         assert_eq!(
             region
                 .place_placed(
-                    &placed(false),
+                    &placed(case.planted),
                     &mut random,
                     [15, 8, 8],
                     0,

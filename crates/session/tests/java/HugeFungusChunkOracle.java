@@ -46,6 +46,7 @@ public class HugeFungusChunkOracle {
         var palette = new PalettedContainerFactory(Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),
             Blocks.AIR.defaultBlockState(), null, Strategy.createForBiomes(ids), biome, null);
         var height = LevelHeightAccessor.create(0, 16);
+        for (boolean planted : new boolean[]{false,true})
         for (boolean restricted : new boolean[]{false,true}) for (long seed : new long[]{0,8,10,12,42}) {
             var chunks = new HashMap<ChunkPos,ProtoChunk>();
             for (int cx=-1; cx<=1; cx++) for (int cz=-1; cz<=1; cz++) {
@@ -57,10 +58,12 @@ public class HugeFungusChunkOracle {
             }
             var origin = new BlockPos(15,8,8);
             chunks.get(new ChunkPos(0,0)).getSection(0).setBlockState(15,7,8,Blocks.CRIMSON_NYLIUM.defaultBlockState(),false);
+            if(planted) chunks.get(new ChunkPos(0,0)).getSection(0).setBlockState(15,9,8,Blocks.CRIMSON_ROOTS.defaultBlockState(),false);
             for (var chunk : chunks.values()) Heightmap.primeHeightmaps(chunk, EnumSet.of(
                 Heightmap.Types.WORLD_SURFACE_WG, Heightmap.Types.OCEAN_FLOOR_WG,
                 Heightmap.Types.WORLD_SURFACE, Heightmap.Types.OCEAN_FLOOR,
                 Heightmap.Types.MOTION_BLOCKING, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES));
+            int[] destroyed={0};
             var world = (WorldGenLevel)Proxy.newProxyInstance(WorldGenLevel.class.getClassLoader(),
                 new Class[]{WorldGenLevel.class}, (object,method,a) -> {
                     var pos=(BlockPos)a[0];
@@ -72,6 +75,13 @@ public class HugeFungusChunkOracle {
                         case "getBlockState" -> old;
                         case "isEmptyBlock" -> old.isAir();
                         case "isStateAtPosition" -> ((Predicate<BlockState>)a[1]).test(old);
+                        case "destroyBlock" -> {
+                            if(old.isAir())yield false;
+                            destroyed[0]++;
+                            if(pos.getY()<0 || pos.getY()>=16 || (restricted && !cp.equals(new ChunkPos(0,0))))yield false;
+                            chunk.setBlockState(pos,Blocks.AIR.defaultBlockState(),3);
+                            yield true;
+                        }
                         case "setBlock", "setBlockAndUpdate" -> {
                             if(pos.getY()<0 || pos.getY()>=16 || (restricted && !cp.equals(new ChunkPos(0,0)))) yield false;
                             int flags=method.getName().equals("setBlockAndUpdate")?3:(int)a[2];
@@ -83,10 +93,10 @@ public class HugeFungusChunkOracle {
                 });
             var feature = new HugeFungusFeature(Blocks.CRIMSON_NYLIUM.defaultBlockState(),
                 Blocks.CRIMSON_STEM.defaultBlockState(),Blocks.NETHER_WART_BLOCK.defaultBlockState(),
-                Blocks.SHROOMLIGHT.defaultBlockState(), BlockPredicate.matchesBlocks(Blocks.STONE),false);
+                Blocks.SHROOMLIGHT.defaultBlockState(), BlockPredicate.matchesBlocks(Blocks.STONE),planted);
             var random = new WorldgenRandom(new XoroshiroRandomSource(seed));
             boolean placed=feature.place(world,generator,random,origin);
-            out.printf("C %s %d %s %d%n",restricted,seed,placed,random.nextLong());
+            out.printf("C %s %s %d %s %d %d%n",planted,restricted,seed,placed,random.nextLong(),destroyed[0]);
             for(int x=8;x<=22;x++)for(int z=1;z<=15;z++)for(int y=8;y<16;y++) {
                 var state=chunks.get(new ChunkPos(x>>4,z>>4)).getBlockState(new BlockPos(x,y,z));
                 if(!state.isAir()) out.printf("B %d %d %d %s%n",x,y,z,key(state));

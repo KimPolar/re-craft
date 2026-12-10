@@ -31,6 +31,8 @@ fn fungus_motion() -> HeightmapTags {
             "minecraft:crimson_stem",
             "minecraft:nether_wart_block",
             "minecraft:shroomlight",
+            "minecraft:crimson_roots",
+            "minecraft:chest",
             "minecraft:weeping_vines",
             "minecraft:weeping_vines_plant",
         ]
@@ -171,27 +173,33 @@ fn natural_fungus_places_in_generated_chunk_and_respects_writable_boundary() {
 
 #[test]
 fn unsupported_fungus_effects_discard_writes_and_random_state() {
-    for (source, planted) in [("chest", false), ("air", true)] {
+    for planted in [false, true] {
         let (mut terrain, tags, _, _) = tests::fixture();
         let motion = fungus_motion();
-        prepare_origin(&mut terrain, 8, source);
+        prepare_origin(&mut terrain, 8, "air");
+        let world = Arc::make_mut(&mut terrain.world);
+        let chest = world.intern_state(state("chest"));
+        world.set_block_id(8, 10, 8, chest).unwrap();
         let before = terrain.snapshot();
         let mut region = terrain
             .decoration_region(&tags, &motion, BTreeSet::from([ChunkPos { x: 0, z: 0 }]))
             .unwrap();
         let mut random = DecorationRandom::new(short_seed());
         let mut unchanged = random.clone();
-        assert!(
-            region
-                .place_placed(
-                    &placed(planted),
-                    &mut random,
-                    [8, 8, 8],
-                    0,
-                    128,
-                    &mut EmptyPlacement
-                )
-                .is_err()
+        let error = region
+            .place_placed(
+                &placed(planted),
+                &mut random,
+                [8, 8, 8],
+                0,
+                128,
+                &mut EmptyPlacement,
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("unsupported huge-fungus replacement state"));
+        assert_eq!(
+            region.read([8, 8, 8]).unwrap().name,
+            "minecraft:crimson_stem"
         );
         assert_eq!(random.next_long(), unchanged.next_long());
         assert!(region.finish().is_err());

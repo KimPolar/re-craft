@@ -6249,9 +6249,25 @@ impl FungusWorld for DecorationRegion<'_> {
         result
     }
 
-    fn fungus_destroy_with_drops(&mut self, _pos: [i32; 3]) -> Result<()> {
-        self.failed = true;
-        bail!("planted huge-fungus destruction effects are not supported")
+    fn fungus_destroy_with_drops(&mut self, pos: [i32; 3]) -> Result<()> {
+        // WorldGenRegion ignores the drops argument: air is a no-op, while a
+        // non-air block is replaced through setBlock with update flags 3.
+        let result = (|| {
+            let old = OreWorld::block(self, pos)?;
+            if is_air(&old) {
+                fungus_known_replaceable(&old)?;
+                return Ok(());
+            }
+            let air = BlockState {
+                name: "minecraft:air".into(),
+                properties: BTreeMap::new(),
+            };
+            self.fungus_write(pos, &air, FungusWrite::Update)
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
     }
 }
 

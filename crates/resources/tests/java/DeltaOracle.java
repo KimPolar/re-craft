@@ -12,6 +12,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.WorldgenRandom;
 import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
 import net.minecraft.world.level.levelgen.feature.DeltaFeature;
+import net.minecraft.world.entity.ai.village.poi.PoiTypes;
 
 public class DeltaOracle {
     static BlockState initial(int profile, BlockPos pos) {
@@ -64,6 +65,15 @@ public class DeltaOracle {
         var out = System.out;
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+        var pos = new BlockPos(0, 7, 0);
+        for (var state : Blocks.LAVA.getStateDefinition().getPossibleStates()) {
+            if (state.hasBlockEntity() || PoiTypes.hasPoi(state) || state.getPostProcessPos(null, pos) != null)
+                throw new AssertionError("unexpected lava generation effects: " + state);
+        }
+        var magma = Blocks.MAGMA_BLOCK.defaultBlockState();
+        if (magma.hasBlockEntity() || PoiTypes.hasPoi(magma)
+            || !pos.above().equals(magma.getPostProcessPos(null, pos)))
+            throw new AssertionError("unexpected magma generation effects");
         for (int profile = 0; profile < 3; profile++) for (int size = 0; size < 3; size++)
             for (int rim = 0; rim < 3; rim++) for (int y : new int[]{7, 8})
                 for (int mode = 0; mode < 3; mode++) for (long seed = 0; seed < 16; seed++) {

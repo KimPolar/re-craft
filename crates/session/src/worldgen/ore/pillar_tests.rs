@@ -13,7 +13,7 @@ impl ResourceProvider for Data {
                 | "data/minecraft/tags/block/blocks_motion_in_heightmap_no_leaves.json"
         ) {
             return Ok(Some(
-                br#"{"values":["minecraft:stone","minecraft:diamond_ore","minecraft:basalt"]}"#
+                br#"{"values":["minecraft:stone","minecraft:diamond_ore","minecraft:basalt","minecraft:magma_block"]}"#
                     .to_vec(),
             ));
         }
@@ -23,10 +23,10 @@ impl ResourceProvider for Data {
 fn state(name: &str) -> BlockState {
     BlockState {
         name: format!("minecraft:{name}"),
-        properties: if name == "basalt" {
-            BTreeMap::from([("axis".into(), "y".into())])
-        } else {
-            BTreeMap::new()
+        properties: match name {
+            "basalt" => BTreeMap::from([("axis".into(), "y".into())]),
+            "lava" => BTreeMap::from([("level".into(), "0".into())]),
+            _ => BTreeMap::new(),
         },
     }
 }
@@ -46,6 +46,8 @@ fn setup() -> (CarvedTerrainWorld, OreBlockTags, HeightmapTags) {
         "minecraft:basalt".into(),
         "minecraft:netherrack".into(),
         "minecraft:chest".into(),
+        "minecraft:magma_block".into(),
+        "minecraft:lava".into(),
     ]);
     let motion = HeightmapTags::load(&mut Data, &registry).unwrap();
     (terrain, tags, motion)
@@ -247,5 +249,78 @@ fn replacement_blob_rejects_unknown_or_converted_writes_transactionally() {
         assert!(region.write_blob_block([8, 6, 8], &unsupported).is_err());
         assert!(region.finish().is_err());
         assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+    }
+}
+
+#[test]
+fn delta_writes_lava_and_marks_magma_postprocessing() {
+    let feature = placed(
+        json!({"type":"minecraft:delta_feature", "contents":"minecraft:lava",
+        "rim":"minecraft:magma_block", "size":0, "rim_size":1}),
+    );
+    let (mut terrain, tags, motion) = setup();
+    let mut region = terrain
+        .decoration_region(&tags, &motion, BTreeSet::from([ChunkPos { x: 0, z: 0 }]))
+        .unwrap();
+    let seed = (0..16)
+        .find(|seed| DecorationRandom::new(*seed).next_double() < 0.9)
+        .unwrap();
+    assert!(
+        region
+            .place_placed(
+                &feature,
+                &mut DecorationRandom::new(seed),
+                [8, 7, 8],
+                0,
+                16,
+                &mut EmptyPlacement
+            )
+            .unwrap()
+    );
+    assert_eq!(region.read([8, 7, 8]).unwrap(), state("magma_block"));
+    assert_eq!(region.read([9, 7, 9]).unwrap(), state("lava"));
+    assert!(
+        region
+            .write_delta_block([8, 7, 8], &state("magma_block"))
+            .unwrap()
+    );
+    let mut expected = native_core::postprocessing::PostProcessing::new(0, 16).unwrap();
+    expected.mark(8, 8, 8);
+    expected.mark(8, 8, 8);
+    assert_eq!(
+        region.feature_marks[&ChunkPos { x: 0, z: 0 }].sections(),
+        expected.sections()
+    );
+    region.finish().unwrap();
+    let after = terrain.snapshot();
+    assert_eq!(after.block(8, 7, 8).unwrap(), &state("magma_block"));
+    assert_eq!(after.block(9, 7, 9).unwrap(), &state("lava"));
+}
+
+#[test]
+fn delta_rejects_unknown_or_converted_writes_transactionally() {
+    for converted in [false, true] {
+        let (mut terrain, tags, motion) = setup();
+        if converted {
+            terrain.converted_feature_chunks = Arc::new(BTreeSet::from([ChunkPos { x: 0, z: 0 }]));
+        }
+        let before = terrain.snapshot();
+        let mut region = terrain
+            .decoration_region(&tags, &motion, BTreeSet::from([ChunkPos { x: 0, z: 0 }]))
+            .unwrap();
+        if !converted {
+            region
+                .write_delta_block([8, 7, 8], &state("magma_block"))
+                .unwrap();
+        }
+        let unsupported = if converted {
+            state("lava")
+        } else {
+            state("chest")
+        };
+        assert!(region.write_delta_block([8, 6, 8], &unsupported).is_err());
+        assert!(region.finish().is_err());
+        assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+        assert!(terrain.feature_postprocessing.is_empty());
     }
 }

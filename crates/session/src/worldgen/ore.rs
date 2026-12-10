@@ -13,6 +13,7 @@ use native_core::random::DecorationRandom;
 use native_resources::{
     block_column_feature::{BlockColumnFeature, ColumnWorld},
     block_pile::{BlockPileFeature, BlockPileWorld},
+    delta_feature::{DeltaFeature, DeltaWorld},
     disk_feature::{BlockPredicate, DiskFeature, DiskWorld, is_simple_carpet_id},
     feature_order::{FeatureHolderIndex, FeatureKey, FeatureSchedule, FeatureTags},
     freeze_feature::freeze_top_layer,
@@ -956,6 +957,7 @@ enum ConfiguredDecoration {
     Multiface(MultifaceGrowth),
     Vines(VinesFeature<BlockState>),
     HugeFungus(HugeFungusFeature<BlockState>),
+    Delta(DeltaFeature<BlockState>),
     ReplaceBlobs(ReplaceBlobs<BlockState>),
     Pillar(
         SingleBlockPillar<BlockState>,
@@ -1314,6 +1316,7 @@ impl ConfiguredDecoration {
             ("minecraft", "netherrack_replace_blobs") => {
                 Ok(Self::ReplaceBlobs(ReplaceBlobs::decode(value, resolve)?))
             }
+            ("minecraft", "delta_feature") => Ok(Self::Delta(DeltaFeature::decode(value, resolve)?)),
             ("minecraft", "single_block_pillar") => {
                 let pillar = SingleBlockPillar::decode(provider, value, resolve)?;
                 let cap = pillar
@@ -1521,9 +1524,11 @@ impl ConfiguredDecoration {
                 tags.extend(nested.required_tags());
                 tags
             }
-            Self::Freeze | Self::Vines(_) | Self::Template(_) | Self::ReplaceBlobs(_) => {
-                BTreeSet::new()
-            }
+            Self::Freeze
+            | Self::Vines(_)
+            | Self::Template(_)
+            | Self::ReplaceBlobs(_)
+            | Self::Delta(_) => BTreeSet::new(),
             Self::MonsterRoom => {
                 BTreeSet::from([ResourceId::parse("minecraft:features_cannot_replace").unwrap()])
             }
@@ -1613,6 +1618,7 @@ impl ConfiguredDecoration {
             Self::Multiface(v) => v.place(world, random, pos),
             Self::Vines(v) => v.place(world, pos),
             Self::HugeFungus(v) => v.place(world, random, pos, generator_height),
+            Self::Delta(v) => v.place(world, random, pos),
             Self::ReplaceBlobs(v) => v.place(world, random, pos),
             Self::Pillar(v, nested) => v.place(world, random, pos, |world, random, origin| {
                 let nested = nested.as_ref().context("pillar cap is missing")?;
@@ -6407,6 +6413,44 @@ impl ReplaceBlobsWorld for DecorationRegion<'_> {
             let old = self.read(pos)?;
             fungus_known_replaceable(&old)?;
             self.set_proto_block(pos, state)?;
+            Ok(true)
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+impl DeltaWorld for DecorationRegion<'_> {
+    fn write_delta_block(&mut self, pos: [i32; 3], state: &BlockState) -> Result<bool> {
+        let result = (|| {
+            if !self.writable.contains(&chunk(pos)) {
+                return Ok(false);
+            }
+            ensure!(
+                self.world.chunks.contains_key(&chunk(pos)),
+                "delta chunk is missing"
+            );
+            ensure!(!self.is_outside(pos[1]), "delta write outside build height");
+            ensure!(
+                !self.target.converted_feature_chunks.contains(&chunk(pos)),
+                "delta writes to converted chunks are not supported"
+            );
+            let magma = state.name == "minecraft:magma_block" && state.properties.is_empty();
+            ensure!(
+                magma || fungus_inert_destination(state),
+                "unsupported delta destination: {state:?}"
+            );
+            let old = self.read(pos)?;
+            fungus_known_replaceable(&old)?;
+            self.set_proto_block(pos, state)?;
+            if magma {
+                DiskWorld::mark_postprocessing(
+                    self,
+                    [pos[0], pos[1].wrapping_add(1), pos[2]],
+                )?;
+            }
             Ok(true)
         })();
         if result.is_err() {

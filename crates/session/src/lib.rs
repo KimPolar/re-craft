@@ -57,6 +57,7 @@ mod lava_fire;
 pub mod loaded;
 pub mod loading_chunks;
 pub mod loading_holders;
+pub mod local_spawn_caps;
 mod location_enchantments;
 pub mod lodestone;
 pub mod mining;

@@ -6160,6 +6160,7 @@ fn fungus_known_replaceable(state: &BlockState) -> Result<bool> {
         | "minecraft:warped_roots"
         | "minecraft:nether_sprouts" => true,
         "minecraft:stone"
+        | "minecraft:bedrock"
         | "minecraft:netherrack"
         | "minecraft:basalt"
         | "minecraft:blackstone"

@@ -117,6 +117,7 @@ fn known_fungus_states_validate_replaceability_and_properties() {
         ("crimson_roots", true),
         ("nether_sprouts", true),
         ("crimson_fungus", false),
+        ("bedrock", false),
         ("weeping_vines", false),
         ("crimson_stem", false),
         ("nether_wart_block", false),

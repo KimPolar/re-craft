@@ -95,7 +95,7 @@ fn fungus_block_states_match_java_effects() {
         assert_eq!(fungus_inert_destination(&state), !post, "{line}");
         count += 1;
     }
-    assert_eq!(count, 119);
+    assert_eq!(count, 120);
 }
 
 #[derive(Default)]

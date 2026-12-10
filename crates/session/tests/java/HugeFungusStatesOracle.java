@@ -11,7 +11,7 @@ public class HugeFungusStatesOracle {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         for (String name : List.of(
-            "air", "cave_air", "void_air", "water", "lava", "stone", "netherrack",
+            "air", "cave_air", "void_air", "water", "lava", "stone", "bedrock", "netherrack",
             "basalt", "blackstone", "soul_sand", "soul_soil", "gravel", "magma_block",
             "ancient_debris", "nether_quartz_ore", "nether_gold_ore", "glowstone",
             "crimson_nylium", "warped_nylium", "crimson_stem", "warped_stem",

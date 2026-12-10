@@ -70,6 +70,37 @@ mod ore;
 #[cfg(all(feature = "worldgen-oracle", debug_assertions))]
 pub use ore::portal_oracle;
 pub(crate) use ore::{directional_multiface_support, generation_face_sturdy};
+
+pub(crate) fn mushroom_support_solid_render(
+    state: &native_world::loaded::BlockState,
+) -> Result<bool> {
+    if state.name == "minecraft:glass" {
+        ensure!(state.properties.is_empty(), "invalid glass state");
+        return Ok(false);
+    }
+    if matches!(
+        state.name.as_str(),
+        "minecraft:grass_block" | "minecraft:podzol" | "minecraft:mycelium"
+    ) {
+        ensure!(
+            state.properties.len() == 1
+                && matches!(
+                    state.properties.get("snowy").map(String::as_str),
+                    Some("true" | "false")
+                ),
+            "invalid snowy mushroom support"
+        );
+        return Ok(true);
+    }
+    if matches!(
+        state.name.as_str(),
+        "minecraft:crimson_nylium" | "minecraft:warped_nylium"
+    ) {
+        ensure!(state.properties.is_empty(), "invalid nylium state");
+        return Ok(true);
+    }
+    Ok(ore::monster_block_flags(state)?.1)
+}
 pub mod postprocessing;
 pub mod postprocessing_drops;
 mod postprocessing_world;

@@ -33,6 +33,18 @@ Java Edition과의 전체 왕복 호환성을 보증하지 않는다.
 무작위 틱 대상 블록 954개를 샘플링했으며 저장된 변경 블록 103개와 구조물·원격
 엔티티 기록을 확인했다. 이 검사 역시 Java의 무작위 틱 결과를 직접 비교하지 않는다.
 
+갈색·빨간 버섯의 번식 위치 선택과 난수 상태는 Java 26.3의 직접 호출 결과
+7,680가지와 비교했다. 지지 블록 태그와 밝기 판정은 128가지 조합으로 비교했고,
+번식이 다른 섹션이나 청크로 이동할 때 같은 틱에서 처리할 순서는 합성 월드에서
+검사했다. 청크 누락, 미확인 조명이나 지원하지 않는 인접 블록 효과는 쓰기를
+차단한다. 이는 버섯 개별 동작과 제한된 틱 순서의 검증이다.
+
+Java는 각 청크의 블록 무작위 틱 전에 강수 처리에 사용할 난수를 추첨한다.
+현재 세션은 이 청크별 추첨과 빙결·적설 효과를 아직 재현하지 않으므로, 위 버섯
+비교나 부분 저장 테스트를 전체 월드의 무작위 틱 일치로 해석해서는 안 된다.
+청크별 순서와 난수 상태를 Java와 대조하고 미지원 효과에서 저장을 차단하는 작업이
+필요하다.
+
 ```powershell
 $env:RECRAFT_PLAY_SAVE_TEST_WORLD = '<target/region-test-temp 아래의 전용 월드>'
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client existing_generated_portal_world_saves_with_varied_random_ticks -j 2 -- --ignored --nocapture

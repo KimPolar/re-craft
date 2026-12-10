@@ -60,6 +60,7 @@ pub mod lodestone;
 pub mod mining;
 mod movement;
 mod movement_events;
+pub mod mushroom_random_tick;
 pub mod observed_terrain;
 pub mod orbs;
 pub mod physics;

@@ -84,6 +84,9 @@ mod sugar_cane;
 #[path = "loaded_cactus.rs"]
 mod cactus;
 
+#[path = "loaded_mushroom.rs"]
+mod mushroom;
+
 #[path = "loaded_generation_entity_ids.rs"]
 mod generation_entity_ids;
 pub use generation_entity_ids::{
@@ -2059,6 +2062,7 @@ pub struct LoadedSession {
     lava_fire_spread_tags: Option<Arc<native_resources::ore_feature::OreBlockTags>>,
     sugar_cane_support: Option<Arc<crate::sugar_cane::SugarCaneSupportTags>>,
     cactus_support: Option<Arc<crate::cactus::CactusSupportTags>>,
+    mushroom_support: Option<Arc<crate::mushroom_random_tick::MushroomSupportTags>>,
     vibration_event_tags: Option<Arc<native_resources::game_event_tags::GameEventTags>>,
     vibration_block_tags: Option<Arc<native_resources::game_event_tags::VibrationBlockTags>>,
     landing_listener_sources: BTreeMap<ChunkPos, LandingListenerSource>,
@@ -11521,6 +11525,7 @@ impl LoadedSession {
             lava_fire_spread_tags: None,
             sugar_cane_support: None,
             cactus_support: None,
+            mushroom_support: None,
             vibration_event_tags: None,
             vibration_block_tags: None,
             landing_listener_sources: BTreeMap::new(),
@@ -20349,6 +20354,7 @@ impl LoadedSession {
             let (chunk, section, mut active) = sections[section_index].clone();
             section_index += 1;
             let mut recheck_upper_section = false;
+            let mut mushroom_sections = BTreeSet::new();
             let Some(x) = chunk.x.checked_mul(16) else {
                 continue;
             };
@@ -20458,6 +20464,30 @@ impl LoadedSession {
                             }
                             Err(error) => {
                                 Some(format!("minecraft:cactus at {absolute:?}: {error:#}"))
+                            }
+                        }
+                    } else if matches!(
+                        state.name.as_str(),
+                        "minecraft:brown_mushroom" | "minecraft:red_mushroom"
+                    ) {
+                        match self.random_tick_mushroom(&state, absolute) {
+                            Ok(Some(target)) => {
+                                if let Ok(y) = i8::try_from(target.y.div_euclid(16)) {
+                                    mushroom_sections.insert((
+                                        ChunkPos {
+                                            x: target.x.div_euclid(16),
+                                            z: target.z.div_euclid(16),
+                                        },
+                                        y,
+                                    ));
+                                    None
+                                } else {
+                                    Some(format!("mushroom section overflow at {target:?}"))
+                                }
+                            }
+                            Ok(None) => None,
+                            Err(error) => {
+                                Some(format!("{} at {absolute:?}: {error:#}", state.name))
                             }
                         }
                     } else if crate::sapling_random_tick::is_sapling(&state.name) {
@@ -20586,6 +20616,19 @@ impl LoadedSession {
                         sections.remove(section_index);
                     }
                     (None, false) => {}
+                }
+            }
+            for target in mushroom_sections {
+                if let Err(error) = self.queue_mushroom_tick_section(
+                    &mut sections,
+                    section_index,
+                    (chunk, section),
+                    target,
+                ) {
+                    self.unresolved_other_random_tick = true;
+                    self.unresolved_other_random_tick_detail =
+                        Some(format!("mushroom tick scheduling: {error:#}"));
+                    break;
                 }
             }
         }

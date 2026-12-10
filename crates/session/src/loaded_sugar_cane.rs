@@ -178,6 +178,18 @@ impl LoadedSession {
                     self.cactus_flower_survives(neighbor, changes)?,
                     "neighboring cactus flower would break"
                 );
+            } else if matches!(
+                block.name.as_str(),
+                "minecraft:brown_mushroom" | "minecraft:red_mushroom"
+            ) {
+                ensure!(
+                    crate::mushroom_random_tick::is_mushroom(&block),
+                    "invalid neighboring mushroom"
+                );
+                ensure!(
+                    self.mushroom_survives(neighbor, changes)?,
+                    "neighboring mushroom would break"
+                );
             } else if block.properties.is_empty() && sugar_cane_plain_vegetation(&block.name) {
                 let below = add(neighbor, IVec3::NEG_Y).context("vegetation support overflow")?;
                 let support = self.plant_update_block(below, changes)?;

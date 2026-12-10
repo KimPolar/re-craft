@@ -196,6 +196,7 @@ impl LoadedSession {
             if top_temperature < 0.15
                 && self.max_snow_accumulation != Some(0)
                 && (self.bounds.min_y..self.bounds.max_y).contains(&top)
+                && !self.precipitation_snow_at_limit(IVec3::new(sample.x, top, sample.z))
             {
                 let position = BlockPosition {
                     x: sample.x,
@@ -257,6 +258,33 @@ impl LoadedSession {
             );
         }
         Ok(())
+    }
+
+    /// Java cannot add another layer once the active rule's limit is reached.
+    fn precipitation_snow_at_limit(&self, position: IVec3) -> bool {
+        let Some(limit) = self.max_snow_accumulation else {
+            return false;
+        };
+        let Some(relative) = subtract(position, self.origin) else {
+            return false;
+        };
+        let Cell::State(id) = cell(
+            &self.world,
+            self.origin,
+            self.bounds,
+            relative,
+            self.states[0],
+        ) else {
+            return false;
+        };
+        self.vanilla_block_ids
+            .as_ref()
+            .is_some_and(|registry| registry.contains("minecraft:snow"))
+            && self
+                .world
+                .state(id)
+                .and_then(native_world::collision::snow_layers)
+                .is_some_and(|layers| layers >= limit)
     }
 
     /// Only certify known liquid-water neighbors. Other blocks may contain a
@@ -577,6 +605,81 @@ mod tests {
         let mut expected_position = force_center_precipitation(&mut cold);
         // The section also consumes one random-block sample for lava.
         expected_position.next_section_offset();
+        cold.advance_chunk_random_ticks(true);
+        assert_eq!(cold.random_block_position, expected_position);
+        assert!(cold.validate_precipitation_for_save().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn existing_snow_at_the_rule_limit_needs_no_accumulation() -> Result<()> {
+        let mut cold = session(0.0, true, true);
+        cold.set_vanilla_block_ids(Arc::new(BTreeSet::from([
+            "minecraft:stone".into(),
+            "minecraft:snow".into(),
+        ])));
+        let position = sample(&cold);
+        let top = position + IVec3::Y;
+        let snow = cold.intern_block(state("minecraft:snow", &[("layers", "1")]));
+        Arc::make_mut(&mut cold.world).set_block_id(top.x, top.y, top.z, snow)?;
+        assert!(cold.certify_precipitation_no_effect(position).is_err());
+        for limit in 1..=8 {
+            cold.set_snow_accumulation_limit(limit)?;
+            for layers in 1..=8 {
+                let snow =
+                    cold.intern_block(state("minecraft:snow", &[("layers", &layers.to_string())]));
+                Arc::make_mut(&mut cold.world).set_block_id(top.x, top.y, top.z, snow)?;
+                assert_eq!(
+                    cold.certify_precipitation_no_effect(position).is_ok(),
+                    layers >= limit,
+                    "limit {limit}, layers {layers}"
+                );
+            }
+        }
+        cold.set_snow_accumulation_limit(1)?;
+        let invalid = cold.intern_block(state("minecraft:snow", &[("layers", "9")]));
+        Arc::make_mut(&mut cold.world).set_block_id(top.x, top.y, top.z, invalid)?;
+        assert!(cold.certify_precipitation_no_effect(position).is_err());
+        let snow = cold.intern_block(state("minecraft:snow", &[("layers", "1")]));
+        Arc::make_mut(&mut cold.world).set_block_id(top.x, top.y, top.z, snow)?;
+        cold.set_vanilla_block_ids(Arc::new(BTreeSet::from(["minecraft:stone".into()])));
+        assert!(cold.certify_precipitation_no_effect(position).is_err());
+        cold.set_vanilla_block_ids(Arc::new(BTreeSet::from([
+            "minecraft:stone".into(),
+            "minecraft:snow".into(),
+        ])));
+        let change = native_world::block_light::LightChange::unknown();
+        let pending = BlockPosition {
+            x: top.x + change.radius(),
+            y: top.y,
+            z: top.z,
+        };
+        cold.pending_light.insert(
+            pending,
+            PendingLight {
+                change,
+                last_attempt: None,
+            },
+        );
+        let top_position = BlockPosition {
+            x: top.x,
+            y: top.y,
+            z: top.z,
+        };
+        let below_position = BlockPosition {
+            x: position.x,
+            y: position.y,
+            z: position.z,
+        };
+        assert!(pending_light_affects(&cold.pending_light, top_position));
+        assert!(!pending_light_affects(&cold.pending_light, below_position));
+        cold.certify_precipitation_no_effect(position)?;
+        cold.set_snow_accumulation_limit(2)?;
+        assert!(cold.certify_precipitation_no_effect(position).is_err());
+        cold.set_snow_accumulation_limit(1)?;
+        cold.pending_light.clear();
+        let mut expected_position = force_center_precipitation(&mut cold);
+        expected_position.next_section_offset(); // Snow makes the section randomly ticking.
         cold.advance_chunk_random_ticks(true);
         assert_eq!(cold.random_block_position, expected_position);
         assert!(cold.validate_precipitation_for_save().is_ok());
@@ -945,6 +1048,55 @@ mod tests {
             }
             assert_eq!(
                 fields[7].parse::<i32>()?,
+                LegacyRandom::new(seed).next_int(),
+                "{row}"
+            );
+            assert_eq!(
+                cold.certify_precipitation_no_effect(position).is_ok(),
+                writes == 0,
+                "{row}"
+            );
+        }
+
+        let cap_rows: Vec<_> = output
+            .lines()
+            .filter(|line| line.starts_with("C "))
+            .collect();
+        ensure!(cap_rows.len() == 144, "unexpected snow cap row count");
+        let mut cold = session(0.0, true, true);
+        cold.set_vanilla_block_ids(Arc::new(BTreeSet::from([
+            "minecraft:stone".into(),
+            "minecraft:snow".into(),
+        ])));
+        let position = sample(&cold);
+        let top = position + IVec3::Y;
+        let mut seen = BTreeSet::new();
+        for row in cap_rows {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            ensure!(fields.len() == 7, "invalid snow cap row: {row}");
+            let limit: i32 = fields[1].parse()?;
+            let seed: i64 = fields[2].parse()?;
+            let layers: u8 = fields[3].parse()?;
+            let writes: u32 = fields[4].parse()?;
+            let entity_queries: u32 = fields[5].parse()?;
+            ensure!(
+                (0..=8).contains(&limit)
+                    && [0, 42].contains(&seed)
+                    && (1..=8).contains(&layers)
+                    && writes <= 1,
+                "invalid snow cap settings: {row}"
+            );
+            ensure!(
+                seen.insert((limit, seed, layers)),
+                "duplicate snow cap row: {row}"
+            );
+            cold.set_snow_accumulation_limit(limit)?;
+            let snow =
+                cold.intern_block(state("minecraft:snow", &[("layers", &layers.to_string())]));
+            Arc::make_mut(&mut cold.world).set_block_id(top.x, top.y, top.z, snow)?;
+            assert_eq!(entity_queries, writes, "{row}");
+            assert_eq!(
+                fields[6].parse::<i32>()?,
                 LegacyRandom::new(seed).next_int(),
                 "{row}"
             );

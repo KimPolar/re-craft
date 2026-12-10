@@ -10,6 +10,7 @@ import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.flag.FeatureFlags;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.biome.Biome;
@@ -19,25 +20,35 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.LeavesBlock;
+import net.minecraft.world.level.block.SnowLayerBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
+import net.minecraft.world.phys.AABB;
 
 public class PrecipitationRainOracle {
     static class World extends ServerLevel {
         Holder<Biome> biome;
         BlockState surface;
+        BlockState top;
         GameRules rules;
         int writes;
         int brightness;
+        int entityQueries;
         World() { super(null, null, null, null, null, null, false, 0, List.of(), false); }
         @Override public BlockPos getHeightmapPos(Heightmap.Types type, BlockPos pos) { return new BlockPos(pos.getX(), 1, pos.getZ()); }
         @Override public Holder<Biome> getBiome(BlockPos pos) { return biome; }
-        @Override public BlockState getBlockState(BlockPos pos) { return pos.getY() == 0 ? surface : Blocks.AIR.defaultBlockState(); }
+        @Override public BlockState getBlockState(BlockPos pos) {
+            return pos.getY() == 0 ? surface : pos.getY() == 1 && top != null ? top : Blocks.AIR.defaultBlockState();
+        }
         @Override public FluidState getFluidState(BlockPos pos) { return getBlockState(pos).getFluidState(); }
+        @Override public List<Entity> getEntities(Entity except, AABB area, java.util.function.Predicate<? super Entity> predicate) {
+            entityQueries++;
+            return List.of();
+        }
         @Override public int getSeaLevel() { return 63; }
         @Override public boolean isInsideBuildHeight(int y) { return y >= 0 && y < 32; }
         @Override public int getBrightness(LightLayer layer, BlockPos pos) { return brightness; }
@@ -133,6 +144,22 @@ public class PrecipitationRainOracle {
                                 name, state.getValue(LiquidBlock.LEVEL), world.writes, random.nextInt());
                         }
                     }
+                }
+            }
+        }
+        world.surface = Blocks.STONE.defaultBlockState();
+        for (int snowHeight = 0; snowHeight <= 8; snowHeight++) {
+            world.rules.set(GameRules.MAX_SNOW_ACCUMULATION_HEIGHT, snowHeight, null);
+            for (long seed : new long[] {0, 42}) {
+                for (int layers = 1; layers <= 8; layers++) {
+                    world.top = Blocks.SNOW.defaultBlockState().setValue(SnowLayerBlock.LAYERS, layers);
+                    var random = RandomSource.create(seed);
+                    randomField.set(world, random);
+                    world.writes = 0;
+                    world.entityQueries = 0;
+                    world.tickPrecipitation(new BlockPos(8, 0, 8));
+                    System.out.printf("C %d %d %d %d %d %d%n", snowHeight, seed, layers,
+                        world.writes, world.entityQueries, random.nextInt());
                 }
             }
         }

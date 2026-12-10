@@ -19,7 +19,7 @@ public class NetherPlantOracle {
   var bind=Holder.Reference.class.getDeclaredMethod("bindTags",Collection.class);bind.setAccessible(true);
   var tags=List.of(BlockTags.SUPPORTS_CRIMSON_ROOTS,BlockTags.SUPPORTS_WARPED_ROOTS,
     BlockTags.SUPPORTS_NETHER_SPROUTS,BlockTags.SUPPORTS_CRIMSON_FUNGUS,BlockTags.SUPPORTS_WARPED_FUNGUS);
-  var plants=List.of(Blocks.CRIMSON_ROOTS,Blocks.WARPED_ROOTS,Blocks.NETHER_SPROUTS,Blocks.CRIMSON_FUNGUS,Blocks.WARPED_FUNGUS);
+  var plants=List.of(Blocks.CRIMSON_ROOTS,Blocks.WARPED_ROOTS,Blocks.NETHER_SPROUTS,Blocks.CRIMSON_FUNGUS,Blocks.WARPED_FUNGUS,Blocks.BASALT);
   var supports=List.of(Blocks.AIR,Blocks.STONE,Blocks.NETHERRACK,Blocks.CRIMSON_NYLIUM,Blocks.WARPED_NYLIUM,Blocks.SOUL_SOIL);
   for(var plant:plants){var state=plant.defaultBlockState();
    out.printf("E %s %s %s %s%n",BuiltInRegistries.BLOCK.getKey(plant),state.hasBlockEntity(),PoiTypes.hasPoi(state),state.getPostProcessPos(null,BlockPos.ZERO)!=null);

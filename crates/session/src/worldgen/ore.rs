@@ -25,6 +25,7 @@ use native_resources::{
     multiface_growth::{BlockSet as MultifaceBlockSet, Face as MultifaceFace, MultifaceGrowth},
     ore_feature::{ConfiguredOre, OreBlockTags, OreVein, OreVeinWorld, OreWorld},
     packs::{ResourceId, ResourceProvider},
+    pillar_feature::{PillarWorld, ProjectedPatch, SingleBlockPillar},
     placed_feature::{LayerBlock, PlacedFeature, PlacementEnvironment},
     random_neighbor_spread::{NeighborSpreadWorld, RandomNeighborSpread},
     root_system_feature::{RootSystemFeature, RootSystemWorld},
@@ -954,6 +955,11 @@ enum ConfiguredDecoration {
     Multiface(MultifaceGrowth),
     Vines(VinesFeature<BlockState>),
     HugeFungus(HugeFungusFeature<BlockState>),
+    Pillar(
+        SingleBlockPillar<BlockState>,
+        Option<Box<PlacedDecorationFeature>>,
+    ),
+    ProjectedPatch(ProjectedPatch<BlockState>),
     HugeMushroom(HugeMushroomFeature<BlockState>),
     VegetationPatch(VegetationPatch<BlockState>, Box<PlacedDecorationFeature>),
     RootSystem(RootSystemFeature<BlockState>, Box<PlacedDecorationFeature>),
@@ -979,6 +985,9 @@ impl ConfiguredDecoration {
     fn needs_template(&self) -> bool {
         match self {
             Self::Template(_) => true,
+            Self::Pillar(_, nested) => nested
+                .as_ref()
+                .is_some_and(|v| v.feature.needs_template()),
             Self::VegetationPatch(_, nested) | Self::RootSystem(_, nested) => {
                 nested.feature.needs_template()
             }
@@ -1013,6 +1022,14 @@ impl ConfiguredDecoration {
             Self::Multiface(v) => v.required_blocks(),
             Self::Vines(_) => BTreeSet::from([ResourceId::parse("minecraft:vine").unwrap()]),
             Self::HugeFungus(v) => v.required_blocks(),
+            Self::ProjectedPatch(v) => v.required_blocks(),
+            Self::Pillar(v, nested) => {
+                let mut blocks = v.required_blocks();
+                if let Some(nested) = nested {
+                    blocks.extend(nested.required_blocks());
+                }
+                blocks
+            }
             Self::HugeMushroom(v) => v.required_blocks(),
             Self::VegetationPatch(v, nested) => {
                 let mut blocks = v.required_blocks();
@@ -1072,6 +1089,10 @@ impl ConfiguredDecoration {
             Self::Geode(v) => v.needs_survival(name),
             Self::Tree(v) => v.needs_survival(name),
             Self::HugeFungus(v) => v.needs_survival(name),
+            Self::ProjectedPatch(v) => v.needs_survival(name),
+            Self::Pillar(v, nested) => {
+                v.needs_survival(name) || nested.as_ref().is_some_and(|v| v.needs_survival(name))
+            }
             Self::HugeMushroom(v) => v.needs_survival(name),
             Self::VegetationPatch(v, nested) => {
                 v.needs_survival(name) || nested.needs_survival(name)
@@ -1103,6 +1124,7 @@ impl ConfiguredDecoration {
             }),
             Self::VegetationPatch(_, nested) => nested.needs_water_fluids(),
             Self::RootSystem(_, _) => true,
+            Self::Pillar(_, nested) => nested.as_ref().is_some_and(|v| v.needs_water_fluids()),
             Self::Sequence(values) | Self::Overlay(values) | Self::Selector(values) => values
                 .iter()
                 .any(PlacedDecorationFeature::needs_water_fluids),
@@ -1138,6 +1160,9 @@ impl ConfiguredDecoration {
             }),
             Self::VegetationPatch(_, nested) => nested.needs_freeze(water_fluids),
             Self::RootSystem(_, nested) => nested.needs_freeze(water_fluids),
+            Self::Pillar(_, nested) => nested
+                .as_ref()
+                .is_some_and(|v| v.needs_freeze(water_fluids)),
             Self::Sequence(values) | Self::Overlay(values) | Self::Selector(values) => {
                 values.iter().any(|v| v.needs_freeze(water_fluids))
             }
@@ -1157,6 +1182,9 @@ impl ConfiguredDecoration {
     fn needs_snow_support(&self) -> bool {
         match self {
             Self::Freeze => true,
+            Self::Pillar(_, nested) => nested
+                .as_ref()
+                .is_some_and(|v| v.feature.needs_snow_support()),
             Self::VegetationPatch(_, nested) | Self::RootSystem(_, nested) => {
                 nested.feature.needs_snow_support()
             }
@@ -1179,6 +1207,9 @@ impl ConfiguredDecoration {
     fn needs_root_system(&self) -> bool {
         match self {
             Self::RootSystem(_, _) => true,
+            Self::Pillar(_, nested) => nested
+                .as_ref()
+                .is_some_and(|v| v.feature.needs_root_system()),
             Self::VegetationPatch(_, nested) => nested.feature.needs_root_system(),
             Self::Sequence(values) | Self::Overlay(values) | Self::Selector(values) => {
                 values.iter().any(|v| v.feature.needs_root_system())
@@ -1199,6 +1230,9 @@ impl ConfiguredDecoration {
     fn needs_tree_edges(&self) -> bool {
         match self {
             Self::Tree(_) => true,
+            Self::Pillar(_, nested) => nested
+                .as_ref()
+                .is_some_and(|v| v.feature.needs_tree_edges()),
             Self::VegetationPatch(_, nested) | Self::RootSystem(_, nested) => {
                 nested.feature.needs_tree_edges()
             }
@@ -1274,6 +1308,20 @@ impl ConfiguredDecoration {
             ("minecraft", "vines") => Ok(Self::Vines(VinesFeature::decode(value, resolve)?)),
             ("minecraft", "huge_fungus") => Ok(Self::HugeFungus(
                 HugeFungusFeature::decode(value, resolve)?,
+            )),
+            ("minecraft", "single_block_pillar") => {
+                let pillar = SingleBlockPillar::decode(provider, value, resolve)?;
+                let cap = pillar
+                    .cap_feature()
+                    .map(|cap| {
+                        PlacedDecorationFeature::load_nested(provider, cap, resolve, state, depth + 1)
+                            .map(Box::new)
+                    })
+                    .transpose()?;
+                Ok(Self::Pillar(pillar, cap))
+            }
+            ("minecraft", "projected_random_patchy_square") => Ok(Self::ProjectedPatch(
+                ProjectedPatch::decode(provider, value, resolve)?,
             )),
             ("minecraft", "huge_brown_mushroom" | "huge_red_mushroom") => Ok(Self::HugeMushroom(
                 HugeMushroomFeature::decode(provider, value, resolve)?,
@@ -1449,6 +1497,14 @@ impl ConfiguredDecoration {
             Self::Geode(v) => v.required_tags(),
             Self::Multiface(v) => v.required_tags(),
             Self::HugeFungus(v) => v.required_tags(),
+            Self::ProjectedPatch(v) => v.required_tags(),
+            Self::Pillar(v, nested) => {
+                let mut tags = v.required_tags();
+                if let Some(nested) = nested {
+                    tags.extend(nested.required_tags());
+                }
+                tags
+            }
             Self::HugeMushroom(v) => v.required_tags(),
             Self::VegetationPatch(v, nested) => {
                 let mut tags = v.required_tags();
@@ -1550,6 +1606,11 @@ impl ConfiguredDecoration {
             Self::Multiface(v) => v.place(world, random, pos),
             Self::Vines(v) => v.place(world, pos),
             Self::HugeFungus(v) => v.place(world, random, pos, generator_height),
+            Self::Pillar(v, nested) => v.place(world, random, pos, |world, random, origin| {
+                let nested = nested.as_ref().context("pillar cap is missing")?;
+                world.place_nested(nested, random, origin, generator_min_y, generator_height)
+            }),
+            Self::ProjectedPatch(v) => v.place(world, random, pos),
             Self::HugeMushroom(v) => v.place(world, random, pos),
             Self::VegetationPatch(v, nested) => {
                 v.place(world, random, pos, |world, random, origin| {
@@ -6273,6 +6334,38 @@ impl FungusWorld for DecorationRegion<'_> {
     }
 }
 
+impl PillarWorld for DecorationRegion<'_> {
+    fn write_pillar_block(&mut self, pos: [i32; 3], state: &BlockState) -> Result<()> {
+        let result = (|| {
+            if !self.writable.contains(&chunk(pos)) {
+                return Ok(());
+            }
+            ensure!(
+                self.world.chunks.contains_key(&chunk(pos)),
+                "pillar chunk is missing"
+            );
+            if self.is_outside(pos[1]) {
+                return Ok(());
+            }
+            ensure!(
+                !self.target.converted_feature_chunks.contains(&chunk(pos)),
+                "pillar writes to converted chunks are not supported"
+            );
+            ensure!(
+                fungus_inert_destination(state),
+                "unsupported pillar destination: {state:?}"
+            );
+            let old = self.read(pos)?;
+            fungus_known_replaceable(&old)?;
+            self.set_proto_block(pos, state)
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
 impl MushroomWorld for DecorationRegion<'_> {
     fn mushroom_min_y(&self) -> i32 {
         self.target.min_y
@@ -8840,6 +8933,17 @@ fn simple_plant_kind(state: &BlockState) -> Result<SimplePlantKind> {
             );
             SimplePlantKind::Double
         }
+        "minecraft:basalt" => {
+            ensure!(
+                state.properties.len() == 1
+                    && matches!(
+                        state.properties.get("axis").map(String::as_str),
+                        Some("x" | "y" | "z")
+                    ),
+                "invalid basalt state"
+            );
+            SimplePlantKind::Unconditional
+        }
         "minecraft:melon" | "minecraft:pumpkin" => {
             ensure!(state.properties.is_empty(), "invalid simple block state");
             SimplePlantKind::Unconditional
@@ -9026,7 +9130,8 @@ impl DecorationRegion<'_> {
         ensure!(
             disk_safe_solid(&old.name).is_some()
                 || generated_dripleaf(&old)?
-                || simple_plant_kind(&old).is_ok(),
+                || simple_plant_kind(&old).is_ok()
+                || (state.name == "minecraft:basalt" && fungus_known_replaceable(&old).is_ok()),
             "unsupported simple-block source effects"
         );
         self.set_proto_block(p, state)?;
@@ -9191,12 +9296,12 @@ impl SimpleBlockWorld for DecorationRegion<'_> {
             if !survives {
                 return Ok(false);
             }
-            if matches!(kind, SimplePlantKind::Nether(_)) {
+            if matches!(kind, SimplePlantKind::Nether(_)) || state.name == "minecraft:basalt" {
                 ensure!(
                     !self.writable.contains(&chunk(pos))
                         || self.is_outside(pos[1])
                         || !self.target.converted_feature_chunks.contains(&chunk(pos)),
-                    "nether plant effects in converted chunks are unsupported"
+                    "nether plant or basalt effects in converted chunks are unsupported"
                 );
             }
             if matches!(
@@ -10200,6 +10305,8 @@ mod layer_tests;
 mod nether_plant_tests;
 #[cfg(test)]
 mod pending_chest_tests;
+#[cfg(test)]
+mod pillar_tests;
 #[cfg(test)]
 mod scattered_tests;
 #[cfg(test)]

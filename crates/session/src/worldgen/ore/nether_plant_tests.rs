@@ -52,6 +52,7 @@ fn registry() -> BTreeSet<String> {
             "nether_sprouts",
             "crimson_fungus",
             "warped_fungus",
+            "basalt",
         ]
         .into_iter()
         .map(|name| format!("minecraft:{name}")),
@@ -64,7 +65,13 @@ fn placed(data: &mut Data, plant: &str) -> PlacedDecorationFeature {
     PlacedDecorationFeature::from_placement(
         data,
         PlacedFeature::decode(&definition).unwrap(),
-        &mut tests::resolve_test,
+        &mut |value| {
+            let mut result = tests::resolve_test(value)?;
+            if result.name == "minecraft:basalt" {
+                result.properties.insert("axis".into(), "y".into());
+            }
+            Ok(result)
+        },
     )
     .unwrap()
 }
@@ -208,5 +215,5 @@ fn nether_plants_match_java_support_tags_and_writes() {
             _ => {}
         }
     }
-    assert_eq!(count, 210);
+    assert_eq!(count, 252);
 }

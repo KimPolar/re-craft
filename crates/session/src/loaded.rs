@@ -20409,12 +20409,21 @@ impl LoadedSession {
                 };
                 chunk_index += 1;
                 current_chunk = Some(chunk);
-                if precipitation && self.unresolved_precipitation.is_none()
-                    && let Err(error) = self.advance_chunk_precipitation(chunk)
-                {
-                    self.unresolved_precipitation =
-                        Some(format!("chunk ({}, {}): {error:#}", chunk.x, chunk.z));
+                if precipitation && self.unresolved_precipitation.is_none() {
+                    let mut changed_sections = BTreeSet::new();
+                    let result = self.advance_chunk_precipitation(chunk, &mut changed_sections);
+                    self.refresh_precipitation_tick_sections(
+                        &mut sections,
+                        section_index,
+                        chunk,
+                        &changed_sections,
+                    );
+                    if let Err(error) = result {
+                        self.unresolved_precipitation =
+                            Some(format!("chunk ({}, {}): {error:#}", chunk.x, chunk.z));
+                    }
                 }
+                let next_section = sections.get(section_index).map(|entry| entry.0);
                 if next_section != current_chunk {
                     continue;
                 }
@@ -74202,6 +74211,7 @@ pub(crate) mod tests {
             "stone_bricks",
             "farmland",
             "water",
+            "snow",
         ]
         .into_iter()
         .map(|name| format!("minecraft:{name}"))

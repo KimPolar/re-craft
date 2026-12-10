@@ -12,7 +12,7 @@ pub(crate) fn precipitation_rolls(
     positions: &mut BlockRandomPosition,
     chunk: ChunkPos,
     speed: u32,
-    mut tick: impl FnMut(IVec3) -> Result<()>,
+    mut tick: impl FnMut(IVec3, &mut LegacyRandom) -> Result<()>,
 ) -> Result<()> {
     let x = chunk
         .x
@@ -27,7 +27,7 @@ pub(crate) fn precipitation_rolls(
             let [dx, dy, dz] = positions.next_section_offset();
             let x = x.checked_add(dx).context("random tick x overflow")?;
             let z = z.checked_add(dz).context("random tick z overflow")?;
-            tick(IVec3::new(x, dy, z))?;
+            tick(IVec3::new(x, dy, z), random)?;
         }
     }
     Ok(())
@@ -120,7 +120,7 @@ mod tests {
             let mut positions = BlockRandomPosition::new(position_seed);
             let mut events = Vec::new();
             for (index, chunk) in chunks.into_iter().enumerate() {
-                precipitation_rolls(&mut random, &mut positions, chunk, speed, |position| {
+                precipitation_rolls(&mut random, &mut positions, chunk, speed, |position, _| {
                     events.push(format!("P{}", coords(position)));
                     Ok(())
                 })?;

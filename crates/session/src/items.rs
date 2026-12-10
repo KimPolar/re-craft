@@ -1074,14 +1074,26 @@ impl ItemEntities {
     }
 
     pub(crate) fn push_from_soil_expansion(&mut self, block: IVec3) {
+        self.push_from_expansion(block, native_world::movement::soil_expansion_push);
+    }
+
+    pub(crate) fn push_from_snow_layer_expansion(&mut self, block: IVec3, layers: u8) {
+        self.push_from_expansion(block, |bounds, block| {
+            native_world::movement::snow_layer_expansion_push(bounds, block, layers)
+        });
+    }
+
+    fn push_from_expansion(
+        &mut self,
+        block: IVec3,
+        push: impl Fn(BoundingBox, IVec3) -> Option<f64>,
+    ) {
         for entity in &mut self.entities {
             let before = entity.item.position;
             if !Self::active(&self.active_chunks, before) {
                 continue;
             }
-            let Some(delta) =
-                native_world::movement::soil_expansion_push(item_bounds(before), block)
-            else {
+            let Some(delta) = push(item_bounds(before), block) else {
                 continue;
             };
             entity.item.position.y += delta;

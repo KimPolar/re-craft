@@ -68,7 +68,11 @@ impl LoadedSession {
         Ok(())
     }
 
-    pub(super) fn advance_chunk_precipitation(&mut self, chunk: ChunkPos) -> Result<()> {
+    pub(super) fn advance_chunk_precipitation(
+        &mut self,
+        chunk: ChunkPos,
+        changed_sections: &mut BTreeSet<i8>,
+    ) -> Result<()> {
         ensure!(
             self.random_tick_speed <= 64,
             "precipitation speed is not supported"
@@ -80,7 +84,21 @@ impl LoadedSession {
             &mut positions,
             chunk,
             self.random_tick_speed,
-            |position| self.certify_precipitation_no_effect(position),
+            |position, random| {
+                // Block callbacks share the same level RNG as the precipitation roll.
+                self.level_random = random.clone();
+                let result = match self.certify_precipitation_no_effect(position) {
+                    Ok(()) => Ok(()),
+                    Err(original) => self
+                        .apply_precipitation_snow(position)
+                        .map(|section| {
+                            changed_sections.insert(section);
+                        })
+                        .with_context(|| format!("precipitation: {original:#}")),
+                };
+                *random = self.level_random.clone();
+                result
+            },
         );
         // Preserve the draws already performed even if a later effect is unknown.
         self.level_random = random;
@@ -89,6 +107,10 @@ impl LoadedSession {
     }
 
     fn certify_precipitation_no_effect(&self, sample: IVec3) -> Result<()> {
+        self.certify_precipitation_without_snow(sample, false)
+    }
+
+    fn certify_precipitation_without_snow(&self, sample: IVec3, skip_snow: bool) -> Result<()> {
         ensure!(
             (-30_000_000..30_000_000).contains(&sample.x)
                 && (-30_000_000..30_000_000).contains(&sample.z),
@@ -193,7 +215,8 @@ impl LoadedSession {
         if raining && climate.has_precipitation {
             let top_temperature = climate.temperature_at(sample.x, top, sample.z, sea);
             ensure!(top_temperature.is_finite(), "snow temperature is invalid");
-            if top_temperature < 0.15
+            if !skip_snow
+                && top_temperature < 0.15
                 && self.max_snow_accumulation != Some(0)
                 && (self.bounds.min_y..self.bounds.max_y).contains(&top)
                 && !self.precipitation_snow_at_limit(IVec3::new(sample.x, top, sample.z))
@@ -258,6 +281,368 @@ impl LoadedSession {
             );
         }
         Ok(())
+    }
+
+    /// Apply a snowfall after independently proving that freezing and the
+    /// surface precipitation callback need no other changes.
+    fn apply_precipitation_snow(&mut self, sample: IVec3) -> Result<i8> {
+        self.certify_precipitation_without_snow(sample, true)?;
+        let chunk_pos = ChunkPos {
+            x: sample.x.div_euclid(16),
+            z: sample.z.div_euclid(16),
+        };
+        let top = self
+            .spawn_heightmaps
+            .get(&chunk_pos)
+            .and_then(|maps| maps.highest(SpawnHeightmapKind::MotionBlocking, sample.x, sample.z))
+            .and_then(|height| height.checked_add(1))
+            .context("snow heightmap is unavailable")?;
+        ensure!(
+            (self.bounds.min_y..self.bounds.max_y).contains(&top),
+            "snow position is outside build height"
+        );
+        let section = i8::try_from(top.div_euclid(16)).context("snow section is out of range")?;
+        let biome = self
+            .world
+            .biome_at_block_in_bounds(
+                sample.x,
+                top,
+                sample.z,
+                self.bounds.min_y,
+                self.bounds.max_y,
+            )
+            .context("snow biome is unavailable")?;
+        let climate = self
+            .biome_climates
+            .as_ref()
+            .and_then(|climates| climates.get(biome))
+            .context("snow climate is unavailable")?;
+        let sea = self
+            .generator_sea_level
+            .context("snow sea level is unavailable")?;
+        let temperature = climate.temperature_at(sample.x, top, sample.z, sea);
+        ensure!(
+            temperature.is_finite() && temperature < 0.15 && climate.has_precipitation,
+            "snowfall is not present"
+        );
+        ensure!(
+            self.can_have_weather == Some(true)
+                && self
+                    .weather
+                    .as_ref()
+                    .is_some_and(|weather| weather.is_raining(true)),
+            "snowfall weather is unavailable"
+        );
+        let limit = self
+            .max_snow_accumulation
+            .filter(|limit| *limit > 0)
+            .context("snow accumulation limit is unavailable or disabled")?;
+        let absolute = IVec3::new(sample.x, top, sample.z);
+        let position = BlockPosition {
+            x: absolute.x,
+            y: absolute.y,
+            z: absolute.z,
+        };
+        ensure!(
+            !pending_light_affects(&self.pending_light, position),
+            "snow block lighting is pending"
+        );
+        let chunk = self
+            .world
+            .chunks
+            .get(&chunk_pos)
+            .context("snow chunk is unavailable")?;
+        ensure!(
+            chunk.block_light_correct,
+            "snow block lighting is unavailable"
+        );
+        ensure!(
+            self.world
+                .light(absolute.x, absolute.y, absolute.z, false)
+                .context("snow block light is unavailable")?
+                < 10,
+            "snowfall is too bright"
+        );
+        ensure!(
+            self.vanilla_block_ids
+                .as_ref()
+                .is_some_and(|ids| ids.contains("minecraft:snow")),
+            "snow block registry is unavailable"
+        );
+        let relative = subtract(absolute, self.origin).context("snow position overflow")?;
+        let old = self.plant_update_block(relative, &[])?;
+        let previous = if matches!(
+            old.name.as_str(),
+            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+        ) && old.properties.is_empty()
+        {
+            None
+        } else {
+            let layers =
+                native_world::collision::snow_layers(&old).context("snow target is unsupported")?;
+            ensure!(layers < limit, "snow is already at its limit");
+            Some(layers)
+        };
+        ensure!(
+            self.snow_can_survive(relative) == Some(true),
+            "snow support is unavailable"
+        );
+        self.validate_snow_neighbors(relative)?;
+        if previous.is_some() {
+            self.validate_snow_push_entities(absolute)?;
+        }
+        let layers = previous.map_or(1, |layers| layers + 1);
+        let id = self.intern_block(state("minecraft:snow", &[("layers", &layers.to_string())]));
+        ensure!(
+            self.heightmap_air.is_some()
+                && self
+                    .heightmap_flags
+                    .get(id.0 as usize)
+                    .copied()
+                    .flatten()
+                    .is_some(),
+            "snow heightmap behavior is unavailable"
+        );
+        let checked = self
+            .check_block_set(relative, id, true, false)
+            .context("snow block change is unavailable")?;
+        if let Some(previous) = previous {
+            self.push_entities_from_snow_layer(relative, absolute, previous);
+        }
+        ensure!(
+            self.apply_block_set(relative, id, true, checked),
+            "snow block change failed"
+        );
+        Ok(section)
+    }
+
+    fn validate_snow_neighbors(&self, relative: IVec3) -> Result<()> {
+        ensure!(
+            !self.notifying_blocks && self.block_notifications.is_empty(),
+            "snow cannot interrupt pending block notifications"
+        );
+        let registry = self
+            .vanilla_block_ids
+            .as_ref()
+            .context("snow block registry is unavailable")?;
+        for direction in [
+            IVec3::NEG_Y,
+            IVec3::Y,
+            IVec3::NEG_X,
+            IVec3::X,
+            IVec3::NEG_Z,
+            IVec3::Z,
+        ] {
+            let neighbor = add(relative, direction).context("snow neighbor overflow")?;
+            let block = self.plant_update_block(neighbor, &[])?;
+            ensure!(
+                registry.contains(&block.name),
+                "unknown snow neighbor {}",
+                block.name
+            );
+            if matches!(
+                block.name.as_str(),
+                "minecraft:grass_block" | "minecraft:mycelium" | "minecraft:podzol"
+            ) {
+                ensure!(inert_precipitation_block(&block), "invalid snowy surface");
+                if direction == IVec3::NEG_Y {
+                    ensure!(self.snowy_tag.is_some(), "snowy block tag is unavailable");
+                }
+            } else if block.name == "minecraft:snow" {
+                ensure!(
+                    native_world::collision::snow_layers(&block).is_some()
+                        && self.snow_can_survive(neighbor) == Some(true),
+                    "neighboring snow may break"
+                );
+            } else {
+                ensure!(
+                    block.properties.is_empty()
+                        && matches!(
+                            block.name.as_str(),
+                            "minecraft:air"
+                                | "minecraft:cave_air"
+                                | "minecraft:void_air"
+                                | "minecraft:stone"
+                                | "minecraft:granite"
+                                | "minecraft:diorite"
+                                | "minecraft:andesite"
+                                | "minecraft:dirt"
+                                | "minecraft:coarse_dirt"
+                                | "minecraft:rooted_dirt"
+                                | "minecraft:clay"
+                                | "minecraft:ice"
+                                | "minecraft:snow_block"
+                                | "minecraft:netherrack"
+                        ),
+                    "unsupported snow neighbor {}",
+                    block.name
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Java's entity section lookup reaches two blocks beyond the added shape.
+    /// Unknown saved entities must not be silently skipped by the push.
+    fn validate_snow_push_entities(&self, position: IVec3) -> Result<()> {
+        ensure!(
+            self.stream_errors.is_empty(),
+            "entity loading reported an error"
+        );
+        let min_x = position
+            .x
+            .checked_sub(2)
+            .context("snow entity bounds overflow")?
+            .div_euclid(16);
+        let max_x = position
+            .x
+            .checked_add(3)
+            .context("snow entity bounds overflow")?
+            .div_euclid(16);
+        let min_z = position
+            .z
+            .checked_sub(2)
+            .context("snow entity bounds overflow")?
+            .div_euclid(16);
+        let max_z = position
+            .z
+            .checked_add(3)
+            .context("snow entity bounds overflow")?
+            .div_euclid(16);
+        for z in min_z..=max_z {
+            for x in min_x..=max_x {
+                let pos = ChunkPos { x, z };
+                ensure!(
+                    self.world.chunks.contains_key(&pos),
+                    "snow entity chunk is unavailable"
+                );
+                match self.entity_chunks.get(&pos) {
+                    Some(SavedEntityData::Empty) => {}
+                    Some(SavedEntityData::Present(chunk)) => {
+                        for entity in crate::spawn_entities::entity_chunk_entries(chunk)? {
+                            let native_persistence::nbt::Tag::Compound(fields) = entity else {
+                                anyhow::bail!("snow entity is not a compound");
+                            };
+                            let mut names = BTreeSet::new();
+                            ensure!(
+                                fields.iter().all(|(name, _)| names.insert(&name.0)),
+                                "snow entity contains duplicated fields"
+                            );
+                            ensure!(
+                                entity.get("Passengers").is_none(),
+                                "snow entity passengers are unsupported"
+                            );
+                            let (source, uuid) = if let Some(item) =
+                                crate::saved_item::read(entity)?
+                            {
+                                ensure!(
+                                    self.item_chunks_seen.contains(&pos),
+                                    "snow item entity is not active"
+                                );
+                                let uuid = item.uuid.context("snow item UUID is unavailable")?;
+                                ensure!(
+                                    self.saved_item_uuids.get(&uuid) == Some(&pos),
+                                    "snow item UUID is not active in its source chunk"
+                                );
+                                (item.position, uuid)
+                            } else if let Some(orb) = crate::saved_orb::read(entity)? {
+                                ensure!(
+                                    self.orb_chunks_seen.contains(&pos),
+                                    "snow experience orb is not active"
+                                );
+                                let uuid = orb.uuid.context("snow orb UUID is unavailable")?;
+                                ensure!(
+                                    self.saved_orb_uuids.get(&uuid) == Some(&pos),
+                                    "snow orb UUID is not active in its source chunk"
+                                );
+                                (orb.position, uuid)
+                            } else {
+                                anyhow::bail!("snow entity type is not simulated");
+                            };
+                            ensure!(
+                                (source.x.floor() as i32).div_euclid(16) == pos.x
+                                    && (source.z.floor() as i32).div_euclid(16) == pos.z,
+                                "snow entity {uuid:?} is outside its source chunk"
+                            );
+                        }
+                    }
+                    _ => anyhow::bail!("snow entity data is unavailable"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn push_entities_from_snow_layer(&mut self, relative: IVec3, absolute: IVec3, layers: u8) {
+        let bounds =
+            crate::movement::player_bounds(self.motion.position, self.player.pose.height());
+        if self.game_mode != GameMode::Spectator
+            && let Some(delta) =
+                native_world::movement::snow_layer_expansion_push(bounds, relative, layers)
+        {
+            self.motion.position.y += delta;
+            self.player.position = self.motion.position.as_vec3();
+            self.camera.snap_position(self.motion.position);
+        }
+        self.dropped_items
+            .push_from_snow_layer_expansion(absolute, layers);
+        self.experience_orbs
+            .push_from_snow_layer_expansion(absolute, layers);
+        for entity in &mut self.falling_sand {
+            let at = entity.motion.position.floor().as_ivec3();
+            if !self.world.chunks.contains_key(&ChunkPos {
+                x: at.x.div_euclid(16),
+                z: at.z.div_euclid(16),
+            }) {
+                continue;
+            }
+            if let Some(delta) = native_world::movement::snow_layer_expansion_push(
+                entity.motion.bounds(),
+                absolute,
+                layers,
+            ) {
+                entity.motion.position.y += delta;
+                entity.previous = entity.motion.position;
+            }
+        }
+    }
+
+    /// Refresh only sections changed by snowfall before Java's per-section
+    /// random-tick sampling reaches the current chunk.
+    pub(super) fn refresh_precipitation_tick_sections(
+        &self,
+        sections: &mut Vec<(ChunkPos, i8, RandomTickCounts)>,
+        next: usize,
+        chunk: ChunkPos,
+        changed: &BTreeSet<i8>,
+    ) {
+        for &y in changed {
+            let active = self
+                .world
+                .chunks
+                .get(&chunk)
+                .and_then(|chunk| chunk.sections.get(&y))
+                .map(|section| {
+                    count_random_ticks(section, |id| {
+                        self.world.state(id).map_or(0, random_tick_kind)
+                    })
+                })
+                .filter(RandomTickCounts::active);
+            let index = (next..sections.len())
+                .find(|&index| sections[index].0 != chunk || sections[index].1 >= y)
+                .unwrap_or(sections.len());
+            let queued = sections
+                .get(index)
+                .is_some_and(|entry| entry.0 == chunk && entry.1 == y);
+            match (active, queued) {
+                (Some(active), true) => sections[index] = (chunk, y, active),
+                (Some(active), false) => sections.insert(index, (chunk, y, active)),
+                (None, true) => {
+                    sections.remove(index);
+                }
+                (None, false) => {}
+            }
+        }
     }
 
     /// Java cannot add another layer once the active rule's limit is reached.
@@ -392,6 +777,25 @@ mod tests {
         session.origin + IVec3::new(8, 0, 8)
     }
 
+    fn snowfall_session() -> Result<LoadedSession> {
+        let mut cold = session(0.0, true, true);
+        let home = cold.player_chunk().context("test chunk is unavailable")?;
+        let maps = Arc::make_mut(&mut cold.spawn_heightmaps)
+            .remove(&home)
+            .context("test heightmaps are unavailable")?;
+        cold.set_spawn_heightmap_tags(super::super::tests::test_heightmap_tags())?;
+        Arc::make_mut(&mut cold.spawn_heightmaps).insert(home, maps);
+        cold.set_snow_support_tags(super::super::tests::fixture_snow_tags(&[], &[]));
+        cold.set_vanilla_block_ids(Arc::new(BTreeSet::from([
+            "minecraft:air".into(),
+            "minecraft:stone".into(),
+            "minecraft:snow".into(),
+        ])));
+        cold.set_snow_accumulation_limit(8)?;
+        cold.set_initial_entity_chunk(home, SavedEntityData::Empty)?;
+        Ok(cold)
+    }
+
     fn force_center_precipitation(session: &mut LoadedSession) -> BlockRandomPosition {
         let seed = (0..1_000)
             .find(|&seed| LegacyRandom::new(seed).next_int_bound(48) == Some(0))
@@ -408,6 +812,409 @@ mod tests {
         expected.next_section_offset();
         session.set_random_tick_speed(1);
         expected
+    }
+
+    #[test]
+    fn snowfall_places_and_grows_snow_with_player_push() -> Result<()> {
+        let mut cold = snowfall_session()?;
+        let position = sample(&cold);
+        let top = position + IVec3::Y;
+        let original_player = cold.motion.position;
+        assert_eq!(cold.apply_precipitation_snow(position)?, 0);
+        assert_eq!(
+            cold.world.block(top.x, top.y, top.z),
+            Some(&state("minecraft:snow", &[("layers", "1")]))
+        );
+        assert_eq!(cold.motion.position, original_player);
+        let maps = cold
+            .spawn_heightmaps
+            .get(&cold.player_chunk().unwrap())
+            .unwrap();
+        assert_eq!(
+            maps.highest(SpawnHeightmapKind::MotionBlocking, top.x, top.z),
+            Some(0)
+        );
+        assert_eq!(
+            maps.highest(SpawnHeightmapKind::WorldSurface, top.x, top.z),
+            Some(1)
+        );
+        assert_eq!(cold.apply_precipitation_snow(position)?, 0);
+        assert_eq!(
+            cold.world.block(top.x, top.y, top.z),
+            Some(&state("minecraft:snow", &[("layers", "2")]))
+        );
+        assert_eq!(cold.motion.position.y, original_player.y + 0.125);
+        Ok(())
+    }
+
+    #[test]
+    fn snowfall_updates_random_tick_sections_before_sampling() -> Result<()> {
+        let mut cold = snowfall_session()?;
+        let position = sample(&cold);
+        let top = position + IVec3::Y;
+        let mut expected = force_center_precipitation(&mut cold);
+        expected.next_section_offset();
+        cold.advance_chunk_random_ticks(true);
+        assert_eq!(cold.random_block_position, expected);
+        assert_eq!(
+            cold.world.block(top.x, top.y, top.z),
+            Some(&state("minecraft:snow", &[("layers", "1")]))
+        );
+        cold.validate_precipitation_for_save()?;
+        Ok(())
+    }
+
+    #[test]
+    fn snowfall_activates_a_previously_empty_upper_section() -> Result<()> {
+        let mut cold = snowfall_session()?;
+        let home = cold.player_chunk().context("test chunk missing")?;
+        let position = sample(&cold);
+        let stone = cold.intern_block(state("minecraft:stone", &[]));
+        Arc::make_mut(&mut cold.world).set_block_id(position.x, 15, position.z, stone)?;
+        let chunk = Arc::make_mut(
+            Arc::make_mut(&mut cold.world)
+                .chunks
+                .get_mut(&home)
+                .context("test chunk missing")?,
+        );
+        let biome = chunk
+            .sections
+            .get(&0)
+            .context("test section missing")?
+            .biomes
+            .as_ref()
+            .context("test biomes missing")?[0];
+        chunk.sections.insert(
+            1,
+            Arc::new(Section {
+                blocks: None,
+                biomes: Some(Box::new([biome; BIOME_COUNT])),
+                block_light: Some(Box::new([0; LIGHT_BYTES])),
+                sky_light: None,
+            }),
+        );
+        let maps = SpawnHeightmaps::from_first_available(
+            HeightBounds {
+                min_y: 0,
+                max_y: 32,
+            },
+            &[16; 256],
+            &[16; 256],
+            &[16; 256],
+        )?;
+        Arc::make_mut(&mut cold.spawn_heightmaps).insert(home, Arc::new(maps));
+        let mut expected = force_center_precipitation(&mut cold);
+        expected.next_section_offset();
+        cold.advance_chunk_random_ticks(true);
+        assert_eq!(cold.random_block_position, expected);
+        assert_eq!(
+            cold.world.block(position.x, 16, position.z),
+            Some(&state("minecraft:snow", &[("layers", "1")]))
+        );
+        cold.validate_precipitation_for_save()?;
+        Ok(())
+    }
+
+    #[test]
+    fn snowfall_updates_snowy_surfaces_using_active_tag() -> Result<()> {
+        for tagged in [false, true] {
+            let mut cold = snowfall_session()?;
+            let position = sample(&cold);
+            cold.set_vanilla_block_ids(Arc::new(BTreeSet::from([
+                "minecraft:air".into(),
+                "minecraft:stone".into(),
+                "minecraft:snow".into(),
+                "minecraft:grass_block".into(),
+            ])));
+            cold.set_snowy_tag(Arc::new(if tagged {
+                BTreeSet::from(["minecraft:snow".into()])
+            } else {
+                BTreeSet::new()
+            }));
+            let grass = cold.intern_block(state("minecraft:grass_block", &[("snowy", "false")]));
+            Arc::make_mut(&mut cold.world)
+                .set_block_id(position.x, position.y, position.z, grass)?;
+            cold.apply_precipitation_snow(position)?;
+            assert_eq!(
+                cold.world.block(position.x, position.y, position.z),
+                Some(&state(
+                    "minecraft:grass_block",
+                    &[("snowy", if tagged { "true" } else { "false" })]
+                ))
+            );
+        }
+        let mut cold = snowfall_session()?;
+        let position = sample(&cold);
+        cold.set_vanilla_block_ids(Arc::new(BTreeSet::from([
+            "minecraft:air".into(),
+            "minecraft:stone".into(),
+            "minecraft:snow".into(),
+            "minecraft:grass_block".into(),
+        ])));
+        let grass = cold.intern_block(state("minecraft:grass_block", &[("snowy", "false")]));
+        Arc::make_mut(&mut cold.world).set_block_id(position.x, position.y, position.z, grass)?;
+        assert!(cold.apply_precipitation_snow(position).is_err());
+        assert_eq!(
+            cold.world.block(position.x, position.y + 1, position.z),
+            Some(&state("minecraft:air", &[]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn growing_snow_pushes_items_and_orbs_but_not_spectators() -> Result<()> {
+        use native_persistence::nbt::Tag;
+
+        let mut cold = snowfall_session()?;
+        let position = sample(&cold);
+        cold.apply_precipitation_snow(position)?;
+        cold.set_game_mode(GameMode::Spectator);
+        let before_player = cold.motion.position;
+        let entity_position = (position + IVec3::Y).as_dvec3() + DVec3::new(0.5, 0.0, 0.5);
+        cold.dropped_items
+            .spawn_saved(crate::saved_item::SavedItemState {
+                source: Arc::new(Tag::Compound(vec![])),
+                uuid: None,
+                position: entity_position,
+                velocity: DVec3::ZERO,
+                on_ground: false,
+                no_gravity: true,
+                age: 0,
+                pickup_delay: i16::MAX,
+                health: 5,
+                fire_ticks: 0,
+                invulnerable: false,
+                invulnerable_time: 0,
+                owner: None,
+                thrower: None,
+                stack: crate::inventory::ItemStack::new(
+                    "minecraft:stone".into(),
+                    1,
+                    64,
+                    Tag::Compound(vec![]),
+                )
+                .context("test item stack is invalid")?,
+            });
+        cold.experience_orbs
+            .spawn_saved(crate::saved_orb::SavedOrb {
+                source: Arc::new(Tag::Compound(vec![])),
+                uuid: None,
+                position: entity_position,
+                velocity: DVec3::ZERO,
+                on_ground: false,
+                no_gravity: true,
+                age: 0,
+                value: 1,
+                count: 1,
+                health: 5,
+                fire_ticks: 0,
+                invulnerable: false,
+                invulnerable_time: 0,
+            });
+        cold.apply_precipitation_snow(position)?;
+        assert_eq!(cold.motion.position, before_player);
+        assert_eq!(
+            cold.dropped_items.snapshot()[0].position.y,
+            entity_position.y + 0.125
+        );
+        assert_eq!(
+            cold.experience_orbs.snapshot()[0].position.y,
+            entity_position.y + 0.125
+        );
+        Ok(())
+    }
+
+    fn saved_entities(position: DVec3) -> Vec<native_persistence::nbt::Tag> {
+        use native_persistence::nbt::{Tag, TagType};
+        let position_tag = || Tag::List {
+            element_type: TagType::Double,
+            values: position.to_array().into_iter().map(Tag::Double).collect(),
+        };
+        vec![
+            Tag::Compound(vec![
+                ("id".into(), Tag::String("minecraft:item".into())),
+                ("UUID".into(), Tag::IntArray(vec![1, 2, 3, 4])),
+                ("Pos".into(), position_tag()),
+                ("NoGravity".into(), Tag::Byte(1)),
+                ("PickupDelay".into(), Tag::Short(i16::MAX)),
+                (
+                    "Item".into(),
+                    Tag::Compound(vec![
+                        ("id".into(), Tag::String("minecraft:stone".into())),
+                        ("count".into(), Tag::Int(1)),
+                    ]),
+                ),
+                ("unknown".into(), Tag::Int(123)),
+            ]),
+            Tag::Compound(vec![
+                ("id".into(), Tag::String("minecraft:experience_orb".into())),
+                ("UUID".into(), Tag::IntArray(vec![5, 6, 7, 8])),
+                ("Pos".into(), position_tag()),
+                ("NoGravity".into(), Tag::Byte(1)),
+                ("Value".into(), Tag::Short(1)),
+                ("unknown".into(), Tag::Int(456)),
+            ]),
+        ]
+    }
+
+    fn install_saved_entities(
+        session: &mut LoadedSession,
+        entities: Vec<native_persistence::nbt::Tag>,
+    ) -> Result<ChunkPos> {
+        use native_persistence::nbt::{NamedTag, Tag, TagType};
+        let pos = session
+            .player_chunk()
+            .context("test chunk is unavailable")?;
+        let chunk = native_persistence::world::SavedEntityChunk {
+            position: native_persistence::world::ChunkPos { x: pos.x, z: pos.z },
+            document: Arc::new(NamedTag {
+                name: "".into(),
+                value: Tag::Compound(vec![
+                    ("DataVersion".into(), Tag::Int(5023)),
+                    ("Position".into(), Tag::IntArray(vec![pos.x, pos.z])),
+                    (
+                        "Entities".into(),
+                        Tag::List {
+                            element_type: TagType::Compound,
+                            values: entities,
+                        },
+                    ),
+                ]),
+            }),
+        };
+        session.set_initial_entity_chunk(pos, SavedEntityData::Present(Arc::new(chunk)))?;
+        Ok(pos)
+    }
+
+    #[test]
+    fn growing_snow_pushes_saved_entities_and_preserves_their_data() -> Result<()> {
+        use native_persistence::nbt::Tag;
+        let mut cold = snowfall_session()?;
+        let position = sample(&cold);
+        let entity_position = (position + IVec3::Y).as_dvec3() + DVec3::new(0.5, 0.0, 0.5);
+        let home = install_saved_entities(&mut cold, saved_entities(entity_position))?;
+        cold.activate_saved_items();
+        cold.activate_saved_orbs();
+        cold.apply_precipitation_snow(position)?;
+        cold.apply_precipitation_snow(position)?;
+        let draft = cold.draft_existing_entity_chunk(home)?;
+        let Tag::List { values, .. } = draft.document().value.get("Entities").unwrap() else {
+            panic!("missing entity list")
+        };
+        let item = crate::saved_item::read(&values[0])?.unwrap();
+        let orb = crate::saved_orb::read(&values[1])?.unwrap();
+        assert_eq!(item.position.y, entity_position.y + 0.125);
+        assert_eq!(orb.position.y, entity_position.y + 0.125);
+        assert_eq!(item.source.get("unknown"), Some(&Tag::Int(123)));
+        assert_eq!(orb.source.get("unknown"), Some(&Tag::Int(456)));
+        Ok(())
+    }
+
+    #[test]
+    fn growing_snow_rejects_ambiguous_or_unsimulated_saved_entities() -> Result<()> {
+        use native_persistence::nbt::{Tag, TagType};
+        for case in [
+            "duplicate id",
+            "duplicate position",
+            "duplicate uuid",
+            "outside",
+            "mob",
+        ] {
+            let mut cold = snowfall_session()?;
+            let position = sample(&cold);
+            let top = position + IVec3::Y;
+            let entity_position = top.as_dvec3() + DVec3::new(0.5, 0.0, 0.5);
+            let entities = saved_entities(entity_position);
+            install_saved_entities(&mut cold, entities.clone())?;
+            cold.activate_saved_items();
+            cold.activate_saved_orbs();
+            cold.apply_precipitation_snow(position)?;
+            let mut malformed = entities;
+            let Tag::Compound(fields) = &mut malformed[0] else {
+                unreachable!()
+            };
+            match case {
+                "duplicate id" => fields.push(("id".into(), Tag::String("minecraft:pig".into()))),
+                "duplicate position" => fields.push((
+                    "Pos".into(),
+                    Tag::List {
+                        element_type: TagType::Double,
+                        values: vec![Tag::Double(0.0); 3],
+                    },
+                )),
+                "duplicate uuid" => fields.push(("UUID".into(), Tag::IntArray(vec![8, 7, 6, 5]))),
+                "outside" => {
+                    let (_, tag) = fields
+                        .iter_mut()
+                        .find(|(key, _)| key.matches("Pos"))
+                        .unwrap();
+                    *tag = Tag::List {
+                        element_type: TagType::Double,
+                        values: [
+                            entity_position.x + 32.0,
+                            entity_position.y,
+                            entity_position.z,
+                        ]
+                        .into_iter()
+                        .map(Tag::Double)
+                        .collect(),
+                    };
+                }
+                "mob" => {
+                    let (_, tag) = fields
+                        .iter_mut()
+                        .find(|(key, _)| key.matches("id"))
+                        .unwrap();
+                    *tag = Tag::String("minecraft:pig".into());
+                }
+                _ => unreachable!(),
+            }
+            install_saved_entities(&mut cold, malformed)?;
+            let before = cold.motion.position;
+            assert!(cold.apply_precipitation_snow(position).is_err(), "{case}");
+            assert_eq!(cold.motion.position, before, "{case}");
+            assert_eq!(
+                cold.world.block(top.x, top.y, top.z),
+                Some(&state("minecraft:snow", &[("layers", "1")])),
+                "{case}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snowfall_rejects_unknown_neighbors_and_unavailable_entity_data_before_changes() -> Result<()>
+    {
+        let mut cold = snowfall_session()?;
+        let position = sample(&cold);
+        let top = position + IVec3::Y;
+        let chest = cold.intern_block(state(
+            "minecraft:chest",
+            &[
+                ("facing", "north"),
+                ("type", "single"),
+                ("waterlogged", "false"),
+            ],
+        ));
+        let neighbor = top + IVec3::X;
+        Arc::make_mut(&mut cold.world).set_block_id(neighbor.x, neighbor.y, neighbor.z, chest)?;
+        assert!(cold.apply_precipitation_snow(position).is_err());
+        assert_eq!(
+            cold.world.block(top.x, top.y, top.z),
+            Some(&state("minecraft:air", &[]))
+        );
+        let air = cold.states[0];
+        Arc::make_mut(&mut cold.world).set_block_id(neighbor.x, neighbor.y, neighbor.z, air)?;
+        cold.apply_precipitation_snow(position)?;
+        cold.entity_chunks.clear();
+        let before = cold.motion.position;
+        assert!(cold.apply_precipitation_snow(position).is_err());
+        assert_eq!(cold.motion.position, before);
+        assert_eq!(
+            cold.world.block(top.x, top.y, top.z),
+            Some(&state("minecraft:snow", &[("layers", "1")]))
+        );
+        Ok(())
     }
 
     #[test]
@@ -784,6 +1591,187 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         Ok(String::from_utf8(output.stdout)?)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn snowfall_and_entity_push_match_java() -> Result<()> {
+        let output = run_java_oracle(
+            "PrecipitationSnowOracle",
+            include_str!("../tests/java/PrecipitationSnowOracle.java"),
+        )?;
+        let rows: Vec<_> = output
+            .lines()
+            .filter(|line| line.starts_with("S "))
+            .collect();
+        ensure!(rows.len() == 864, "unexpected snowfall oracle row count");
+        let mut seen = BTreeSet::new();
+        for row in rows {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            ensure!(fields.len() == 11, "invalid snowfall oracle row: {row}");
+            let temperature: usize = fields[1].parse()?;
+            let light: u8 = fields[2].parse()?;
+            let limit: i32 = fields[3].parse()?;
+            let old_layers: u8 = fields[4].parse()?;
+            let player_present: bool = fields[5].parse()?;
+            let seed: i64 = fields[6].parse()?;
+            let writes: u8 = fields[7].parse()?;
+            let new_layers: u8 = fields[8].parse()?;
+            ensure!(
+                temperature <= 1
+                    && [0, 9, 10].contains(&light)
+                    && [0, 1, 2, 8].contains(&limit)
+                    && old_layers <= 8
+                    && [0, 42].contains(&seed)
+                    && writes <= 1
+                    && new_layers <= 8,
+                "invalid snowfall oracle settings: {row}"
+            );
+            ensure!(
+                seen.insert((temperature, light, limit, old_layers, player_present, seed)),
+                "duplicate snowfall oracle row: {row}"
+            );
+            let mut cold = snowfall_session()?;
+            cold.set_snow_accumulation_limit(limit)?;
+            Arc::make_mut(
+                cold.biome_climates
+                    .as_mut()
+                    .context("test climate missing")?,
+            )
+            .get_mut("minecraft:test")
+            .context("test biome missing")?
+            .temperature = if temperature == 0 { 0.0 } else { 0.15 };
+            let home = cold.player_chunk().context("test chunk missing")?;
+            let chunk = Arc::make_mut(
+                Arc::make_mut(&mut cold.world)
+                    .chunks
+                    .get_mut(&home)
+                    .context("test chunk missing")?,
+            );
+            Arc::make_mut(chunk.sections.get_mut(&0).context("test section missing")?)
+                .block_light = Some(Box::new([light * 0x11; LIGHT_BYTES]));
+            let position = sample(&cold);
+            let top = position + IVec3::Y;
+            if old_layers != 0 {
+                let snow = cold.intern_block(state(
+                    "minecraft:snow",
+                    &[("layers", &old_layers.to_string())],
+                ));
+                Arc::make_mut(&mut cold.world).set_block_id(top.x, top.y, top.z, snow)?;
+            }
+            if !player_present {
+                cold.motion.position.x = 2.5;
+                cold.player.position = cold.motion.position.as_vec3();
+            }
+            let before = cold.motion.position.y;
+            cold.level_random = LegacyRandom::new(seed);
+            if writes == 0 {
+                cold.certify_precipitation_no_effect(position)?;
+            } else {
+                cold.apply_precipitation_snow(position)?;
+            }
+            let actual = cold
+                .world
+                .block(top.x, top.y, top.z)
+                .context("test snow block missing")?;
+            let layers = native_world::collision::snow_layers(actual).unwrap_or(0);
+            assert_eq!(layers, new_layers, "{row}");
+            let expected_push = if fields[9] == "-" {
+                0.0
+            } else {
+                fields[9].parse::<f64>()?
+            };
+            assert!(
+                (cold.motion.position.y - before - expected_push).abs() < 1.0e-10,
+                "{row}"
+            );
+            assert_eq!(
+                cold.level_random.next_int(),
+                fields[10].parse::<i32>()?,
+                "{row}"
+            );
+        }
+
+        let neighbor_rows: Vec<_> = output
+            .lines()
+            .filter(|line| line.starts_with("N "))
+            .collect();
+        ensure!(
+            neighbor_rows.len() == 1_344,
+            "unexpected snow neighbor row count"
+        );
+        let names = [
+            "air",
+            "cave_air",
+            "void_air",
+            "stone",
+            "granite",
+            "diorite",
+            "andesite",
+            "dirt",
+            "coarse_dirt",
+            "rooted_dirt",
+            "clay",
+            "ice",
+            "snow_block",
+            "netherrack",
+        ];
+        let mut cold = snowfall_session()?;
+        cold.set_vanilla_block_ids(Arc::new(
+            names
+                .iter()
+                .map(|name| format!("minecraft:{name}"))
+                .chain(["minecraft:snow".to_owned()])
+                .collect(),
+        ));
+        let target = IVec3::new(8, 1, 8);
+        let mut seen = BTreeSet::new();
+        for row in neighbor_rows {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            ensure!(fields.len() == 9, "invalid snow neighbor row: {row}");
+            let name = fields[1];
+            let direction = match fields[2] {
+                "down" => IVec3::NEG_Y,
+                "up" => IVec3::Y,
+                "north" => IVec3::NEG_Z,
+                "south" => IVec3::Z,
+                "west" => IVec3::NEG_X,
+                "east" => IVec3::X,
+                _ => anyhow::bail!("unknown snow neighbor direction: {row}"),
+            };
+            let layers: u8 = fields[3].parse()?;
+            let seed: i64 = fields[4].parse()?;
+            ensure!(
+                names.contains(&name) && (1..=8).contains(&layers) && [0, 42].contains(&seed),
+                "invalid snow neighbor settings: {row}"
+            );
+            ensure!(
+                seen.insert((name.to_owned(), fields[2].to_owned(), layers, seed)),
+                "duplicate snow neighbor row: {row}"
+            );
+            assert_eq!(fields[5], "true", "{row}");
+            assert_eq!(fields[6], "0", "{row}");
+            for value in [fields[7], fields[8]] {
+                assert_eq!(
+                    value.parse::<i32>()?,
+                    LegacyRandom::new(seed).next_int(),
+                    "{row}"
+                );
+            }
+            let neighbor = target - direction;
+            let absolute = cold.origin + neighbor;
+            let previous = cold
+                .world
+                .block_id(absolute.x, absolute.y, absolute.z)
+                .context("test neighbor missing")?;
+            let id = cold.intern_block(state(&format!("minecraft:{name}"), &[]));
+            Arc::make_mut(&mut cold.world).set_block_id(absolute.x, absolute.y, absolute.z, id)?;
+            assert!(cold.validate_snow_neighbors(target).is_ok(), "{row}");
+            Arc::make_mut(&mut cold.world)
+                .set_block_id(absolute.x, absolute.y, absolute.z, previous)?;
+        }
+        Ok(())
     }
 
     #[cfg(windows)]

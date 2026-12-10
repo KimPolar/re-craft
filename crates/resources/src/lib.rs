@@ -73,6 +73,7 @@ pub mod placed_feature;
 pub mod random_enchantment;
 pub mod random_neighbor_spread;
 pub mod recipes;
+pub mod replace_blobs_feature;
 pub mod respawn_environment;
 pub mod respawn_tags;
 pub mod root_system_feature;

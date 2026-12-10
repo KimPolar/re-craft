@@ -13,7 +13,7 @@ impl ResourceProvider for Data {
                 | "data/minecraft/tags/block/blocks_motion_in_heightmap_no_leaves.json"
         ) {
             return Ok(Some(
-                br#"{"values":["minecraft:stone","minecraft:diamond_ore","minecraft:basalt","minecraft:magma_block"]}"#
+                br#"{"values":["minecraft:stone","minecraft:diamond_ore","minecraft:basalt","minecraft:magma_block","minecraft:end_stone"]}"#
                     .to_vec(),
             ));
         }
@@ -48,6 +48,7 @@ fn setup() -> (CarvedTerrainWorld, OreBlockTags, HeightmapTags) {
         "minecraft:chest".into(),
         "minecraft:magma_block".into(),
         "minecraft:lava".into(),
+        "minecraft:end_stone".into(),
     ]);
     let motion = HeightmapTags::load(&mut Data, &registry).unwrap();
     (terrain, tags, motion)
@@ -401,7 +402,11 @@ fn height_range_uses_generator_bounds_and_sea_level_in_prepared_decoration() {
         plan.generator_height = generator_height;
         plan.sea_level = sea_level;
         let mut registry = tests::batch_registry();
-        registry.extend(["minecraft:basalt".into(), "minecraft:magma_block".into()]);
+        registry.extend([
+            "minecraft:basalt".into(),
+            "minecraft:magma_block".into(),
+            "minecraft:end_stone".into(),
+        ]);
         let prepared = PreparedDecoration::load(&mut data, &plan, &registry, &mut resolve).unwrap();
         let (mut terrain, _, _) = setup();
         let results = prepared.execute(&mut terrain, false).unwrap();
@@ -446,6 +451,7 @@ fn stepped_columns_use_height_context_and_active_support_tag() {
             "minecraft:basalt".into(),
             "minecraft:bedrock".into(),
             "minecraft:magma_block".into(),
+            "minecraft:end_stone".into(),
         ]);
         let tags =
             OreBlockTags::load(&mut Tags(forbidden), &registry, &feature.required_tags()).unwrap();
@@ -507,6 +513,58 @@ fn stepped_columns_reject_unknown_or_converted_writes_transactionally() {
             state("chest")
         };
         assert!(region.write_stepped_block([8, 9, 8], &unsupported).is_err());
+        assert!(region.finish().is_err());
+        assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+    }
+}
+
+#[test]
+fn end_island_updates_generated_blocks_and_heightmaps() {
+    let feature = placed(json!({"type":"minecraft:end_island"}));
+    let (mut terrain, tags, motion) = setup();
+    let mut region = terrain
+        .decoration_region(&tags, &motion, BTreeSet::from([ChunkPos { x: 0, z: 0 }]))
+        .unwrap();
+    assert_eq!(region.final_height(0, 8, 8).unwrap(), 8);
+    assert!(
+        region
+            .place_placed(
+                &feature,
+                &mut DecorationRandom::new(42),
+                [8, 12, 8],
+                0,
+                16,
+                &mut EmptyPlacement
+            )
+            .unwrap()
+    );
+    assert_eq!(region.final_height(0, 8, 8).unwrap(), 13);
+    region.finish().unwrap();
+    let world = terrain.snapshot();
+    assert_eq!(world.block(8, 12, 8).unwrap(), &state("end_stone"));
+    assert!(terrain.feature_postprocessing.is_empty());
+}
+
+#[test]
+fn end_island_rejects_unknown_or_converted_writes_transactionally() {
+    for converted in [false, true] {
+        let (mut terrain, tags, motion) = setup();
+        if converted {
+            terrain.converted_feature_chunks = Arc::new(BTreeSet::from([ChunkPos { x: 0, z: 0 }]));
+        } else {
+            let world = Arc::make_mut(&mut terrain.world);
+            let chest = world.intern_state(state("chest"));
+            world.set_block_id(8, 9, 8, chest).unwrap();
+        }
+        let before = terrain.snapshot();
+        let mut region = terrain
+            .decoration_region(&tags, &motion, BTreeSet::from([ChunkPos { x: 0, z: 0 }]))
+            .unwrap();
+        if !converted {
+            region.write_end_stone([8, 8, 8]).unwrap();
+        }
+        let pos = if converted { [8, 8, 8] } else { [8, 9, 8] };
+        assert!(region.write_end_stone(pos).is_err());
         assert!(region.finish().is_err());
         assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
     }

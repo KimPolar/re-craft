@@ -15,6 +15,7 @@ use native_resources::{
     block_pile::{BlockPileFeature, BlockPileWorld},
     delta_feature::{DeltaFeature, DeltaWorld},
     disk_feature::{BlockPredicate, DiskFeature, DiskWorld, is_simple_carpet_id},
+    end_island_feature::{EndIslandWorld, place_end_island},
     feature_order::{FeatureHolderIndex, FeatureKey, FeatureSchedule, FeatureTags},
     freeze_feature::freeze_top_layer,
     geode_feature::{Direction as GeodeDirection, GeodeEnvironment, GeodeFeature},
@@ -960,6 +961,7 @@ enum ConfiguredDecoration {
     Vines(VinesFeature<BlockState>),
     HugeFungus(HugeFungusFeature<BlockState>),
     Delta(DeltaFeature<BlockState>),
+    EndIsland,
     ReplaceBlobs(ReplaceBlobs<BlockState>),
     SteppedColumn(SteppedColumnCluster<BlockState>),
     Pillar(
@@ -1031,6 +1033,7 @@ impl ConfiguredDecoration {
             Self::HugeFungus(v) => v.required_blocks(),
             Self::ProjectedPatch(v) => v.required_blocks(),
             Self::SteppedColumn(v) => v.required_blocks(),
+            Self::EndIsland => BTreeSet::from([ResourceId::parse("minecraft:end_stone").unwrap()]),
             Self::Pillar(v, nested) => {
                 let mut blocks = v.required_blocks();
                 if let Some(nested) = nested {
@@ -1322,6 +1325,7 @@ impl ConfiguredDecoration {
                 Ok(Self::ReplaceBlobs(ReplaceBlobs::decode(value, resolve)?))
             }
             ("minecraft", "delta_feature") => Ok(Self::Delta(DeltaFeature::decode(value, resolve)?)),
+            ("minecraft", "end_island") => Ok(Self::EndIsland),
             ("minecraft", "stepped_column_cluster") => Ok(Self::SteppedColumn(
                 SteppedColumnCluster::decode(provider, value, resolve)?,
             )),
@@ -1537,7 +1541,8 @@ impl ConfiguredDecoration {
             | Self::Vines(_)
             | Self::Template(_)
             | Self::ReplaceBlobs(_)
-            | Self::Delta(_) => BTreeSet::new(),
+            | Self::Delta(_)
+            | Self::EndIsland => BTreeSet::new(),
             Self::MonsterRoom => {
                 BTreeSet::from([ResourceId::parse("minecraft:features_cannot_replace").unwrap()])
             }
@@ -1628,6 +1633,7 @@ impl ConfiguredDecoration {
             Self::Vines(v) => v.place(world, pos),
             Self::HugeFungus(v) => v.place(world, random, pos, generator_height),
             Self::Delta(v) => v.place(world, random, pos),
+            Self::EndIsland => place_end_island(world, random, pos),
             Self::ReplaceBlobs(v) => v.place(world, random, pos),
             Self::SteppedColumn(v) => v.place(world, random, pos),
             Self::Pillar(v, nested) => v.place(world, random, pos, |world, random, origin| {
@@ -6512,6 +6518,48 @@ impl SteppedColumnWorld for DecorationRegion<'_> {
             let old = self.read(pos)?;
             fungus_known_replaceable(&old)?;
             self.set_proto_block(pos, state)?;
+            Ok(true)
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+impl EndIslandWorld for DecorationRegion<'_> {
+    fn write_end_stone(&mut self, pos: [i32; 3]) -> Result<bool> {
+        let result = (|| {
+            if !self.writable.contains(&chunk(pos)) {
+                return Ok(false);
+            }
+            ensure!(
+                self.world.chunks.contains_key(&chunk(pos)),
+                "End island chunk is missing"
+            );
+            if self.is_outside(pos[1]) {
+                return Ok(false);
+            }
+            ensure!(
+                !self.target.converted_feature_chunks.contains(&chunk(pos)),
+                "End island writes to converted chunks are not supported"
+            );
+            let old = self.read(pos)?;
+            if old.name == "minecraft:end_stone" {
+                ensure!(old.properties.is_empty(), "invalid End stone state");
+            } else {
+                fungus_known_replaceable(&old)?;
+            }
+            static END_STONE: OnceLock<BlockState> = OnceLock::new();
+            let stone = END_STONE.get_or_init(|| BlockState {
+                name: "minecraft:end_stone".into(),
+                properties: BTreeMap::new(),
+            });
+            ensure!(
+                native_world::block_light::same_light_behavior(stone, stone) == Some(true),
+                "unsupported End stone light state"
+            );
+            self.set_proto_block(pos, stone)?;
             Ok(true)
         })();
         if result.is_err() {

@@ -1,5 +1,6 @@
 //! Seed-dependent End spike layout in Java 26.3.
-use native_core::random::LegacyRandom;
+use anyhow::{Context, Result, ensure};
+use native_core::random::{DecorationRandom, LegacyRandom};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EndSpike {
@@ -53,4 +54,163 @@ pub fn end_spikes_for_seed(world_seed: i64) -> [EndSpike; 10] {
             guarded: value == 1 || value == 2,
         }
     })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EndSpikeBlock {
+    Air,
+    Obsidian,
+    Bedrock,
+    IronBars {
+        north: bool,
+        south: bool,
+        west: bool,
+        east: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndSpikeCrystal {
+    pub position: [f64; 3],
+    pub yaw: f32,
+    pub invulnerable: bool,
+    pub beam_target: Option<[i32; 3]>,
+}
+
+/// The caller must apply generation-region flag-3 block and entity effects.
+pub trait EndSpikeWorld {
+    fn min_y(&self) -> i32;
+    fn write_spike_block(&mut self, pos: [i32; 3], block: EndSpikeBlock) -> Result<bool>;
+    /// Java can refuse to construct the crystal when its entity type is disabled.
+    fn create_end_crystal(&mut self) -> Result<bool>;
+    fn add_end_crystal(&mut self, crystal: EndSpikeCrystal) -> Result<bool>;
+    /// Compute the actual fire state from the current world and write it.
+    fn write_spike_fire(&mut self, pos: [i32; 3]) -> Result<bool>;
+}
+
+/// Execute configured spikes whose centers lie in the origin chunk. Empty
+/// configurations use the seed-derived vanilla layout. Java reports success
+/// even when no spike matches or the region rejects all writes.
+pub fn place_end_spikes(
+    world: &mut impl EndSpikeWorld,
+    random: &mut DecorationRandom,
+    origin: [i32; 3],
+    world_seed: i64,
+    configured: &[EndSpike],
+    crystal_invulnerable: bool,
+    beam_target: Option<[i32; 3]>,
+) -> Result<bool> {
+    let vanilla;
+    let spikes = if configured.is_empty() {
+        vanilla = end_spikes_for_seed(world_seed);
+        &vanilla[..]
+    } else {
+        configured
+    };
+    for spike in spikes {
+        if !spike.is_center_within_chunk(origin) {
+            continue;
+        }
+        ensure!(
+            spike.radius >= 0,
+            "negative End spike radius is unsupported"
+        );
+        let min_x = spike
+            .center_x
+            .checked_sub(spike.radius)
+            .context("End spike X overflow")?;
+        let max_x = spike
+            .center_x
+            .checked_add(spike.radius)
+            .context("End spike X overflow")?;
+        let min_z = spike
+            .center_z
+            .checked_sub(spike.radius)
+            .context("End spike Z overflow")?;
+        let max_z = spike
+            .center_z
+            .checked_add(spike.radius)
+            .context("End spike Z overflow")?;
+        let top = spike
+            .height
+            .checked_add(10)
+            .context("End spike height overflow")?;
+        let min_y = world.min_y().min(top);
+        let max_y = world.min_y().max(top);
+        let width = i64::from(spike.radius) * 2 + 1;
+        let height = i64::from(max_y) - i64::from(min_y) + 1;
+        ensure!(
+            width
+                .checked_mul(width)
+                .and_then(|area| area.checked_mul(height))
+                .is_some_and(|volume| volume <= 4_194_304),
+            "End spike volume is unsupported"
+        );
+        let distance_limit = i64::from(spike.radius) * i64::from(spike.radius) + 1;
+        // BlockPos.betweenClosed visits X first, then Y, then Z.
+        for z in min_z..=max_z {
+            for y in min_y..=max_y {
+                for x in min_x..=max_x {
+                    let dx = i64::from(x) - i64::from(spike.center_x);
+                    let dz = i64::from(z) - i64::from(spike.center_z);
+                    let block = if dx * dx + dz * dz <= distance_limit && y < spike.height {
+                        Some(EndSpikeBlock::Obsidian)
+                    } else if y > 65 {
+                        Some(EndSpikeBlock::Air)
+                    } else {
+                        None
+                    };
+                    if let Some(block) = block {
+                        world.write_spike_block([x, y, z], block)?;
+                    }
+                }
+            }
+        }
+        if spike.guarded {
+            for x in -2_i32..=2 {
+                for z in -2_i32..=2 {
+                    for y in 0_i32..=3 {
+                        let roof = y == 3;
+                        if x.abs() != 2 && z.abs() != 2 && !roof {
+                            continue;
+                        }
+                        let along_z = x.abs() == 2 || roof;
+                        let along_x = z.abs() == 2 || roof;
+                        world.write_spike_block(
+                            [
+                                spike.center_x.wrapping_add(x),
+                                spike.height.wrapping_add(y),
+                                spike.center_z.wrapping_add(z),
+                            ],
+                            EndSpikeBlock::IronBars {
+                                north: along_z && z != -2,
+                                south: along_z && z != 2,
+                                west: along_x && x != -2,
+                                east: along_x && x != 2,
+                            },
+                        )?;
+                    }
+                }
+            }
+        }
+        if world.create_end_crystal()? {
+            let crystal_y = spike.height + 1;
+            world.add_end_crystal(EndSpikeCrystal {
+                position: [
+                    f64::from(spike.center_x) + 0.5,
+                    f64::from(crystal_y),
+                    f64::from(spike.center_z) + 0.5,
+                ],
+                yaw: random.next_float() * 360.0,
+                invulnerable: crystal_invulnerable,
+                beam_target,
+            })?;
+            world.write_spike_block(
+                [spike.center_x, spike.height, spike.center_z],
+                EndSpikeBlock::Bedrock,
+            )?;
+            world.write_spike_fire([spike.center_x, crystal_y, spike.center_z])?;
+        }
+    }
+    Ok(true)
 }

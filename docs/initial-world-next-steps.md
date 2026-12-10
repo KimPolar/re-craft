@@ -175,13 +175,34 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin nativ
 사용한 24조건에서 블록 1,080개와 엔티티 NBT, 후처리 표시 및 난수 상태를 비교했다.
 관문의 방출 광량과 차광 값도 Java 블록 상태와 비교했다. 알 수 없는 엔티티나
 변환된 청크는 보류하며 실패한 생성 초안은 버린다. 조명 전파, 실제 지형에서의
-관문 배치, 코러스 식물, 관문 이동과 월드 저장·재열기는 아직 검증되지 않았다.
+관문 배치, 관문 이동과 월드 저장·재열기는 아직 검증되지 않았다.
 
 ```powershell
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_end_gateway -j 2 -- --include-ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-persistence --test vanilla_end_gateway_nbt -j 2 -- --include-ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-world --test vanilla_end_gateway_light -j 2 -- --include-ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib end_gateway_tests -j 2 -- --include-ignored --nocapture
+```
+
+코러스 식물의 세로 성장·재귀 분기와 여섯 방향 연결 상태를 구현했다. 활성
+데이터팩의 `supports_chorus_plant` 태그를 사용하며 쓰기가 거절되어도 Java와 같은
+순서로 계속 진행한다. Java 110조건에서 블록 쓰기 6,275회와 난수 상태를 비교했고,
+식물 64상태와 꽃 6상태의 조명 속성도 확인했다. `ProtoChunk` 비교 12조건에서는
+블록 110,976개, 높이맵 값 13,872개, 후처리 표시 및 난수 상태가 일치했다.
+알 수 없는 주변 상태나 변환된 청크에서는 생성 초안을 버린다.
+
+구조물을 끈 엔드 고지대에서 Java와 Rust가 지형을 각각 생성하고 장식을 한 번
+수행했다. 시드 `0`의 `(78, -80)`, 시드 `42`의 `(70, -80)`, 시드 `-1`의
+`(66, -77)`에서 각각 주변 9개 청크의 블록 589,824개와 바이옴 9,216개를 장식
+전후에 비교했다. 장식으로 바뀐 블록은 각각 49개, 64개, 89개였으며 후처리
+표시와 블록·유체 예약 틱도 비교했다. 구조물, 조명 전파, 실제 게임에서의 코러스
+성장·파괴와 월드 저장 왕복은 이 검사에 포함되지 않는다.
+
+```powershell
+cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_chorus_plant -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-world --test vanilla_chorus_light -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib chorus_plant_tests -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_end_highlands_decoration_matches_java -j 2 -- --ignored --nocapture
 ```
 
 `count_on_every_layer`는 `MOTION_BLOCKING` 높이부터 아래로 내려가 공기·물·용암

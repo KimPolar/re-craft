@@ -132,6 +132,16 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test v
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib end_platform -j 2 -- --include-ignored --nocapture
 ```
 
+엔드 기둥의 시드별 배치는 월드 시드에서 16비트 키를 만든 다음 별도의 Java
+구형 난수로 열 개의 기둥을 섞는다. 좌표·반경·높이·철창 여부와 각 기둥이 속한
+청크의 경계를 Java 26.3과 2,054개 시드에서 비교했다. 위치 계산은 고정 배열을
+사용해 힙 할당을 하지 않는다. 이 단계는 배치 정보만 계산하며 실제 흑요석 기둥,
+철창, 엔드 수정과 드래곤 생성은 아직 구현하거나 검증한 것으로 취급하지 않는다.
+
+```powershell
+cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_end_spike_layout -j 2 -- --include-ignored --nocapture
+```
+
 `count_on_every_layer`는 `MOTION_BLOCKING` 높이부터 아래로 내려가 공기·물·용암
 아래의 비어 있지 않은 바닥을 찾으며 기반암은 제외한다. 각 시도의 반복 조건에서
 개수 공급자를 다시 표본하며, 한 층에서 위치를 하나도 찾지 못하면 탐색을 끝낸다.

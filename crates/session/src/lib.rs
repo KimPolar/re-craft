@@ -26,6 +26,7 @@ pub mod chest_lid;
 pub mod chest_placement;
 mod combat;
 pub mod consume_particles;
+mod disabled_mob_spawning;
 mod custom_tool;
 pub mod distance_updates;
 pub mod door_placement;

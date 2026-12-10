@@ -90,6 +90,9 @@ mod mushroom;
 #[path = "loaded_precipitation.rs"]
 mod precipitation;
 
+#[path = "loaded_spawn_phase.rs"]
+mod spawn_phase;
+
 #[path = "loaded_generation_entity_ids.rs"]
 mod generation_entity_ids;
 pub use generation_entity_ids::{
@@ -2327,6 +2330,7 @@ pub struct LoadedSession {
     unresolved_other_random_tick: bool,
     unresolved_other_random_tick_detail: Option<String>,
     unresolved_precipitation: Option<String>,
+    unresolved_spawn_phase: Option<String>,
     unresolved_fluid_reaction: Option<String>,
     unresolved_crop_shape: bool,
     unresolved_speleothem_shape: bool,
@@ -6294,6 +6298,7 @@ impl LoadedSession {
     pub fn freeze_partial_save(mut self) -> Result<FrozenPartialSave, FreezePartialSaveError> {
         let validate = || -> anyhow::Result<()> {
             self.validate_precipitation_for_save()?;
+            self.validate_spawn_phase_for_save()?;
             anyhow::ensure!(
                 !self.save_lighting_failed,
                 "save lighting worker failed; reopen the world before saving"
@@ -6661,6 +6666,7 @@ impl LoadedSession {
         preparation: Option<&DeferredSavedPostprocessingProof>,
     ) -> anyhow::Result<crate::player_data::PlayerStateDraft> {
         self.validate_precipitation_for_save()?;
+        self.validate_spawn_phase_for_save()?;
         self.validate_saved_chunk_preparation_with(preparation)?;
         self.validate_simulation_ticket_progress()?;
         let mode_trace = self.game_mode_trace;
@@ -9290,6 +9296,7 @@ impl LoadedSession {
             (self.unresolved_spreading_soil_tick, "spreading soil tick"),
             (self.unresolved_other_random_tick, "other random tick"),
             (self.unresolved_precipitation.is_some(), "precipitation"),
+            (self.unresolved_spawn_phase.is_some(), "spawning phase"),
             (self.unresolved_fluid_reaction.is_some(), "fluid reaction"),
             (self.unresolved_ice_tick, "ice tick"),
             (self.unresolved_bubble_tick, "bubble column tick"),
@@ -9315,7 +9322,8 @@ impl LoadedSession {
                         .as_deref()
                         .filter(|_| self.unresolved_spreading_soil_tick)
                 })
-                .or(self.unresolved_precipitation.as_deref());
+                .or(self.unresolved_precipitation.as_deref())
+                .or(self.unresolved_spawn_phase.as_deref());
             if let Some(detail) = detail {
                 anyhow::bail!(
                     "a block update could not be resolved before generation: {names} ({detail})"
@@ -11779,6 +11787,7 @@ impl LoadedSession {
             unresolved_other_random_tick: false,
             unresolved_other_random_tick_detail: None,
             unresolved_precipitation: None,
+            unresolved_spawn_phase: None,
             unresolved_fluid_reaction: None,
             unresolved_crop_shape: false,
             unresolved_speleothem_shape: false,
@@ -15255,6 +15264,7 @@ impl LoadedSession {
     ) -> anyhow::Result<Vec<SavedBlockTick>> {
         use anyhow::{Context, ensure};
         self.validate_precipitation_for_save()?;
+        self.validate_spawn_phase_for_save()?;
         self.validate_saved_chunk_preparation_with(preparation)?;
         self.validate_simulation_ticket_progress()?;
         let pending_save = self.pending_captured_tick_save(pos, preparation)?;
@@ -29885,6 +29895,13 @@ impl LoadedSession {
         // ServerLevel runs its scheduled block ticks before its fluid ticks.
         self.advance_block_ticks();
         self.advance_fluid_ticks();
+        if self.holder_managed_saved_ticks
+            && self.generation_world_settings.is_some_and(|settings| !settings.spawn_mobs)
+            && self.unresolved_spawn_phase.is_none()
+            && let Err(error) = self.advance_disabled_mob_spawning()
+        {
+            self.unresolved_spawn_phase = Some(format!("{error:#}"));
+        }
         self.advance_chunk_random_ticks(true);
         self.advance_falling_sand();
         if self.death.is_some() {
@@ -72061,6 +72078,7 @@ pub(crate) mod tests {
             player,
         )
         .unwrap();
+        session.set_random_tick_speed(0);
         let player_source = NamedTag {
             name: "".into(),
             value: Tag::Compound(vec![("DataVersion".into(), Tag::Int(5023))]),
@@ -85742,6 +85760,7 @@ pub(crate) mod tests {
             player,
         )
         .unwrap();
+        session.set_random_tick_speed(0);
         let position = DVec3::new(8.500_000_123, 1.0, 8.500_000_456);
         let motion = crate::player_data::SavedPlayerMotion {
             velocity: DVec3::ZERO,
@@ -95732,6 +95751,7 @@ pub(crate) mod tests {
             player,
         )
         .unwrap();
+        session.set_random_tick_speed(0);
         assert_eq!(session.sand_ticks.len(), 1);
         assert_eq!(session.fluid_ticks.len(), 1);
         session.queue_chunk_window(home, 1);

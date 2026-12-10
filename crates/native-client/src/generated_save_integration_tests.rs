@@ -1638,6 +1638,34 @@ fn existing_generated_portal_world_saves_with_varied_random_ticks() -> Result<()
     Ok(())
 }
 
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "requires a private generated 26.3 test world and Java 25"]
+fn existing_generated_world_saves_with_mob_spawning_disabled() -> Result<()> {
+    let fixture = private_play_save_world()?;
+    let fixture_before = private_world_files(&fixture)?;
+    let (_copy, path) = private_play_save_copy()?;
+    enable_default_random_ticks(&path)?;
+    disable_mob_spawning(&path)?;
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let reader = WorldReader::open_for_session(&path, DimensionId::parse("overworld")?)?;
+    ensure!(reader.saved_world_seed()? == Some(-1), "wrong test seed");
+    let rules = reader.fluid_game_rules()?;
+    ensure!(
+        !rules.spawn_mobs && rules.random_tick_speed == 3,
+        "wrong test rules"
+    );
+    let lock = reader
+        .session_guard()
+        .context("test world session lock is missing")?;
+    drop(reader);
+    let result = verify_portal_play_save_with_random_seed(&path, &game, lock, 40, Some((42, 1234)));
+    assert_eq!(private_world_files(&fixture)?, fixture_before);
+    result
+}
+
 /// Change only the copied fixture, before acquiring its session lock.
 #[cfg(debug_assertions)]
 pub(crate) fn enable_default_random_ticks(path: &std::path::Path) -> Result<()> {
@@ -1672,6 +1700,46 @@ pub(crate) fn enable_default_random_ticks(path: &std::path::Path) -> Result<()> 
         .unwrap();
     ensure!(matches!(speed.1, Tag::Int(0)), "unexpected fixture speed");
     speed.1 = Tag::Int(3);
+    let mut compressed = GzEncoder::new(Vec::new(), Compression::default());
+    compressed.write_all(&nbt::write(&rules)?)?;
+    std::fs::write(&rules_path, compressed.finish()?)?;
+    Ok(())
+}
+
+/// Change only the copied fixture, before acquiring its session lock.
+#[cfg(debug_assertions)]
+fn disable_mob_spawning(path: &std::path::Path) -> Result<()> {
+    use std::io::Write;
+
+    use flate2::{Compression, write::GzEncoder};
+    use native_persistence::nbt::{self, Tag};
+
+    let rules_path = path.join("data/minecraft/game_rules.dat");
+    let mut rules = nbt::read_gzip(std::fs::File::open(&rules_path)?)?;
+    let Tag::Compound(root) = &mut rules.value else {
+        anyhow::bail!("game rules root is not a compound")
+    };
+    let data = root
+        .iter_mut()
+        .find(|(name, _)| name.matches("data"))
+        .context("game rules data missing")?;
+    let Tag::Compound(entries) = &mut data.1 else {
+        anyhow::bail!("game rules data is not a compound")
+    };
+    let count = entries
+        .iter()
+        .filter(|(name, _)| name.matches("minecraft:spawn_mobs"))
+        .count();
+    ensure!(count <= 1, "duplicate mob spawning rule");
+    if let Some((_, value)) = entries
+        .iter_mut()
+        .find(|(name, _)| name.matches("minecraft:spawn_mobs"))
+    {
+        ensure!(matches!(value, Tag::Byte(0 | 1)), "invalid mob spawning rule");
+        *value = Tag::Byte(0);
+    } else {
+        entries.push(("minecraft:spawn_mobs".into(), Tag::Byte(0)));
+    }
     let mut compressed = GzEncoder::new(Vec::new(), Compression::default());
     compressed.write_all(&nbt::write(&rules)?)?;
     std::fs::write(&rules_path, compressed.finish()?)?;

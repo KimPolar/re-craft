@@ -48,6 +48,16 @@ Java는 각 청크의 블록 무작위 틱 전에 강수 처리에 사용할 난
 남아 있으므로 이 비교와 부분 저장 테스트는 전체 월드의 무작위 틱 일치를 뜻하지
 않는다.
 
+몹 스폰이 꺼지고 청크 홀더의 준비 상태를 확인할 수 있는 세션에서는 Java와 같이
+스폰 후보 청크를 섞은 뒤 천둥 난수를 처리한다. 후보 수집과 섞기는 Java 청크
+관리자와 비교했고, 날씨·청크 상태와 번개 선택을 포함한 144개 조건을 Java의
+`tickThunder`와 비교했다. 번개 효과와 준비되지 않은 홀더는 저장을 차단한다.
+몹 스폰이 켜진 경우의 자연 스폰과 번개 효과 자체는 아직 구현되지 않았다.
+시드 `-1` 월드 복사본에서 몹 스폰만 끄고 기본 무작위 틱으로 40틱을 진행한 뒤,
+변경 블록 103개를 저장·재열기하고 Java 26.3으로 확인했다. 무작위 틱 대상 블록은
+40개 샘플링됐다. 이 검사는 저장 결과에 대한 것이며 자연 스폰이 켜진 월드나
+전체 시뮬레이션의 Java 일치를 검증하지 않는다.
+
 ```powershell
 $env:RECRAFT_PLAY_SAVE_TEST_WORLD = '<target/region-test-temp 아래의 전용 월드>'
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client existing_generated_portal_world_saves_with_varied_random_ticks -j 2 -- --ignored --nocapture

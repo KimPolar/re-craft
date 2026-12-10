@@ -13,6 +13,7 @@ use native_core::random::DecorationRandom;
 use native_resources::{
     block_column_feature::{BlockColumnFeature, ColumnWorld},
     block_pile::{BlockPileFeature, BlockPileWorld},
+    chorus_plant_feature::{ChorusConnections, ChorusPlantWorld, place_chorus_plant},
     delta_feature::{DeltaFeature, DeltaWorld},
     disk_feature::{BlockPredicate, DiskFeature, DiskWorld, is_simple_carpet_id},
     end_gateway_feature::{EndGatewayBlock, EndGatewayFeature, EndGatewayWorld},
@@ -967,6 +968,7 @@ enum ConfiguredDecoration {
     EndIsland,
     EndPlatform,
     EndGateway(EndGatewayFeature),
+    ChorusPlant,
     EndSpike {
         feature: EndSpikeFeature,
         crystal_enabled: Option<bool>,
@@ -1048,6 +1050,10 @@ impl ConfiguredDecoration {
                 ResourceId::parse("minecraft:obsidian").unwrap(),
             ]),
             Self::EndGateway(_) => ["air", "bedrock", "end_gateway"]
+                .into_iter()
+                .map(|name| ResourceId::parse(&format!("minecraft:{name}")).unwrap())
+                .collect(),
+            Self::ChorusPlant => ["chorus_plant", "chorus_flower"]
                 .into_iter()
                 .map(|name| ResourceId::parse(&format!("minecraft:{name}")).unwrap())
                 .collect(),
@@ -1349,6 +1355,7 @@ impl ConfiguredDecoration {
             ("minecraft", "end_island") => Ok(Self::EndIsland),
             ("minecraft", "end_platform") => Ok(Self::EndPlatform),
             ("minecraft", "end_gateway") => Ok(Self::EndGateway(EndGatewayFeature::decode(value)?)),
+            ("minecraft", "chorus_plant") => Ok(Self::ChorusPlant),
             ("minecraft", "end_spike") => Ok(Self::EndSpike {
                 feature: EndSpikeFeature::decode(value)?,
                 crystal_enabled: provider
@@ -1577,6 +1584,9 @@ impl ConfiguredDecoration {
             Self::EndSpike { .. } => {
                 BTreeSet::from([ResourceId::parse("minecraft:soul_fire_base_blocks").unwrap()])
             }
+            Self::ChorusPlant => {
+                BTreeSet::from([ResourceId::parse("minecraft:supports_chorus_plant").unwrap()])
+            }
             Self::MonsterRoom => {
                 BTreeSet::from([ResourceId::parse("minecraft:features_cannot_replace").unwrap()])
             }
@@ -1670,6 +1680,9 @@ impl ConfiguredDecoration {
             Self::EndIsland => place_end_island(world, random, pos),
             Self::EndPlatform => place_end_platform(world, pos),
             Self::EndGateway(feature) => feature.place(world, pos),
+            Self::ChorusPlant => {
+                place_chorus_plant(&mut ChorusDecorationWorld { region: world }, random, pos)
+            }
             Self::EndSpike { feature, crystal_enabled } => {
                 let seed = world.target.seed;
                 if !feature.has_spike_in_chunk(seed, pos) {
@@ -6701,6 +6714,161 @@ impl EndPlatformWorld for DecorationRegion<'_> {
     }
 }
 
+fn chorus_support_tag() -> &'static ResourceId {
+    static TAG: OnceLock<ResourceId> = OnceLock::new();
+    TAG.get_or_init(|| ResourceId::parse("minecraft:supports_chorus_plant").unwrap())
+}
+
+fn chorus_known_state(state: &BlockState) -> Result<bool> {
+    if matches!(
+        state.name.as_str(),
+        "minecraft:end_stone"
+            | "minecraft:obsidian"
+            | "minecraft:chorus_plant"
+            | "minecraft:chorus_flower"
+    ) {
+        ensure!(
+            native_world::block_light::same_light_behavior(state, state) == Some(true),
+            "unsupported chorus source state: {state:?}"
+        );
+    } else {
+        fungus_known_replaceable(state)?;
+    }
+    Ok(is_air(state))
+}
+
+impl DecorationRegion<'_> {
+    fn write_chorus_state(&mut self, pos: [i32; 3], state: &BlockState) -> Result<bool> {
+        let result = (|| {
+            if !self.writable.contains(&chunk(pos)) {
+                return Ok(false);
+            }
+            ensure!(
+                self.world.chunks.contains_key(&chunk(pos)),
+                "chorus write chunk is missing"
+            );
+            // WorldGenRegion reports success even when ProtoChunk rejects a
+            // write outside build height; these blocks have no postprocessing.
+            if self.is_outside(pos[1]) {
+                return Ok(true);
+            }
+            ensure!(
+                !self.target.converted_feature_chunks.contains(&chunk(pos)),
+                "chorus writes to converted chunks are not supported"
+            );
+            let old = self.read(pos)?;
+            chorus_known_state(&old)?;
+            ensure!(
+                !self.bee_nests.contains_key(&pos)
+                    && !self.monster_entities.contains_key(&pos)
+                    && !self
+                        .pending_order
+                        .get(&chunk(pos))
+                        .is_some_and(|order| order.members().contains(&pos))
+                    && !self
+                        .entity_order
+                        .get(&chunk(pos))
+                        .is_some_and(|order| order.contains(pos)),
+                "chorus source has unhandled block entity data"
+            );
+            self.set_proto_block(pos, state)?;
+            Ok(true)
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+struct ChorusDecorationWorld<'a, 'b> {
+    region: &'a mut DecorationRegion<'b>,
+}
+
+impl ChorusPlantWorld for ChorusDecorationWorld<'_, '_> {
+    type State = BlockState;
+
+    fn block(&mut self, pos: [i32; 3]) -> Result<BlockState> {
+        let result = OreWorld::block(self.region, pos);
+        if result.is_err() {
+            self.region.failed = true;
+        }
+        result
+    }
+
+    fn is_air(&mut self, state: &BlockState) -> Result<bool> {
+        let result = chorus_known_state(state);
+        if result.is_err() {
+            self.region.failed = true;
+        }
+        result
+    }
+
+    fn is_chorus(&mut self, state: &BlockState) -> Result<bool> {
+        let result = if matches!(
+            state.name.as_str(),
+            "minecraft:chorus_plant" | "minecraft:chorus_flower"
+        ) {
+            chorus_known_state(state).map(|_| true)
+        } else {
+            Ok(false)
+        };
+        if result.is_err() {
+            self.region.failed = true;
+        }
+        result
+    }
+
+    fn supports_chorus(&mut self, state: &BlockState) -> Result<bool> {
+        let result = self
+            .region
+            .tags
+            .contains(chorus_support_tag(), &state.name);
+        if result.is_err() {
+            self.region.failed = true;
+        }
+        result
+    }
+
+    fn write_plant(&mut self, pos: [i32; 3], connections: ChorusConnections) -> Result<bool> {
+        static STATES: OnceLock<[BlockState; 64]> = OnceLock::new();
+        let index = usize::from(connections.down)
+            | (usize::from(connections.up) << 1)
+            | (usize::from(connections.north) << 2)
+            | (usize::from(connections.east) << 3)
+            | (usize::from(connections.south) << 4)
+            | (usize::from(connections.west) << 5);
+        let state = &STATES.get_or_init(|| {
+            std::array::from_fn(|bits| BlockState {
+                name: "minecraft:chorus_plant".into(),
+                properties: ["down", "up", "north", "east", "south", "west"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, name)| (name.into(), (bits & (1 << index) != 0).to_string()))
+                    .collect(),
+            })
+        })[index];
+        self.region.write_chorus_state(pos, state)
+    }
+
+    fn write_flower(&mut self, pos: [i32; 3], age: u8) -> Result<bool> {
+        static STATES: OnceLock<[BlockState; 6]> = OnceLock::new();
+        let Some(state) = STATES
+            .get_or_init(|| {
+                std::array::from_fn(|age| BlockState {
+                    name: "minecraft:chorus_flower".into(),
+                    properties: BTreeMap::from([("age".into(), age.to_string())]),
+                })
+            })
+            .get(usize::from(age))
+        else {
+            self.region.failed = true;
+            bail!("invalid chorus flower age");
+        };
+        self.region.write_chorus_state(pos, state)
+    }
+}
+
 impl DecorationRegion<'_> {
     // A gateway may replace ordinary terrain or another recorded gateway.
     // Other block entities and unknown side effects need separate handling.
@@ -10920,6 +11088,8 @@ impl OreVeinWorld for DecorationRegion<'_> {
     }
 }
 
+#[cfg(test)]
+mod chorus_plant_tests;
 #[cfg(test)]
 mod disk_tests;
 #[cfg(test)]

@@ -786,6 +786,10 @@ impl<P: ResourceProvider> EntityFeatureClassifier<'_, P> {
             | "lake"
             | "freeze_top_layer"
             | "monster_room"
+            | "end_gateway"
+            | "end_island"
+            | "end_platform"
+            | "chorus_plant"
             | "geode"
             | "multiface_growth"
             | "vines"
@@ -8074,6 +8078,32 @@ mod entity_source_tests {
         let registry = BTreeSet::from([placed]);
         let schedule = FeatureSchedule::load(&mut data, &[biome], &registry).unwrap();
         assert!(features_cannot_spawn_entities(
+            &mut data, &schedule, &registry
+        ));
+        // Gateways may create block entities, but none of these features
+        // creates a separate runtime entity. End spikes create crystals.
+        for feature in [
+            "end_gateway",
+            "end_island",
+            "end_platform",
+            "chorus_plant",
+        ] {
+            put(
+                &mut data,
+                "data/test/worldgen/feature/configured.json",
+                json!({"type":format!("minecraft:{feature}")}),
+            );
+            assert!(
+                features_cannot_spawn_entities(&mut data, &schedule, &registry),
+                "{feature}"
+            );
+        }
+        put(
+            &mut data,
+            "data/test/worldgen/feature/configured.json",
+            json!({"type":"minecraft:end_spike"}),
+        );
+        assert!(!features_cannot_spawn_entities(
             &mut data, &schedule, &registry
         ));
         put(

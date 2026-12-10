@@ -1,6 +1,7 @@
 //! Seed-dependent End spike layout in Java 26.3.
 use anyhow::{Context, Result, ensure};
 use native_core::random::{DecorationRandom, LegacyRandom};
+use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EndSpike {
@@ -15,6 +16,104 @@ impl EndSpike {
     pub fn is_center_within_chunk(&self, origin: [i32; 3]) -> bool {
         origin[0].div_euclid(16) == self.center_x.div_euclid(16)
             && origin[2].div_euclid(16) == self.center_z.div_euclid(16)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EndSpikeFeature {
+    pub spikes: Vec<EndSpike>,
+    pub crystal_invulnerable: bool,
+    pub beam_target: Option<[i32; 3]>,
+}
+
+impl EndSpikeFeature {
+    pub fn decode(value: &Value) -> Result<Self> {
+        fn integer(value: &Value) -> Result<i32> {
+            // Java's integer codec narrows integral JSON numbers to 32 bits.
+            value
+                .as_i64()
+                .map(|number| number as i32)
+                .or_else(|| value.as_u64().map(|number| number as i32))
+                .context("unsupported End spike integer")
+        }
+        fn optional_integer(value: &Value, name: &str) -> Result<i32> {
+            value
+                .get(name)
+                .map(integer)
+                .transpose()
+                .map(|v| v.unwrap_or(0))
+        }
+        fn optional_boolean(value: &Value, name: &str) -> Result<bool> {
+            value
+                .get(name)
+                .map(|v| v.as_bool().context("invalid End spike boolean"))
+                .transpose()
+                .map(|v| v.unwrap_or(false))
+        }
+        let entries = value
+            .get("spikes")
+            .and_then(Value::as_array)
+            .context("missing End spikes")?;
+        let mut spikes = Vec::with_capacity(entries.len());
+        for entry in entries {
+            ensure!(entry.is_object(), "invalid End spike entry");
+            spikes.push(EndSpike {
+                center_x: optional_integer(entry, "centerX")?,
+                center_z: optional_integer(entry, "centerZ")?,
+                radius: optional_integer(entry, "radius")?,
+                height: optional_integer(entry, "height")?,
+                guarded: optional_boolean(entry, "guarded")?,
+            });
+        }
+        let beam_target = value
+            .get("crystal_beam_target")
+            .map(|value| -> Result<[i32; 3]> {
+                let values = value
+                    .as_array()
+                    .context("invalid End crystal beam target")?;
+                ensure!(values.len() == 3, "invalid End crystal beam target length");
+                Ok([
+                    integer(&values[0])?,
+                    integer(&values[1])?,
+                    integer(&values[2])?,
+                ])
+            })
+            .transpose()?;
+        Ok(Self {
+            spikes,
+            crystal_invulnerable: optional_boolean(value, "crystal_invulnerable")?,
+            beam_target,
+        })
+    }
+
+    pub fn has_spike_in_chunk(&self, world_seed: i64, origin: [i32; 3]) -> bool {
+        if self.spikes.is_empty() {
+            end_spikes_for_seed(world_seed)
+                .iter()
+                .any(|spike| spike.is_center_within_chunk(origin))
+        } else {
+            self.spikes
+                .iter()
+                .any(|spike| spike.is_center_within_chunk(origin))
+        }
+    }
+
+    pub fn place(
+        &self,
+        world: &mut impl EndSpikeWorld,
+        random: &mut DecorationRandom,
+        world_seed: i64,
+        origin: [i32; 3],
+    ) -> Result<bool> {
+        place_end_spikes(
+            world,
+            random,
+            origin,
+            world_seed,
+            &self.spikes,
+            self.crystal_invulnerable,
+            self.beam_target,
+        )
     }
 }
 

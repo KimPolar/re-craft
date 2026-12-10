@@ -1641,12 +1641,76 @@ fn existing_generated_portal_world_saves_with_varied_random_ticks() -> Result<()
 #[cfg(debug_assertions)]
 #[test]
 #[ignore = "requires a private generated 26.3 test world and Java 25"]
+fn existing_generated_world_blocks_save_after_enabled_mob_spawn_tick() -> Result<()> {
+    let fixture = private_play_save_world()?;
+    let fixture_before = private_world_files(&fixture)?;
+    let (_copy, path) = private_play_save_copy_with_original_rules()?;
+    let copy_before = private_world_files(&path)?;
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let reader = WorldReader::open_for_session(&path, DimensionId::parse("overworld")?)?;
+    ensure!(reader.saved_world_seed()? == Some(-1), "wrong test seed");
+    ensure!(
+        reader.fluid_game_rules()?.spawn_mobs,
+        "mob spawning must be enabled"
+    );
+    let lock = reader
+        .session_guard()
+        .context("test world session lock is missing")?;
+    drop(reader);
+    let crate::PreparedWorld::Play(prepared) = crate::prepare_world_with_session(
+        &path,
+        &game,
+        &[],
+        crate::ViewOptions {
+            dimension: None,
+            chunk: None,
+            radius: 1,
+            smoke_test: false,
+            block_report: None,
+            play: true,
+            video: crate::menu_settings::VideoSettings::default(),
+        },
+        None,
+        Some(lock.clone()),
+    )? else {
+        anyhow::bail!("generated world did not open for play");
+    };
+    let crate::PreparedPlayWorld {
+        mut session,
+        mut streamer,
+        holder_runtime,
+        ..
+    } = *prepared;
+    let mut runtime = holder_runtime.context("saved holder runtime was not installed")?;
+    advance_saved_play_tick(&mut runtime, &mut session, &mut streamer)?;
+    drop(runtime);
+    drop(streamer);
+    let failure = match session.freeze_partial_save() {
+        Ok(_) => anyhow::bail!("save accepted unmodeled natural mob spawning"),
+        Err(failure) => failure,
+    };
+    let (session, error) = failure.into_parts();
+    ensure!(
+        format!("{error:#}").contains("natural mob spawning"),
+        "unexpected freeze failure: {error:#}"
+    );
+    drop(session);
+    drop(lock);
+    assert_eq!(private_world_files(&path)?, copy_before);
+    assert_eq!(private_world_files(&fixture)?, fixture_before);
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "requires a private generated 26.3 test world and Java 25"]
 fn existing_generated_world_saves_with_mob_spawning_disabled() -> Result<()> {
     let fixture = private_play_save_world()?;
     let fixture_before = private_world_files(&fixture)?;
     let (_copy, path) = private_play_save_copy()?;
     enable_default_random_ticks(&path)?;
-    disable_mob_spawning(&path)?;
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
@@ -1707,7 +1771,6 @@ pub(crate) fn enable_default_random_ticks(path: &std::path::Path) -> Result<()> 
 }
 
 /// Change only the copied fixture, before acquiring its session lock.
-#[cfg(debug_assertions)]
 fn disable_mob_spawning(path: &std::path::Path) -> Result<()> {
     use std::io::Write;
 
@@ -1870,6 +1933,14 @@ fn verify_pending_tick_nbt_with_java(
 }
 
 fn private_play_save_copy() -> Result<(tempfile::TempDir, PathBuf)> {
+    let (copy, path) = private_play_save_copy_with_original_rules()?;
+    // Partial-save fixtures do not model natural spawning. Preserve that
+    // invariant in the private copy before any world session starts.
+    disable_mob_spawning(&path)?;
+    Ok((copy, path))
+}
+
+fn private_play_save_copy_with_original_rules() -> Result<(tempfile::TempDir, PathBuf)> {
     let fixture = private_play_save_world()?;
     let root = std::fs::canonicalize(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/region-test-temp"),

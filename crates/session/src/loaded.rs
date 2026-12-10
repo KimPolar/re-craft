@@ -2331,6 +2331,8 @@ pub struct LoadedSession {
     unresolved_other_random_tick_detail: Option<String>,
     unresolved_precipitation: Option<String>,
     unresolved_spawn_phase: Option<String>,
+    #[cfg(test)]
+    isolate_spawning_for_test: bool,
     unresolved_fluid_reaction: Option<String>,
     unresolved_crop_shape: bool,
     unresolved_speleothem_shape: bool,
@@ -11788,6 +11790,8 @@ impl LoadedSession {
             unresolved_other_random_tick_detail: None,
             unresolved_precipitation: None,
             unresolved_spawn_phase: None,
+            #[cfg(test)]
+            isolate_spawning_for_test: false,
             unresolved_fluid_reaction: None,
             unresolved_crop_shape: false,
             unresolved_speleothem_shape: false,
@@ -29895,13 +29899,7 @@ impl LoadedSession {
         // ServerLevel runs its scheduled block ticks before its fluid ticks.
         self.advance_block_ticks();
         self.advance_fluid_ticks();
-        if self.holder_managed_saved_ticks
-            && self.generation_world_settings.is_some_and(|settings| !settings.spawn_mobs)
-            && self.unresolved_spawn_phase.is_none()
-            && let Err(error) = self.advance_disabled_mob_spawning()
-        {
-            self.unresolved_spawn_phase = Some(format!("{error:#}"));
-        }
+        self.advance_saved_spawning_phase();
         self.advance_chunk_random_ticks(true);
         self.advance_falling_sand();
         if self.death.is_some() {
@@ -41885,6 +41883,7 @@ pub(crate) mod tests {
     #[test]
     fn frozen_partial_save_restores_paused_controls_without_advancing_ticks() {
         let (_directory, _reader, mut session) = locked_session_for_save();
+        session.isolate_spawning_for_test();
         session.submit_command(PlayerCommand::GameplayKey(crate::GameplayKey::Hotbar(4)));
         session.submit_command(PlayerCommand::GameplayKey(crate::GameplayKey::Hotbar(4)));
         session.update(TICK);
@@ -76459,6 +76458,7 @@ pub(crate) mod tests {
         gzip(&root.path().join("level.dat"), &level);
 
         let mut session = session();
+        session.isolate_spawning_for_test();
         let mut capture_reader =
             WorldReader::open_for_session(root.path(), DimensionId::parse("overworld").unwrap())
                 .unwrap();

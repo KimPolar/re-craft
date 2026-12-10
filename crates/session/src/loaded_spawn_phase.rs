@@ -4,6 +4,45 @@ use super::*;
 use anyhow::{Context, Result, ensure};
 
 impl LoadedSession {
+    /// Isolate other unit-tested subsystems from this synthetic spawn phase.
+    /// Integration tests exercise the actual guard without this test-only hook.
+    #[cfg(test)]
+    pub(crate) fn isolate_spawning_for_test(&mut self) {
+        assert_eq!(self.tick, 0);
+        self.isolate_spawning_for_test = true;
+    }
+
+    /// Once a saved session has skipped an unmodeled spawning phase, changing
+    /// the rule later cannot recover its random draws or missing entities.
+    pub(super) fn advance_saved_spawning_phase(&mut self) {
+        #[cfg(test)]
+        if self.isolate_spawning_for_test {
+            return;
+        }
+        if self.unresolved_spawn_phase.is_some()
+            || (!self.holder_managed_saved_ticks && self.saved_world_session.is_none())
+        {
+            return;
+        }
+        let result = if !self.holder_managed_saved_ticks {
+            Err(anyhow::anyhow!(
+                "spawning chunk holder state is unavailable"
+            ))
+        } else {
+            match self
+                .generation_world_settings
+                .map(|settings| settings.spawn_mobs)
+            {
+                Some(false) => self.advance_disabled_mob_spawning(),
+                Some(true) => Err(anyhow::anyhow!("natural mob spawning is not yet supported")),
+                None => Err(anyhow::anyhow!("mob spawning rule is unavailable")),
+            }
+        };
+        if let Err(error) = result {
+            self.unresolved_spawn_phase = Some(format!("{error:#}"));
+        }
+    }
+
     pub(super) fn advance_disabled_mob_spawning(&mut self) -> Result<()> {
         ensure!(
             self.holder_ticking_owner.is_some(),
@@ -122,6 +161,51 @@ mod tests {
             session.unresolved_spawn_phase
         );
         Ok(())
+    }
+
+    #[test]
+    fn enabled_or_unknown_spawning_blocks_saving_after_a_tick() -> Result<()> {
+        let mut enabled = session(false)?;
+        let home = enabled.player_chunk().unwrap();
+        enabled.update(TICK);
+        enabled.validate_spawn_phase_for_save()?;
+        enabled.set_generation_spawn_mobs(true)?;
+        enabled.update(TICK);
+        assert!(
+            enabled
+                .draft_block_ticks(home)
+                .unwrap_err()
+                .to_string()
+                .contains("natural mob spawning")
+        );
+        enabled.set_generation_spawn_mobs(false)?;
+        enabled.update(TICK);
+        assert!(enabled.validate_spawn_phase_for_save().is_err());
+
+        let mut unknown = session(false)?;
+        unknown.generation_world_settings = None;
+        unknown.update(TICK);
+        assert!(
+            unknown
+                .validate_spawn_phase_for_save()
+                .unwrap_err()
+                .to_string()
+                .contains("mob spawning rule")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn saved_session_without_holder_state_cannot_freeze_after_a_tick() {
+        let (_directory, _reader, mut session) = super::super::tests::locked_session_for_save();
+        assert!(session.validate_spawn_phase_for_save().is_ok());
+        session.update(TICK);
+        let failure = match session.freeze_partial_save() {
+            Ok(_) => panic!("saved session without a spawning holder was frozen"),
+            Err(failure) => failure,
+        };
+        let (_session, error) = failure.into_parts();
+        assert!(format!("{error:#}").contains("spawning chunk holder"));
     }
 
     #[test]

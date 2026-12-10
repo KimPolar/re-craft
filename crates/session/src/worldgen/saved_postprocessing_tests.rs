@@ -1150,6 +1150,8 @@ fn live_callback_fixture_with_guard_mode(
         },
     )
     .map_err(anyhow::Error::msg)?;
+    // This fixture exercises postprocessing callbacks, not mob simulation.
+    session.isolate_spawning_for_test();
     session.set_random_tick_speed(0);
     session.set_falling_fire_tag(Arc::new(BTreeSet::new()));
     let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1225,6 +1227,8 @@ fn live_water_callback_fixture() -> Result<LiveCallbackFixture> {
         },
     )
     .map_err(anyhow::Error::msg)?;
+    // This fixture exercises postprocessing callbacks, not mob simulation.
+    session.isolate_spawning_for_test();
     session.set_random_tick_speed(0);
     session.set_falling_fire_tag(Arc::new(BTreeSet::new()));
     session.set_has_skylight(true).map_err(anyhow::Error::msg)?;

@@ -30,28 +30,52 @@
 머리와 몸통 상태, 머리의 나이 0~25, 조명 특성을 Java와 비교하고 지원했다.
 같은 지점을 다시 준비했을 때는 균류의 `count_on_every_layer` 배치 수정자에서
 중단됐다. 이 수정자를 추가한 뒤 같은 조건은 다음 단계인 `huge_fungus`에서
-중단됐다. 거대 균류 생성 알고리즘과 생성 청크의 쓰기를 추가한 뒤 이 조건을
-다시 조사한다. 다음에는 덩굴이 사용하는 네더 사마귀 블록 확산과 덩굴의
-배치 효과를 구현하고 붉은 숲을 독립 생성해 비교한다. 그 후 조명 엔진과 인접
-청크의 작업 순서가 결과에 미치는 영향을 검증한다. 다른 바이옴의 전체 장식과
-실제 게임에서의 저장·재열기도 아직 검증되지 않았다.
+중단됐다. 거대 균류 생성과 후보 배치 순서를 수정한 뒤 붉은 숲 세 조건과
+뒤틀린 숲 한 조건을 독립 생성해 비교했다. 붉은 숲은 시드 `42`의 `(0, 0)`,
+시드 `0`의 `(2, 2)`, 시드 `-1`의 `(0, 0)`이며, 뒤틀린 숲은 시드 `0`의
+`(16, 15)`다. 각 조건에서 장식 전후 주변 9개 청크의 블록 589,824개,
+바이옴 9,216개와 후처리 표시·예약 틱이 일치했다. 장식으로 바뀐 블록은
+순서대로 687개, 2,084개, 2,351개, 2,247개였다. 구조물을 끄고 초기화되지
+않은 네더 조명 값을 0으로 둔 단일 장식 단계다. 다른 시드와 바이옴, 조명 전파,
+인접 청크의 작업 순서 및 실제 게임에서의 저장·재열기는 이 결과로 검증되지 않았다.
 
 거대 균류는 붉은색·뒤틀린 균류와 자연 생성·심은 경우를 포함한 240개 합성
 조건에서 Java의 블록 쓰기·파괴 호출 순서와 난수 상태를 비교했다. 큰 균류,
 발광 블록, 덩굴과 쓰기가 거절되는 경우도 포함한다. 실제 Java `ProtoChunk`와
-Rust 생성 청크의 10조건에서는 블록, 2,250개 높이 맵 값과 난수 상태가
-일치했다. 119개 블록 상태의 교체 가능 여부와 후처리 특성도 Java와 비교했다.
+Rust 생성 청크의 20조건에서는 블록, 4,500개 높이 맵 값과 난수 상태가
+일치했다. 기반암을 포함한 120개 블록 상태의 교체 가능 여부와 후처리 특성도
+Java와 비교했다.
+심어진 균류가 뿌리를 제거하는 경우도 포함한다. Java 생성 영역은 파괴 시
+전리품 인자를 무시하고 공기가 아닌 블록을 공기로 바꾸므로 이를 반영했다.
 이 검사는 아직 조명이 활성화되지 않은 합성 청크의 결과다. 조명이 등록된
-청크의 변경이나 이미 완성된 청크, 심은 균류의 전리품·파괴 효과는 확인할 수
-없으면 생성 시도를 취소하며, 붉은 숲 전체의 일치나 월드 왕복을 보장하지 않는다.
+청크의 변경이나 이미 완성된 청크, 검증되지 않은 블록 효과는 확인할 수 없으면
+생성 시도를 취소한다. 일반 게임에서의 성장·전리품이나 월드 왕복은 별도다.
+
+붉은 뿌리·뒤틀린 뿌리·네더 새싹과 두 종류의 균류는 각각의 지지 블록 태그를
+활성 데이터팩에서 읽어 생존 여부를 정한다. Java의 실제 단일 블록 기능과
+210조건에서 서로 다른 태그 조합, 블록 쓰기 및 난수 상태를 비교했다. 완성된
+청크에서의 관련 블록 갱신은 아직 검증되지 않아 지원하지 않는다.
+
+영혼 모래 골짜기의 현무암 기둥을 위해 단일 블록 기둥과 투영되는 패치를
+추가했다. Java와 972개 합성 조건에서 방향, 계속 생성할 확률, 규칙 기반 블록,
+캡 기능, 쓰기 제한 및 난수 상태를 비교했다. 생성 청크의 높이 맵 갱신과 미지원
+쓰기의 롤백도 검사했다. 단일 현무암 블록의 무조건 생존과 쓰기는 Java의 추가
+42조건에서 확인했다. 영혼 모래 골짜기 시드 `0`의 `(-5, 4)`와 `(-9, 1)`,
+시드 `-1`의 `(-8, -8)`에서는 독립 생성한 주변 9개 청크의 장식 전후 블록·바이옴·
+후처리 표시·예약 틱이 일치했다. 바뀐 블록은 각각 858개, 334개, 449개였으며,
+두 번째 조건에서는 장식으로 현무암 57개가 새로 놓였다. 이 조건들도 구조물을
+끄고 초기화되지 않은 조명을 0으로 둔 단일 장식 단계이며, 조명 전파는 별도
+검증이 필요하다.
 
 `count_on_every_layer`는 `MOTION_BLOCKING` 높이부터 아래로 내려가 공기·물·용암
 아래의 비어 있지 않은 바닥을 찾으며 기반암은 제외한다. 각 시도의 반복 조건에서
-개수 공급자를 다시 표본하고, 찾은 위치는 즉시 다음 배치 단계에 전달한다. 한
-층에서 위치를 하나도 찾지 못하면 탐색을 끝낸다. 세 지형, 네 개수 공급자,
-세 시드와 배치 중 블록 변경 여부를 조합한 72개 합성 조건에서 Java의 위치
-순서와 난수 상태가 일치했다. 실제 생성 영역에서 높이맵을 읽어 블록을 배치하는
-통합 검사도 통과했다.
+개수 공급자를 다시 표본하며, 한 층에서 위치를 하나도 찾지 못하면 탐색을 끝낸다.
+Java `FeaturePlacer`는 한 번의 수정자 호출에서 후보를 모두 모은 다음 후속 수정자와
+기능을 실행한다. 이전 72조건 검사는 수정자의 콜백에서 즉시 블록을 변경하는 방식만
+비교해 이 순서 차이를 발견하지 못했다. 실제 붉은 숲에서 이 차이로 블록 62개가
+달라지는 것을 확인해 후보를 모은 후 전달하도록 수정했다. 수정 후 실제 Java
+`FeaturePlacer`를 사용하는 216조건에서 후속 수정자·월드 변경·난수 상태를 비교했다.
+한 번의 층별 배치 뒤에 위치 이동이나 또 다른 층별 배치가 이어지는 경우도 포함한다.
 
 2026-12-10에는 구조물을 끈 오버월드에서 Java 26.3과 Rust가 각각 지형을 생성한 뒤,
 가운데 청크의 `FEATURES` 단계를 한 번 실행해 비교했다. 시드 `42`의 `(0, 0)`,
@@ -70,6 +94,9 @@ Java 측은 설치된 클라이언트의 기본 태그와 실제 지형·장식 
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_terrain_and_single_decoration_match_java -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_neighbor_decoration_matches_java -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_nether_decoration_matches_java -j 2 -- --ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_crimson_forest_decoration_matches_java -j 2 -- --ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_warped_forest_decoration_matches_java -j 2 -- --ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_soul_valley_decoration_matches_java -j 2 -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_count_on_every_layer -j 2 -- --ignored --nocapture
 ```
 

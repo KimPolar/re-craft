@@ -169,11 +169,19 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin nativ
 엔드 관문은 3×5×3 범위의 공기·기반암·관문 쓰기 순서와 출구 설정을 구현했다.
 높이·청크 경계·쓰기 거절, 출구 좌표와 정확한 이동 설정을 바꾼 576조건에서 Java와
 비교했다. 관문 블록 쓰기가 거절되어도 기존 관문 블록 엔티티가 있으면 출구를
-갱신하는 경우를 포함한다. 이는 기능 자체의 검사이며 생성 청크에 관문과 블록
-엔티티를 기록하거나 실제 관문 이동을 검증한 것은 아니다.
+갱신하는 경우를 포함한다. 생성 중인 청크에는 Java와 같이 임시 `DUMMY` 기록을
+만들고 출구를 설정할 때 실제 관문 엔티티로 바꾼다. 기존 임시·실제 관문이 다른
+블록으로 덮이는 경우 해당 기록도 제거한다. Java `WorldGenRegion`과 `ProtoChunk`를
+사용한 24조건에서 블록 1,080개와 엔티티 NBT, 후처리 표시 및 난수 상태를 비교했다.
+관문의 방출 광량과 차광 값도 Java 블록 상태와 비교했다. 알 수 없는 엔티티나
+변환된 청크는 보류하며 실패한 생성 초안은 버린다. 조명 전파, 실제 지형에서의
+관문 배치, 코러스 식물, 관문 이동과 월드 저장·재열기는 아직 검증되지 않았다.
 
 ```powershell
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_end_gateway -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-persistence --test vanilla_end_gateway_nbt -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-world --test vanilla_end_gateway_light -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib end_gateway_tests -j 2 -- --include-ignored --nocapture
 ```
 
 `count_on_every_layer`는 `MOTION_BLOCKING` 높이부터 아래로 내려가 공기·물·용암

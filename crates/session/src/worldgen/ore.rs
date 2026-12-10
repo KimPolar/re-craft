@@ -16,6 +16,7 @@ use native_resources::{
     delta_feature::{DeltaFeature, DeltaWorld},
     disk_feature::{BlockPredicate, DiskFeature, DiskWorld, is_simple_carpet_id},
     end_island_feature::{EndIslandWorld, place_end_island},
+    end_platform_feature::{EndPlatformBlock, EndPlatformWorld, place_end_platform},
     feature_order::{FeatureHolderIndex, FeatureKey, FeatureSchedule, FeatureTags},
     freeze_feature::freeze_top_layer,
     geode_feature::{Direction as GeodeDirection, GeodeEnvironment, GeodeFeature},
@@ -962,6 +963,7 @@ enum ConfiguredDecoration {
     HugeFungus(HugeFungusFeature<BlockState>),
     Delta(DeltaFeature<BlockState>),
     EndIsland,
+    EndPlatform,
     ReplaceBlobs(ReplaceBlobs<BlockState>),
     SteppedColumn(SteppedColumnCluster<BlockState>),
     Pillar(
@@ -1034,6 +1036,10 @@ impl ConfiguredDecoration {
             Self::ProjectedPatch(v) => v.required_blocks(),
             Self::SteppedColumn(v) => v.required_blocks(),
             Self::EndIsland => BTreeSet::from([ResourceId::parse("minecraft:end_stone").unwrap()]),
+            Self::EndPlatform => BTreeSet::from([
+                ResourceId::parse("minecraft:air").unwrap(),
+                ResourceId::parse("minecraft:obsidian").unwrap(),
+            ]),
             Self::Pillar(v, nested) => {
                 let mut blocks = v.required_blocks();
                 if let Some(nested) = nested {
@@ -1326,6 +1332,7 @@ impl ConfiguredDecoration {
             }
             ("minecraft", "delta_feature") => Ok(Self::Delta(DeltaFeature::decode(value, resolve)?)),
             ("minecraft", "end_island") => Ok(Self::EndIsland),
+            ("minecraft", "end_platform") => Ok(Self::EndPlatform),
             ("minecraft", "stepped_column_cluster") => Ok(Self::SteppedColumn(
                 SteppedColumnCluster::decode(provider, value, resolve)?,
             )),
@@ -1542,7 +1549,8 @@ impl ConfiguredDecoration {
             | Self::Template(_)
             | Self::ReplaceBlobs(_)
             | Self::Delta(_)
-            | Self::EndIsland => BTreeSet::new(),
+            | Self::EndIsland
+            | Self::EndPlatform => BTreeSet::new(),
             Self::MonsterRoom => {
                 BTreeSet::from([ResourceId::parse("minecraft:features_cannot_replace").unwrap()])
             }
@@ -1634,6 +1642,7 @@ impl ConfiguredDecoration {
             Self::HugeFungus(v) => v.place(world, random, pos, generator_height),
             Self::Delta(v) => v.place(world, random, pos),
             Self::EndIsland => place_end_island(world, random, pos),
+            Self::EndPlatform => place_end_platform(world, pos),
             Self::ReplaceBlobs(v) => v.place(world, random, pos),
             Self::SteppedColumn(v) => v.place(world, random, pos),
             Self::Pillar(v, nested) => v.place(world, random, pos, |world, random, origin| {
@@ -6560,6 +6569,88 @@ impl EndIslandWorld for DecorationRegion<'_> {
                 "unsupported End stone light state"
             );
             self.set_proto_block(pos, stone)?;
+            Ok(true)
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+impl EndPlatformWorld for DecorationRegion<'_> {
+    fn is_platform_block(&mut self, pos: [i32; 3], block: EndPlatformBlock) -> Result<bool> {
+        let result = (|| {
+            ensure!(
+                self.world.chunks.contains_key(&chunk(pos)),
+                "End platform read chunk is missing"
+            );
+            // ProtoChunk returns VOID_AIR outside its build height, which is a
+            // different block type from both platform destinations.
+            if self.is_outside(pos[1]) {
+                return Ok(false);
+            }
+            let state = self.read(pos)?;
+            let expected = match block {
+                EndPlatformBlock::Air => "minecraft:air",
+                EndPlatformBlock::Obsidian => "minecraft:obsidian",
+            };
+            if state.name == expected {
+                ensure!(state.properties.is_empty(), "invalid End platform block state");
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn write_platform_block(&mut self, pos: [i32; 3], block: EndPlatformBlock) -> Result<bool> {
+        let result = (|| {
+            if !self.writable.contains(&chunk(pos)) {
+                return Ok(false);
+            }
+            ensure!(
+                self.world.chunks.contains_key(&chunk(pos)),
+                "End platform write chunk is missing"
+            );
+            if self.is_outside(pos[1]) {
+                return Ok(false);
+            }
+            ensure!(
+                !self.target.converted_feature_chunks.contains(&chunk(pos)),
+                "End platform writes to converted chunks are not supported"
+            );
+            let old = self.read(pos)?;
+            if matches!(old.name.as_str(), "minecraft:end_stone" | "minecraft:obsidian") {
+                ensure!(old.properties.is_empty(), "invalid End platform source state");
+                ensure!(
+                    native_world::block_light::same_light_behavior(&old, &old) == Some(true),
+                    "unsupported End platform source light state"
+                );
+            } else {
+                fungus_known_replaceable(&old)?;
+            }
+            static AIR: OnceLock<BlockState> = OnceLock::new();
+            static OBSIDIAN: OnceLock<BlockState> = OnceLock::new();
+            let state = match block {
+                EndPlatformBlock::Air => AIR.get_or_init(|| BlockState {
+                    name: "minecraft:air".into(),
+                    properties: BTreeMap::new(),
+                }),
+                EndPlatformBlock::Obsidian => OBSIDIAN.get_or_init(|| BlockState {
+                    name: "minecraft:obsidian".into(),
+                    properties: BTreeMap::new(),
+                }),
+            };
+            ensure!(
+                native_world::block_light::same_light_behavior(state, state) == Some(true),
+                "unsupported End platform destination light state"
+            );
+            self.set_proto_block(pos, state)?;
             Ok(true)
         })();
         if result.is_err() {

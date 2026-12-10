@@ -13,7 +13,7 @@ impl ResourceProvider for Data {
                 | "data/minecraft/tags/block/blocks_motion_in_heightmap_no_leaves.json"
         ) {
             return Ok(Some(
-                br#"{"values":["minecraft:stone","minecraft:diamond_ore","minecraft:basalt","minecraft:magma_block","minecraft:end_stone"]}"#
+                br#"{"values":["minecraft:stone","minecraft:diamond_ore","minecraft:basalt","minecraft:magma_block","minecraft:end_stone","minecraft:obsidian"]}"#
                     .to_vec(),
             ));
         }
@@ -49,6 +49,7 @@ fn setup() -> (CarvedTerrainWorld, OreBlockTags, HeightmapTags) {
         "minecraft:magma_block".into(),
         "minecraft:lava".into(),
         "minecraft:end_stone".into(),
+        "minecraft:obsidian".into(),
     ]);
     let motion = HeightmapTags::load(&mut Data, &registry).unwrap();
     (terrain, tags, motion)
@@ -406,6 +407,7 @@ fn height_range_uses_generator_bounds_and_sea_level_in_prepared_decoration() {
             "minecraft:basalt".into(),
             "minecraft:magma_block".into(),
             "minecraft:end_stone".into(),
+            "minecraft:obsidian".into(),
         ]);
         let prepared = PreparedDecoration::load(&mut data, &plan, &registry, &mut resolve).unwrap();
         let (mut terrain, _, _) = setup();
@@ -568,4 +570,265 @@ fn end_island_rejects_unknown_or_converted_writes_transactionally() {
         assert!(region.finish().is_err());
         assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
     }
+}
+
+#[test]
+fn fixed_end_platform_updates_blocks_and_heightmaps_without_consuming_randomness() {
+    let placement = PlacedFeature::decode(&json!({
+        "feature":{"type":"minecraft:end_platform"},
+        "placement":[{"type":"minecraft:fixed_placement","positions":[[8,9,8],[16,9,8]]}]
+    }))
+    .unwrap();
+    let feature =
+        PlacedDecorationFeature::from_placement(&mut Data, placement, &mut resolve).unwrap();
+    let (mut terrain, tags, motion) = setup();
+    let world = Arc::make_mut(&mut terrain.world);
+    let stone = world.intern_state(state("end_stone"));
+    world.set_block_id(8, 10, 8, stone).unwrap();
+    let mut region = terrain
+        .decoration_region(&tags, &motion, BTreeSet::from([ChunkPos { x: 0, z: 0 }]))
+        .unwrap();
+    assert_eq!(region.final_height(0, 8, 8).unwrap(), 11);
+    let mut random = DecorationRandom::new(42);
+    assert!(
+        region
+            .place_placed(&feature, &mut random, [0, 0, 0], 0, 16, &mut EmptyPlacement)
+            .unwrap()
+    );
+    assert_eq!(random.next_long(), DecorationRandom::new(42).next_long());
+    assert_eq!(region.final_height(0, 8, 8).unwrap(), 9);
+    region.finish().unwrap();
+    let world = terrain.snapshot();
+    for z in 6..=10 {
+        for x in 6..=10 {
+            assert_eq!(world.block(x, 8, z).unwrap(), &state("obsidian"));
+            for y in 9..=11 {
+                assert_eq!(world.block(x, y, z).unwrap(), &state("air"));
+            }
+        }
+    }
+    assert_eq!(world.block(16, 8, 8).unwrap(), &state("air"));
+    assert!(terrain.feature_postprocessing.is_empty());
+}
+
+#[test]
+fn end_platform_respects_write_boundaries_and_rejects_unknown_effects() {
+    let feature = placed(json!({"type":"minecraft:end_platform"}));
+    let (mut terrain, tags, motion) = setup();
+    let mut region = terrain
+        .decoration_region(&tags, &motion, BTreeSet::from([ChunkPos { x: 0, z: 0 }]))
+        .unwrap();
+    assert!(
+        region
+            .place_placed(
+                &feature,
+                &mut DecorationRandom::new(0),
+                [15, 9, 8],
+                0,
+                16,
+                &mut EmptyPlacement
+            )
+            .unwrap()
+    );
+    region.finish().unwrap();
+    assert_eq!(
+        terrain.snapshot().block(15, 8, 8).unwrap(),
+        &state("obsidian")
+    );
+    assert_eq!(terrain.snapshot().block(16, 8, 8).unwrap(), &state("air"));
+
+    for converted in [false, true] {
+        let (mut terrain, tags, motion) = setup();
+        if converted {
+            terrain.converted_feature_chunks = Arc::new(BTreeSet::from([ChunkPos { x: 0, z: 0 }]));
+        } else {
+            let world = Arc::make_mut(&mut terrain.world);
+            let chest = world.intern_state(state("chest"));
+            world.set_block_id(6, 9, 6, chest).unwrap();
+        }
+        let before = terrain.snapshot();
+        let mut region = terrain
+            .decoration_region(&tags, &motion, BTreeSet::from([ChunkPos { x: 0, z: 0 }]))
+            .unwrap();
+        assert!(
+            region
+                .place_placed(
+                    &feature,
+                    &mut DecorationRandom::new(0),
+                    [8, 9, 8],
+                    0,
+                    16,
+                    &mut EmptyPlacement
+                )
+                .is_err()
+        );
+        assert!(region.finish().is_err());
+        assert!(Arc::ptr_eq(&before, &terrain.snapshot()));
+    }
+}
+
+#[test]
+#[ignore = "requires Minecraft Java Edition 26.3 and a Java 25 JDK"]
+fn end_platform_chunks_and_heightmaps_match_java() -> Result<()> {
+    use std::{path::PathBuf, process::Command};
+
+    #[derive(Default)]
+    struct Case {
+        origin_y: i32,
+        restricted: bool,
+        placed: bool,
+        next: i64,
+        blocks: Vec<([i32; 3], String)>,
+        heights: Vec<([i32; 2], [i32; 4])>,
+    }
+
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+        .or_else(|| std::env::var_os("JAVA_HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
+                "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon",
+            )
+        })
+        .join("bin");
+    let version = game.join("versions/26.3");
+    let manifest: Value = serde_json::from_slice(&std::fs::read(version.join("26.3.json"))?)?;
+    ensure!(manifest["id"] == "26.3", "wrong Minecraft version");
+    let temp = tempfile::tempdir()?;
+    let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+    for library in manifest["libraries"]
+        .as_array()
+        .context("libraries missing")?
+    {
+        if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+            let path = game.join("libraries").join(path);
+            if path.is_file() {
+                paths.push(path);
+            }
+        }
+    }
+    let classpath = std::env::join_paths(paths)?;
+    let source = temp.path().join("EndPlatformChunkOracle.java");
+    std::fs::write(
+        &source,
+        include_str!("../../../tests/java/EndPlatformChunkOracle.java"),
+    )?;
+    let compilation = Command::new(java.join("javac.exe"))
+        .arg("-classpath")
+        .arg(&classpath)
+        .arg(source)
+        .output()?;
+    ensure!(
+        compilation.status.success(),
+        "Java compilation failed: {}",
+        String::from_utf8_lossy(&compilation.stderr)
+    );
+    let output = Command::new(java.join("java.exe"))
+        .arg("-classpath")
+        .arg(&classpath)
+        .arg("EndPlatformChunkOracle")
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "Java platform oracle failed: {}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let output = String::from_utf8(output.stdout)?;
+    let mut cases = Vec::<Case>::new();
+    for line in output.lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        match fields.as_slice() {
+            ["C", origin_y, restricted, placed, next] => cases.push(Case {
+                origin_y: origin_y.parse()?,
+                restricted: restricted.parse()?,
+                placed: placed.parse()?,
+                next: next.parse()?,
+                ..Case::default()
+            }),
+            ["B", x, y, z, name] => cases
+                .last_mut()
+                .context("block before case")?
+                .blocks
+                .push(([x.parse()?, y.parse()?, z.parse()?], (*name).to_owned())),
+            ["H", x, z, surface, ocean, motion, no_leaves] => cases
+                .last_mut()
+                .context("height before case")?
+                .heights
+                .push((
+                    [x.parse()?, z.parse()?],
+                    [
+                        surface.parse()?,
+                        ocean.parse()?,
+                        motion.parse()?,
+                        no_leaves.parse()?,
+                    ],
+                )),
+            _ => {}
+        }
+    }
+    assert_eq!(cases.len(), 8);
+    let feature = placed(json!({"type":"minecraft:end_platform"}));
+    for case in cases {
+        assert_eq!(case.blocks.len(), 400);
+        assert_eq!(case.heights.len(), 25);
+        let (mut terrain, tags, motion) = setup();
+        let world = Arc::make_mut(&mut terrain.world);
+        let stone = world.intern_state(state("end_stone"));
+        world.set_block_id(15, 10, 8, stone)?;
+        let mut writable = BTreeSet::from([ChunkPos { x: 0, z: 0 }]);
+        if !case.restricted {
+            writable.insert(ChunkPos { x: 1, z: 0 });
+        }
+        let mut region = terrain.decoration_region(&tags, &motion, writable)?;
+        for ([x, z], _) in &case.heights {
+            for kind in 0..4 {
+                region.final_height(kind, *x, *z)?;
+            }
+        }
+        let mut random = DecorationRandom::new(42);
+        assert_eq!(
+            region.place_placed(
+                &feature,
+                &mut random,
+                [15, case.origin_y, 8],
+                0,
+                16,
+                &mut EmptyPlacement
+            )?,
+            case.placed,
+            "origin {} restricted {}",
+            case.origin_y,
+            case.restricted
+        );
+        assert_eq!(random.next_long(), case.next);
+        for ([x, z], expected) in &case.heights {
+            let mut actual = [0; 4];
+            for (kind, value) in actual.iter_mut().enumerate() {
+                *value = region.final_height(kind, *x, *z)?;
+            }
+            assert_eq!(
+                actual, *expected,
+                "height at {x},{z}; origin {}",
+                case.origin_y
+            );
+        }
+        region.finish()?;
+        let snapshot = terrain.snapshot();
+        for (pos, expected) in &case.blocks {
+            let actual = snapshot
+                .block(pos[0], pos[1], pos[2])
+                .context("generated block missing")?;
+            assert_eq!(
+                &actual.name, expected,
+                "block {pos:?}; origin {}",
+                case.origin_y
+            );
+            assert!(actual.properties.is_empty());
+        }
+    }
+    Ok(())
 }

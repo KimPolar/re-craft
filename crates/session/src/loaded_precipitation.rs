@@ -3,6 +3,59 @@
 use super::*;
 use anyhow::{Context, Result, ensure};
 
+fn valid_liquid_level(block: &BlockState) -> bool {
+    block.properties.len() == 1
+        && block.properties.get("level").is_some_and(|level| {
+            matches!(
+                level.as_str(),
+                "0" | "1"
+                    | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "10"
+                    | "11"
+                    | "12"
+                    | "13"
+                    | "14"
+                    | "15"
+            )
+        })
+}
+
+/// Confirmed vanilla blocks that inherit Block's empty precipitation callback.
+fn inert_precipitation_block(block: &BlockState) -> bool {
+    match block.name.as_str() {
+        "minecraft:stone"
+        | "minecraft:granite"
+        | "minecraft:diorite"
+        | "minecraft:andesite"
+        | "minecraft:dirt"
+        | "minecraft:coarse_dirt"
+        | "minecraft:rooted_dirt"
+        | "minecraft:sand"
+        | "minecraft:red_sand"
+        | "minecraft:gravel"
+        | "minecraft:clay"
+        | "minecraft:ice"
+        | "minecraft:snow_block"
+        | "minecraft:netherrack" => block.properties.is_empty(),
+        "minecraft:grass_block" | "minecraft:mycelium" | "minecraft:podzol" => {
+            block.properties.len() == 1
+                && matches!(
+                    block.properties.get("snowy").map(String::as_str),
+                    Some("true" | "false")
+                )
+        }
+        "minecraft:water" | "minecraft:lava" => valid_liquid_level(block),
+        _ => false,
+    }
+}
+
 impl LoadedSession {
     pub(super) fn advance_chunk_precipitation(&mut self, chunk: ChunkPos) -> Result<()> {
         ensure!(
@@ -111,7 +164,7 @@ impl LoadedSession {
                 );
                 if block.name == "minecraft:water" {
                     ensure!(
-                        block.properties.len() == 1 && block.properties.contains_key("level"),
+                        valid_liquid_level(&block),
                         "invalid precipitation water state"
                     );
                     let fluid = FluidState::from_block(&block)
@@ -126,10 +179,37 @@ impl LoadedSession {
                 }
             }
         }
-        ensure!(
-            !raining || !climate.has_precipitation,
-            "rain and snow block effects are not yet supported"
-        );
+        if raining && climate.has_precipitation {
+            let top_temperature = climate.temperature_at(sample.x, top, sample.z, sea);
+            ensure!(top_temperature.is_finite(), "snow temperature is invalid");
+            ensure!(
+                top_temperature >= 0.15,
+                "rain and snow block effects are not yet supported"
+            );
+            let relative = subtract(IVec3::new(sample.x, below, sample.z), self.origin)
+                .context("precipitation position overflow")?;
+            let Cell::State(id) = cell(
+                &self.world,
+                self.origin,
+                self.bounds,
+                relative,
+                self.states[0],
+            ) else {
+                anyhow::bail!("precipitation surface is unavailable")
+            };
+            let block = self
+                .world
+                .state(id)
+                .context("invalid precipitation surface")?;
+            ensure!(
+                self.vanilla_block_ids
+                    .as_ref()
+                    .is_some_and(|registry| registry.contains(&block.name))
+                    && inert_precipitation_block(block),
+                "rain and snow block effects are not yet supported for {}",
+                block.name
+            );
+        }
         Ok(())
     }
 
@@ -157,35 +237,7 @@ impl LoadedSession {
             if block.name != "minecraft:water" {
                 return Ok(false);
             }
-            ensure!(
-                block.properties.len() == 1,
-                "invalid neighboring water state"
-            );
-            let level = block
-                .properties
-                .get("level")
-                .context("missing water level")?;
-            ensure!(
-                matches!(
-                    level.as_str(),
-                    "0" | "1"
-                        | "2"
-                        | "3"
-                        | "4"
-                        | "5"
-                        | "6"
-                        | "7"
-                        | "8"
-                        | "9"
-                        | "10"
-                        | "11"
-                        | "12"
-                        | "13"
-                        | "14"
-                        | "15"
-                ),
-                "invalid neighboring water level"
-            );
+            ensure!(valid_liquid_level(block), "invalid neighboring water state");
             let fluid = FluidState::from_block(block).map_err(anyhow::Error::msg)?;
             if water_tag & fluid_state_tag_bit(fluid) == 0 {
                 return Ok(false);
@@ -266,6 +318,24 @@ mod tests {
         session.origin + IVec3::new(8, 0, 8)
     }
 
+    fn force_center_precipitation(session: &mut LoadedSession) -> BlockRandomPosition {
+        let seed = (0..1_000)
+            .find(|&seed| LegacyRandom::new(seed).next_int_bound(48) == Some(0))
+            .unwrap();
+        let position_seed = (0..100_000)
+            .find(|&seed| {
+                let [x, _, z] = BlockRandomPosition::new(seed).next_section_offset();
+                x == 8 && z == 8
+            })
+            .unwrap();
+        session.level_random = LegacyRandom::new(seed);
+        session.random_block_position = BlockRandomPosition::new(position_seed);
+        let mut expected = session.random_block_position;
+        expected.next_section_offset();
+        session.set_random_tick_speed(1);
+        expected
+    }
+
     #[test]
     fn dry_warm_or_non_freezing_cold_conditions_have_no_effect() -> Result<()> {
         for temperature in [0.8, 0.0] {
@@ -297,12 +367,30 @@ mod tests {
         Arc::make_mut(chunk.sections.get_mut(&0).unwrap()).block_light =
             Some(Box::new([0xaa; LIGHT_BYTES]));
         cold.certify_precipitation_no_effect(position)?;
-        let rainy = session(0.8, true, true);
-        assert!(
-            rainy
-                .certify_precipitation_no_effect(sample(&rainy))
-                .is_err()
-        );
+        let mut rainy = session(0.8, true, true);
+        let position = sample(&rainy);
+        rainy.set_vanilla_block_ids(Arc::new(BTreeSet::from(["minecraft:cauldron".into()])));
+        let cauldron = rainy.intern_block(state("minecraft:cauldron", &[]));
+        Arc::make_mut(&mut rainy.world)
+            .set_block_id(position.x, position.y, position.z, cauldron)?;
+        assert!(rainy.certify_precipitation_no_effect(position).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn warm_rain_requires_a_known_inert_surface() -> Result<()> {
+        let mut warm = session(0.15, true, true);
+        let position = sample(&warm);
+        warm.certify_precipitation_no_effect(position)?;
+        let expected_position = force_center_precipitation(&mut warm);
+        warm.advance_chunk_random_ticks(true);
+        assert_eq!(warm.random_block_position, expected_position);
+        assert!(warm.validate_precipitation_for_save().is_ok());
+        let invalid = warm.intern_block(state("minecraft:stone", &[("unknown", "true")]));
+        Arc::make_mut(&mut warm.world).set_block_id(position.x, position.y, position.z, invalid)?;
+        assert!(warm.certify_precipitation_no_effect(position).is_err());
+        let cold = session(0.149, true, true);
+        assert!(cold.certify_precipitation_no_effect(sample(&cold)).is_err());
         Ok(())
     }
 
@@ -319,20 +407,7 @@ mod tests {
             world.set_block_id(neighbor.x, neighbor.y, neighbor.z, flowing)?;
         }
         cold.certify_precipitation_no_effect(position)?;
-        let seed = (0..1_000)
-            .find(|&seed| LegacyRandom::new(seed).next_int_bound(48) == Some(0))
-            .unwrap();
-        let position_seed = (0..100_000)
-            .find(|&seed| {
-                let [x, _, z] = BlockRandomPosition::new(seed).next_section_offset();
-                x == 8 && z == 8
-            })
-            .unwrap();
-        cold.level_random = LegacyRandom::new(seed);
-        cold.random_block_position = BlockRandomPosition::new(position_seed);
-        let mut expected_position = cold.random_block_position;
-        expected_position.next_section_offset();
-        cold.set_random_tick_speed(1);
+        let expected_position = force_center_precipitation(&mut cold);
         cold.update(TICK);
         assert_eq!(cold.random_block_position, expected_position);
         assert!(cold.validate_precipitation_for_save().is_ok());
@@ -364,9 +439,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
-    fn surrounded_water_freezing_matches_java() -> Result<()> {
+    fn run_java_oracle(class_name: &str, java_source: &str) -> Result<String> {
         use std::{path::PathBuf, process::Command};
 
         let game = std::env::var_os("MINECRAFT_DIR")
@@ -396,11 +469,8 @@ mod tests {
             }
         }
         let classpath = std::env::join_paths(paths)?;
-        let source = temp.path().join("PrecipitationWaterOracle.java");
-        std::fs::write(
-            &source,
-            include_str!("../tests/java/PrecipitationWaterOracle.java"),
-        )?;
+        let source = temp.path().join(format!("{class_name}.java"));
+        std::fs::write(&source, java_source)?;
         let compiled = Command::new(java.join("javac.exe"))
             .arg("-classpath")
             .arg(&classpath)
@@ -408,20 +478,30 @@ mod tests {
             .output()?;
         ensure!(
             compiled.status.success(),
-            "water oracle compilation failed: {}",
+            "{class_name} compilation failed: {}",
             String::from_utf8_lossy(&compiled.stderr)
         );
         let output = Command::new(java.join("java.exe"))
             .arg("-classpath")
             .arg(classpath)
-            .arg("PrecipitationWaterOracle")
+            .arg(class_name)
             .output()?;
         ensure!(
             output.status.success(),
-            "water oracle failed: {}",
+            "{class_name} failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let output = String::from_utf8(output.stdout)?;
+        Ok(String::from_utf8(output.stdout)?)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn surrounded_water_freezing_matches_java() -> Result<()> {
+        let output = run_java_oracle(
+            "PrecipitationWaterOracle",
+            include_str!("../tests/java/PrecipitationWaterOracle.java"),
+        )?;
         let rows: Vec<_> = output
             .lines()
             .filter(|line| line.starts_with("F "))
@@ -463,6 +543,100 @@ mod tests {
             assert_eq!(
                 cold.certify_precipitation_no_effect(position).is_ok(),
                 !freeze,
+                "{row}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn warm_rain_inert_surfaces_match_java() -> Result<()> {
+        let output = run_java_oracle(
+            "PrecipitationRainOracle",
+            include_str!("../tests/java/PrecipitationRainOracle.java"),
+        )?;
+        let rows: Vec<_> = output
+            .lines()
+            .filter(|line| line.starts_with("R "))
+            .collect();
+        ensure!(rows.len() == 624, "unexpected rain oracle row count");
+        let names = [
+            "stone",
+            "granite",
+            "diorite",
+            "andesite",
+            "dirt",
+            "coarse_dirt",
+            "rooted_dirt",
+            "sand",
+            "red_sand",
+            "gravel",
+            "clay",
+            "ice",
+            "snow_block",
+            "netherrack",
+            "grass_block",
+            "mycelium",
+            "podzol",
+            "water",
+            "lava",
+        ];
+        let registry: BTreeSet<_> = names
+            .iter()
+            .map(|name| format!("minecraft:{name}"))
+            .collect();
+        let mut sessions = [session(0.15, true, true), session(0.8, true, true)];
+        for warm in &mut sessions {
+            warm.set_vanilla_block_ids(Arc::new(registry.clone()));
+        }
+        let mut seen = BTreeSet::new();
+        for row in rows {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            ensure!(fields.len() == 8, "invalid rain oracle row: {row}");
+            let temperature: usize = fields[1].parse()?;
+            let snow_height: i32 = fields[2].parse()?;
+            let seed: i64 = fields[3].parse()?;
+            let name = fields[4];
+            let variant = fields[5];
+            ensure!(names.contains(&name), "unknown rain surface: {row}");
+            ensure!(
+                [0, 1, 8].contains(&snow_height) && [0, 42].contains(&seed),
+                "invalid rain settings: {row}"
+            );
+            ensure!(
+                seen.insert((
+                    temperature,
+                    snow_height,
+                    seed,
+                    name.to_owned(),
+                    variant.to_owned()
+                )),
+                "duplicate rain oracle row: {row}"
+            );
+            let properties = match name {
+                "water" | "lava" => vec![("level", variant)],
+                "grass_block" | "mycelium" | "podzol" => vec![("snowy", variant)],
+                _ => {
+                    ensure!(variant == "-", "unexpected surface property: {row}");
+                    Vec::new()
+                }
+            };
+            let warm = sessions
+                .get_mut(temperature)
+                .context("invalid rain temperature")?;
+            let position = sample(warm);
+            let id = warm.intern_block(state(&format!("minecraft:{name}"), &properties));
+            Arc::make_mut(&mut warm.world).set_block_id(position.x, position.y, position.z, id)?;
+            assert_eq!(fields[6].parse::<u32>()?, 0, "{row}");
+            assert_eq!(
+                fields[7].parse::<i32>()?,
+                LegacyRandom::new(seed).next_int(),
+                "{row}"
+            );
+            assert!(
+                warm.certify_precipitation_no_effect(position).is_ok(),
                 "{row}"
             );
         }

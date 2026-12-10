@@ -3,8 +3,12 @@
 use anyhow::{Context, Result};
 use glam::IVec3;
 use native_core::random::LegacyRandom;
-use native_resources::entity_category::EntityCategory;
+use native_resources::{
+    entity_category::EntityCategory, mob_spawns::NaturalMobSpawns, packs::ResourceId,
+};
 use native_world::loaded::ChunkPos;
+
+use crate::{local_spawn_caps::LocalSpawnCaps, spawn_potential::SpawnPotential};
 
 /// The iteration order used by NaturalSpawner, excluding MISC.
 pub const CATEGORIES: [EntityCategory; 7] = [
@@ -121,6 +125,129 @@ impl SpawnCategorySelection {
     }
 }
 
+/// Java excludes either kind of persistent mob from the initial spawn count.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExistingSpawnEntityKind {
+    NonMob,
+    Mob {
+        persistence_required: bool,
+        custom_persistence: bool,
+    },
+}
+
+/// An entity observed during `NaturalSpawner.createState`. The caller must
+/// obtain these facts from the live entity, its actual FULL chunk, the active
+/// data packs, and the matching player's spawning range.
+pub struct ExistingSpawnEntity<'a> {
+    pub position: IVec3,
+    pub entity: &'a ResourceId,
+    pub category: EntityCategory,
+    pub kind: ExistingSpawnEntityKind,
+    pub full_chunk_available: bool,
+    pub player_near_chunk: bool,
+    /// Not needed for entities that Java excludes before looking up costs.
+    pub settings: Option<&'a NaturalMobSpawns>,
+}
+
+/// One spawn pass, joining global counts, the single-player local cap, and
+/// density charges. It does not itself discover or simulate live entities.
+#[derive(Clone, Debug)]
+pub struct NaturalSpawnState {
+    global: GlobalSpawnCaps,
+    misc_count: i32,
+    local: LocalSpawnCaps,
+    potential: SpawnPotential,
+}
+
+impl NaturalSpawnState {
+    pub fn new(spawnable_chunks: i32) -> Self {
+        Self {
+            global: GlobalSpawnCaps::new(spawnable_chunks, [0; 7]),
+            misc_count: 0,
+            local: LocalSpawnCaps::default(),
+            potential: SpawnPotential::default(),
+        }
+    }
+
+    fn add_count(&mut self, category: EntityCategory) {
+        if let Some(index) = index(category) {
+            self.global.counts[index] = self.global.counts[index].wrapping_add(1);
+        } else {
+            self.misc_count = self.misc_count.wrapping_add(1);
+        }
+    }
+
+    pub fn count(&self, category: EntityCategory) -> i32 {
+        index(category).map_or(self.misc_count, |index| self.global.counts[index])
+    }
+
+    pub fn add_existing(&mut self, observed: ExistingSpawnEntity<'_>) -> Result<()> {
+        if observed.category == EntityCategory::Misc || !observed.full_chunk_available {
+            return Ok(());
+        }
+        let is_mob = match observed.kind {
+            ExistingSpawnEntityKind::NonMob => false,
+            ExistingSpawnEntityKind::Mob {
+                persistence_required,
+                custom_persistence,
+            } => {
+                if persistence_required || custom_persistence {
+                    return Ok(());
+                }
+                true
+            }
+        };
+        let settings = observed
+            .settings
+            .context("natural spawn settings are unavailable")?;
+        self.potential
+            .add_existing(observed.position, observed.entity, settings);
+        if is_mob {
+            self.local
+                .add_mob(observed.category, observed.player_near_chunk);
+        }
+        self.add_count(observed.category);
+        Ok(())
+    }
+
+    /// Capture once at the beginning of the chunk-spawning loop, as Java does.
+    /// Later successful spawns do not change a previously returned selection.
+    pub fn select_categories(
+        &self,
+        spawn_enemies: bool,
+        spawn_persistent: bool,
+    ) -> SpawnCategorySelection {
+        self.global.select(spawn_enemies, spawn_persistent)
+    }
+
+    pub fn local_allows(&self, category: EntityCategory, player_near_chunk: bool) -> bool {
+        self.local.can_spawn(category, player_near_chunk)
+    }
+
+    pub fn can_spawn(
+        &mut self,
+        position: IVec3,
+        entity: &ResourceId,
+        settings: &NaturalMobSpawns,
+    ) -> bool {
+        self.potential.can_spawn(position, entity, settings)
+    }
+
+    /// Record a successfully finalized mob using its final type and position.
+    pub fn after_spawn(
+        &mut self,
+        position: IVec3,
+        entity: &ResourceId,
+        category: EntityCategory,
+        player_near_chunk: bool,
+        settings: &NaturalMobSpawns,
+    ) {
+        self.potential.after_spawn(position, entity, settings);
+        self.add_count(category);
+        self.local.add_mob(category, player_near_chunk);
+    }
+}
+
 /// Sample NaturalSpawner's initial position in a chunk. The height callback
 /// must return Java's current WORLD_SURFACE highest block at absolute X/Z.
 /// Callers must establish that the chunk and heightmap are current.
@@ -181,6 +308,67 @@ mod tests {
             .is_err()
         );
         assert_eq!(actual.next_int(), expected.next_int());
+    }
+
+    #[test]
+    fn spawn_state_counts_only_eligible_entities_and_keeps_selected_snapshot() -> Result<()> {
+        let settings = NaturalMobSpawns::default();
+        let zombie = ResourceId::parse("minecraft:zombie")?;
+        let mut state = NaturalSpawnState::new(289);
+        let observed = |kind, full_chunk_available, settings| ExistingSpawnEntity {
+            position: IVec3::ZERO,
+            entity: &zombie,
+            category: EntityCategory::Monster,
+            kind,
+            full_chunk_available,
+            player_near_chunk: true,
+            settings,
+        };
+        state.add_existing(observed(
+            ExistingSpawnEntityKind::Mob {
+                persistence_required: true,
+                custom_persistence: false,
+            },
+            true,
+            None,
+        ))?;
+        state.add_existing(observed(ExistingSpawnEntityKind::NonMob, false, None))?;
+        assert_eq!(state.count(EntityCategory::Monster), 0);
+        assert!(
+            state
+                .add_existing(observed(ExistingSpawnEntityKind::NonMob, true, None))
+                .is_err()
+        );
+        assert_eq!(state.count(EntityCategory::Monster), 0);
+        for _ in 0..69 {
+            state.add_existing(observed(
+                ExistingSpawnEntityKind::Mob {
+                    persistence_required: false,
+                    custom_persistence: false,
+                },
+                true,
+                Some(&settings),
+            ))?;
+        }
+        let selected = state.select_categories(true, true);
+        assert!(selected.contains(EntityCategory::Monster));
+        assert!(state.local_allows(EntityCategory::Monster, true));
+        state.after_spawn(
+            IVec3::ZERO,
+            &zombie,
+            EntityCategory::Monster,
+            true,
+            &settings,
+        );
+        assert_eq!(state.count(EntityCategory::Monster), 70);
+        assert!(selected.contains(EntityCategory::Monster));
+        assert!(
+            !state
+                .select_categories(true, true)
+                .contains(EntityCategory::Monster)
+        );
+        assert!(!state.local_allows(EntityCategory::Monster, true));
+        Ok(())
     }
 
     #[cfg(windows)]

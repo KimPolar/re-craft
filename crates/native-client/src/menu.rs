@@ -1313,11 +1313,29 @@ impl PanoramaClock {
     }
 
     fn sample(&mut self, now: Instant, speed: f64) -> f32 {
-        self.seconds += now.saturating_duration_since(self.last).as_secs_f64() * self.speed;
+        self.seconds = wrap_panorama_seconds(
+            self.seconds + now.saturating_duration_since(self.last).as_secs_f64() * self.speed,
+        );
         self.last = now;
         self.speed = speed;
         self.seconds as f32
     }
+}
+
+/// Java wraps its panorama angle to [-180, 180) degrees. This clock uses two
+/// degrees per second, so one revolution is 180 seconds. Keep the clock small
+/// before converting to f32; otherwise a long-running menu loses frame steps.
+pub(crate) fn wrap_panorama_seconds(seconds: f64) -> f64 {
+    if (-90.0..90.0).contains(&seconds) {
+        return seconds;
+    }
+    let mut wrapped = seconds % 180.0;
+    if wrapped >= 90.0 {
+        wrapped -= 180.0;
+    } else if wrapped < -90.0 {
+        wrapped += 180.0;
+    }
+    wrapped
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -8137,6 +8155,105 @@ public class GuiScaleOracle {
         assert_eq!(clock.sample(start + Duration::from_secs(4), 0.0), 3.0);
         assert_eq!(clock.sample(start + Duration::from_secs(20), 1.0), 3.0);
         assert_eq!(clock.sample(start + Duration::from_secs(21), 1.0), 4.0);
+    }
+
+    #[test]
+    fn panorama_keeps_frame_precision_after_long_sessions_and_angle_wrap() {
+        let start = Instant::now();
+        let interval = Duration::from_nanos(8_333_333);
+        for initial in [0.0, 89.99, 262_144.0, 1_048_576.0] {
+            let mut clock = PanoramaClock::new(start, 1.0);
+            clock.seconds = initial;
+            let mut previous = clock.sample(start, 1.0);
+            for frame in 1..=600 {
+                let current = clock.sample(start + interval * frame, 1.0);
+                // One revolution is 180 seconds at two degrees per second.
+                let step =
+                    (f64::from(current) - f64::from(previous) + 90.0).rem_euclid(180.0) - 90.0;
+                assert!(
+                    (step - interval.as_secs_f64()).abs() < 0.000_02,
+                    "initial={initial}, frame={frame}, step={step}"
+                );
+                previous = current;
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Minecraft Java 26.3 and Java 25 JDK"]
+    fn panorama_angle_wrap_matches_installed_java() {
+        use std::{ffi::OsString, process::Command};
+
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_minecraft_dir().unwrap());
+        let _verified = native_resources::packs::ResourceStack::open(&game).unwrap();
+        let version = game.join("versions/26.3");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(version.join("26.3.json")).unwrap()).unwrap();
+        assert_eq!(manifest["id"], "26.3");
+        let temp = tempfile::tempdir().unwrap();
+        let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+        for library in manifest["libraries"].as_array().unwrap() {
+            if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+                let path = game.join("libraries").join(path);
+                if path.is_file() {
+                    paths.push(path);
+                }
+            }
+        }
+        let classpath: OsString = std::env::join_paths(paths).unwrap();
+        let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+            .or_else(|| std::env::var_os("JAVA_HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
+                    "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon",
+                )
+            })
+            .join("bin");
+        let source = temp.path().join("PanoramaSpinOracle.java");
+        std::fs::write(
+            &source,
+            include_str!("../tests/java/PanoramaSpinOracle.java"),
+        )
+        .unwrap();
+        let run = |command: &mut Command| {
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "Java panorama oracle failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        run(Command::new(java.join("javac.exe"))
+            .arg("-classpath")
+            .arg(&classpath)
+            .arg(source));
+        let output = run(Command::new(java.join("java.exe"))
+            .arg("-classpath")
+            .arg(classpath)
+            .arg("PanoramaSpinOracle"));
+        let mut count = 0;
+        for row in output.lines().filter(|line| line.starts_with("S ")) {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            assert_eq!(fields.len(), 5, "{row}");
+            let initial: f32 = fields[1].parse().unwrap();
+            let millis: u64 = fields[2].parse().unwrap();
+            let speed: f64 = fields[3].parse().unwrap();
+            let expected: f64 = fields[4].parse().unwrap();
+            let start = Instant::now();
+            let mut clock = PanoramaClock::new(start, speed);
+            clock.seconds = f64::from(initial);
+            let seconds = clock.sample(start + Duration::from_millis(millis), speed);
+            let actual = -2.0 * f64::from(seconds);
+            let difference = (actual - expected + 180.0).rem_euclid(360.0) - 180.0;
+            assert!(difference.abs() < 0.000_05, "{row}, actual={actual}");
+            count += 1;
+        }
+        assert_eq!(count, 84);
     }
 
     #[cfg(target_os = "windows")]

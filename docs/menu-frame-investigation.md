@@ -28,6 +28,16 @@ separate 1280×720 offscreen panorama-and-overlay test had a 0.99 ms median
 submit-and-complete time; its size and lack of presentation mean it is not a
 direct comparison with the window measurements.
 
+The panorama clock previously grew without wrapping before conversion to
+single precision. In a 120 Hz simulated run initialized at 262,144 seconds,
+the first 8.33 ms update produced no change in the rendered angle. Java 26.3
+wraps the spin angle to one revolution on each update. The menu clock and the
+GPU acquisition-time adjustment now keep an equivalent bounded angle. The
+change was checked against 84 controlled calls to the installed Java
+`Panorama.extractRenderState`, and with simulated long sessions and speed
+changes. This does not establish the cause of shorter interactive stutters or
+measure physical display presentation.
+
 The following PowerShell commands run the diagnostic in the test executable;
 the diagnostic controls are not included in a normal release build:
 

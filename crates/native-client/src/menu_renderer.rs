@@ -946,11 +946,13 @@ fn animation_seconds(
     requested_at: Instant,
     acquired_at: Instant,
 ) -> f32 {
-    requested_seconds
-        + acquired_at
-            .saturating_duration_since(requested_at)
-            .as_secs_f32()
-            * speed
+    crate::menu::wrap_panorama_seconds(
+        f64::from(requested_seconds)
+            + acquired_at
+                .saturating_duration_since(requested_at)
+                .as_secs_f64()
+                * f64::from(speed),
+    ) as f32
 }
 
 // CubeMapTexture in 26.3 always enables linear filtering for the panorama.
@@ -1604,6 +1606,10 @@ mod tests {
             animation_seconds(3.0, 0.0, start, start + Duration::from_secs(1)),
             3.0
         );
+        let wrapped = animation_seconds(89.99, 1.0, start, start + Duration::from_millis(20));
+        assert!((wrapped + 89.99).abs() < 0.000_01);
+        let delayed = animation_seconds(5.0, 1.0, start, start + Duration::from_secs(1_000_000));
+        assert_eq!(delayed, -75.0);
     }
 
     fn test_backend() -> wgpu::Backends {

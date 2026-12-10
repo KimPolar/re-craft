@@ -1616,7 +1616,12 @@ fn existing_generated_portal_world_saves_with_varied_random_ticks() -> Result<()
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
-    for seeds in [(0, 0), (1, 1), (-1, -1)] {
+    for (seeds, ticks) in [
+        ((0, 0), 100),
+        ((1, 1), 100),
+        ((-1, -1), 100),
+        ((42, 1234), 1_000),
+    ] {
         let (_copy, path) = private_play_save_copy()?;
         enable_default_random_ticks(&path)?;
         let reader = WorldReader::open_for_session(&path, DimensionId::parse("overworld")?)?;
@@ -1625,9 +1630,10 @@ fn existing_generated_portal_world_saves_with_varied_random_ticks() -> Result<()
             .session_guard()
             .context("test world session lock is missing")?;
         drop(reader);
-        let result = verify_portal_play_save_with_random_seed(&path, &game, lock, 100, Some(seeds));
+        let result =
+            verify_portal_play_save_with_random_seed(&path, &game, lock, ticks, Some(seeds));
         assert_eq!(private_world_files(&fixture)?, fixture_before);
-        result.with_context(|| format!("random tick seeds {seeds:?}"))?;
+        result.with_context(|| format!("random tick seeds {seeds:?} after {ticks} ticks"))?;
     }
     Ok(())
 }

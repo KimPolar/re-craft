@@ -2,6 +2,7 @@ use anyhow::Result;
 use native_core::random::LegacyRandom;
 use native_resources::{
     creature_timeline::CreatureSpawnEnvironment,
+    entity_category::EntityCategory,
     mob_spawns::resolve_creature_spawns,
     packs::{ResourceId, ResourceProvider, ResourceStack},
 };
@@ -56,6 +57,62 @@ fn sampled_timeline_layers_preserve_duplicates_and_require_clocks() {
     assert_eq!(
         result.probability.to_bits(),
         (0.1_f32 + 0.2_f32 + 0.2_f32).to_bits()
+    );
+}
+
+#[test]
+fn natural_spawn_environment_uses_biome_and_current_timeline() {
+    let layer = |mob: &str, charge: f64| {
+        json!({
+            "spawns_by_category":{"monster":[{"type":mob,"weight":1,"count":1}]},
+            "spawn_costs":{"minecraft:zombie":{"energy_budget":3.0,"charge":charge}}
+        })
+    };
+    let mut data = Data {
+        dimension: json!({
+            "timelines":["example:test"],
+            "attributes":{"gameplay/natural_mob_spawns":{
+                "spawns_by_category":{"creature":[{"type":"minecraft:pig","weight":1,"count":1}]},
+                "spawn_costs":{}
+            }}
+        }),
+        timeline: json!({"clock":"example:clock","period_ticks":20,"tracks":{
+            "gameplay/natural_mob_spawns":{"modifier":"overlay","keyframes":[
+                {"ticks":0,"value":layer("minecraft:zombie",0.25)},
+                {"ticks":10,"value":layer("minecraft:skeleton",0.75)}
+            ]}
+        }}),
+    };
+    let environment =
+        CreatureSpawnEnvironment::load(&mut data, "example:test", |_| Some(false)).unwrap();
+    let biome = json!({"gameplay/natural_mob_spawns":{"modifier":"overlay","argument":{
+        "spawns_by_category":{"ambient":[{"type":"minecraft:bat","weight":1,"count":1}]},
+        "spawn_costs":{}
+    }}});
+    assert!(
+        environment
+            .resolve_natural_spawns(&biome, |_| None, |_| Some(false))
+            .is_err()
+    );
+    let resolved = environment
+        .resolve_natural_spawns(&biome, |_| Some(10), |_| Some(false))
+        .unwrap();
+    for category in [EntityCategory::Creature, EntityCategory::Ambient] {
+        assert!(!resolved.category(category).unwrap().is_empty());
+    }
+    let mut random = LegacyRandom::new(42);
+    let (entity, _) = resolved
+        .category(EntityCategory::Monster)
+        .unwrap()
+        .choose(&mut random)
+        .unwrap();
+    assert_eq!(entity, ResourceId::parse("minecraft:skeleton").unwrap());
+    assert_eq!(
+        resolved
+            .cost(&ResourceId::parse("minecraft:zombie").unwrap())
+            .unwrap()
+            .charge,
+        0.75
     );
 }
 
@@ -177,8 +234,24 @@ fn creature_timeline_tracks_match_java() {
                 if case["kind"] == "probability" {
                     json!(settings.probability.to_bits() as i32)
                 } else {
+                    let natural = env
+                        .resolve_natural_spawns(
+                            &json!({}),
+                            |id| {
+                                (id == &ResourceId::parse("example:clock").unwrap()).then_some(tick)
+                            },
+                            |_| Some(false),
+                        )
+                        .unwrap();
+                    let mut natural_random = LegacyRandom::new(42);
+                    let natural_choice = natural
+                        .category(EntityCategory::Creature)
+                        .and_then(|list| list.choose(&mut natural_random));
                     let mut random = LegacyRandom::new(42);
-                    match settings.spawns.choose(&mut random) {
+                    let creature_choice = settings.spawns.choose(&mut random);
+                    assert_eq!(natural_choice, creature_choice);
+                    assert_eq!(natural_random.next_int(), random.next_int());
+                    match creature_choice {
                         Some((id, _)) => json!(format!("{}:{}", id.namespace, id.path)),
                         None => json!("empty"),
                     }

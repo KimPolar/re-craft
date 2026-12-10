@@ -1,8 +1,8 @@
-//! Creature spawn entries from one 26.3 environment-attribute layer.
+//! Natural mob spawn entries from 26.3 environment-attribute layers.
 //!
 //! Callers must apply every applicable dimension, biome and timeline layer in
 //! server order and independently resolve the spawn-probability attribute.
-//! This module does not claim to validate unrelated mob categories or costs.
+//! The creature-only API remains available for chunk-generation callers.
 
 use anyhow::{Context, Result, bail, ensure};
 use native_core::random::LegacyRandom;
@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
+    entity_category::EntityCategory,
     heightmap_tags::resolve,
     packs::{ResourceId, ResourceProvider},
     placed_feature::IntProvider,
@@ -36,16 +37,39 @@ pub fn load_prevent_mob_spawning_inside(
 }
 
 #[derive(Clone, Debug)]
-struct SpawnEntry {
+pub struct MobSpawnEntry {
     entity: ResourceId,
     count: IntProvider,
     weight: i32,
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct CreatureSpawns {
-    entries: Vec<SpawnEntry>,
+pub struct MobSpawnList {
+    entries: Vec<MobSpawnEntry>,
     total_weight: i32,
+}
+
+/// The world-generation API uses the same weighted entry representation.
+pub type CreatureSpawns = MobSpawnList;
+
+/// The optional list distinguishes an undefined category from an explicitly
+/// empty category, which removes inherited entries under the overlay modifier.
+#[derive(Clone, Debug, Default)]
+pub struct NaturalMobSpawns {
+    categories: [Option<MobSpawnList>; 8],
+    costs: BTreeMap<ResourceId, MobSpawnCost>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MobSpawnCost {
+    pub energy_budget: f64,
+    pub charge: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct NaturalMobSpawnLayer {
+    overlay: bool,
+    settings: NaturalMobSpawns,
 }
 
 #[derive(Clone, Debug)]
@@ -217,7 +241,18 @@ pub fn load_biome_spawn_attributes(
     Ok(attributes)
 }
 
-impl CreatureSpawns {
+impl MobSpawnEntry {
+    pub fn entity(&self) -> &ResourceId {
+        &self.entity
+    }
+
+    /// NaturalSpawner samples this only after it has chosen an entry.
+    pub fn sample_count(&self, random: &mut LegacyRandom) -> i32 {
+        self.count.sample_legacy(random)
+    }
+}
+
+impl MobSpawnList {
     /// Apply a decoded layer. Overlay replaces only explicitly defined
     /// categories; an explicitly empty creature list removes prior entries.
     pub fn apply(&mut self, layer: CreatureSpawnLayer) {
@@ -230,9 +265,9 @@ impl CreatureSpawns {
         self.total_weight == 0
     }
 
-    /// Java's weighted choice followed by its group-count provider. An empty
-    /// or all-zero list consumes no random values.
-    pub fn choose(&self, random: &mut LegacyRandom) -> Option<(ResourceId, i32)> {
+    /// Java's weighted choice. The caller controls when the selected entry's
+    /// count provider consumes randomness.
+    pub fn choose_entry(&self, random: &mut LegacyRandom) -> Option<&MobSpawnEntry> {
         if self.is_empty() {
             return None;
         }
@@ -240,10 +275,241 @@ impl CreatureSpawns {
         for entry in &self.entries {
             choice -= entry.weight;
             if choice < 0 {
-                return Some((entry.entity.clone(), entry.count.sample_legacy(random)));
+                return Some(entry);
             }
         }
-        unreachable!("validated creature weight sum")
+        unreachable!("validated mob spawn weight sum")
+    }
+
+    /// The generation path chooses an entry and samples its count together.
+    pub fn choose(&self, random: &mut LegacyRandom) -> Option<(ResourceId, i32)> {
+        let entry = self.choose_entry(random)?;
+        Some((entry.entity.clone(), entry.sample_count(random)))
+    }
+}
+
+fn category_index(category: EntityCategory) -> usize {
+    match category {
+        EntityCategory::Monster => 0,
+        EntityCategory::Creature => 1,
+        EntityCategory::Ambient => 2,
+        EntityCategory::Axolotls => 3,
+        EntityCategory::UndergroundWaterCreature => 4,
+        EntityCategory::WaterCreature => 5,
+        EntityCategory::WaterAmbient => 6,
+        EntityCategory::Misc => 7,
+    }
+}
+
+fn spawn_category(name: &str) -> Result<EntityCategory> {
+    Ok(match name {
+        "monster" => EntityCategory::Monster,
+        "creature" => EntityCategory::Creature,
+        "ambient" => EntityCategory::Ambient,
+        "axolotls" => EntityCategory::Axolotls,
+        "underground_water_creature" => EntityCategory::UndergroundWaterCreature,
+        "water_creature" => EntityCategory::WaterCreature,
+        "water_ambient" => EntityCategory::WaterAmbient,
+        "misc" => EntityCategory::Misc,
+        _ => bail!("unknown mob spawn category {name}"),
+    })
+}
+
+/// Resolve the mob-spawn attribute in dimension, full-resolution biome, then
+/// sampled timeline and other caller-supplied layer order.
+pub fn resolve_natural_mob_spawns(
+    dimension: &Value,
+    spawn_biome: &Value,
+    later_layers: &[Value],
+    mut entity_is_misc: impl FnMut(&ResourceId) -> Option<bool>,
+) -> Result<NaturalMobSpawns> {
+    let mut result = NaturalMobSpawns::default();
+    for attributes in [dimension, spawn_biome].into_iter().chain(later_layers) {
+        if let Some(layer) = NaturalMobSpawnLayer::from_attributes(attributes, &mut entity_is_misc)?
+        {
+            result.apply(layer);
+        }
+    }
+    Ok(result)
+}
+
+impl NaturalMobSpawns {
+    pub fn apply(&mut self, layer: NaturalMobSpawnLayer) {
+        if !layer.overlay {
+            *self = layer.settings;
+            return;
+        }
+        for (current, incoming) in self.categories.iter_mut().zip(layer.settings.categories) {
+            if incoming.is_some() {
+                *current = incoming;
+            }
+        }
+        self.costs.extend(layer.settings.costs);
+    }
+
+    /// `None` means the category was not defined; an empty list is still a
+    /// defined category and can override a preceding nonempty one.
+    pub fn category(&self, category: EntityCategory) -> Option<&MobSpawnList> {
+        self.categories[category_index(category)].as_ref()
+    }
+
+    pub fn cost(&self, entity: &ResourceId) -> Option<MobSpawnCost> {
+        self.costs.get(entity).copied()
+    }
+}
+
+fn spawn_attribute(attributes: &Value) -> Result<Option<(bool, &Value)>> {
+    let attributes = attributes
+        .as_object()
+        .context("environment attributes must be an object")?;
+    let mut attribute = None;
+    for (name, value) in attributes {
+        let id = ResourceId::parse(name)?;
+        if id.namespace == "minecraft" && id.path == "gameplay/natural_mob_spawns" {
+            ensure!(
+                attribute.replace(value).is_none(),
+                "duplicate natural mob spawn attribute"
+            );
+        }
+    }
+    let Some(attribute) = attribute else {
+        return Ok(None);
+    };
+    if attribute.get("modifier").is_none() {
+        return Ok(Some((false, attribute)));
+    }
+    let id = ResourceId::parse(
+        attribute
+            .get("modifier")
+            .and_then(Value::as_str)
+            .context("invalid spawn modifier")?,
+    )?;
+    ensure!(id.namespace == "minecraft", "unsupported spawn modifier");
+    let overlay = match id.path.as_str() {
+        "override" => false,
+        "overlay" => true,
+        _ => bail!("unsupported spawn modifier"),
+    };
+    Ok(Some((
+        overlay,
+        attribute
+            .get("argument")
+            .context("missing spawn modifier argument")?,
+    )))
+}
+
+fn spawn_settings_maps(
+    settings: &Value,
+) -> Result<(
+    &serde_json::Map<String, Value>,
+    &serde_json::Map<String, Value>,
+)> {
+    let categories = settings
+        .get("spawns_by_category")
+        .and_then(Value::as_object)
+        .context("missing spawn categories")?;
+    let costs = settings
+        .get("spawn_costs")
+        .and_then(Value::as_object)
+        .context("missing spawn costs")?;
+    Ok((categories, costs))
+}
+
+fn parse_spawn_list(
+    value: &Value,
+    entity_is_misc: &mut impl FnMut(&ResourceId) -> Option<bool>,
+) -> Result<MobSpawnList> {
+    let values = value.as_array().context("mob spawns must be a list")?;
+    let mut list = MobSpawnList::default();
+    for value in values {
+        let name = value
+            .get("type")
+            .and_then(Value::as_str)
+            .context("missing mob type")?;
+        let mut entity = ResourceId::parse(name)?;
+        let misc =
+            entity_is_misc(&entity).with_context(|| format!("unknown entity type {name}"))?;
+        if misc {
+            entity = ResourceId::parse("minecraft:pig")?;
+        }
+        let weight = value
+            .get("weight")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .context("invalid mob spawn weight")?;
+        ensure!(weight >= 0, "negative mob spawn weight");
+        list.total_weight = list
+            .total_weight
+            .checked_add(weight)
+            .context("mob spawn weight overflow")?;
+        let count = IntProvider::parse(value.get("count").context("missing mob count")?, 0)?;
+        list.entries.push(MobSpawnEntry {
+            entity,
+            count,
+            weight,
+        });
+    }
+    Ok(list)
+}
+
+impl NaturalMobSpawnLayer {
+    /// Decode all vanilla categories and cost entries with the active entity
+    /// registry. MISC entries use Java's pig fallback only in spawn lists.
+    pub fn from_attributes(
+        attributes: &Value,
+        mut entity_is_misc: impl FnMut(&ResourceId) -> Option<bool>,
+    ) -> Result<Option<Self>> {
+        let Some((overlay, value)) = spawn_attribute(attributes)? else {
+            return Ok(None);
+        };
+        let (categories, costs) = spawn_settings_maps(value)?;
+        let mut settings = NaturalMobSpawns::default();
+        for (name, value) in categories {
+            let category = spawn_category(name)?;
+            settings.categories[category_index(category)] =
+                Some(parse_spawn_list(value, &mut entity_is_misc)?);
+        }
+        for (name, value) in costs {
+            let entity = ResourceId::parse(name)?;
+            entity_is_misc(&entity).with_context(|| format!("unknown entity type {name}"))?;
+            let energy_budget = value
+                .get("energy_budget")
+                .and_then(Value::as_f64)
+                .context("invalid mob spawn energy budget")?;
+            let charge = value
+                .get("charge")
+                .and_then(Value::as_f64)
+                .context("invalid mob spawn charge")?;
+            ensure!(
+                energy_budget.is_finite() && charge.is_finite(),
+                "mob spawn cost is not finite"
+            );
+            ensure!(
+                settings
+                    .costs
+                    .insert(
+                        entity,
+                        MobSpawnCost {
+                            energy_budget,
+                            charge,
+                        }
+                    )
+                    .is_none(),
+                "duplicate mob spawn cost"
+            );
+        }
+        Ok(Some(Self { overlay, settings }))
+    }
+
+    pub fn load_biome(
+        provider: &mut impl ResourceProvider,
+        biome: &ResourceId,
+        entity_is_misc: impl FnMut(&ResourceId) -> Option<bool>,
+    ) -> Result<Option<Self>> {
+        Self::from_attributes(
+            &load_biome_spawn_attributes(provider, biome)?,
+            entity_is_misc,
+        )
     }
 }
 
@@ -255,90 +521,13 @@ impl CreatureSpawnLayer {
         attributes: &Value,
         mut entity_is_misc: impl FnMut(&ResourceId) -> Option<bool>,
     ) -> Result<Option<Self>> {
-        let attributes = attributes
-            .as_object()
-            .context("environment attributes must be an object")?;
-        let mut attribute = None;
-        for (name, value) in attributes {
-            let id = ResourceId::parse(name)?;
-            if id.namespace == "minecraft" && id.path == "gameplay/natural_mob_spawns" {
-                ensure!(
-                    attribute.replace(value).is_none(),
-                    "duplicate natural mob spawn attribute"
-                );
-            }
-        }
-        let Some(attribute) = attribute else {
+        let Some((overlay, settings)) = spawn_attribute(attributes)? else {
             return Ok(None);
         };
-        let (overlay, settings) = if attribute.get("modifier").is_some() {
-            let id = ResourceId::parse(
-                attribute
-                    .get("modifier")
-                    .and_then(Value::as_str)
-                    .context("invalid spawn modifier")?,
-            )?;
-            ensure!(id.namespace == "minecraft", "unsupported spawn modifier");
-            let overlay = match id.path.as_str() {
-                "override" => false,
-                "overlay" => true,
-                _ => bail!("unsupported spawn modifier"),
-            };
-            (
-                overlay,
-                attribute
-                    .get("argument")
-                    .context("missing spawn modifier argument")?,
-            )
-        } else {
-            (false, attribute)
-        };
-        let categories = settings
-            .get("spawns_by_category")
-            .and_then(Value::as_object)
-            .context("missing spawn categories")?;
-        settings
-            .get("spawn_costs")
-            .and_then(Value::as_object)
-            .context("missing spawn costs")?;
+        let (categories, _) = spawn_settings_maps(settings)?;
         let creatures = categories
             .get("creature")
-            .map(|value| {
-                let values = value.as_array().context("creature spawns must be a list")?;
-                let mut list = CreatureSpawns::default();
-                for value in values {
-                    let name = value
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .context("missing creature type")?;
-                    let mut entity = ResourceId::parse(name)?;
-                    let misc = entity_is_misc(&entity)
-                        .with_context(|| format!("unknown entity type {name}"))?;
-                    if misc {
-                        entity = ResourceId::parse("minecraft:pig")?;
-                    }
-                    let weight = value
-                        .get("weight")
-                        .and_then(Value::as_i64)
-                        .and_then(|v| i32::try_from(v).ok())
-                        .context("invalid creature weight")?;
-                    ensure!(weight >= 0, "negative creature weight");
-                    list.total_weight = list
-                        .total_weight
-                        .checked_add(weight)
-                        .context("creature weight overflow")?;
-                    let count = IntProvider::parse(
-                        value.get("count").context("missing creature count")?,
-                        0,
-                    )?;
-                    list.entries.push(SpawnEntry {
-                        entity,
-                        count,
-                        weight,
-                    });
-                }
-                Ok::<_, anyhow::Error>(list)
-            })
+            .map(|value| parse_spawn_list(value, &mut entity_is_misc))
             .transpose()?;
         Ok(Some(Self { overlay, creatures }))
     }
@@ -414,6 +603,97 @@ mod tests {
         }
         let attrs = json!({"gameplay/natural_mob_spawns":settings(Some(json!([{"type":"example:unknown","weight":1,"count":1}])))});
         assert!(CreatureSpawnLayer::from_attributes(&attrs, |_| None).is_err());
+    }
+
+    #[test]
+    fn natural_layers_keep_undefined_categories_and_overlay_costs() {
+        let base = json!({"gameplay/natural_mob_spawns": {
+            "spawns_by_category": {
+                "monster": [{"type":"minecraft:zombie","weight":3,"count":2}],
+                "creature": [{"type":"minecraft:pig","weight":1,"count":4}]
+            },
+            "spawn_costs": {
+                "minecraft:zombie": {"energy_budget":1.5,"charge":0.25},
+                "minecraft:pig": {"energy_budget":2.0,"charge":0.5}
+            }
+        }});
+        let overlay = json!({"gameplay/natural_mob_spawns": {
+            "modifier":"overlay", "argument": {
+                "spawns_by_category": {"monster":[]},
+                "spawn_costs": {"minecraft:pig":{"energy_budget":3.0,"charge":0.75}}
+            }
+        }});
+        let mut settings = resolve_natural_mob_spawns(&base, &overlay, &[], |_| Some(false))
+            .expect("natural layers should resolve");
+        assert!(
+            settings
+                .category(EntityCategory::Monster)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(settings.category(EntityCategory::Ambient).is_none());
+        let mut random = LegacyRandom::new(42);
+        let entry = settings
+            .category(EntityCategory::Creature)
+            .unwrap()
+            .choose_entry(&mut random)
+            .unwrap();
+        assert_eq!(entry.entity(), &ResourceId::parse("minecraft:pig").unwrap());
+        assert_eq!(entry.sample_count(&mut random), 4);
+        assert_eq!(
+            settings.cost(&ResourceId::parse("minecraft:zombie").unwrap()),
+            Some(MobSpawnCost {
+                energy_budget: 1.5,
+                charge: 0.25
+            })
+        );
+        assert_eq!(
+            settings.cost(&ResourceId::parse("minecraft:pig").unwrap()),
+            Some(MobSpawnCost {
+                energy_budget: 3.0,
+                charge: 0.75
+            })
+        );
+        let reset = NaturalMobSpawnLayer::from_attributes(
+            &json!({"gameplay/natural_mob_spawns": {
+                "spawns_by_category":{}, "spawn_costs":{}
+            }}),
+            |_| Some(false),
+        )
+        .unwrap()
+        .unwrap();
+        settings.apply(reset);
+        assert!(settings.category(EntityCategory::Creature).is_none());
+        assert!(
+            settings
+                .cost(&ResourceId::parse("minecraft:zombie").unwrap())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn natural_layers_reject_ambiguous_or_unknown_spawn_data() {
+        for bad in [
+            json!({"spawns_by_category":{"unknown":[]},"spawn_costs":{}}),
+            json!({"spawns_by_category":{},"spawn_costs":{"minecraft:pig":{"charge":1}}}),
+            json!({"spawns_by_category":{},"spawn_costs":{
+                "pig":{"energy_budget":1,"charge":1},
+                "minecraft:pig":{"energy_budget":2,"charge":2}
+            }}),
+        ] {
+            assert!(
+                NaturalMobSpawnLayer::from_attributes(
+                    &json!({"gameplay/natural_mob_spawns":bad}),
+                    |_| Some(false)
+                )
+                .is_err()
+            );
+        }
+        let unknown = json!({"gameplay/natural_mob_spawns": {
+            "spawns_by_category":{"monster":[{"type":"example:unknown","weight":1,"count":1}]},
+            "spawn_costs":{}
+        }});
+        assert!(NaturalMobSpawnLayer::from_attributes(&unknown, |_| None).is_err());
     }
 
     #[test]

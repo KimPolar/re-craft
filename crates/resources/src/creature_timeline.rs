@@ -4,7 +4,9 @@ use serde_json::{Value, json};
 
 use crate::{
     fluid_environment::dimension_timelines_from_definition,
-    mob_spawns::{CreatureSpawnLayer, resolve_creature_spawns},
+    mob_spawns::{
+        CreatureSpawnLayer, NaturalMobSpawns, resolve_creature_spawns, resolve_natural_mob_spawns,
+    },
     packs::{ResourceId, ResourceProvider},
 };
 
@@ -123,6 +125,23 @@ impl CreatureSpawnEnvironment {
 
     pub fn dimension_attributes(&self) -> &Value {
         &self.dimension_attributes
+    }
+
+    /// Resolve every natural-spawn category and cost at the current clocks.
+    /// The caller supplies the active full-resolution biome attributes.
+    pub fn resolve_natural_spawns(
+        &self,
+        spawn_biome: &Value,
+        clock_ticks: impl FnMut(&ResourceId) -> Option<i64>,
+        entity_is_misc: impl FnMut(&ResourceId) -> Option<bool>,
+    ) -> Result<NaturalMobSpawns> {
+        let layers = self.sample_layers(clock_ticks)?;
+        resolve_natural_mob_spawns(
+            &self.dimension_attributes,
+            spawn_biome,
+            &layers,
+            entity_is_misc,
+        )
     }
 
     /// Evaluate each relevant track in dimension order. Missing clock values

@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use native_persistence::nbt::{JavaString, Tag};
 use native_session::worldgen::{CarvedTerrainWorld, schedule::GenerationStage};
 use native_world::loaded::{BlockState, ChunkPos, World};
 use serde_json::Value;
@@ -80,6 +81,7 @@ fn independent_warped_forest_decoration_matches_java() -> Result<()> {
         Some("minecraft:warped_stem"),
         None,
     )
+    .map(|_| ())
 }
 
 #[test]
@@ -173,6 +175,34 @@ fn independent_end_platform_decoration_matches_java() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and a Java 25 JDK"]
+fn independent_end_spike_decoration_matches_java() -> Result<()> {
+    let (game, java, temp, classpath) = prepare_java()?;
+    for seed in [0, 42, -1, 2] {
+        let count = compare(
+            &game,
+            &java,
+            temp.path(),
+            &classpath,
+            END,
+            seed,
+            ChunkPos { x: 2, z: 0 },
+            Some(if seed == 2 {
+                "minecraft:iron_bars"
+            } else {
+                "minecraft:obsidian"
+            }),
+            Some(("minecraft:the_end", 64)),
+        )?;
+        ensure!(
+            count == 1,
+            "expected one End crystal for seed {seed}, found {count}"
+        );
+    }
+    Ok(())
+}
+
 fn run(command: &mut Command) -> Result<String> {
     let output = command.output().context("start Java oracle")?;
     ensure!(
@@ -190,6 +220,47 @@ fn key(state: &BlockState) -> String {
         key.push_str(&format!("{name}={value};"));
     }
     key
+}
+
+fn compare_generated_entity(actual: &Tag, expected: &Tag) -> Result<()> {
+    let (Tag::Compound(actual), Tag::Compound(expected)) = (actual, expected) else {
+        anyhow::bail!("generated entity is not a compound");
+    };
+    let uuid = actual
+        .iter()
+        .find(|(name, _)| name.matches("UUID"))
+        .context("generated entity UUID is missing")?;
+    let Tag::IntArray(uuid) = &uuid.1 else {
+        anyhow::bail!("generated entity UUID is invalid");
+    };
+    ensure!(
+        uuid.len() == 4
+            && (uuid[1] as u32) & 0x0000_f000 == 0x0000_4000
+            && (uuid[2] as u32) & 0xc000_0000 == 0x8000_0000,
+        "generated entity UUID is not version 4"
+    );
+    ensure!(
+        actual.len() == expected.len() + 1,
+        "generated entity field count differs"
+    );
+    for (name, expected) in expected {
+        let actual = &actual
+            .iter()
+            .find(|(key, _)| key == name)
+            .with_context(|| {
+                format!(
+                    "generated entity field {} is missing",
+                    name.to_string_lossy()
+                )
+            })?
+            .1;
+        ensure!(
+            actual.exact_eq(expected),
+            "generated entity field {} differs: {actual:?} versus {expected:?}",
+            name.to_string_lossy()
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -528,7 +599,7 @@ fn compare(
     center: ChunkPos,
     expected: Option<&str>,
     expected_biome: Option<(&str, i32)>,
-) -> Result<()> {
+) -> Result<usize> {
     let (mut batch, mut resources, mut classify, mut resolve) = prepare(FreshGenerationSettings {
         minecraft_dir: game.to_path_buf(),
         preset: "minecraft:normal".into(),
@@ -615,7 +686,7 @@ fn compare(
         "{} seed {seed} chunk {center:?}: compared 9 chunks before and after one feature pass; changed {changed} blocks",
         dimension.native
     );
-    Ok(())
+    Ok(terrain.recorded_generated_entities(center)?.len())
 }
 
 fn run_java(
@@ -693,6 +764,7 @@ fn compare_output(
     let mut biome_rows = BTreeSet::new();
     let mut mark_rows = BTreeSet::new();
     let mut ticks = BTreeMap::<(usize, ChunkPos, bool), Vec<(String, [i32; 3], i32, i32)>>::new();
+    let mut entities = BTreeMap::<(usize, ChunkPos), Vec<Tag>>::new();
     let mut mismatches = [0usize; 2];
     let mut examples = Vec::new();
     let mut in_result = false;
@@ -900,6 +972,28 @@ fn compare_output(
                     priority,
                 ));
             }
+            Some("E") => {
+                let phase = match parts.next() {
+                    Some("before") => 0,
+                    Some("after") => 1,
+                    _ => anyhow::bail!("invalid entity phase"),
+                };
+                if phase == 0 && before.is_none() {
+                    continue;
+                }
+                let pos = ChunkPos {
+                    x: parts.next().context("entity chunk x")?.parse()?,
+                    z: parts.next().context("entity chunk z")?.parse()?,
+                };
+                ensure!(
+                    postprocessing.contains_key(&(phase, pos)),
+                    "unexpected entity chunk"
+                );
+                let value = parts.next().context("entity NBT")?;
+                ensure!(parts.next().is_none(), "invalid entity NBT");
+                let value = native_persistence::snbt::parse_compound(&JavaString::from(value))?;
+                entities.entry((phase, pos)).or_default().push(value);
+            }
             _ => anyhow::bail!("unexpected oracle result: {line}"),
         }
     }
@@ -954,9 +1048,23 @@ fn compare_output(
                     ticks.remove(&(phase, pos, true)).unwrap_or_default() == fluids,
                     "fluid ticks differ in phase {phase} chunk {pos:?}"
                 );
+                let expected = entities.remove(&(phase, pos)).unwrap_or_default();
+                if phase == 0 {
+                    ensure!(expected.is_empty(), "unexpected terrain-stage entities");
+                } else {
+                    let actual = terrain.recorded_generated_entities(pos)?;
+                    ensure!(
+                        actual.len() == expected.len(),
+                        "entity count differs in chunk {pos:?}"
+                    );
+                    for (actual, expected) in actual.iter().zip(&expected) {
+                        compare_generated_entity(actual, expected)?;
+                    }
+                }
             }
         }
     }
     ensure!(ticks.is_empty(), "extra ticks");
+    ensure!(entities.is_empty(), "extra entities");
     Ok(())
 }

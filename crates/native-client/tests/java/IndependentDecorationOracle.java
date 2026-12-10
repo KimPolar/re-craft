@@ -18,6 +18,8 @@ import net.minecraft.server.packs.repository.ServerPacksSource;
 import net.minecraft.tags.TagLoader;
 import net.minecraft.world.level.validation.DirectoryValidator;
 import net.minecraft.world.flag.FeatureFlags;
+import net.minecraft.world.flag.FeatureFlagSet;
+import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.level.*;
 import net.minecraft.world.level.biome.*;
 import net.minecraft.world.level.block.*;
@@ -39,6 +41,13 @@ import net.minecraft.world.ticks.WorldGenTickAccess;
  * does not start a server, place structures, or claim complete world support.
  */
 public class IndependentDecorationOracle {
+    static class OracleLevel extends ServerLevel {
+        RegistryAccess registries;
+        OracleLevel() { super(null, null, null, null, null, null, false, 0L, List.of(), false); }
+        @Override public FeatureFlagSet enabledFeatures() { return FeatureFlags.DEFAULT_FLAGS; }
+        @Override public int getNextEntityId() { return 1; }
+        @Override public RegistryAccess registryAccess() { return registries; }
+    }
     static final IdentityHashMap<BlockState, Integer> palette = new IdentityHashMap<>();
     // These inherited implementations only derive height, block, or tick
     // operations from the explicitly handled world callbacks below.
@@ -55,7 +64,13 @@ public class IndependentDecorationOracle {
         return method;
     }
     static void setField(Object owner, String name, Object value) throws ReflectiveOperationException {
-        var field = owner.getClass().getDeclaredField(name);
+        Class<?> type = owner.getClass();
+        java.lang.reflect.Field field = null;
+        while (type != null && field == null) {
+            try { field = type.getDeclaredField(name); }
+            catch (NoSuchFieldException ignored) { type = type.getSuperclass(); }
+        }
+        if (field == null) throw new NoSuchFieldException(name);
         field.setAccessible(true);
         field.set(owner, value);
     }
@@ -132,6 +147,11 @@ public class IndependentDecorationOracle {
                 output.printf("T %s %d %d F %s %d %d %d %d %d%n", phase, c.getPos().x(), c.getPos().z(),
                         BuiltInRegistries.FLUID.getKey(tick.type()), p.getX(), p.getY(), p.getZ(), tick.delay(), tick.priority().getValue());
             }
+            for (var entity : c.getEntities()) {
+                var comparable = entity.copy();
+                comparable.remove("UUID");
+                output.printf("E %s %d %d %s%n", phase, c.getPos().x(), c.getPos().z(), comparable);
+            }
         }
     }
     public static void main(String[] args) throws Exception {
@@ -187,7 +207,8 @@ public class IndependentDecorationOracle {
             var unsafeField = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
             unsafeField.setAccessible(true);
             var unsafe = (sun.misc.Unsafe) unsafeField.get(null);
-            var level = (ServerLevel) unsafe.allocateInstance(ServerLevel.class);
+            var level = (OracleLevel) unsafe.allocateInstance(OracleLevel.class);
+            level.registries = access;
             var chunkSource = (ServerChunkCache) unsafe.allocateInstance(ServerChunkCache.class);
             var chunkMap = (ChunkMap) unsafe.allocateInstance(ChunkMap.class);
             setField(chunkMap, "worldGenContext", new WorldGenContext(level, generator, null, null, null, null));
@@ -313,6 +334,13 @@ public class IndependentDecorationOracle {
                         }
                         return true;
                     case "setCurrentlyGenerating": return null;
+                    case "addFreshEntity":
+                        if (!(a[0] instanceof EndCrystal crystal))
+                            throw new UnsupportedOperationException("unsupported generated entity " + a[0]);
+                        var destination = chunks.get(chunk(crystal.blockPosition()));
+                        if (destination == null) throw new AssertionError("missing crystal chunk");
+                        destination.addEntity(crystal);
+                        return true;
                     case "isClientSide": return false;
                     default:
                         if (m.isDefault() && supportedDefaults.contains(m.getName()))

@@ -34,6 +34,7 @@ pub mod drowned_spawn;
 pub mod enchantment_provider;
 pub mod enchantment_selection;
 pub mod enchantments;
+pub mod end_island_feature;
 pub mod entity_category;
 pub mod entity_collision;
 pub mod feature_order;

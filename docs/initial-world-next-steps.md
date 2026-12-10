@@ -101,6 +101,21 @@ Java와 Rust가 지형을 각각 생성한 뒤 한 번의 장식 단계를 수�
 비교했다. Java와 Rust는 바이옴·장식 순서만 공유하고 지형과 장식을 각각 생성했으며,
 조명 전파와 구조물은 이 검사에 포함되지 않는다.
 
+엔드의 작은 섬은 반지름과 층별 감소량을 Java와 같은 단정밀도 계산 및 난수
+순서로 처리한다. 높이와 쓰기 제한을 바꾼 336조건에서 Java의 블록 쓰기 순서,
+반환값과 다음 난수 값을 비교했다. 생성 청크에서는 높이 맵을 갱신하고 확인되지
+않은 블록 효과나 이미 변환된 청크의 쓰기는 중단한다. 시드 `0`의 `(65, -65)`와
+시드 `-1`의 `(65, -94)`는 Java와 Rust가 지형을 각각 생성한 뒤 장식 전후의 주변
+9개 청크를 비교했다. 각 조건에서 블록 589,824개, 바이옴 9,216개, 후처리 표시와
+예약 틱이 일치했으며 섬 생성으로 각각 535개와 539개 블록이 바뀌었다. 구조물은
+껐고 조명 전파는 비교하지 않았다. 이 검사는 엔드 기둥과 발판, 관문, 후렴과,
+드래곤, 실제 게임 저장·재열기를 검증하지 않는다.
+
+```powershell
+cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_end_island -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_small_end_island_decoration_matches_java -j 2 -- --ignored --nocapture
+```
+
 `count_on_every_layer`는 `MOTION_BLOCKING` 높이부터 아래로 내려가 공기·물·용암
 아래의 비어 있지 않은 바닥을 찾으며 기반암은 제외한다. 각 시도의 반복 조건에서
 개수 공급자를 다시 표본하며, 한 층에서 위치를 하나도 찾지 못하면 탐색을 끝낸다.

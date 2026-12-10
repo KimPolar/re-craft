@@ -164,6 +164,19 @@ fn properties(state: &BlockState) -> Option<(u8, u8)> {
         }
         "minecraft:soul_fire" if state.properties.is_empty() => (0, 10),
         "minecraft:end_gateway" if state.properties.is_empty() => (1, 15),
+        "minecraft:chorus_plant"
+            if state.properties.len() == 6
+                && ["down", "up", "north", "east", "south", "west"]
+                    .iter()
+                    .all(|name| boolean(name).is_some()) =>
+        {
+            (1, 0)
+        }
+        "minecraft:chorus_flower"
+            if state.properties.len() == 1 && bounded("age", 5).is_some() =>
+        {
+            (1, 0)
+        }
         "minecraft:weeping_vines" | "minecraft:twisting_vines"
             if state.properties.len() == 1 && bounded("age", 25).is_some() =>
         {
@@ -997,6 +1010,8 @@ pub fn skips_light_check_for_edit(a: &BlockState, b: &BlockState) -> Option<bool
                 | "minecraft:iron_chain"
                 | "minecraft:iron_bars"
                 | "minecraft:end_gateway"
+                | "minecraft:chorus_plant"
+                | "minecraft:chorus_flower"
                 | "minecraft:torch"
                 | "minecraft:wall_torch"
                 | "minecraft:soul_torch"

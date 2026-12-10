@@ -163,6 +163,7 @@ fn properties(state: &BlockState) -> Option<(u8, u8)> {
             (0, 15)
         }
         "minecraft:soul_fire" if state.properties.is_empty() => (0, 10),
+        "minecraft:end_gateway" if state.properties.is_empty() => (1, 15),
         "minecraft:weeping_vines" | "minecraft:twisting_vines"
             if state.properties.len() == 1 && bounded("age", 25).is_some() =>
         {
@@ -995,6 +996,7 @@ pub fn skips_light_check_for_edit(a: &BlockState, b: &BlockState) -> Option<bool
                 | "minecraft:suspicious_gravel"
                 | "minecraft:iron_chain"
                 | "minecraft:iron_bars"
+                | "minecraft:end_gateway"
                 | "minecraft:torch"
                 | "minecraft:wall_torch"
                 | "minecraft:soul_torch"

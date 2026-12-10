@@ -74,6 +74,28 @@ fn independent_warped_forest_decoration_matches_java() -> Result<()> {
     )
 }
 
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and a Java 25 JDK"]
+fn independent_soul_valley_decoration_matches_java() -> Result<()> {
+    let (game, java, temp, classpath) = prepare_java()?;
+    for (seed, center, expected) in [
+        (0, ChunkPos { x: -5, z: 4 }, None),
+        (0, ChunkPos { x: -9, z: 1 }, Some("minecraft:basalt")),
+        (-1, ChunkPos { x: -8, z: -8 }, None),
+    ] {
+        compare(
+            &game,
+            &java,
+            temp.path(),
+            &classpath,
+            NETHER,
+            seed,
+            center,
+            expected,
+        )?;
+    }
+    Ok(())
+}
 
 fn run(command: &mut Command) -> Result<String> {
     let output = command.output().context("start Java oracle")?;
@@ -464,10 +486,11 @@ fn compare(
         for x in (center.x - 1) * 16..(center.x + 2) * 16 {
             for y in dimension.min_y..dimension.min_y + dimension.height {
                 let block = after.block(x, y, z);
-                changed += usize::from(before.block(x, y, z) != block);
+                let block_changed = before.block(x, y, z) != block;
+                changed += usize::from(block_changed);
                 if !expected_found {
-                    expected_found =
-                        block.is_some_and(|block| Some(block.name.as_str()) == expected);
+                    expected_found = block_changed
+                        && block.is_some_and(|block| Some(block.name.as_str()) == expected);
                 }
             }
         }

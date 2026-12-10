@@ -68059,6 +68059,8 @@ pub(crate) mod tests {
             player,
         )
         .unwrap();
+        // This chest fixture has no weather, biome, or heightmap data.
+        session.set_random_tick_speed(0);
         session.set_falling_fire_tag(Arc::new(BTreeSet::new()));
         session.set_bounce_suppression_tag(Arc::new(BTreeSet::new()));
         session.set_farmland_maintainers(Arc::new(BTreeSet::new()));
@@ -71381,6 +71383,12 @@ pub(crate) mod tests {
         };
         use native_world::loaded::SavedBlockEntities;
         let (mut session, source_world, position, chunk) = saved_chest_fixture();
+        // Exercise a seed whose first precipitation draw would otherwise
+        // require climate data absent from this inventory fixture.
+        let seed = (0..1_000)
+            .find(|&seed| native_core::random::LegacyRandom::new(seed).next_int_bound(48) == Some(0))
+            .unwrap();
+        session.level_random = native_core::random::LegacyRandom::new(seed);
         let player = nbt::NamedTag {
             name: "".into(),
             value: Tag::Compound(vec![

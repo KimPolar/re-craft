@@ -122,24 +122,34 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin nativ
 공간을 바닐라 순서대로 만들며, Java와 324조건에서 블록 읽기·쓰기와 난수 상태를
 비교했다. 생성 청크 연결 후에는 높이와 쓰기 경계를 바꾼 8조건에서 Java
 `ProtoChunk`의 블록 3,200개와 네 종류 높이 맵 값 800개를 비교했다. 미지원 블록
-효과와 이미 변환된 청크의 쓰기는 롤백한다. 이는 합성 청크의 발판 검사이며,
-실제 엔드 생성에서 발판보다 먼저 실행되는 엔드 기둥과 엔드 수정, 조명 전파,
-플레이어 이동 및 월드 왕복까지 확인한 것은 아니다.
+효과와 이미 변환된 청크의 쓰기는 롤백한다. 구조물을 끈 엔드 시드 `0`과 `42`의
+`(6, 0)`에서는 Java와 Rust가 지형을 각각 생성한 다음 주변 9개 청크의 장식 전후
+블록 589,824개와 바이옴 9,216개, 후처리 표시와 예약 틱을 비교했다. 발판 단계에서
+바뀐 블록은 각각 85개와 25개였다. 이 청크에는 엔드 기둥이 선택되지 않았으며,
+엔드 수정, 조명 전파, 플레이어 이동 및 월드 왕복은 비교하지 않았다.
 
 ```powershell
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_fixed_placement -j 2 -- --include-ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_end_platform -j 2 -- --include-ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib end_platform -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_end_platform_decoration_matches_java -j 2 -- --ignored --nocapture
 ```
 
 엔드 기둥의 시드별 배치는 월드 시드에서 16비트 키를 만든 다음 별도의 Java
 구형 난수로 열 개의 기둥을 섞는다. 좌표·반경·높이·철창 여부와 각 기둥이 속한
 청크의 경계를 Java 26.3과 2,054개 시드에서 비교했다. 위치 계산은 고정 배열을
-사용해 힙 할당을 하지 않는다. 이 단계는 배치 정보만 계산하며 실제 흑요석 기둥,
-철창, 엔드 수정과 드래곤 생성은 아직 구현하거나 검증한 것으로 취급하지 않는다.
+사용해 힙 할당을 하지 않는다. 별도의 기둥 생성 알고리즘은 흑요석과 철창의 쓰기,
+수정의 위치·방향·빔 대상, 불과 난수 순서를 Java 48조건에서 비교했다. 엔티티
+생성이 비활성화되거나 추가가 거절되는 경우도 포함한다. 사용자 설정의 기본값과
+지원되는 정수 범위 처리도 Java 코덱과 비교했다. 소수형 숫자는 현재 중단한다.
+기둥이 선택되지 않은 청크는 난수를 소비하지 않고 통과하며, 기둥이 선택된 청크는
+실제 엔드 수정과 블록 효과의 저장 연결이 검증될 때까지 중단한다. 드래곤 생성과
+실제 게임 저장·재열기도 아직 확인되지 않았다.
 
 ```powershell
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_end_spike_layout -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_end_spike_feature -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_end_spike_config -j 2 -- --include-ignored --nocapture
 ```
 
 `count_on_every_layer`는 `MOTION_BLOCKING` 높이부터 아래로 내려가 공기·물·용암

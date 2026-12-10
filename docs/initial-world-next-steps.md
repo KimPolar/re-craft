@@ -116,6 +116,22 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test v
 cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_small_end_island_decoration_matches_java -j 2 -- --ignored --nocapture
 ```
 
+엔드 진입 발판의 고정 좌표 배치는 같은 청크의 좌표만 원래 순서와 중복을
+보존한다. 음수 좌표와 정수 범위 경계, 다른 배치 수정자와 난수 소비를 포함한
+180조건을 Java `FeaturePlacer`와 비교했다. 발판 기능은 흑요석 5×5 바닥과 위의
+공간을 바닐라 순서대로 만들며, Java와 324조건에서 블록 읽기·쓰기와 난수 상태를
+비교했다. 생성 청크 연결 후에는 높이와 쓰기 경계를 바꾼 8조건에서 Java
+`ProtoChunk`의 블록 3,200개와 네 종류 높이 맵 값 800개를 비교했다. 미지원 블록
+효과와 이미 변환된 청크의 쓰기는 롤백한다. 이는 합성 청크의 발판 검사이며,
+실제 엔드 생성에서 발판보다 먼저 실행되는 엔드 기둥과 엔드 수정, 조명 전파,
+플레이어 이동 및 월드 왕복까지 확인한 것은 아니다.
+
+```powershell
+cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_fixed_placement -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_end_platform -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib end_platform -j 2 -- --include-ignored --nocapture
+```
+
 `count_on_every_layer`는 `MOTION_BLOCKING` 높이부터 아래로 내려가 공기·물·용암
 아래의 비어 있지 않은 바닥을 찾으며 기반암은 제외한다. 각 시도의 반복 조건에서
 개수 공급자를 다시 표본하며, 한 층에서 위치를 하나도 찾지 못하면 탐색을 끝낸다.

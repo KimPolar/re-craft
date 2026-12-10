@@ -9,6 +9,9 @@ import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.resources.*;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.ServerChunkCache;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.packs.PackType;
 import net.minecraft.server.packs.resources.MultiPackResourceManager;
 import net.minecraft.server.packs.repository.ServerPacksSource;
@@ -21,6 +24,7 @@ import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.*;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.chunk.status.WorldGenContext;
 import net.minecraft.world.level.dimension.LevelStem;
 import net.minecraft.world.level.levelgen.*;
 import net.minecraft.world.level.levelgen.blending.Blender;
@@ -49,6 +53,11 @@ public class IndependentDecorationOracle {
                 .filter(candidate -> candidate.getName().equals(name)).findFirst().orElseThrow();
         method.setAccessible(true);
         return method;
+    }
+    static void setField(Object owner, String name, Object value) throws ReflectiveOperationException {
+        var field = owner.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        field.set(owner, value);
     }
     static <T> Registry<T> copyRegistry(HolderLookup.Provider lookup, ResourceKey<? extends Registry<T>> key) {
         var result = new MappedRegistry<T>(key, Lifecycle.stable());
@@ -172,6 +181,18 @@ public class IndependentDecorationOracle {
             var stem = WorldPresets.createNormalWorldDimensions(lookup).get(dimension).orElseThrow();
             var generator = (NoiseBasedChunkGenerator) stem.generator();
             var settings = generator.generatorSettings().value();
+            // HeightRangePredicate obtains the generator through
+            // WorldGenLevel.getLevel().getChunkSource().getGenerator(). This
+            // minimal chain supports only that query; it does not start a server.
+            var unsafeField = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+            unsafeField.setAccessible(true);
+            var unsafe = (sun.misc.Unsafe) unsafeField.get(null);
+            var level = (ServerLevel) unsafe.allocateInstance(ServerLevel.class);
+            var chunkSource = (ServerChunkCache) unsafe.allocateInstance(ServerChunkCache.class);
+            var chunkMap = (ChunkMap) unsafe.allocateInstance(ChunkMap.class);
+            setField(chunkMap, "worldGenContext", new WorldGenContext(level, generator, null, null, null, null));
+            setField(chunkSource, "chunkMap", chunkMap);
+            setField(level, "chunkSource", chunkSource);
             var random = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), seed, settings);
             var resolver = generator.getBiomeSource().createUncachedResolver(random);
             var plains = lookup.lookupOrThrow(Registries.BIOME).getOrThrow(Biomes.PLAINS);
@@ -225,6 +246,7 @@ public class IndependentDecorationOracle {
                     new Class<?>[]{WorldGenLevel.class}, (p, m, a) -> {
                 switch (m.getName()) {
                     case "getSeed": return seed;
+                    case "getLevel": return level;
                     case "getSeaLevel": return settings.seaLevel();
                     case "getRandom": return regionRandom[0];
                     case "getGameTime": return 0L;

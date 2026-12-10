@@ -53,6 +53,7 @@ fn independent_crimson_forest_decoration_matches_java() -> Result<()> {
             seed,
             center,
             Some("minecraft:crimson_stem"),
+            None,
         )?;
     }
     Ok(())
@@ -71,6 +72,7 @@ fn independent_warped_forest_decoration_matches_java() -> Result<()> {
         0,
         ChunkPos { x: 16, z: 15 },
         Some("minecraft:warped_stem"),
+        None,
     )
 }
 
@@ -92,6 +94,31 @@ fn independent_soul_valley_decoration_matches_java() -> Result<()> {
             seed,
             center,
             expected,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and a Java 25 JDK"]
+fn independent_basalt_deltas_decoration_matches_java() -> Result<()> {
+    let (game, java, temp, classpath) = prepare_java()?;
+    for (seed, center) in [
+        (0, ChunkPos { x: -40, z: 32 }),
+        (42, ChunkPos { x: -40, z: -16 }),
+        (-1, ChunkPos { x: -25, z: 28 }),
+    ] {
+        compare(
+            &game,
+            &java,
+            temp.path(),
+            &classpath,
+            NETHER,
+            seed,
+            center,
+            Some("minecraft:basalt"),
+            Some(("minecraft:basalt_deltas", 64)),
         )?;
     }
     Ok(())
@@ -133,6 +160,7 @@ fn independent_terrain_and_single_decoration_match_java() -> Result<()> {
             OVERWORLD,
             seed,
             center,
+            None,
             None,
         )?;
     }
@@ -188,6 +216,7 @@ fn independent_nether_decoration_matches_java() -> Result<()> {
             seed,
             center,
             expected,
+            None,
         )?;
     }
     Ok(())
@@ -424,6 +453,7 @@ fn compare(
     seed: i64,
     center: ChunkPos,
     expected: Option<&str>,
+    expected_biome: Option<(&str, i32)>,
 ) -> Result<()> {
     let (mut batch, mut resources, mut classify, mut resolve) = prepare(FreshGenerationSettings {
         minecraft_dir: game.to_path_buf(),
@@ -458,6 +488,13 @@ fn compare(
     );
     let after = batch.snapshot().context("decorated snapshot missing")?;
     ensure!(batch.is_complete(), "more generation work remains");
+    if let Some((biome, y)) = expected_biome {
+        let actual = after.biome(center.x * 16 + 8, y, center.z * 16 + 8);
+        ensure!(
+            actual == Some(biome),
+            "center biome at Y={y} was {actual:?}, expected {biome}"
+        );
+    }
     let (_, _, terrain, _) = batch.into_parts()?;
     let terrain = terrain.context("generated terrain missing")?;
     let java_output = run_java(

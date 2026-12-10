@@ -6,6 +6,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.flag.FeatureFlags;
 import net.minecraft.world.level.Level;
@@ -21,6 +22,8 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.level.material.Fluids;
 
 public class PrecipitationRainOracle {
     static class World extends ServerLevel {
@@ -28,13 +31,15 @@ public class PrecipitationRainOracle {
         BlockState surface;
         GameRules rules;
         int writes;
+        int brightness;
         World() { super(null, null, null, null, null, null, false, 0, List.of(), false); }
         @Override public BlockPos getHeightmapPos(Heightmap.Types type, BlockPos pos) { return new BlockPos(pos.getX(), 1, pos.getZ()); }
         @Override public Holder<Biome> getBiome(BlockPos pos) { return biome; }
         @Override public BlockState getBlockState(BlockPos pos) { return pos.getY() == 0 ? surface : Blocks.AIR.defaultBlockState(); }
+        @Override public FluidState getFluidState(BlockPos pos) { return getBlockState(pos).getFluidState(); }
         @Override public int getSeaLevel() { return 63; }
         @Override public boolean isInsideBuildHeight(int y) { return y >= 0 && y < 32; }
-        @Override public int getBrightness(LightLayer layer, BlockPos pos) { return 10; }
+        @Override public int getBrightness(LightLayer layer, BlockPos pos) { return brightness; }
         @Override public boolean isRaining() { return true; }
         @Override public GameRules getGameRules() { return rules; }
         @Override public boolean setBlockAndUpdate(BlockPos pos, BlockState state) { writes++; return true; }
@@ -49,20 +54,25 @@ public class PrecipitationRainOracle {
         world.rules = new GameRules(FeatureFlags.DEFAULT_FLAGS);
         var randomField = Level.class.getDeclaredField("random");
         randomField.setAccessible(true);
+        var bind = Holder.Reference.class.getDeclaredMethod("bindTags", java.util.Collection.class);
+        bind.setAccessible(true);
+        bind.invoke(Fluids.WATER.builtInRegistryHolder(), List.of(FluidTags.WATER));
+        bind.invoke(Fluids.FLOWING_WATER.builtInRegistryHolder(), List.of(FluidTags.WATER));
         String[] names = {"stone", "granite", "diorite", "andesite", "dirt", "coarse_dirt",
             "rooted_dirt", "sand", "red_sand", "gravel", "clay", "ice", "snow_block", "netherrack",
             "grass_block", "mycelium", "podzol", "water", "lava", "oak_leaves", "spruce_leaves",
             "birch_leaves", "jungle_leaves", "acacia_leaves", "dark_oak_leaves", "mangrove_leaves",
             "cherry_leaves", "pale_oak_leaves", "red_poplar_leaves", "orange_poplar_leaves",
             "yellow_poplar_leaves", "azalea_leaves", "flowering_azalea_leaves"};
-        float[] temperatures = {0.15f, 0.8f, 0.0f};
+        float[] temperatures = {0.15f, 0.8f, 0.0f, 0.0f};
         System.out.println("BEGIN_RESULT");
         for (int temperature = 0; temperature < temperatures.length; temperature++) {
+            world.brightness = temperature == 3 ? 0 : 10;
             world.biome = Holder.direct(new Biome.BiomeBuilder().temperature(temperatures[temperature])
                 .downfall(0.5f).hasPrecipitation(true)
                 .specialEffects(new BiomeSpecialEffects.Builder().waterColor(0).build())
                 .generationSettings(BiomeGenerationSettings.EMPTY).build());
-            for (int snowHeight : new int[] {0, 1, 8}) {
+            for (int snowHeight : temperature == 3 ? new int[] {0} : new int[] {0, 1, 8}) {
                 world.rules.set(GameRules.MAX_SNOW_ACCUMULATION_HEIGHT, snowHeight, null);
                 for (long seed : new long[] {0, 42}) {
                     for (String name : names) {

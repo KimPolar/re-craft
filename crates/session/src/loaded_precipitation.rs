@@ -57,6 +57,17 @@ fn inert_precipitation_block(block: &BlockState) -> bool {
 }
 
 impl LoadedSession {
+    /// Bind the active game rule; unknown values cannot certify snow-free ticks.
+    pub fn set_snow_accumulation_limit(&mut self, height: i32) -> Result<()> {
+        ensure!(
+            self.tick == 0 && self.accumulated == Duration::ZERO,
+            "snow accumulation rule must be bound before the first tick"
+        );
+        ensure!((0..=8).contains(&height), "invalid snow accumulation limit");
+        self.max_snow_accumulation = Some(height as u8);
+        Ok(())
+    }
+
     pub(super) fn advance_chunk_precipitation(&mut self, chunk: ChunkPos) -> Result<()> {
         ensure!(
             self.random_tick_speed <= 64,
@@ -182,7 +193,10 @@ impl LoadedSession {
         if raining && climate.has_precipitation {
             let top_temperature = climate.temperature_at(sample.x, top, sample.z, sea);
             ensure!(top_temperature.is_finite(), "snow temperature is invalid");
-            if top_temperature < 0.15 && (self.bounds.min_y..self.bounds.max_y).contains(&top) {
+            if top_temperature < 0.15
+                && self.max_snow_accumulation != Some(0)
+                && (self.bounds.min_y..self.bounds.max_y).contains(&top)
+            {
                 let position = BlockPosition {
                     x: sample.x,
                     y: top,
@@ -507,6 +521,33 @@ mod tests {
     }
 
     #[test]
+    fn disabled_snow_accumulation_skips_snow_but_not_freezing() -> Result<()> {
+        let mut cold = session(0.0, true, true);
+        let position = sample(&cold);
+        assert!(cold.certify_precipitation_no_effect(position).is_err());
+        assert!(cold.set_snow_accumulation_limit(-1).is_err());
+        assert!(cold.set_snow_accumulation_limit(9).is_err());
+        cold.set_snow_accumulation_limit(0)?;
+        cold.certify_precipitation_no_effect(position)?;
+        let expected_position = force_center_precipitation(&mut cold);
+        cold.advance_chunk_random_ticks(true);
+        assert_eq!(cold.random_block_position, expected_position);
+        assert!(cold.validate_precipitation_for_save().is_ok());
+
+        let water = cold.intern_block(state("minecraft:water", &[("level", "0")]));
+        Arc::make_mut(&mut cold.world).set_block_id(position.x, position.y, position.z, water)?;
+        assert!(cold.certify_precipitation_no_effect(position).is_err());
+        let stone = cold.intern_block(state("minecraft:stone", &[]));
+        Arc::make_mut(&mut cold.world).set_block_id(position.x, position.y, position.z, stone)?;
+        cold.set_snow_accumulation_limit(1)?;
+        assert!(cold.certify_precipitation_no_effect(position).is_err());
+        let mut ticked = session(0.0, true, true);
+        ticked.update(TICK);
+        assert!(ticked.set_snow_accumulation_limit(0).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn surrounded_water_requires_known_neighbors_and_active_fluid_tags() -> Result<()> {
         let mut cold = session(0.0, false, true);
         let position = sample(&cold);
@@ -674,7 +715,7 @@ mod tests {
             .filter(|line| line.starts_with("R "))
             .collect();
         ensure!(
-            rows.len() == 7_992,
+            rows.len() == 8_880,
             "unexpected precipitation oracle row count"
         );
         let names = [
@@ -719,6 +760,7 @@ mod tests {
         let mut sessions = [
             session(0.15, true, true),
             session(0.8, true, true),
+            session(0.0, true, true),
             session(0.0, true, true),
         ];
         let home = sessions[2].player_chunk().unwrap();
@@ -780,9 +822,17 @@ mod tests {
             let warm = sessions
                 .get_mut(temperature)
                 .context("invalid rain temperature")?;
+            warm.set_snow_accumulation_limit(snow_height)?;
             let position = sample(warm);
             let id = warm.intern_block(state(&format!("minecraft:{name}"), &properties));
-            Arc::make_mut(&mut warm.world).set_block_id(position.x, position.y, position.z, id)?;
+            let world = Arc::make_mut(&mut warm.world);
+            world.set_block_id(position.x, position.y, position.z, id)?;
+            if temperature == 3 && name == "water" && variant == "0" {
+                for direction in [IVec3::NEG_X, IVec3::X, IVec3::NEG_Z, IVec3::Z] {
+                    let neighbor = position + direction;
+                    world.set_block_id(neighbor.x, neighbor.y, neighbor.z, id)?;
+                }
+            }
             assert_eq!(fields[6].parse::<u32>()?, 0, "{row}");
             assert_eq!(
                 fields[7].parse::<i32>()?,

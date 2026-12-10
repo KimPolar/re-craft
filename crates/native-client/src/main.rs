@@ -1843,6 +1843,12 @@ fn prepare_world_with_session(
             &rules,
         ));
         session.set_random_tick_speed(rules.random_tick_speed as u32);
+        let Some(native_persistence::game_rules::RuleValue::Integer(snow_limit)) =
+            rules.value("max_snow_accumulation_height")
+        else {
+            anyhow::bail!("snow accumulation game rule is unavailable");
+        };
+        session.set_snow_accumulation_limit(snow_limit)?;
         session.set_fire_spread_radius_around_player(rules.fire_spread_radius_around_player)?;
         session.set_death_rules(native_session::DeathRules {
             keep_inventory: rules.keep_inventory,

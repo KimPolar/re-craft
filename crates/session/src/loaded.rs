@@ -2329,6 +2329,7 @@ pub struct LoadedSession {
     unresolved_spreading_soil_detail: Option<String>,
     unresolved_other_random_tick: bool,
     unresolved_other_random_tick_detail: Option<String>,
+    max_snow_accumulation: Option<u8>,
     unresolved_precipitation: Option<String>,
     unresolved_spawn_phase: Option<String>,
     #[cfg(test)]
@@ -11788,6 +11789,7 @@ impl LoadedSession {
             unresolved_spreading_soil_detail: None,
             unresolved_other_random_tick: false,
             unresolved_other_random_tick_detail: None,
+            max_snow_accumulation: None,
             unresolved_precipitation: None,
             unresolved_spawn_phase: None,
             #[cfg(test)]

@@ -34,6 +34,7 @@ pub mod drowned_spawn;
 pub mod enchantment_provider;
 pub mod enchantment_selection;
 pub mod enchantments;
+pub mod end_gateway_feature;
 pub mod end_island_feature;
 pub mod end_platform_feature;
 pub mod end_spike_feature;

@@ -174,14 +174,24 @@ cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin nativ
 블록으로 덮이는 경우 해당 기록도 제거한다. Java `WorldGenRegion`과 `ProtoChunk`를
 사용한 24조건에서 블록 1,080개와 엔티티 NBT, 후처리 표시 및 난수 상태를 비교했다.
 관문의 방출 광량과 차광 값도 Java 블록 상태와 비교했다. 알 수 없는 엔티티나
-변환된 청크는 보류하며 실패한 생성 초안은 버린다. 조명 전파, 실제 지형에서의
-관문 배치, 관문 이동과 월드 저장·재열기는 아직 검증되지 않았다.
+변환된 청크는 보류하며 실패한 생성 초안은 버린다.
+
+구조물을 끈 엔드 고지대에서 시드 `0`의 `(238, -169)`, 시드 `42`의 `(151, -213)`,
+시드 `-1`의 `(66, -146)`에 관문이 자연 생성되는 것을 비교했다. Java와 Rust가
+지형을 각각 생성하고 장식을 한 번 수행했다. 각 조건에서 주변 9개 청크의 장식
+전후 블록 589,824개와 바이옴 9,216개, 관문 엔티티 NBT, 후처리 표시와 예약 틱이
+일치했다.
+장식으로 바뀐 블록은 각각 60개, 72개, 57개였다. 코러스 식물 64상태와 꽃
+6상태는 Java 레지스트리와 비교해 생성된 블록 엔티티 검사에서 판정할 수 있도록
+했다. 조명 전파, 실제 관문 이동과 월드 저장·재열기는 아직 검증되지 않았다.
 
 ```powershell
 cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_end_gateway -j 2 -- --include-ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-persistence --test vanilla_end_gateway_nbt -j 2 -- --include-ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-world --test vanilla_end_gateway_light -j 2 -- --include-ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc -p native-session --lib end_gateway_tests -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-resources --test vanilla_chorus_registry -j 2 -- --include-ignored --nocapture
+cargo test --locked --target x86_64-pc-windows-msvc -p native-client --bin native-client independent_end_gateway_decoration_matches_java -j 2 -- --ignored --nocapture
 ```
 
 코러스 식물의 세로 성장·재귀 분기와 여섯 방향 연결 상태를 구현했다. 활성

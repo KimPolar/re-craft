@@ -1375,10 +1375,13 @@ impl GeneratedBlockRegistry {
         if mirror == Mirror::None && rotation == Rotation::None {
             return Ok(properties.clone());
         }
+        // Chorus plants inherit Java's identity transform even for connected faces.
         if matches!(
             schema,
             StateSchema::Stateless
                 | StateSchema::BerryBush
+                | StateSchema::ChorusPlant
+                | StateSchema::Age5
                 | StateSchema::Age7
                 | StateSchema::Farmland
                 | StateSchema::Dusted

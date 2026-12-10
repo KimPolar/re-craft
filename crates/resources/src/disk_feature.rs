@@ -9,6 +9,7 @@ use native_core::{
 use serde_json::Value;
 
 use crate::{
+    height_provider::{Anchor, HeightContext},
     ore_feature::OreWorld,
     packs::{ResourceId, ResourceProvider},
     placed_feature::IntProvider,
@@ -62,6 +63,10 @@ pub trait DiskWorld: OreWorld {
     }
     fn inside_build_height(&mut self, _y: i32) -> Result<bool> {
         bail!("world build height unavailable")
+    }
+    /// Java WorldGenerationContext for block-predicate height anchors.
+    fn generation_height_context(&mut self) -> Result<HeightContext> {
+        bail!("generation height context unavailable")
     }
     /// The world must provide current raw generation brightness and support.
     fn mushroom_survives(&mut self, _pos: [i32; 3]) -> Result<bool> {
@@ -196,6 +201,7 @@ fn vegetation_support(id: &ResourceId) -> Option<&'static str> {
 #[derive(Clone, Debug)]
 pub(crate) enum Predicate {
     True,
+    HeightRange(Anchor, Anchor),
     Blocks([i32; 3], Vec<ResourceId>),
     Tag([i32; 3], ResourceId),
     Fluids([i32; 3], Vec<ResourceId>),
@@ -229,10 +235,10 @@ impl BlockPredicate {
         blocks
     }
 
-    /// Java decodes these predicate classes as distinct objects and they do
-    /// not implement value equality. `true` is a shared singleton instead.
+    /// Some Java predicates use identity equality, while `true` is a shared
+    /// singleton and height ranges and their vertical anchors are records.
     pub fn has_independent_identity(&self) -> bool {
-        !matches!(self.0, Predicate::True)
+        !matches!(self.0, Predicate::True | Predicate::HeightRange(..))
     }
     pub fn needs_sugar_cane_survival(&self) -> bool {
         self.0.needs_survival("sugar_cane")
@@ -286,6 +292,10 @@ impl Predicate {
         );
         Ok(match id.path.as_str() {
             "true" => Self::True,
+            "height_range" => Self::HeightRange(
+                Anchor::decode(value.get("min_inclusive").context("missing minimum height")?)?,
+                Anchor::decode(value.get("max_inclusive").context("missing maximum height")?)?,
+            ),
             "matching_blocks" => {
                 let v = value.get("blocks").context("missing predicate blocks")?;
                 if let Some(tag) = v.as_str().and_then(|s| s.strip_prefix('#')) {
@@ -434,6 +444,10 @@ impl Predicate {
         let at = |offset: &[i32; 3]| std::array::from_fn(|i| pos[i].wrapping_add(offset[i]));
         Ok(match self {
             Self::True => true,
+            Self::HeightRange(min, max) => {
+                let context = world.generation_height_context()?;
+                pos[1] >= min.resolve(context) && pos[1] <= max.resolve(context)
+            }
             Self::Blocks(offset, ids) => {
                 let state = world.block(at(offset))?;
                 let mut found = false;

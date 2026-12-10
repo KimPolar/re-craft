@@ -12,7 +12,7 @@ pub struct HeightContext {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Anchor {
+pub(crate) enum Anchor {
     Absolute(i32),
     AboveBottom(i32),
     BelowTop(i32),
@@ -27,7 +27,7 @@ fn int(value: &Value) -> Result<i32> {
 }
 
 impl Anchor {
-    fn decode(value: &Value) -> Result<Self> {
+    pub(crate) fn decode(value: &Value) -> Result<Self> {
         let obj = value
             .as_object()
             .context("vertical anchor must be an object")?;
@@ -52,7 +52,7 @@ impl Anchor {
         }
         found.context("missing vertical anchor")
     }
-    fn resolve(self, context: HeightContext) -> i32 {
+    pub(crate) fn resolve(self, context: HeightContext) -> i32 {
         match self {
             Self::Absolute(n) => n,
             Self::AboveBottom(n) => context.min_y.wrapping_add(n),

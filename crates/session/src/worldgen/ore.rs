@@ -1503,6 +1503,7 @@ impl ConfiguredDecoration {
                             Some("minecraft:supports_dry_vegetation")
                         }
                         Ok(SimplePlantKind::Azalea) => Some("minecraft:supports_azalea"),
+                        Ok(SimplePlantKind::Nether(tag)) => Some(tag),
                         Ok(SimplePlantKind::Mushroom) => {
                             Some("minecraft:overrides_mushroom_light_requirement")
                         }
@@ -8730,6 +8731,7 @@ enum SimplePlantKind {
     TallSeagrass,
     SmallDripleaf,
     SporeBlossom,
+    Nether(&'static str),
 }
 
 // All states of these vanilla blocks have been checked for their Java
@@ -8771,6 +8773,21 @@ fn simple_plant_kind(state: &BlockState) -> Result<SimplePlantKind> {
         "minecraft:spore_blossom" => {
             ensure!(state.properties.is_empty(), "invalid spore blossom state");
             SimplePlantKind::SporeBlossom
+        }
+        "minecraft:crimson_roots"
+        | "minecraft:warped_roots"
+        | "minecraft:nether_sprouts"
+        | "minecraft:crimson_fungus"
+        | "minecraft:warped_fungus" => {
+            ensure!(state.properties.is_empty(), "invalid nether plant state");
+            SimplePlantKind::Nether(match name {
+                "minecraft:crimson_roots" => "minecraft:supports_crimson_roots",
+                "minecraft:warped_roots" => "minecraft:supports_warped_roots",
+                "minecraft:nether_sprouts" => "minecraft:supports_nether_sprouts",
+                "minecraft:crimson_fungus" => "minecraft:supports_crimson_fungus",
+                "minecraft:warped_fungus" => "minecraft:supports_warped_fungus",
+                _ => unreachable!(),
+            })
         }
         "minecraft:short_grass"
         | "minecraft:fern"
@@ -9002,6 +9019,11 @@ impl DecorationRegion<'_> {
         }
         let old = self.read(p)?;
         ensure!(
+            !self.target.converted_feature_chunks.contains(&chunk(p))
+                || !matches!(simple_plant_kind(&old), Ok(SimplePlantKind::Nether(_))),
+            "nether plant replacement effects in converted chunks are unsupported"
+        );
+        ensure!(
             disk_safe_solid(&old.name).is_some()
                 || generated_dripleaf(&old)?
                 || simple_plant_kind(&old).is_ok(),
@@ -9160,6 +9182,7 @@ impl SimpleBlockWorld for DecorationRegion<'_> {
                     let tag = match kind {
                         SimplePlantKind::DryVegetation => "minecraft:supports_dry_vegetation",
                         SimplePlantKind::Azalea => "minecraft:supports_azalea",
+                        SimplePlantKind::Nether(tag) => tag,
                         _ => "minecraft:supports_vegetation",
                     };
                     self.tags.contains(&ResourceId::parse(tag)?, &below.name)?
@@ -9167,6 +9190,14 @@ impl SimpleBlockWorld for DecorationRegion<'_> {
             };
             if !survives {
                 return Ok(false);
+            }
+            if matches!(kind, SimplePlantKind::Nether(_)) {
+                ensure!(
+                    !self.writable.contains(&chunk(pos))
+                        || self.is_outside(pos[1])
+                        || !self.target.converted_feature_chunks.contains(&chunk(pos)),
+                    "nether plant effects in converted chunks are unsupported"
+                );
             }
             if matches!(
                 kind,
@@ -10165,6 +10196,8 @@ mod disk_tests;
 mod huge_fungus_tests;
 #[cfg(test)]
 mod layer_tests;
+#[cfg(test)]
+mod nether_plant_tests;
 #[cfg(test)]
 mod pending_chest_tests;
 #[cfg(test)]

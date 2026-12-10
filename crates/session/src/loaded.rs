@@ -87,6 +87,9 @@ mod cactus;
 #[path = "loaded_mushroom.rs"]
 mod mushroom;
 
+#[path = "loaded_precipitation.rs"]
+mod precipitation;
+
 #[path = "loaded_generation_entity_ids.rs"]
 mod generation_entity_ids;
 pub use generation_entity_ids::{
@@ -2196,6 +2199,7 @@ pub struct LoadedSession {
     require_resident_ticking_neighbors: bool,
     random_tick_sections: BTreeMap<(ChunkPos, i8), (std::sync::Weak<Section>, RandomTickCounts)>,
     active_random_tick_sections: Vec<(ChunkPos, i8, RandomTickCounts)>,
+    random_tick_chunks: Arc<[ChunkPos]>,
     random_tick_chunk_order: Option<Arc<[ChunkPos]>>,
     player_simulation: Option<PlayerSimulationState>,
     player_loading_dependencies_dirty: bool,
@@ -2322,6 +2326,7 @@ pub struct LoadedSession {
     unresolved_spreading_soil_detail: Option<String>,
     unresolved_other_random_tick: bool,
     unresolved_other_random_tick_detail: Option<String>,
+    unresolved_precipitation: Option<String>,
     unresolved_fluid_reaction: Option<String>,
     unresolved_crop_shape: bool,
     unresolved_speleothem_shape: bool,
@@ -6288,6 +6293,7 @@ impl LoadedSession {
     /// must reach a tick before freezing.
     pub fn freeze_partial_save(mut self) -> Result<FrozenPartialSave, FreezePartialSaveError> {
         let validate = || -> anyhow::Result<()> {
+            self.validate_precipitation_for_save()?;
             anyhow::ensure!(
                 !self.save_lighting_failed,
                 "save lighting worker failed; reopen the world before saving"
@@ -6654,6 +6660,7 @@ impl LoadedSession {
         original: &native_persistence::nbt::NamedTag,
         preparation: Option<&DeferredSavedPostprocessingProof>,
     ) -> anyhow::Result<crate::player_data::PlayerStateDraft> {
+        self.validate_precipitation_for_save()?;
         self.validate_saved_chunk_preparation_with(preparation)?;
         self.validate_simulation_ticket_progress()?;
         let mode_trace = self.game_mode_trace;
@@ -9282,6 +9289,7 @@ impl LoadedSession {
             (self.unresolved_crop_tick, "crop tick"),
             (self.unresolved_spreading_soil_tick, "spreading soil tick"),
             (self.unresolved_other_random_tick, "other random tick"),
+            (self.unresolved_precipitation.is_some(), "precipitation"),
             (self.unresolved_fluid_reaction.is_some(), "fluid reaction"),
             (self.unresolved_ice_tick, "ice tick"),
             (self.unresolved_bubble_tick, "bubble column tick"),
@@ -9306,7 +9314,8 @@ impl LoadedSession {
                     self.unresolved_spreading_soil_detail
                         .as_deref()
                         .filter(|_| self.unresolved_spreading_soil_tick)
-                });
+                })
+                .or(self.unresolved_precipitation.as_deref());
             if let Some(detail) = detail {
                 anyhow::bail!(
                     "a block update could not be resolved before generation: {names} ({detail})"
@@ -11643,6 +11652,7 @@ impl LoadedSession {
             require_resident_ticking_neighbors: false,
             random_tick_sections: BTreeMap::new(),
             active_random_tick_sections: Vec::new(),
+            random_tick_chunks: Arc::from([]),
             random_tick_chunk_order: None,
             player_simulation: None,
             player_loading_dependencies_dirty: false,
@@ -11768,6 +11778,7 @@ impl LoadedSession {
             unresolved_spreading_soil_detail: None,
             unresolved_other_random_tick: false,
             unresolved_other_random_tick_detail: None,
+            unresolved_precipitation: None,
             unresolved_fluid_reaction: None,
             unresolved_crop_shape: false,
             unresolved_speleothem_shape: false,
@@ -15243,6 +15254,7 @@ impl LoadedSession {
         preparation: Option<&DeferredSavedPostprocessingProof>,
     ) -> anyhow::Result<Vec<SavedBlockTick>> {
         use anyhow::{Context, ensure};
+        self.validate_precipitation_for_save()?;
         self.validate_saved_chunk_preparation_with(preparation)?;
         self.validate_simulation_ticket_progress()?;
         let pending_save = self.pending_captured_tick_save(pos, preparation)?;
@@ -20269,13 +20281,9 @@ impl LoadedSession {
                 random_tick_kind(state)
             })
             .collect();
-        if !kinds.iter().any(|kind| *kind != 0) {
-            self.random_tick_sections.clear();
-            self.active_random_tick_sections.clear();
-            self.random_tick_revision = Some(self.revision);
-            return;
-        }
+        let has_random_tick_kind = kinds.iter().any(|kind| *kind != 0);
         let mut present = BTreeSet::new();
+        let mut present_chunks = BTreeSet::new();
         for (&chunk_pos, chunk) in &self.world.chunks {
             // Java iterates entity-level simulation tickets here, but reads
             // the holder's block-ticking future, not its entity future.
@@ -20286,6 +20294,10 @@ impl LoadedSession {
                 || self.transient_generated_tick_pending(chunk_pos)
                 || !self.ticking_neighbors_resident(chunk_pos)
             {
+                continue;
+            }
+            present_chunks.insert(chunk_pos);
+            if !has_random_tick_kind {
                 continue;
             }
             for (&section_y, section) in &chunk.sections {
@@ -20309,6 +20321,7 @@ impl LoadedSession {
         self.random_tick_sections
             .retain(|key, _| present.contains(key));
         let mut active_sections = Vec::new();
+        let mut ticking_chunks = Vec::new();
         let mut append = |(&(chunk, section), (_, active)): (
             &(ChunkPos, i8),
             &(std::sync::Weak<Section>, RandomTickCounts),
@@ -20323,34 +20336,73 @@ impl LoadedSession {
                     .player_simulation
                     .as_ref()
                     .is_some_and(|state| !state.player.tracker().in_entity_ticking_range(chunk))
+                    || !present_chunks.contains(&chunk)
                 {
                     continue;
                 }
+                ticking_chunks.push(chunk);
                 self.random_tick_sections
                     .range((chunk, i8::MIN)..=(chunk, i8::MAX))
                     .for_each(&mut append);
             }
         } else if let Some(state) = &self.player_simulation {
             for chunk in state.player.tracker().entity_ticking_order() {
+                if !present_chunks.contains(&chunk) {
+                    continue;
+                }
+                ticking_chunks.push(chunk);
                 self.random_tick_sections
                     .range((chunk, i8::MIN)..=(chunk, i8::MAX))
                     .for_each(&mut append);
             }
         } else {
-            self.random_tick_sections.iter().for_each(&mut append);
+            for chunk in present_chunks {
+                ticking_chunks.push(chunk);
+                self.random_tick_sections
+                    .range((chunk, i8::MIN)..=(chunk, i8::MAX))
+                    .for_each(&mut append);
+            }
         }
         self.active_random_tick_sections = active_sections;
+        self.random_tick_chunks = ticking_chunks.into();
         self.random_tick_revision = Some(self.revision);
     }
 
+    #[cfg(test)]
     fn advance_random_block_ticks(&mut self) {
+        self.advance_chunk_random_ticks(false);
+    }
+
+    fn advance_chunk_random_ticks(&mut self, precipitation: bool) {
         if self.random_tick_speed == 0 {
             return;
         }
         self.refresh_random_tick_sections();
         let mut sections = self.active_random_tick_sections.clone();
+        let chunks = Arc::clone(&self.random_tick_chunks);
         let mut section_index = 0;
-        while section_index < sections.len() {
+        let mut chunk_index = 0;
+        let mut current_chunk = None;
+        while section_index < sections.len() || chunk_index < chunks.len() {
+            let next_section = sections.get(section_index).map(|entry| entry.0);
+            if current_chunk.is_none() || next_section != current_chunk {
+                let Some(chunk) = chunks.get(chunk_index).copied() else {
+                    self.unresolved_precipitation =
+                        Some("random tick section is missing its chunk order".into());
+                    break;
+                };
+                chunk_index += 1;
+                current_chunk = Some(chunk);
+                if precipitation && self.unresolved_precipitation.is_none()
+                    && let Err(error) = self.advance_chunk_precipitation(chunk)
+                {
+                    self.unresolved_precipitation =
+                        Some(format!("chunk ({}, {}): {error:#}", chunk.x, chunk.z));
+                }
+                if next_section != current_chunk {
+                    continue;
+                }
+            }
             let (chunk, section, mut active) = sections[section_index].clone();
             section_index += 1;
             let mut recheck_upper_section = false;
@@ -29833,7 +29885,7 @@ impl LoadedSession {
         // ServerLevel runs its scheduled block ticks before its fluid ticks.
         self.advance_block_ticks();
         self.advance_fluid_ticks();
-        self.advance_random_block_ticks();
+        self.advance_chunk_random_ticks(true);
         self.advance_falling_sand();
         if self.death.is_some() {
             self.gameplay_keys = crate::gameplay_keys::GameplayKeys::default();
@@ -40042,6 +40094,9 @@ pub(crate) mod tests {
             player,
         )
         .unwrap();
+        // The fixture has no biome or heightmap data; random tick tests
+        // explicitly opt in with the speed they need.
+        session.set_random_tick_speed(0);
         session.set_falling_fire_tag(Arc::new(BTreeSet::new()));
         session.set_kelp_unsupported_blocks(Arc::new(BTreeSet::new()));
         session.set_seagrass_unsupported_blocks(Arc::new(BTreeSet::new()));
@@ -40063,6 +40118,18 @@ pub(crate) mod tests {
             ),
         ));
         session
+    }
+
+    #[test]
+    fn loaded_session_uses_java_default_random_tick_speed() {
+        let (world, origin, player) = fixture();
+        let session = LoadedSession::new(
+            world,
+            origin,
+            BuildBounds { min_y: 0, max_y: 32 },
+            player,
+        ).unwrap();
+        assert_eq!(session.random_tick_speed, 3);
     }
 
     #[test]

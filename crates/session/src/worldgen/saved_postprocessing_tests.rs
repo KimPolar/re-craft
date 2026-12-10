@@ -779,6 +779,8 @@ fn live_ticking_fixture() -> Result<(
         },
     )
     .map_err(anyhow::Error::msg)?;
+    // This fixture exercises postprocessing queues without weather data.
+    session.set_random_tick_speed(0);
     assert!(session.set_block_for_postprocessing_test(
         IVec3::new(8, 8, 8),
         BlockState {
@@ -1148,6 +1150,7 @@ fn live_callback_fixture_with_guard_mode(
         },
     )
     .map_err(anyhow::Error::msg)?;
+    session.set_random_tick_speed(0);
     session.set_falling_fire_tag(Arc::new(BTreeSet::new()));
     let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/session-save-test-temp");
@@ -1222,6 +1225,7 @@ fn live_water_callback_fixture() -> Result<LiveCallbackFixture> {
         },
     )
     .map_err(anyhow::Error::msg)?;
+    session.set_random_tick_speed(0);
     session.set_falling_fire_tag(Arc::new(BTreeSet::new()));
     session.set_has_skylight(true).map_err(anyhow::Error::msg)?;
     let tags = native_resources::heightmap_tags::HeightmapTags::load(&mut Tags, &ids)?;

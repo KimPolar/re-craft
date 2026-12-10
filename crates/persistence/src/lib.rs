@@ -7,6 +7,7 @@ pub mod entity_identity;
 pub mod game_rules;
 pub mod generated_chunk;
 pub mod generated_end_crystal;
+pub mod generated_end_gateway;
 pub mod generated_section;
 pub mod generated_ticks;
 pub mod heightmap;

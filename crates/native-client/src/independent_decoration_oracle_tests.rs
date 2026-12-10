@@ -177,6 +177,31 @@ fn independent_end_platform_decoration_matches_java() -> Result<()> {
 
 #[test]
 #[ignore = "requires installed Minecraft Java Edition 26.3 and a Java 25 JDK"]
+fn independent_end_gateway_decoration_matches_java() -> Result<()> {
+    let (game, java, temp, classpath) = prepare_java()?;
+    for (seed, center) in [
+        (0, ChunkPos { x: 238, z: -169 }),
+        (42, ChunkPos { x: 151, z: -213 }),
+        (-1, ChunkPos { x: 66, z: -146 }),
+    ] {
+        compare_with_block_entities(
+            &game,
+            &java,
+            temp.path(),
+            &classpath,
+            END,
+            seed,
+            center,
+            Some("minecraft:end_gateway"),
+            Some(("minecraft:end_highlands", 64)),
+            true,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and a Java 25 JDK"]
 fn independent_end_highlands_decoration_matches_java() -> Result<()> {
     let (game, java, temp, classpath) = prepare_java()?;
     for (seed, center) in [
@@ -281,6 +306,31 @@ fn compare_generated_entity(actual: &Tag, expected: &Tag) -> Result<()> {
         ensure!(
             actual.exact_eq(expected),
             "generated entity field {} differs: {actual:?} versus {expected:?}",
+            name.to_string_lossy()
+        );
+    }
+    Ok(())
+}
+
+fn compare_generated_block_entity(actual: &Tag, expected: &Tag) -> Result<()> {
+    let (Tag::Compound(actual), Tag::Compound(expected)) = (actual, expected) else {
+        anyhow::bail!("generated block entity is not a compound");
+    };
+    ensure!(
+        actual.len() == expected.len(),
+        "block entity field count differs"
+    );
+    for (name, expected) in expected {
+        let actual = &actual
+            .iter()
+            .find(|(key, _)| key == name)
+            .with_context(|| {
+                format!("block entity field {} is missing", name.to_string_lossy())
+            })?
+            .1;
+        ensure!(
+            actual.exact_eq(expected),
+            "block entity field {} differs: {actual:?} versus {expected:?}",
             name.to_string_lossy()
         );
     }
@@ -475,7 +525,16 @@ fn compare_neighbors(
         edge_before.as_deref().context("edge terrain missing")?,
         dimension,
     )?;
-    compare_output(&java_output, center, 2, None, &after, &terrain, dimension)?;
+    compare_output(
+        &java_output,
+        center,
+        2,
+        None,
+        &after,
+        &terrain,
+        dimension,
+        None,
+    )?;
     eprintln!(
         "seed {seed} chunk {center:?}: compared 25 independently generated chunks after 9 feature passes in order {feature_order:?}"
     );
@@ -624,6 +683,23 @@ fn compare(
     expected: Option<&str>,
     expected_biome: Option<(&str, i32)>,
 ) -> Result<usize> {
+    compare_with_block_entities(
+        game, java, temp, classpath, dimension, seed, center, expected, expected_biome, false,
+    )
+}
+
+fn compare_with_block_entities(
+    game: &Path,
+    java: &Path,
+    temp: &Path,
+    classpath: &OsStr,
+    dimension: Dimension,
+    seed: i64,
+    center: ChunkPos,
+    expected: Option<&str>,
+    expected_biome: Option<(&str, i32)>,
+    check_block_entities: bool,
+) -> Result<usize> {
     let (mut batch, mut resources, mut classify, mut resolve) = prepare(FreshGenerationSettings {
         minecraft_dir: game.to_path_buf(),
         preset: "minecraft:normal".into(),
@@ -634,6 +710,11 @@ fn compare(
         data_packs: None,
     })?
     .into_worker_inputs();
+    let block_registry = if check_block_entities {
+        Some(resources.vanilla_generated_block_registry()?)
+    } else {
+        None
+    };
     ensure!(
         batch.build_bounds()? == (dimension.min_y, dimension.min_y + dimension.height),
         "dimension bounds differ"
@@ -685,6 +766,7 @@ fn compare(
         &after,
         &terrain,
         dimension,
+        block_registry.as_ref(),
     )?;
     let mut changed = 0usize;
     let mut expected_found = expected.is_none();
@@ -753,6 +835,7 @@ fn compare_output(
     after: &World,
     terrain: &CarvedTerrainWorld,
     dimension: Dimension,
+    block_registry: Option<&native_resources::block_registry::GeneratedBlockRegistry>,
 ) -> Result<()> {
     let mut postprocessing = BTreeMap::new();
     for dz in -radius..=radius {
@@ -789,6 +872,7 @@ fn compare_output(
     let mut mark_rows = BTreeSet::new();
     let mut ticks = BTreeMap::<(usize, ChunkPos, bool), Vec<(String, [i32; 3], i32, i32)>>::new();
     let mut entities = BTreeMap::<(usize, ChunkPos), Vec<Tag>>::new();
+    let mut block_entities = BTreeMap::<(usize, ChunkPos), Vec<Tag>>::new();
     let mut mismatches = [0usize; 2];
     let mut examples = Vec::new();
     let mut in_result = false;
@@ -1018,6 +1102,28 @@ fn compare_output(
                 let value = native_persistence::snbt::parse_compound(&JavaString::from(value))?;
                 entities.entry((phase, pos)).or_default().push(value);
             }
+            Some("G") => {
+                let phase = match parts.next() {
+                    Some("before") => 0,
+                    Some("after") => 1,
+                    _ => anyhow::bail!("invalid block entity phase"),
+                };
+                if phase == 0 && before.is_none() {
+                    continue;
+                }
+                let pos = ChunkPos {
+                    x: parts.next().context("block entity chunk x")?.parse()?,
+                    z: parts.next().context("block entity chunk z")?.parse()?,
+                };
+                ensure!(
+                    postprocessing.contains_key(&(phase, pos)),
+                    "unexpected block entity chunk"
+                );
+                let value = parts.next().context("block entity NBT")?;
+                ensure!(parts.next().is_none(), "invalid block entity NBT");
+                let value = native_persistence::snbt::parse_compound(&JavaString::from(value))?;
+                block_entities.entry((phase, pos)).or_default().push(value);
+            }
             _ => anyhow::bail!("unexpected oracle result: {line}"),
         }
     }
@@ -1037,6 +1143,7 @@ fn compare_output(
         "terrain differences {mismatches:?}: {}",
         examples.join(", ")
     );
+    let mut compared_block_entities = 0;
     for phase in 0..2 {
         let world = if phase == 0 {
             let Some(world) = before else { continue };
@@ -1085,10 +1192,34 @@ fn compare_output(
                         compare_generated_entity(actual, expected)?;
                     }
                 }
+                let expected = block_entities.remove(&(phase, pos)).unwrap_or_default();
+                if phase == 0 {
+                    ensure!(expected.is_empty(), "unexpected terrain-stage block entities");
+                } else if let Some(registry) = block_registry {
+                    let Tag::List { values, .. } = terrain.generated_block_entity_data(pos, registry)?
+                    else {
+                        anyhow::bail!("generated block entity data is not a list");
+                    };
+                    ensure!(
+                        values.len() == expected.len(),
+                        "block entity count differs in {pos:?}"
+                    );
+                    for (actual, expected) in values.iter().zip(&expected) {
+                        compare_generated_block_entity(actual, expected)?;
+                        compared_block_entities += 1;
+                    }
+                } else {
+                    ensure!(expected.is_empty(), "uncompared Java block entities in {pos:?}");
+                }
             }
         }
     }
     ensure!(ticks.is_empty(), "extra ticks");
     ensure!(entities.is_empty(), "extra entities");
+    ensure!(block_entities.is_empty(), "extra block entities");
+    ensure!(
+        block_registry.is_none() || compared_block_entities > 0,
+        "no block entity was compared"
+    );
     Ok(())
 }

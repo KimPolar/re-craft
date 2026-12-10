@@ -56,6 +56,7 @@ public class IndependentDecorationOracle {
             "getSectionsCount", "getMaxY", "isOutsideBuildHeight", "isInsideBuildHeight", "isEmptyBlock", "isWaterAt",
             "setBlockAndUpdate", "getHeightmapPos", "scheduleTick", "createTick");
     static java.io.PrintStream output;
+    static RegistryAccess oracleRegistries;
 
     static Method method(String name) {
         var method = Arrays.stream(NoiseBasedChunkGenerator.class.getDeclaredMethods())
@@ -152,6 +153,11 @@ public class IndependentDecorationOracle {
                 comparable.remove("UUID");
                 output.printf("E %s %d %d %s%n", phase, c.getPos().x(), c.getPos().z(), comparable);
             }
+            for (var blockEntityPos : c.getBlockEntitiesPos()) {
+                var data = c.getBlockEntityNbtForSaving(blockEntityPos, oracleRegistries);
+                if (data == null) throw new AssertionError("missing block entity " + blockEntityPos);
+                output.printf("G %s %d %d %s%n", phase, c.getPos().x(), c.getPos().z(), data);
+            }
         }
     }
     public static void main(String[] args) throws Exception {
@@ -198,6 +204,7 @@ public class IndependentDecorationOracle {
             var access = new RegistryAccess.ImmutableRegistryAccess(List.of(
                     BuiltInRegistries.BLOCK, BuiltInRegistries.FLUID,
                     copyRegistry(lookup, Registries.STRUCTURE), copyRegistry(lookup, Registries.PLACED_FEATURE)));
+            oracleRegistries = access;
             var stem = WorldPresets.createNormalWorldDimensions(lookup).get(dimension).orElseThrow();
             var generator = (NoiseBasedChunkGenerator) stem.generator();
             var settings = generator.generatorSettings().value();
@@ -312,6 +319,20 @@ public class IndependentDecorationOracle {
                         var source = chunks.get(chunk(at));
                         if (source == null) throw new AssertionError("missing block chunk " + at);
                         return m.getName().equals("getBlockState") ? source.getBlockState(at) : source.getFluidState(at);
+                    case "getBlockEntity":
+                        var entityPos = (BlockPos) a[0];
+                        var entityChunk = Objects.requireNonNull(chunks.get(chunk(entityPos)));
+                        var entity = entityChunk.getBlockEntity(entityPos);
+                        if (entity != null) return entity;
+                        var pending = entityChunk.getBlockEntityNbt(entityPos);
+                        var entityState = entityChunk.getBlockState(entityPos);
+                        if (pending == null) return null;
+                        if (!pending.getStringOr("id", "").equals("DUMMY") || !entityState.is(Blocks.END_GATEWAY))
+                            throw new UnsupportedOperationException("unsupported block entity " + entityPos);
+                        var created = ((EntityBlock) entityState.getBlock()).newBlockEntity(entityPos, entityState);
+                        if (created == null) throw new AssertionError("gateway block entity missing");
+                        entityChunk.setBlockEntity(created);
+                        return created;
                     case "ensureCanWrite":
                         var q = (BlockPos) a[0];
                         var qp = chunk(q);
@@ -326,8 +347,19 @@ public class IndependentDecorationOracle {
                                 || pos.getY() < dim.minY() || pos.getY() >= dim.minY() + dim.height()) return false;
                         var state = (BlockState) a[1];
                         int flags = (int) a[2];
-                        if (state.hasBlockEntity()) throw new UnsupportedOperationException("block entity write " + pos);
-                        target.setBlockState(pos, state, flags);
+                        if (state.hasBlockEntity() && !state.is(Blocks.END_GATEWAY))
+                            throw new UnsupportedOperationException("block entity write " + pos);
+                        var previous = target.setBlockState(pos, state, flags);
+                        if (state.is(Blocks.END_GATEWAY)) {
+                            var dummy = new net.minecraft.nbt.CompoundTag();
+                            dummy.putString("id", "DUMMY");
+                            dummy.putInt("x", pos.getX()); dummy.putInt("y", pos.getY()); dummy.putInt("z", pos.getZ());
+                            target.setBlockEntityNbt(dummy);
+                        } else if (previous != null && previous.hasBlockEntity()) {
+                            if (!previous.is(Blocks.END_GATEWAY))
+                                throw new UnsupportedOperationException("block entity removal " + pos);
+                            target.removeBlockEntity(pos);
+                        }
                         if ((flags & 16) == 0) {
                             var post = state.getPostProcessPos((BlockGetter) p, pos);
                             if (post != null) Objects.requireNonNull(chunks.get(chunk(post))).markPosForPostProcessing(post);

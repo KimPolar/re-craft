@@ -182,10 +182,34 @@ impl LoadedSession {
         if raining && climate.has_precipitation {
             let top_temperature = climate.temperature_at(sample.x, top, sample.z, sea);
             ensure!(top_temperature.is_finite(), "snow temperature is invalid");
-            ensure!(
-                top_temperature >= 0.15,
-                "rain and snow block effects are not yet supported"
-            );
+            if top_temperature < 0.15 && (self.bounds.min_y..self.bounds.max_y).contains(&top) {
+                let position = BlockPosition {
+                    x: sample.x,
+                    y: top,
+                    z: sample.z,
+                };
+                ensure!(
+                    !pending_light_affects(&self.pending_light, position),
+                    "snow block lighting is pending"
+                );
+                let chunk = self
+                    .world
+                    .chunks
+                    .get(&chunk_pos)
+                    .context("snow chunk is unavailable")?;
+                ensure!(
+                    chunk.block_light_correct,
+                    "snow block lighting is unavailable"
+                );
+                let light = self
+                    .world
+                    .light(sample.x, top, sample.z, false)
+                    .context("snow block light is unavailable")?;
+                ensure!(
+                    light >= 10,
+                    "snow accumulation effects are not yet supported"
+                );
+            }
             let relative = subtract(IVec3::new(sample.x, below, sample.z), self.origin)
                 .context("precipitation position overflow")?;
             let Cell::State(id) = cell(
@@ -424,6 +448,65 @@ mod tests {
     }
 
     #[test]
+    fn cold_precipitation_requires_proven_bright_snow_position() -> Result<()> {
+        let mut cold = session(0.0, true, true);
+        let position = sample(&cold);
+        let home = cold.player_chunk().unwrap();
+        let chunk = Arc::make_mut(
+            Arc::make_mut(&mut cold.world)
+                .chunks
+                .get_mut(&home)
+                .unwrap(),
+        );
+        let section = Arc::make_mut(chunk.sections.get_mut(&0).unwrap());
+        section.block_light = Some(Box::new([0xaa; LIGHT_BYTES]));
+        cold.certify_precipitation_no_effect(position)?;
+        let expected_position = force_center_precipitation(&mut cold);
+        cold.advance_chunk_random_ticks(true);
+        assert_eq!(cold.random_block_position, expected_position);
+        assert!(cold.validate_precipitation_for_save().is_ok());
+
+        let top = BlockPosition {
+            x: position.x,
+            y: 1,
+            z: position.z,
+        };
+        let change = native_world::block_light::LightChange::unknown();
+        let pending = BlockPosition {
+            x: top.x + change.radius(),
+            y: top.y,
+            z: top.z,
+        };
+        cold.pending_light.insert(
+            pending,
+            PendingLight {
+                change,
+                last_attempt: None,
+            },
+        );
+        assert!(
+            cold.certify_precipitation_no_effect(position)
+                .unwrap_err()
+                .to_string()
+                .contains("snow block lighting is pending")
+        );
+        cold.pending_light.clear();
+
+        let chunk = Arc::make_mut(
+            Arc::make_mut(&mut cold.world)
+                .chunks
+                .get_mut(&home)
+                .unwrap(),
+        );
+        let section = Arc::make_mut(chunk.sections.get_mut(&0).unwrap());
+        let light = section.block_light.as_mut().unwrap();
+        let index = 8 + 8 * 16 + 256;
+        light[index / 2] = (light[index / 2] & 0xf0) | 9;
+        assert!(cold.certify_precipitation_no_effect(position).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn surrounded_water_requires_known_neighbors_and_active_fluid_tags() -> Result<()> {
         let mut cold = session(0.0, false, true);
         let position = sample(&cold);
@@ -581,7 +664,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
-    fn warm_rain_inert_surfaces_match_java() -> Result<()> {
+    fn inert_precipitation_surfaces_match_java() -> Result<()> {
         let output = run_java_oracle(
             "PrecipitationRainOracle",
             include_str!("../tests/java/PrecipitationRainOracle.java"),
@@ -590,7 +673,10 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with("R "))
             .collect();
-        ensure!(rows.len() == 5_328, "unexpected rain oracle row count");
+        ensure!(
+            rows.len() == 7_992,
+            "unexpected precipitation oracle row count"
+        );
         let names = [
             "stone",
             "granite",
@@ -630,7 +716,20 @@ mod tests {
             .iter()
             .map(|name| format!("minecraft:{name}"))
             .collect();
-        let mut sessions = [session(0.15, true, true), session(0.8, true, true)];
+        let mut sessions = [
+            session(0.15, true, true),
+            session(0.8, true, true),
+            session(0.0, true, true),
+        ];
+        let home = sessions[2].player_chunk().unwrap();
+        let chunk = Arc::make_mut(
+            Arc::make_mut(&mut sessions[2].world)
+                .chunks
+                .get_mut(&home)
+                .unwrap(),
+        );
+        Arc::make_mut(chunk.sections.get_mut(&0).unwrap()).block_light =
+            Some(Box::new([0xaa; LIGHT_BYTES]));
         for warm in &mut sessions {
             warm.set_vanilla_block_ids(Arc::new(registry.clone()));
         }

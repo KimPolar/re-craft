@@ -9,6 +9,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.flag.FeatureFlags;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeGenerationSettings;
 import net.minecraft.world.level.biome.BiomeSpecialEffects;
@@ -32,6 +33,8 @@ public class PrecipitationRainOracle {
         @Override public Holder<Biome> getBiome(BlockPos pos) { return biome; }
         @Override public BlockState getBlockState(BlockPos pos) { return pos.getY() == 0 ? surface : Blocks.AIR.defaultBlockState(); }
         @Override public int getSeaLevel() { return 63; }
+        @Override public boolean isInsideBuildHeight(int y) { return y >= 0 && y < 32; }
+        @Override public int getBrightness(LightLayer layer, BlockPos pos) { return 10; }
         @Override public boolean isRaining() { return true; }
         @Override public GameRules getGameRules() { return rules; }
         @Override public boolean setBlockAndUpdate(BlockPos pos, BlockState state) { writes++; return true; }
@@ -52,7 +55,7 @@ public class PrecipitationRainOracle {
             "birch_leaves", "jungle_leaves", "acacia_leaves", "dark_oak_leaves", "mangrove_leaves",
             "cherry_leaves", "pale_oak_leaves", "red_poplar_leaves", "orange_poplar_leaves",
             "yellow_poplar_leaves", "azalea_leaves", "flowering_azalea_leaves"};
-        float[] temperatures = {0.15f, 0.8f};
+        float[] temperatures = {0.15f, 0.8f, 0.0f};
         System.out.println("BEGIN_RESULT");
         for (int temperature = 0; temperature < temperatures.length; temperature++) {
             world.biome = Holder.direct(new Biome.BiomeBuilder().temperature(temperatures[temperature])

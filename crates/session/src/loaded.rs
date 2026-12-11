@@ -14030,6 +14030,14 @@ impl LoadedSession {
         &mut self,
         event: crate::saved_entity::LandingEvent,
     ) -> anyhow::Result<Vec<(ChunkPos, LandingListenerSource)>> {
+        self.no_game_event_listeners(event.position)
+    }
+
+    /// The same source proof applies to any event emitted at this position.
+    fn no_game_event_listeners(
+        &mut self,
+        event_position: DVec3,
+    ) -> anyhow::Result<Vec<(ChunkPos, LandingListenerSource)>> {
         use anyhow::{Context, ensure};
         use native_persistence::nbt::Tag;
 
@@ -14037,8 +14045,8 @@ impl LoadedSession {
             self.saved_world_session.is_some(),
             "world lock is unavailable"
         );
-        ensure!(event.position.is_finite(), "landing position is invalid");
-        let block = event.position.floor();
+        ensure!(event_position.is_finite(), "game event position is invalid");
+        let block = event_position.floor();
         ensure!(
             block.x.abs() <= 30_000_512.0 && block.z.abs() <= 30_000_512.0,
             "landing position is outside the world"
@@ -20534,7 +20542,7 @@ impl LoadedSession {
                         self.level_random = random;
                         result.err().map(|error| format!("{error:#}"))
                     } else if state.name == "minecraft:ice" {
-                        self.random_tick_ice_without_melting(&state, absolute)
+                        self.random_tick_ice(&state, absolute)
                             .err()
                             .map(|error| format!("minecraft:ice at {absolute:?}: {error:#}"))
                     } else if state.name == "minecraft:kelp" {

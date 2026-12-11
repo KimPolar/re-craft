@@ -58,6 +58,13 @@ fn inert_precipitation_block(block: &BlockState) -> bool {
 
 /// Neighbors whose fluid state and callbacks are known for an ice placement.
 fn inert_freezing_neighbor(block: &BlockState) -> bool {
+    if block.name == "minecraft:frosted_ice" {
+        return block.properties.len() == 1
+            && matches!(
+                block.properties.get("age").map(String::as_str),
+                Some("0" | "1" | "2" | "3")
+            );
+    }
     block.properties.is_empty()
         && matches!(
             block.name.as_str(),
@@ -75,6 +82,8 @@ fn inert_freezing_neighbor(block: &BlockState) -> bool {
                 | "minecraft:ice"
                 | "minecraft:snow_block"
                 | "minecraft:netherrack"
+                | "minecraft:magma_block"
+                | "minecraft:soul_sand"
         )
 }
 
@@ -377,7 +386,7 @@ impl LoadedSession {
             self.apply_block_set(relative, ice, false, checked),
             "ice block change failed"
         );
-        self.notify_freezing_neighbors(relative);
+        self.notify_ice_replacement_neighbors(relative, false);
         Ok(Some(section))
     }
 
@@ -449,9 +458,10 @@ impl LoadedSession {
         Ok(())
     }
 
-    /// The first pass is neighborChanged, the second is updateShape. A source
-    /// neighbor is scheduled in both passes; duplicates still consume a sub-tick.
-    fn notify_freezing_neighbors(&mut self, relative: IVec3) {
+    /// The first pass is neighborChanged, the second is updateShape. Water
+    /// schedules again if either it or the replacement is a source; duplicates
+    /// still consume a sub-tick.
+    fn notify_ice_replacement_neighbors(&mut self, relative: IVec3, new_water_source: bool) {
         for direction in [
             IVec3::NEG_X,
             IVec3::X,
@@ -496,22 +506,21 @@ impl LoadedSession {
             if let Some(kind) = self.world.state(id).and_then(falling_freezing_neighbor) {
                 self.schedule_sand(neighbor, kind);
             }
-            if let Some(fluid) = self.ordinary_fluid(id).filter(|fluid| fluid.source) {
+            if let Some(fluid) = self
+                .ordinary_fluid(id)
+                .filter(|fluid| fluid.source || new_water_source)
+            {
                 self.schedule_fluid(neighbor, fluid, self.fluid_settings().delay(fluid.kind));
-                if direction == IVec3::Y {
+                if direction == IVec3::Y && fluid.source {
                     self.schedule_water_bubble_check(neighbor, id);
                 }
             }
         }
     }
 
-    /// Ordinary ice has no random-tick effect at block light 10 or below.
-    /// Brighter ice still needs its complete melt and neighbor lifecycle.
-    pub(super) fn random_tick_ice_without_melting(
-        &self,
-        block: &BlockState,
-        absolute: IVec3,
-    ) -> Result<()> {
+    /// Run the ordinary ice random tick, preserving block updates and event
+    /// ordering. An unproven event listener still blocks subsequent saving.
+    pub(super) fn random_tick_ice(&mut self, block: &BlockState, absolute: IVec3) -> Result<()> {
         ensure!(
             block.name == "minecraft:ice"
                 && block.properties.is_empty()
@@ -546,7 +555,96 @@ impl LoadedSession {
             .world
             .light(absolute.x, absolute.y, absolute.z, false)
             .context("ice block light is unavailable")?;
-        ensure!(light <= 10, "ice melting effects are not yet supported");
+        if light <= 10 {
+            return Ok(());
+        }
+
+        let evaporates = self
+            .water_evaporates()
+            .context("water evaporation or its clock is unavailable")?;
+        let relative = subtract(absolute, self.origin).context("ice position overflow")?;
+        ensure!(
+            self.world.block(absolute.x, absolute.y, absolute.z) == Some(block),
+            "ice block changed before its random tick"
+        );
+        self.validate_freezing_neighbors(relative)?;
+        let replacement_name = if evaporates {
+            "minecraft:air"
+        } else {
+            "minecraft:water"
+        };
+        ensure!(
+            self.vanilla_block_ids
+                .as_ref()
+                .is_some_and(|ids| ids.contains(replacement_name)),
+            "ice replacement block is unavailable"
+        );
+        if !evaporates {
+            ensure!(
+                self.lava_fluid_tag
+                    .context("lava fluid tag is unavailable")?
+                    & (1 << 1)
+                    == 0,
+                "water with lava-tag reactions is not supported during melting"
+            );
+            self.bubble_column_tags
+                .as_ref()
+                .context("bubble column tags are unavailable")?;
+        }
+        let replacement = if evaporates {
+            self.intern_block(state("minecraft:air", &[]))
+        } else {
+            self.intern_block(state("minecraft:water", &[("level", "0")]))
+        };
+        let water = if evaporates {
+            None
+        } else {
+            Some(
+                self.ordinary_fluid(replacement)
+                    .filter(|fluid| fluid.kind == FluidKind::Water && fluid.source)
+                    .context("ice replacement water state is unavailable")?,
+            )
+        };
+        ensure!(
+            self.heightmap_air.is_some()
+                && self
+                    .heightmap_flags
+                    .get(replacement.0 as usize)
+                    .copied()
+                    .flatten()
+                    .is_some(),
+            "ice replacement heightmap behavior is unavailable"
+        );
+        let checked = self
+            .check_block_set(relative, replacement, true, false)
+            .context("ice melting block change is unavailable")?;
+        let event_position = absolute.as_dvec3() + DVec3::splat(0.5);
+        let listener_proof = (!evaporates).then(|| self.no_game_event_listeners(event_position));
+        ensure!(
+            self.apply_block_set(relative, replacement, false, checked),
+            "ice melting block change failed"
+        );
+        if let Some(fluid) = water {
+            self.schedule_fluid(relative, fluid, self.fluid_settings().delay(fluid.kind));
+            self.schedule_water_bubble_check(relative, replacement);
+        }
+        self.notify_ice_replacement_neighbors(relative, !evaporates);
+        if let Some(fluid) = water {
+            // IceBlock.melt explicitly notifies the newly placed water again.
+            self.schedule_fluid(relative, fluid, self.fluid_settings().delay(fluid.kind));
+            self.schedule_water_bubble_check(relative, replacement);
+            self.dispatch_vibration(
+                "minecraft:block_destroy",
+                event_position,
+                None,
+                None,
+                Some("minecraft:ice"),
+            );
+            let proof = listener_proof
+                .expect("water replacement has a listener proof")
+                .context("ice melt game-event listeners could not be preserved")?;
+            self.landing_listener_sources.extend(proof);
+        }
         Ok(())
     }
 
@@ -1318,7 +1416,7 @@ mod tests {
     }
 
     #[test]
-    fn ice_random_tick_stays_safe_until_its_melt_is_supported() -> Result<()> {
+    fn ice_random_tick_requires_complete_melting_context() -> Result<()> {
         for light in [0, 10, 11, 15] {
             let mut cold = tick_ice_at_light(light)?;
             assert_eq!(
@@ -1345,9 +1443,393 @@ mod tests {
                 .unwrap(),
         )
         .block_light_correct = false;
+        let position = sample(&cold);
         assert!(
-            cold.random_tick_ice_without_melting(&state("minecraft:ice", &[]), sample(&cold))
+            cold.random_tick_ice(&state("minecraft:ice", &[]), position)
                 .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn melting_emits_destroy_vibration_and_guards_unknown_listeners() -> Result<()> {
+        use native_resources::packs::ResourceProvider;
+
+        struct EmptyTags;
+        impl ResourceProvider for EmptyTags {
+            fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn read_data_stack(&mut self, _: &str) -> Result<Vec<Vec<u8>>> {
+                Ok(vec![br#"{"values":[]}"#.to_vec()])
+            }
+        }
+        for evaporates in [false, true] {
+            let (mut cold, sensor) = super::super::tests::splash_test_session(
+                false,
+                crate::sculk_sensor::Phase::Inactive,
+                0,
+                false,
+            );
+            let registry = BTreeSet::from([
+                "minecraft:air".into(),
+                "minecraft:stone".into(),
+                "minecraft:ice".into(),
+                "minecraft:water".into(),
+                "minecraft:sculk_sensor".into(),
+            ]);
+            let blocks = native_resources::game_event_tags::VibrationBlockTags::load(
+                &mut EmptyTags,
+                &registry,
+            )?;
+            let events = native_resources::game_event_tags::GameEventTags::new(
+                BTreeSet::from(["minecraft:block_destroy".into()]),
+                BTreeSet::new(),
+            );
+            cold.set_vibration_tags(Arc::new(events), Arc::new(blocks));
+            cold.set_vanilla_block_ids(Arc::new(registry));
+            cold.set_spawn_heightmap_tags(super::super::tests::test_heightmap_tags())?;
+            cold.set_water_evaporation_environment(super::super::tests::bucket_environment(
+                evaporates,
+            ));
+            let home = cold.player_chunk().unwrap();
+            let position = cold.origin + IVec3::new(8, 2, 8);
+            let ice = cold.intern_block(state("minecraft:ice", &[]));
+            let world = Arc::make_mut(&mut cold.world);
+            world.set_block_id(position.x, position.y, position.z, ice)?;
+            let chunk = Arc::make_mut(world.chunks.get_mut(&home).unwrap());
+            chunk.block_light_correct = true;
+            Arc::make_mut(chunk.sections.get_mut(&0).unwrap()).block_light =
+                Some(Box::new([0xff; LIGHT_BYTES]));
+            cold.pending_light.clear();
+            cold.set_random_tick_speed(1);
+            cold.random_block_position = BlockRandomPosition::new(549_953);
+            assert_eq!(
+                cold.random_block_position.clone().next_section_offset(),
+                [8, 2, 8]
+            );
+            cold.advance_random_block_ticks();
+            assert_eq!(cold.unresolved_other_random_tick, !evaporates);
+            assert_eq!(
+                cold.world
+                    .block(position.x, position.y, position.z)
+                    .unwrap()
+                    .name,
+                if evaporates {
+                    "minecraft:air"
+                } else {
+                    "minecraft:water"
+                }
+            );
+            let pending = cold.sculk_listeners[&sensor.to_array()].vibration.pending();
+            assert_eq!(pending.is_some(), !evaporates);
+            if let Some((_, event)) = pending {
+                assert_eq!(event.event, "minecraft:block_destroy");
+                assert_eq!(event.position, position.as_dvec3() + DVec3::splat(0.5));
+                assert_eq!(event.source, None);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn evaporated_ice_and_neighbor_water_survive_chunk_draft() -> Result<()> {
+        use native_persistence::{
+            edit::{BlockChange, draft_chunk_blocks},
+            nbt::{self, Tag},
+            palette::{self, BlockState as SavedBlockState},
+            world::ChunkPos as SavedChunkPos,
+        };
+
+        let mut cold = snowfall_session()?;
+        cold.set_water_evaporation_environment(super::super::tests::bucket_environment(true));
+        cold.set_vanilla_block_ids(Arc::new(BTreeSet::from([
+            "minecraft:air".into(),
+            "minecraft:stone".into(),
+            "minecraft:water".into(),
+            "minecraft:ice".into(),
+            "minecraft:snow".into(),
+        ])));
+        let home = cold.player_chunk().unwrap();
+        let position = sample(&cold) + IVec3::Y * 2;
+        let neighbor = position + IVec3::X;
+        let source = super::super::tests::fixture_chunk_document(home);
+        let air = SavedBlockState {
+            name: "minecraft:air".into(),
+            properties: vec![],
+        };
+        let ice = SavedBlockState {
+            name: "minecraft:ice".into(),
+            properties: vec![],
+        };
+        let water = SavedBlockState {
+            name: "minecraft:water".into(),
+            properties: vec![("level".into(), "0".into())],
+        };
+        let prepared = draft_chunk_blocks(
+            &source,
+            SavedChunkPos {
+                x: home.x,
+                z: home.z,
+            },
+            &[(position, ice), (neighbor, water)].map(|(at, replacement)| BlockChange {
+                x: at.x,
+                y: at.y,
+                z: at.z,
+                expected: air.clone(),
+                replacement,
+            }),
+        )?
+        .document()
+        .clone();
+        let original = nbt::write(&prepared)?;
+        let ice = state("minecraft:ice", &[]);
+        let ice_id = cold.intern_block(ice.clone());
+        let water_id = cold.intern_block(state("minecraft:water", &[("level", "0")]));
+        let world = Arc::make_mut(&mut cold.world);
+        world.set_block_id(position.x, position.y, position.z, ice_id)?;
+        world.set_block_id(neighbor.x, neighbor.y, neighbor.z, water_id)?;
+        let chunk = Arc::make_mut(world.chunks.get_mut(&home).unwrap());
+        Arc::make_mut(chunk.sections.get_mut(&0).unwrap()).block_light =
+            Some(Box::new([0xff; LIGHT_BYTES]));
+        cold.random_tick_ice(&ice, position)?;
+        let draft = cold.draft_dirty_chunk_with_heightmaps_and_simulated_ticks(
+            home,
+            &prepared,
+            &super::super::tests::test_heightmap_tags(),
+            |block| {
+                Ok((
+                    block.name.matches("minecraft:air"),
+                    block.name.matches("minecraft:water"),
+                ))
+            },
+        )?;
+        let sections = palette::decode_sections(&draft.document().value)?;
+        let blocks = sections
+            .iter()
+            .find(|section| section.y == 0)
+            .unwrap()
+            .blocks
+            .as_ref()
+            .unwrap();
+        assert!(blocks.block(8, 2, 8).unwrap().name.matches("minecraft:air"));
+        assert!(
+            blocks
+                .block(9, 2, 8)
+                .unwrap()
+                .name
+                .matches("minecraft:water")
+        );
+        let Some(Tag::List { values: ticks, .. }) = draft.document().value.get("fluid_ticks")
+        else {
+            panic!("missing melt neighbor ticks")
+        };
+        assert_eq!(ticks.len(), 1);
+        assert_eq!(
+            ticks[0].get("i"),
+            Some(&Tag::String("minecraft:water".into()))
+        );
+        assert_eq!(ticks[0].get("x"), Some(&Tag::Int(neighbor.x)));
+        assert_eq!(ticks[0].get("y"), Some(&Tag::Int(neighbor.y)));
+        assert_eq!(ticks[0].get("z"), Some(&Tag::Int(neighbor.z)));
+        assert_eq!(ticks[0].get("t"), Some(&Tag::Int(5)));
+        assert_eq!(
+            draft.document().value.get("unknown_chunk_data"),
+            Some(&Tag::Long(42))
+        );
+        assert_eq!(nbt::write(&prepared)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn melting_updates_surface_and_ocean_floor_heightmaps() -> Result<()> {
+        for evaporates in [false, true] {
+            let mut cold = snowfall_session()?;
+            cold.set_water_evaporation_environment(super::super::tests::bucket_environment(
+                evaporates,
+            ));
+            cold.set_vanilla_block_ids(Arc::new(BTreeSet::from([
+                "minecraft:air".into(),
+                "minecraft:stone".into(),
+                "minecraft:water".into(),
+                "minecraft:ice".into(),
+                "minecraft:snow".into(),
+            ])));
+            let home = cold.player_chunk().unwrap();
+            let position = sample(&cold) + IVec3::Y * 2;
+            let ice = state("minecraft:ice", &[]);
+            let ice_id = cold.intern_block(ice.clone());
+            let stone = cold.intern_block(state("minecraft:stone", &[]));
+            let world = Arc::make_mut(&mut cold.world);
+            world.set_block_id(position.x, position.y, position.z, ice_id)?;
+            world.set_block_id(position.x, position.y - 1, position.z, stone)?;
+            let chunk = Arc::make_mut(world.chunks.get_mut(&home).unwrap());
+            Arc::make_mut(chunk.sections.get_mut(&0).unwrap()).block_light =
+                Some(Box::new([0xff; LIGHT_BYTES]));
+            let mut heights = [1; 256];
+            heights[8 + 8 * 16] = 3;
+            let maps = SpawnHeightmaps::from_first_available(
+                HeightBounds {
+                    min_y: 0,
+                    max_y: 32,
+                },
+                &heights,
+                &heights,
+                &heights,
+            )?;
+            Arc::make_mut(&mut cold.spawn_heightmaps).insert(home, Arc::new(maps));
+            let result = cold.random_tick_ice(&ice, position);
+            if evaporates {
+                result?;
+            } else {
+                assert!(format!("{:#}", result.unwrap_err()).contains("listeners"));
+            }
+            let maps = &cold.spawn_heightmaps[&home];
+            let surface = if evaporates { 1 } else { 2 };
+            assert_eq!(
+                maps.highest(SpawnHeightmapKind::MotionBlocking, position.x, position.z),
+                Some(surface)
+            );
+            assert_eq!(
+                maps.highest(SpawnHeightmapKind::WorldSurface, position.x, position.z),
+                Some(surface)
+            );
+            assert_eq!(
+                maps.highest(SpawnHeightmapKind::OceanFloor, position.x, position.z),
+                Some(1)
+            );
+            assert_eq!(
+                maps.highest(SpawnHeightmapKind::WorldSurface, position.x + 1, position.z),
+                Some(0)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn water_melt_captures_listener_sources_and_survives_chunk_draft() -> Result<()> {
+        use native_persistence::{
+            edit::{BlockChange, draft_chunk_blocks},
+            nbt::Tag,
+            palette::{self, BlockState as SavedBlockState},
+            world::ChunkPos as SavedChunkPos,
+        };
+        use native_world::loaded::SavedBlockEntities;
+
+        let (_directory, _reader, mut cold) = super::super::tests::locked_session_for_save();
+        let home = cold.player_chunk().unwrap();
+        let position = cold.origin + IVec3::new(8, 2, 8);
+        let source = super::super::tests::fixture_chunk_document(home);
+        let prepared = draft_chunk_blocks(
+            &source,
+            SavedChunkPos {
+                x: home.x,
+                z: home.z,
+            },
+            &[BlockChange {
+                x: position.x,
+                y: position.y,
+                z: position.z,
+                expected: SavedBlockState {
+                    name: "minecraft:air".into(),
+                    properties: vec![],
+                },
+                replacement: SavedBlockState {
+                    name: "minecraft:ice".into(),
+                    properties: vec![],
+                },
+            }],
+        )?
+        .document()
+        .clone();
+        let fingerprint = native_persistence::nbt::fingerprint(&prepared)?;
+        let air = cold.states[0];
+        let mut template = cold.world.chunks[&home].as_ref().clone();
+        template.block_light_correct = true;
+        Arc::make_mut(template.sections.get_mut(&0).unwrap()).block_light =
+            Some(Box::new([0xff; LIGHT_BYTES]));
+        template.sections.insert(
+            1,
+            Arc::new(Section {
+                blocks: Some(Box::new([air; BLOCK_COUNT])),
+                biomes: None,
+                block_light: None,
+                sky_light: None,
+            }),
+        );
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let pos = ChunkPos {
+                    x: home.x + dx,
+                    z: home.z + dz,
+                };
+                let mut chunk = template.clone();
+                chunk.position = pos;
+                let world = Arc::make_mut(&mut cold.world);
+                world.chunks.insert(pos, Arc::new(chunk));
+                world
+                    .saved_block_entities
+                    .insert(pos, SavedBlockEntities::Empty);
+                world.remember_saved_chunk_source(pos, fingerprint);
+                cold.entity_chunks.insert(pos, SavedEntityData::Empty);
+            }
+        }
+        cold.set_vanilla_block_ids(Arc::new(BTreeSet::from([
+            "minecraft:air".into(),
+            "minecraft:stone".into(),
+            "minecraft:ice".into(),
+            "minecraft:water".into(),
+        ])));
+        cold.set_spawn_heightmap_tags(super::super::tests::test_heightmap_tags())?;
+        cold.set_water_evaporation_environment(super::super::tests::bucket_environment(false));
+        let ice = state("minecraft:ice", &[]);
+        let id = cold.intern_block(ice.clone());
+        Arc::make_mut(&mut cold.world).set_block_id(position.x, position.y, position.z, id)?;
+        cold.checked_chunk_preparation.insert(home, fingerprint);
+        cold.random_tick_ice(&ice, position)?;
+        assert_eq!(cold.landing_listener_sources.len(), 9);
+        let draft = cold.draft_dirty_chunk_with_heightmaps_and_simulated_ticks(
+            home,
+            &prepared,
+            &super::super::tests::test_heightmap_tags(),
+            |block| {
+                Ok((
+                    block.name.matches("minecraft:air"),
+                    block.name.matches("minecraft:water"),
+                ))
+            },
+        )?;
+        let sections = palette::decode_sections(&draft.document().value)?;
+        let blocks = sections
+            .iter()
+            .find(|section| section.y == 0)
+            .unwrap()
+            .blocks
+            .as_ref()
+            .unwrap();
+        assert!(
+            blocks
+                .block(8, 2, 8)
+                .unwrap()
+                .name
+                .matches("minecraft:water")
+        );
+        let Some(Tag::List { values: ticks, .. }) = draft.document().value.get("fluid_ticks")
+        else {
+            panic!("missing melt water tick")
+        };
+        assert_eq!(ticks.len(), 1);
+        assert_eq!(
+            ticks[0].get("i"),
+            Some(&Tag::String("minecraft:water".into()))
+        );
+        assert_eq!(ticks[0].get("x"), Some(&Tag::Int(position.x)));
+        assert_eq!(ticks[0].get("y"), Some(&Tag::Int(position.y)));
+        assert_eq!(ticks[0].get("z"), Some(&Tag::Int(position.z)));
+        assert_eq!(ticks[0].get("t"), Some(&Tag::Int(5)));
+        assert_eq!(
+            draft.document().value.get("unknown_chunk_data"),
+            Some(&Tag::Long(42))
         );
         Ok(())
     }
@@ -1392,6 +1874,205 @@ mod tests {
                 Some(&state("minecraft:ice", &[])),
                 "{row}"
             );
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn ordinary_ice_melting_and_neighbor_order_match_java() -> Result<()> {
+        let output = run_java_oracle(
+            "IceMeltOracle",
+            include_str!("../tests/java/IceMeltOracle.java"),
+        )?;
+        let rows: Vec<_> = output
+            .lines()
+            .filter(|line| line.starts_with("M "))
+            .collect();
+        ensure!(
+            rows.len() == 1_232,
+            "unexpected ice melting oracle row count"
+        );
+        let environments = [
+            super::super::tests::bucket_environment(false),
+            super::super::tests::bucket_environment(true),
+        ];
+        let mut seen = BTreeSet::new();
+        for row in rows {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            ensure!(fields.len() == 11, "invalid ice melting oracle row: {row}");
+            let light: u8 = fields[1].parse()?;
+            let evaporates: bool = fields[2].parse()?;
+            let kind: usize = fields[3].parse()?;
+            let mask: u8 = fields[4].parse()?;
+            let seed: i64 = fields[5].parse()?;
+            let writes: u64 = fields[7].parse()?;
+            let events: u8 = fields[8].parse()?;
+            ensure!(
+                [0, 10, 11, 15].contains(&light)
+                    && kind < 11
+                    && [1, 2, 4, 8, 16, 32, 63].contains(&mask)
+                    && [0, 42].contains(&seed)
+                    && writes <= 1
+                    && events <= 1,
+                "invalid ice melting oracle settings: {row}"
+            );
+            ensure!(
+                seen.insert((light, evaporates, kind, mask, seed)),
+                "duplicate oracle row: {row}"
+            );
+            let mut cold = snowfall_session()?;
+            cold.set_water_evaporation_environment(Arc::clone(
+                &environments[usize::from(evaporates)],
+            ));
+            cold.set_vanilla_block_ids(Arc::new(BTreeSet::from([
+                "minecraft:air".into(),
+                "minecraft:stone".into(),
+                "minecraft:ice".into(),
+                "minecraft:frosted_ice".into(),
+                "minecraft:water".into(),
+                "minecraft:sand".into(),
+                "minecraft:red_sand".into(),
+                "minecraft:gravel".into(),
+                "minecraft:magma_block".into(),
+                "minecraft:soul_sand".into(),
+                "minecraft:snow".into(),
+            ])));
+            let home = cold.player_chunk().unwrap();
+            let chunk = Arc::make_mut(
+                Arc::make_mut(&mut cold.world)
+                    .chunks
+                    .get_mut(&home)
+                    .unwrap(),
+            );
+            Arc::make_mut(chunk.sections.get_mut(&0).unwrap()).block_light =
+                Some(Box::new([light * 0x11; LIGHT_BYTES]));
+            let position = sample(&cold) + IVec3::Y * 2;
+            let ice = state("minecraft:ice", &[]);
+            let ice_id = cold.intern_block(ice.clone());
+            let stone = cold.intern_block(state("minecraft:stone", &[]));
+            let neighbor = match kind {
+                0 => state("minecraft:air", &[]),
+                1 => state("minecraft:stone", &[]),
+                2 => ice.clone(),
+                3 => state("minecraft:frosted_ice", &[("age", "1")]),
+                4 => state("minecraft:water", &[("level", "0")]),
+                5 => state("minecraft:water", &[("level", "1")]),
+                6 => state("minecraft:sand", &[]),
+                7 => state("minecraft:red_sand", &[]),
+                8 => state("minecraft:gravel", &[]),
+                9 => state("minecraft:magma_block", &[]),
+                _ => state("minecraft:soul_sand", &[]),
+            };
+            let neighbor_id = cold.intern_block(neighbor);
+            let world = Arc::make_mut(&mut cold.world);
+            world.set_block_id(position.x, position.y, position.z, ice_id)?;
+            for (index, direction) in [
+                IVec3::NEG_Y,
+                IVec3::Y,
+                IVec3::NEG_Z,
+                IVec3::Z,
+                IVec3::NEG_X,
+                IVec3::X,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let at = position + direction;
+                world.set_block_id(
+                    at.x,
+                    at.y,
+                    at.z,
+                    if mask & (1 << index) != 0 {
+                        neighbor_id
+                    } else {
+                        stone
+                    },
+                )?;
+            }
+            cold.level_random = LegacyRandom::new(seed);
+            let revision = cold.revision;
+            let subtick = cold.next_sub_tick;
+            let result = cold.random_tick_ice(&ice, position);
+            if light > 10 && !evaporates {
+                assert!(
+                    format!("{:#}", result.unwrap_err()).contains("listeners"),
+                    "{row}"
+                );
+            } else {
+                result.with_context(|| format!("ice melting oracle: {row}"))?;
+            }
+            assert_eq!(
+                cold.world
+                    .block(position.x, position.y, position.z)
+                    .unwrap()
+                    .name,
+                format!("minecraft:{}", fields[6]),
+                "{row}"
+            );
+            assert_eq!(cold.revision - revision, writes, "{row}");
+            assert_eq!(events, u8::from(light > 10 && !evaporates), "{row}");
+            assert_eq!(
+                cold.level_random.next_int(),
+                fields[9].parse::<i32>()?,
+                "{row}"
+            );
+            let expected: Vec<_> = if fields[10] == "-" {
+                Vec::new()
+            } else {
+                fields[10].split(';').collect()
+            };
+            assert_eq!(cold.next_sub_tick - subtick, expected.len() as i64, "{row}");
+            let mut unique = BTreeSet::new();
+            let expected_unique: Vec<_> = expected
+                .into_iter()
+                .filter(|tick| unique.insert(*tick))
+                .collect();
+            let mut actual: Vec<(i64, String)> = cold
+                .fluid_ticks
+                .iter()
+                .map(|(order, tick)| {
+                    let key = tick.key;
+                    (
+                        order.2,
+                        format!(
+                            "{},{},{}:5:{}",
+                            key.x - position.x,
+                            key.y - position.y,
+                            key.z - position.z,
+                            if key.source { "water" } else { "flowing_water" }
+                        ),
+                    )
+                })
+                .collect();
+            actual.extend(cold.sand_ticks.iter().map(|(order, tick)| {
+                (
+                    order.2,
+                    format!(
+                        "{},{},{}:2:{}",
+                        tick.x - position.x,
+                        tick.y - position.y,
+                        tick.z - position.z,
+                        tick.kind.id().strip_prefix("minecraft:").unwrap()
+                    ),
+                )
+            }));
+            actual.extend(cold.bubble_ticks.iter().map(|(order, tick)| {
+                (
+                    order.2,
+                    format!(
+                        "{},{},{}:20:{}",
+                        tick.x - position.x,
+                        tick.y - position.y,
+                        tick.z - position.z,
+                        tick.kind.id().strip_prefix("minecraft:").unwrap()
+                    ),
+                )
+            }));
+            actual.sort_by_key(|(order, _)| *order);
+            let actual: Vec<_> = actual.into_iter().map(|(_, value)| value).collect();
+            assert_eq!(actual, expected_unique, "{row}");
         }
         Ok(())
     }

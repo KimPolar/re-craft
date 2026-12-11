@@ -56,6 +56,38 @@ fn inert_precipitation_block(block: &BlockState) -> bool {
     }
 }
 
+/// Neighbors whose fluid state and callbacks are known for an ice placement.
+fn inert_freezing_neighbor(block: &BlockState) -> bool {
+    block.properties.is_empty()
+        && matches!(
+            block.name.as_str(),
+            "minecraft:air"
+                | "minecraft:cave_air"
+                | "minecraft:void_air"
+                | "minecraft:stone"
+                | "minecraft:granite"
+                | "minecraft:diorite"
+                | "minecraft:andesite"
+                | "minecraft:dirt"
+                | "minecraft:coarse_dirt"
+                | "minecraft:rooted_dirt"
+                | "minecraft:clay"
+                | "minecraft:ice"
+                | "minecraft:snow_block"
+                | "minecraft:netherrack"
+        )
+}
+
+fn falling_freezing_neighbor(block: &BlockState) -> Option<FallingKind> {
+    (block.properties.is_empty()
+        && matches!(
+            block.name.as_str(),
+            "minecraft:sand" | "minecraft:red_sand" | "minecraft:gravel"
+        ))
+    .then(|| FallingKind::from_id(&block.name))
+    .flatten()
+}
+
 impl LoadedSession {
     /// Bind the active game rule; unknown values cannot certify snow-free ticks.
     pub fn set_snow_accumulation_limit(&mut self, height: i32) -> Result<()> {
@@ -87,15 +119,7 @@ impl LoadedSession {
             |position, random| {
                 // Block callbacks share the same level RNG as the precipitation roll.
                 self.level_random = random.clone();
-                let result = match self.certify_precipitation_no_effect(position) {
-                    Ok(()) => Ok(()),
-                    Err(original) => self
-                        .apply_precipitation_snow(position)
-                        .map(|section| {
-                            changed_sections.insert(section);
-                        })
-                        .with_context(|| format!("precipitation: {original:#}")),
-                };
+                let result = self.apply_precipitation_effects(position, changed_sections);
                 *random = self.level_random.clone();
                 result
             },
@@ -106,11 +130,46 @@ impl LoadedSession {
         result
     }
 
-    fn certify_precipitation_no_effect(&self, sample: IVec3) -> Result<()> {
-        self.certify_precipitation_without_snow(sample, false)
+    fn apply_precipitation_effects(
+        &mut self,
+        sample: IVec3,
+        changed_sections: &mut BTreeSet<i8>,
+    ) -> Result<()> {
+        let original = match self.certify_precipitation_no_effect(sample) {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        let frozen = self
+            .apply_precipitation_freeze(sample)
+            .with_context(|| format!("precipitation: {original:#}"))?;
+        if let Some(section) = frozen {
+            changed_sections.insert(section);
+            // Java checks for snowfall after the water and its neighbors have
+            // changed; a data pack can allow snow on the new ice.
+            if self.certify_precipitation_no_effect(sample).is_ok() {
+                return Ok(());
+            }
+        }
+        let section = self
+            .apply_precipitation_snow(sample)
+            .with_context(|| format!("precipitation: {original:#}"))?;
+        changed_sections.insert(section);
+        Ok(())
     }
 
-    fn certify_precipitation_without_snow(&self, sample: IVec3, skip_snow: bool) -> Result<()> {
+    fn certify_precipitation_no_effect(&self, sample: IVec3) -> Result<()> {
+        self.certify_precipitation_without_snow(sample, false, false)
+            .map(|_| ())
+    }
+
+    /// Inspect the water and surface callbacks before applying any change.
+    /// When enabled, return a freezing water position relative to the origin.
+    fn certify_precipitation_without_snow(
+        &self,
+        sample: IVec3,
+        skip_snow: bool,
+        allow_freezing: bool,
+    ) -> Result<Option<IVec3>> {
         ensure!(
             (-30_000_000..30_000_000).contains(&sample.x)
                 && (-30_000_000..30_000_000).contains(&sample.z),
@@ -161,6 +220,7 @@ impl LoadedSession {
             temperature.is_finite(),
             "precipitation temperature is invalid"
         );
+        let mut freezing = None;
         if temperature < 0.15 && (self.bounds.min_y..self.bounds.max_y).contains(&below) {
             let position = BlockPosition {
                 x: sample.x,
@@ -203,11 +263,9 @@ impl LoadedSession {
                     let fluid = FluidState::from_block(&block)
                         .map_err(anyhow::Error::msg)?
                         .context("invalid precipitation water")?;
-                    if fluid.source {
-                        ensure!(
-                            self.precipitation_water_is_surrounded(relative)?,
-                            "water freezing effects are not yet supported"
-                        );
+                    if fluid.source && !self.precipitation_water_is_surrounded(relative)? {
+                        ensure!(allow_freezing, "water freezing effects are required");
+                        freezing = Some(relative);
                     }
                 }
             }
@@ -249,8 +307,9 @@ impl LoadedSession {
                     let support = self.plant_update_block(surface, &[])?;
                     let target = add(surface, IVec3::Y).context("snow position overflow")?;
                     ensure!(
-                        matches!(support.name.as_str(), "minecraft:water" | "minecraft:lava")
-                            && valid_liquid_level(&support)
+                        ((matches!(support.name.as_str(), "minecraft:water" | "minecraft:lava")
+                            && valid_liquid_level(&support))
+                            || (support.name == "minecraft:ice" && support.properties.is_empty()))
                             && self.snow_can_survive(target) == Some(false),
                         "snow accumulation effects are not yet supported"
                     );
@@ -280,13 +339,221 @@ impl LoadedSession {
                 block.name
             );
         }
+        Ok(freezing)
+    }
+
+    /// Freeze before evaluating snowfall, as ServerLevel.tickPrecipitation does.
+    fn apply_precipitation_freeze(&mut self, sample: IVec3) -> Result<Option<i8>> {
+        let Some(relative) = self.certify_precipitation_without_snow(sample, true, true)? else {
+            return Ok(None);
+        };
+        let absolute = add(self.origin, relative).context("freeze position overflow")?;
+        let section =
+            i8::try_from(absolute.y.div_euclid(16)).context("freeze section is out of range")?;
+        self.validate_freezing_neighbors(relative)?;
+        ensure!(
+            self.vanilla_block_ids
+                .as_ref()
+                .is_some_and(|ids| ids.contains("minecraft:ice")),
+            "ice block registry is unavailable"
+        );
+        let ice = self.intern_block(state("minecraft:ice", &[]));
+        ensure!(
+            self.heightmap_air.is_some()
+                && self
+                    .heightmap_flags
+                    .get(ice.0 as usize)
+                    .copied()
+                    .flatten()
+                    .is_some(),
+            "ice heightmap behavior is unavailable"
+        );
+        let checked = self
+            .check_block_set(relative, ice, true, false)
+            .context("ice block change is unavailable")?;
+        // This restricted set of neighbors is replayed below in Java's two
+        // different orders. Generic notification currently merges those steps.
+        ensure!(
+            self.apply_block_set(relative, ice, false, checked),
+            "ice block change failed"
+        );
+        self.notify_freezing_neighbors(relative);
+        Ok(Some(section))
+    }
+
+    fn validate_freezing_neighbors(&self, relative: IVec3) -> Result<()> {
+        ensure!(
+            !self.notifying_blocks && self.block_notifications.is_empty(),
+            "freezing cannot interrupt pending block notifications"
+        );
+        let registry = self
+            .vanilla_block_ids
+            .as_ref()
+            .context("freezing block registry is unavailable")?;
+        for direction in [
+            IVec3::NEG_X,
+            IVec3::X,
+            IVec3::NEG_Y,
+            IVec3::Y,
+            IVec3::NEG_Z,
+            IVec3::Z,
+        ] {
+            let neighbor = add(relative, direction).context("freeze neighbor overflow")?;
+            let block = self.plant_update_block(neighbor, &[])?;
+            ensure!(
+                registry.contains(&block.name),
+                "unknown freeze neighbor {}",
+                block.name
+            );
+            if block.name != "minecraft:water" {
+                ensure!(
+                    inert_freezing_neighbor(&block) || falling_freezing_neighbor(&block).is_some(),
+                    "unsupported freeze neighbor {}",
+                    block.name
+                );
+                continue;
+            }
+            ensure!(
+                valid_liquid_level(&block),
+                "invalid neighboring water state"
+            );
+            let fluid = FluidState::from_block(&block)
+                .map_err(anyhow::Error::msg)?
+                .context("neighboring water is unavailable")?;
+            ensure!(
+                self.lava_fluid_tag
+                    .context("lava fluid tag is unavailable")?
+                    & (1 << 1)
+                    == 0,
+                "water with lava-tag reactions is not supported during freezing"
+            );
+            if fluid.source {
+                let tags = self
+                    .bubble_column_tags
+                    .as_ref()
+                    .context("bubble column tags are unavailable")?;
+                if tags.water_can_occupy() {
+                    let below =
+                        add(neighbor, IVec3::NEG_Y).context("water support position overflow")?;
+                    if below != relative {
+                        let support = self.plant_update_block(below, &[])?;
+                        ensure!(
+                            support.name != "minecraft:bubble_column"
+                                || bubble_column_drag(&support).is_some(),
+                            "water bubble column support is invalid"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The first pass is neighborChanged, the second is updateShape. A source
+    /// neighbor is scheduled in both passes; duplicates still consume a sub-tick.
+    fn notify_freezing_neighbors(&mut self, relative: IVec3) {
+        for direction in [
+            IVec3::NEG_X,
+            IVec3::X,
+            IVec3::NEG_Y,
+            IVec3::Y,
+            IVec3::NEG_Z,
+            IVec3::Z,
+        ] {
+            let neighbor = add(relative, direction).expect("validated freeze neighbor");
+            let Cell::State(id) = cell(
+                &self.world,
+                self.origin,
+                self.bounds,
+                neighbor,
+                self.states[0],
+            ) else {
+                unreachable!("validated freeze neighbor")
+            };
+            if let Some(fluid) = self.ordinary_fluid(id) {
+                self.schedule_fluid(neighbor, fluid, self.fluid_settings().delay(fluid.kind));
+                self.schedule_water_bubble_check(neighbor, id);
+            }
+        }
+        for direction in [
+            IVec3::NEG_X,
+            IVec3::X,
+            IVec3::NEG_Z,
+            IVec3::Z,
+            IVec3::NEG_Y,
+            IVec3::Y,
+        ] {
+            let neighbor = add(relative, direction).expect("validated freeze neighbor");
+            let Cell::State(id) = cell(
+                &self.world,
+                self.origin,
+                self.bounds,
+                neighbor,
+                self.states[0],
+            ) else {
+                unreachable!("validated freeze neighbor")
+            };
+            if let Some(kind) = self.world.state(id).and_then(falling_freezing_neighbor) {
+                self.schedule_sand(neighbor, kind);
+            }
+            if let Some(fluid) = self.ordinary_fluid(id).filter(|fluid| fluid.source) {
+                self.schedule_fluid(neighbor, fluid, self.fluid_settings().delay(fluid.kind));
+                if direction == IVec3::Y {
+                    self.schedule_water_bubble_check(neighbor, id);
+                }
+            }
+        }
+    }
+
+    /// Ordinary ice has no random-tick effect at block light 10 or below.
+    /// Brighter ice still needs its complete melt and neighbor lifecycle.
+    pub(super) fn random_tick_ice_without_melting(
+        &self,
+        block: &BlockState,
+        absolute: IVec3,
+    ) -> Result<()> {
+        ensure!(
+            block.name == "minecraft:ice"
+                && block.properties.is_empty()
+                && self
+                    .vanilla_block_ids
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains("minecraft:ice")),
+            "ice random tick state is unavailable"
+        );
+        let position = BlockPosition {
+            x: absolute.x,
+            y: absolute.y,
+            z: absolute.z,
+        };
+        ensure!(
+            !pending_light_affects(&self.pending_light, position),
+            "ice random tick lighting is pending"
+        );
+        let chunk = self
+            .world
+            .chunks
+            .get(&ChunkPos {
+                x: absolute.x.div_euclid(16),
+                z: absolute.z.div_euclid(16),
+            })
+            .context("ice random tick chunk is unavailable")?;
+        ensure!(
+            chunk.block_light_correct,
+            "ice block lighting is unavailable"
+        );
+        let light = self
+            .world
+            .light(absolute.x, absolute.y, absolute.z, false)
+            .context("ice block light is unavailable")?;
+        ensure!(light <= 10, "ice melting effects are not yet supported");
         Ok(())
     }
 
     /// Apply a snowfall after independently proving that freezing and the
     /// surface precipitation callback need no other changes.
     fn apply_precipitation_snow(&mut self, sample: IVec3) -> Result<i8> {
-        self.certify_precipitation_without_snow(sample, true)?;
+        self.certify_precipitation_without_snow(sample, true, false)?;
         let chunk_pos = ChunkPos {
             x: sample.x.div_euclid(16),
             z: sample.z.div_euclid(16),
@@ -672,8 +939,8 @@ impl LoadedSession {
                 .is_some_and(|layers| layers >= limit)
     }
 
-    /// Only certify known liquid-water neighbors. Other blocks may contain a
-    /// tagged fluid, but their full state must be proven before accepting them.
+    /// An active water tag can include the empty or lava fluids. Unknown
+    /// waterlogged blocks cannot be guessed to be dry.
     fn precipitation_water_is_surrounded(&self, relative: IVec3) -> Result<bool> {
         let water_tag = self
             .farmland_water_tag
@@ -693,11 +960,20 @@ impl LoadedSession {
                 .world
                 .state(id)
                 .context("invalid precipitation neighbor")?;
-            if block.name != "minecraft:water" {
-                return Ok(false);
-            }
-            ensure!(valid_liquid_level(block), "invalid neighboring water state");
-            let fluid = FluidState::from_block(block).map_err(anyhow::Error::msg)?;
+            let fluid = if matches!(block.name.as_str(), "minecraft:water" | "minecraft:lava") {
+                ensure!(
+                    valid_liquid_level(block),
+                    "invalid neighboring liquid state"
+                );
+                FluidState::from_block(block).map_err(anyhow::Error::msg)?
+            } else {
+                ensure!(
+                    inert_freezing_neighbor(block) || falling_freezing_neighbor(block).is_some(),
+                    "unknown fluid in precipitation neighbor {}",
+                    block.name
+                );
+                None
+            };
             if water_tag & fluid_state_tag_bit(fluid) == 0 {
                 return Ok(false);
             }
@@ -812,6 +1088,533 @@ mod tests {
         expected.next_section_offset();
         session.set_random_tick_speed(1);
         expected
+    }
+
+    #[test]
+    fn exposed_water_freezes_in_the_live_precipitation_tick() -> Result<()> {
+        for raining in [false, true] {
+            let mut cold = snowfall_session()?;
+            cold.set_weather(
+                Some(true),
+                Some(native_persistence::world::SavedWeather {
+                    raining,
+                    ..Default::default()
+                }),
+                false,
+            );
+            cold.set_vanilla_block_ids(Arc::new(BTreeSet::from([
+                "minecraft:air".into(),
+                "minecraft:stone".into(),
+                "minecraft:water".into(),
+                "minecraft:ice".into(),
+                "minecraft:snow".into(),
+            ])));
+            cold.set_snow_support_tags(super::super::tests::fixture_snow_tags(
+                &["minecraft:ice"],
+                &[],
+            ));
+            let position = sample(&cold);
+            let water = cold.intern_block(state("minecraft:water", &[("level", "0")]));
+            let neighbor = position + IVec3::X;
+            let world = Arc::make_mut(&mut cold.world);
+            world.set_block_id(position.x, position.y, position.z, water)?;
+            world.set_block_id(neighbor.x, neighbor.y, neighbor.z, water)?;
+            let home = cold.player_chunk().unwrap();
+            let expected_position = force_center_precipitation(&mut cold);
+            let mut changed = BTreeSet::new();
+            cold.advance_chunk_precipitation(home, &mut changed)?;
+            assert_eq!(cold.random_block_position, expected_position);
+            assert_eq!(
+                cold.world.block(position.x, position.y, position.z),
+                Some(&state("minecraft:ice", &[])),
+                "raining={raining}"
+            );
+            assert!(changed.contains(&0));
+            assert!(cold.dirty_chunks.contains(&home));
+            assert!(cold.fluid_pending.iter().any(|tick| {
+                tick.x == neighbor.x && tick.y == neighbor.y && tick.z == neighbor.z
+            }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_water_and_neighbor_ticks_survive_the_chunk_draft() -> Result<()> {
+        use native_persistence::{
+            edit::{BlockChange, draft_chunk_blocks},
+            nbt::{self, Tag},
+            palette::{self, BlockState as SavedBlockState},
+            world::ChunkPos as SavedChunkPos,
+        };
+
+        let mut cold = snowfall_session()?;
+        cold.set_snow_accumulation_limit(0)?;
+        cold.set_vanilla_block_ids(Arc::new(BTreeSet::from([
+            "minecraft:air".into(),
+            "minecraft:stone".into(),
+            "minecraft:water".into(),
+            "minecraft:ice".into(),
+            "minecraft:snow".into(),
+        ])));
+        let position = sample(&cold);
+        let neighbor = position + IVec3::X;
+        let home = cold.player_chunk().unwrap();
+        let source = super::super::tests::fixture_chunk_document(home);
+        let stone = SavedBlockState {
+            name: "minecraft:stone".into(),
+            properties: vec![],
+        };
+        let water = SavedBlockState {
+            name: "minecraft:water".into(),
+            properties: vec![("level".into(), "0".into())],
+        };
+        let prepared = draft_chunk_blocks(
+            &source,
+            SavedChunkPos {
+                x: home.x,
+                z: home.z,
+            },
+            &[position, neighbor].map(|at| BlockChange {
+                x: at.x,
+                y: at.y,
+                z: at.z,
+                expected: stone.clone(),
+                replacement: water.clone(),
+            }),
+        )?
+        .document()
+        .clone();
+        let original = nbt::write(&prepared)?;
+        let water_id = cold.intern_block(state("minecraft:water", &[("level", "0")]));
+        let world = Arc::make_mut(&mut cold.world);
+        for at in [position, neighbor] {
+            world.set_block_id(at.x, at.y, at.z, water_id)?;
+        }
+        cold.apply_precipitation_effects(position, &mut BTreeSet::new())?;
+        let draft = cold.draft_dirty_chunk_with_heightmaps_and_simulated_ticks(
+            home,
+            &prepared,
+            &super::super::tests::test_heightmap_tags(),
+            |block| {
+                Ok((
+                    block.name.matches("minecraft:air"),
+                    block.name.matches("minecraft:water"),
+                ))
+            },
+        )?;
+        let sections = palette::decode_sections(&draft.document().value)?;
+        let blocks = sections
+            .iter()
+            .find(|section| section.y == 0)
+            .unwrap()
+            .blocks
+            .as_ref()
+            .unwrap();
+        assert!(blocks.block(8, 0, 8).unwrap().name.matches("minecraft:ice"));
+        assert!(
+            blocks
+                .block(9, 0, 8)
+                .unwrap()
+                .name
+                .matches("minecraft:water")
+        );
+        let Some(Tag::List { values: ticks, .. }) = draft.document().value.get("fluid_ticks")
+        else {
+            panic!("missing frozen water neighbor ticks")
+        };
+        assert_eq!(ticks.len(), 1);
+        assert_eq!(
+            ticks[0].get("i"),
+            Some(&Tag::String("minecraft:water".into()))
+        );
+        assert_eq!(ticks[0].get("x"), Some(&Tag::Int(neighbor.x)));
+        assert_eq!(ticks[0].get("y"), Some(&Tag::Int(neighbor.y)));
+        assert_eq!(ticks[0].get("z"), Some(&Tag::Int(neighbor.z)));
+        assert_eq!(ticks[0].get("t"), Some(&Tag::Int(5)));
+        assert_eq!(
+            draft.document().value.get("unknown_chunk_data"),
+            Some(&Tag::Long(42))
+        );
+        assert_eq!(nbt::write(&prepared)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn freezing_respects_fluid_tags_and_rejects_unknown_neighbors_before_writing() -> Result<()> {
+        let mut cold = snowfall_session()?;
+        cold.set_vanilla_block_ids(Arc::new(BTreeSet::from([
+            "minecraft:air".into(),
+            "minecraft:stone".into(),
+            "minecraft:water".into(),
+            "minecraft:ice".into(),
+            "minecraft:snow".into(),
+            "minecraft:oak_fence".into(),
+        ])));
+        cold.set_snow_accumulation_limit(0)?;
+        let position = sample(&cold);
+        let water = cold.intern_block(state("minecraft:water", &[("level", "0")]));
+        Arc::make_mut(&mut cold.world).set_block_id(position.x, position.y, position.z, water)?;
+        cold.set_farmland_water_tag(Arc::new(BTreeSet::from(["minecraft:empty".into()])));
+        let mut changed = BTreeSet::new();
+        cold.apply_precipitation_effects(position, &mut changed)?;
+        assert_eq!(
+            cold.world.block_id(position.x, position.y, position.z),
+            Some(water)
+        );
+        assert!(changed.is_empty());
+
+        cold.set_farmland_water_tag(Arc::new(BTreeSet::from([
+            "minecraft:water".into(),
+            "minecraft:flowing_water".into(),
+        ])));
+        let fence = cold.intern_block(state("minecraft:oak_fence", &[]));
+        let neighbor = position + IVec3::X;
+        Arc::make_mut(&mut cold.world).set_block_id(neighbor.x, neighbor.y, neighbor.z, fence)?;
+        assert!(
+            cold.apply_precipitation_effects(position, &mut changed)
+                .is_err()
+        );
+        assert_eq!(
+            cold.world.block_id(position.x, position.y, position.z),
+            Some(water)
+        );
+        assert!(changed.is_empty());
+        assert!(cold.fluid_pending.is_empty());
+        Arc::make_mut(&mut cold.world).set_block_id(neighbor.x, neighbor.y, neighbor.z, water)?;
+        cold.set_lava_fluid_tag(Arc::new(BTreeSet::from(["minecraft:water".into()])));
+        assert!(
+            cold.apply_precipitation_effects(position, &mut changed)
+                .is_err()
+        );
+        assert_eq!(
+            cold.world.block_id(position.x, position.y, position.z),
+            Some(water)
+        );
+        assert!(changed.is_empty());
+        assert!(cold.fluid_pending.is_empty());
+        Ok(())
+    }
+
+    fn tick_ice_at_light(light: u8) -> Result<LoadedSession> {
+        let mut cold = session(0.0, false, true);
+        cold.set_vanilla_block_ids(Arc::new(BTreeSet::from(["minecraft:ice".into()])));
+        let position = sample(&cold);
+        let ice = cold.intern_block(state("minecraft:ice", &[]));
+        let home = cold.player_chunk().unwrap();
+        let world = Arc::make_mut(&mut cold.world);
+        world.set_block_id(position.x, position.y, position.z, ice)?;
+        let chunk = Arc::make_mut(world.chunks.get_mut(&home).unwrap());
+        Arc::make_mut(chunk.sections.get_mut(&0).unwrap()).block_light =
+            Some(Box::new([light * 0x11; LIGHT_BYTES]));
+        cold.set_random_tick_speed(1);
+        cold.random_block_position = BlockRandomPosition::new(375_190);
+        assert_eq!(
+            cold.random_block_position.clone().next_section_offset(),
+            [8, 0, 8]
+        );
+        cold.level_random = LegacyRandom::new(42);
+        cold.advance_random_block_ticks();
+        Ok(cold)
+    }
+
+    #[test]
+    fn ice_random_tick_stays_safe_until_its_melt_is_supported() -> Result<()> {
+        for light in [0, 10, 11, 15] {
+            let mut cold = tick_ice_at_light(light)?;
+            assert_eq!(
+                cold.unresolved_other_random_tick,
+                light > 10,
+                "light={light}"
+            );
+            let position = sample(&cold);
+            assert_eq!(
+                cold.world.block(position.x, position.y, position.z),
+                Some(&state("minecraft:ice", &[]))
+            );
+            assert_eq!(
+                cold.level_random.next_int(),
+                LegacyRandom::new(42).next_int()
+            );
+        }
+        let mut cold = tick_ice_at_light(0)?;
+        let home = cold.player_chunk().unwrap();
+        Arc::make_mut(
+            Arc::make_mut(&mut cold.world)
+                .chunks
+                .get_mut(&home)
+                .unwrap(),
+        )
+        .block_light_correct = false;
+        assert!(
+            cold.random_tick_ice_without_melting(&state("minecraft:ice", &[]), sample(&cold))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn ice_random_ticks_below_melting_match_java() -> Result<()> {
+        let output = run_java_oracle(
+            "IceRandomTickOracle",
+            include_str!("../tests/java/IceRandomTickOracle.java"),
+        )?;
+        let rows: Vec<_> = output
+            .lines()
+            .filter(|line| line.starts_with("I "))
+            .collect();
+        ensure!(
+            rows.len() == 11,
+            "unexpected ice random tick oracle row count"
+        );
+        for (expected_light, row) in rows.into_iter().enumerate() {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            ensure!(
+                fields.len() == 5,
+                "invalid ice random tick oracle row: {row}"
+            );
+            let light: u8 = fields[1].parse()?;
+            ensure!(
+                usize::from(light) == expected_light && fields[2] == "1" && fields[3] == "0",
+                "unexpected ice random tick oracle result: {row}"
+            );
+            let mut cold = tick_ice_at_light(light)?;
+            assert!(!cold.unresolved_other_random_tick, "{row}");
+            assert_eq!(
+                cold.level_random.next_int(),
+                fields[4].parse::<i32>()?,
+                "{row}"
+            );
+            let position = sample(&cold);
+            assert_eq!(
+                cold.world.block(position.x, position.y, position.z),
+                Some(&state("minecraft:ice", &[])),
+                "{row}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn freezing_and_following_snow_match_java() -> Result<()> {
+        let output = run_java_oracle(
+            "PrecipitationFreezeOracle",
+            include_str!("../tests/java/PrecipitationFreezeOracle.java"),
+        )?;
+        let rows: Vec<_> = output
+            .lines()
+            .filter(|line| line.starts_with("R "))
+            .collect();
+        ensure!(rows.len() == 4_608, "unexpected freezing oracle row count");
+        let mut seen = BTreeSet::new();
+        for row in rows {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            ensure!(fields.len() == 15, "invalid freezing oracle row: {row}");
+            let support: bool = fields[1].parse()?;
+            let temperature: usize = fields[2].parse()?;
+            let raining: bool = fields[3].parse()?;
+            let light: u8 = fields[4].parse()?;
+            let limit: i32 = fields[5].parse()?;
+            let level: u8 = fields[6].parse()?;
+            let neighbors: usize = fields[7].parse()?;
+            let depth: i32 = fields[8].parse()?;
+            let empty_tagged: bool = fields[9].parse()?;
+            let snow: u8 = fields[11].parse()?;
+            let writes: u64 = fields[12].parse()?;
+            ensure!(
+                temperature <= 1
+                    && [0, 9, 10, 11].contains(&light)
+                    && [0, 8].contains(&limit)
+                    && [0, 1, 8].contains(&level)
+                    && neighbors < 6
+                    && (0..=1).contains(&depth)
+                    && snow <= 1
+                    && writes <= 2,
+                "invalid freezing oracle settings: {row}"
+            );
+            ensure!(
+                seen.insert((
+                    support,
+                    temperature,
+                    raining,
+                    light,
+                    limit,
+                    level,
+                    neighbors,
+                    depth,
+                    empty_tagged
+                )),
+                "duplicate freezing oracle row: {row}"
+            );
+            let mut cold = snowfall_session()?;
+            cold.set_weather(
+                Some(true),
+                Some(native_persistence::world::SavedWeather {
+                    raining,
+                    ..Default::default()
+                }),
+                false,
+            );
+            cold.set_snow_accumulation_limit(limit)?;
+            cold.set_farmland_water_tag(Arc::new(if empty_tagged {
+                BTreeSet::from([
+                    "minecraft:empty".into(),
+                    "minecraft:water".into(),
+                    "minecraft:flowing_water".into(),
+                ])
+            } else {
+                BTreeSet::from(["minecraft:water".into(), "minecraft:flowing_water".into()])
+            }));
+            cold.set_snow_support_tags(if support {
+                super::super::tests::fixture_snow_tags(&[], &["minecraft:ice"])
+            } else {
+                super::super::tests::fixture_snow_tags(&["minecraft:ice"], &[])
+            });
+            cold.set_vanilla_block_ids(Arc::new(BTreeSet::from([
+                "minecraft:air".into(),
+                "minecraft:stone".into(),
+                "minecraft:water".into(),
+                "minecraft:ice".into(),
+                "minecraft:snow".into(),
+                "minecraft:sand".into(),
+                "minecraft:red_sand".into(),
+                "minecraft:gravel".into(),
+            ])));
+            Arc::make_mut(cold.biome_climates.as_mut().unwrap())
+                .get_mut("minecraft:test")
+                .unwrap()
+                .temperature = if temperature == 0 { 0.0 } else { 0.15 };
+            let home = cold.player_chunk().unwrap();
+            if depth == 1 {
+                let heights = [2; 256];
+                let maps = SpawnHeightmaps::from_first_available(
+                    HeightBounds {
+                        min_y: 0,
+                        max_y: 32,
+                    },
+                    &heights,
+                    &heights,
+                    &heights,
+                )?;
+                Arc::make_mut(&mut cold.spawn_heightmaps).insert(home, Arc::new(maps));
+            }
+            let chunk = Arc::make_mut(
+                Arc::make_mut(&mut cold.world)
+                    .chunks
+                    .get_mut(&home)
+                    .unwrap(),
+            );
+            Arc::make_mut(chunk.sections.get_mut(&0).unwrap()).block_light =
+                Some(Box::new([light * 0x11; LIGHT_BYTES]));
+            let position = sample(&cold) + IVec3::Y * depth;
+            let water =
+                cold.intern_block(state("minecraft:water", &[("level", &level.to_string())]));
+            let source = cold.intern_block(state("minecraft:water", &[("level", "0")]));
+            let flowing = cold.intern_block(state("minecraft:water", &[("level", "1")]));
+            let stone = cold.intern_block(state("minecraft:stone", &[]));
+            let sand = cold.intern_block(state("minecraft:sand", &[]));
+            let red_sand = cold.intern_block(state("minecraft:red_sand", &[]));
+            let gravel = cold.intern_block(state("minecraft:gravel", &[]));
+            let world = Arc::make_mut(&mut cold.world);
+            world.set_block_id(position.x, position.y, position.z, water)?;
+            if depth == 1 {
+                world.set_block_id(position.x, position.y - 1, position.z, source)?;
+            }
+            for (index, direction) in [IVec3::NEG_X, IVec3::X, IVec3::NEG_Z, IVec3::Z]
+                .into_iter()
+                .enumerate()
+            {
+                let id = if neighbors >= 3 && index == 0 {
+                    match neighbors {
+                        3 => sand,
+                        4 => red_sand,
+                        _ => gravel,
+                    }
+                } else if neighbors == 2 || ((neighbors == 1 || neighbors >= 3) && index != 0) {
+                    if index % 2 == 0 { flowing } else { source }
+                } else {
+                    stone
+                };
+                let at = position + direction;
+                world.set_block_id(at.x, at.y, at.z, id)?;
+            }
+            cold.level_random = LegacyRandom::new(42);
+            let revision = cold.revision;
+            let subtick = cold.next_sub_tick;
+            let mut changed = BTreeSet::new();
+            cold.apply_precipitation_effects(position, &mut changed)
+                .with_context(|| format!("freezing oracle: {row}"))?;
+            assert_eq!(
+                cold.world
+                    .block(position.x, position.y, position.z)
+                    .unwrap()
+                    .name,
+                format!("minecraft:{}", fields[10]),
+                "{row}"
+            );
+            let top = position + IVec3::Y;
+            assert_eq!(
+                cold.world
+                    .block(top.x, top.y, top.z)
+                    .and_then(native_world::collision::snow_layers)
+                    .unwrap_or(0),
+                snow,
+                "{row}"
+            );
+            assert_eq!(cold.revision - revision, writes, "{row}");
+            assert_eq!(
+                cold.level_random.next_int(),
+                fields[13].parse::<i32>()?,
+                "{row}"
+            );
+            let expected: Vec<_> = if fields[14] == "-" {
+                Vec::new()
+            } else {
+                fields[14].split(';').collect()
+            };
+            assert_eq!(cold.next_sub_tick - subtick, expected.len() as i64, "{row}");
+            let mut unique = BTreeSet::new();
+            let expected_unique: Vec<_> = expected
+                .into_iter()
+                .filter(|tick| unique.insert(*tick))
+                .collect();
+            let mut actual: Vec<_> = cold
+                .fluid_ticks
+                .iter()
+                .map(|(order, tick)| {
+                    let key = tick.key;
+                    (
+                        order.2,
+                        format!(
+                            "{},{},{}:5:{}",
+                            key.x - position.x,
+                            key.y - position.y,
+                            key.z - position.z,
+                            if key.source { "source" } else { "flowing" }
+                        ),
+                    )
+                })
+                .collect();
+            actual.extend(cold.sand_ticks.iter().map(|(order, tick)| {
+                (
+                    order.2,
+                    format!(
+                        "{},{},{}:2:{}",
+                        tick.x - position.x,
+                        tick.y - position.y,
+                        tick.z - position.z,
+                        tick.kind.id().strip_prefix("minecraft:").unwrap(),
+                    ),
+                )
+            }));
+            actual.sort_by_key(|(subtick, _)| *subtick);
+            let actual: Vec<_> = actual.into_iter().map(|(_, tick)| tick).collect();
+            assert_eq!(actual, expected_unique, "{row}");
+        }
+        Ok(())
     }
 
     #[test]

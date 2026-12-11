@@ -20533,6 +20533,10 @@ impl LoadedSession {
                         );
                         self.level_random = random;
                         result.err().map(|error| format!("{error:#}"))
+                    } else if state.name == "minecraft:ice" {
+                        self.random_tick_ice_without_melting(&state, absolute)
+                            .err()
+                            .map(|error| format!("minecraft:ice at {absolute:?}: {error:#}"))
                     } else if state.name == "minecraft:kelp" {
                         self.random_tick_kelp(&state, absolute)
                             .err()

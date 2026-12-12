@@ -338,6 +338,10 @@ impl World {
     pub fn state(&self, id: BlockStateId) -> Option<&BlockState> {
         self.states.get(id.0)
     }
+    /// Find an already-interned state without changing the shared registry.
+    pub fn block_state_id(&self, state: &BlockState) -> Option<BlockStateId> {
+        self.states.lookup.get(state).copied().map(BlockStateId)
+    }
     pub fn biome_by_id(&self, id: BiomeId) -> Option<&str> {
         self.biomes.get(id.0).map(String::as_str)
     }

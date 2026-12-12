@@ -53,6 +53,10 @@ mod leaf_save_tests;
 mod lava_tests;
 
 #[cfg(test)]
+#[path = "loaded_level_bounds_tests.rs"]
+mod level_bounds_tests;
+
+#[cfg(test)]
 #[path = "loaded_sulfur_tests.rs"]
 mod sulfur_tests;
 
@@ -11410,6 +11414,7 @@ impl LoadedSession {
             world.intern_state(state("minecraft:stone", &[])),
             world.intern_state(state("minecraft:stone_bricks", &[])),
         ];
+        world.intern_state(void_air_state().clone());
         let shapes: Vec<_> = world
             .states()
             .map(|(_, state)| loaded_block_shape(state))
@@ -23217,7 +23222,10 @@ impl LoadedSession {
         allow_banner_removal: bool,
     ) -> Option<BlockSetCheck> {
         let pos = add(self.origin, relative)?;
-        if pos.y < self.bounds.min_y || pos.y >= self.bounds.max_y {
+        if pos.y < self.bounds.min_y
+            || pos.y >= self.bounds.max_y
+            || !crate::lava_fire::valid_horizontal(pos)
+        {
             return None;
         }
         let chunk_pos = ChunkPos {
@@ -34469,6 +34477,11 @@ fn shape_at_relative<'a>(
     shape_at_absolute(world, shapes, id, add(origin, relative)?)
 }
 
+fn void_air_state() -> &'static BlockState {
+    static VOID_AIR: std::sync::OnceLock<BlockState> = std::sync::OnceLock::new();
+    VOID_AIR.get_or_init(|| state("minecraft:void_air", &[]))
+}
+
 fn cell(
     world: &World,
     origin: IVec3,
@@ -34479,6 +34492,16 @@ fn cell(
     let Some(pos) = add(origin, relative) else {
         return Cell::Missing;
     };
+    // Java checks level bounds before consulting any chunk, including when
+    // that chunk is absent. The sentinel is distinct from ordinary air.
+    if pos.y < bounds.min_y
+        || pos.y >= bounds.max_y
+        || !crate::lava_fire::valid_horizontal(pos)
+    {
+        return world
+            .block_state_id(void_air_state())
+            .map_or(Cell::Missing, Cell::State);
+    }
     let Some(chunk) = world.chunks.get(&ChunkPos {
         x: pos.x.div_euclid(16),
         z: pos.z.div_euclid(16),
@@ -34487,9 +34510,6 @@ fn cell(
     };
     if chunk.status.as_deref() != Some("minecraft:full") {
         return Cell::Missing;
-    }
-    if pos.y < bounds.min_y || pos.y >= bounds.max_y {
-        return Cell::State(air);
     }
     // Full chunks may omit all-air sections or retain sections with light alone.
     Cell::State(world.block_id(pos.x, pos.y, pos.z).unwrap_or(air))

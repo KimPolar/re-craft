@@ -1202,6 +1202,7 @@ mod tests {
             );
             cold.set_vanilla_block_ids(Arc::new(BTreeSet::from([
                 "minecraft:air".into(),
+                "minecraft:void_air".into(),
                 "minecraft:stone".into(),
                 "minecraft:water".into(),
                 "minecraft:ice".into(),
@@ -1249,6 +1250,7 @@ mod tests {
         cold.set_snow_accumulation_limit(0)?;
         cold.set_vanilla_block_ids(Arc::new(BTreeSet::from([
             "minecraft:air".into(),
+            "minecraft:void_air".into(),
             "minecraft:stone".into(),
             "minecraft:water".into(),
             "minecraft:ice".into(),

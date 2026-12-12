@@ -8,6 +8,9 @@ use native_resources::{
 use native_session::natural_spawn_attempt::{
     NaturalSpawnAttempt, NaturalSpawnProgress, NaturalSpawnWorld,
 };
+use native_session::natural_spawn_chunk::{
+    NaturalSpawnChunk, NaturalSpawnChunkProgress, NaturalSpawnChunkWorld,
+};
 use native_world::loaded::ChunkPos;
 use serde_json::{Value, json};
 
@@ -19,7 +22,9 @@ fn baseline(seed: i64) -> Value {
         "rules":true, "obstruction":true, "cluster":4, "group_max":2,
         "empty":false, "count":{"constant":3},
         "draw_list":false, "draw_create":false, "draw_rules":false, "draw_finalize":false, "draw_after":false,
-        "fail_cost":false
+        "fail_cost":false, "min_y":-64, "height":64, "vary_height":false,
+        "allowed":["monster", "creature", "ambient"], "max_total":-1,
+        "fail_local":false, "fail_height":false
     })
 }
 
@@ -229,6 +234,136 @@ impl NaturalSpawnWorld for ProbeWorld {
     }
 }
 
+impl NaturalSpawnChunkWorld for ProbeWorld {
+    fn local_cap_allows(&mut self, category: EntityCategory, _: ChunkPos) -> Result<bool> {
+        self.events.push(format!("Q:{}", category.as_str()));
+        if self.enabled("fail_local") {
+            bail!("injected local cap failure");
+        }
+        let allowed = self.config["allowed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value.as_str() == Some(category.as_str()));
+        let max = self.config["max_total"].as_i64().unwrap();
+        let added = self.events.iter().filter(|event| *event == "A").count() as i64;
+        Ok(allowed && (max < 0 || added < max))
+    }
+
+    fn min_y(&self) -> i32 {
+        self.config["min_y"].as_i64().unwrap() as i32
+    }
+
+    fn world_surface_height(&mut self, _: ChunkPos, x: i32, z: i32) -> Result<i32> {
+        self.events.push(format!("H:{x},{z}"));
+        if self.enabled("fail_height") {
+            bail!("injected heightmap failure");
+        }
+        let base = self.config["height"].as_i64().unwrap() as i32;
+        Ok(if self.enabled("vary_height") {
+            base + x.rem_euclid(3) + z.rem_euclid(5)
+        } else {
+            base
+        })
+    }
+}
+
+fn chunk_attempt(config: &Value, categories: &[EntityCategory]) -> NaturalSpawnChunk<i32> {
+    let source = &config["source"];
+    NaturalSpawnChunk::new(
+        ChunkPos {
+            x: source[0].as_i64().unwrap() as i32,
+            z: source[1].as_i64().unwrap() as i32,
+        },
+        categories,
+    )
+    .unwrap()
+}
+
+#[test]
+fn chunk_attempt_handles_local_caps_and_terminal_errors() {
+    let mut config = baseline(42);
+    config["allowed"] = json!([]);
+    let mut world = ProbeWorld::new(config.clone());
+    let categories = [EntityCategory::Creature, EntityCategory::Monster];
+    let mut chunk = chunk_attempt(&config, &categories);
+    let mut random = LegacyRandom::new(42);
+    let original = random.state();
+    assert_eq!(
+        chunk.advance(&mut world, &mut random, 0).unwrap(),
+        NaturalSpawnChunkProgress::Pending
+    );
+    assert!(world.events.is_empty());
+    assert_eq!(
+        chunk.advance(&mut world, &mut random, 10).unwrap(),
+        NaturalSpawnChunkProgress::Finished { spawned: 0 }
+    );
+    assert_eq!(world.events, ["Q:creature", "Q:monster"]);
+    assert_eq!(random.state(), original);
+
+    config["allowed"] = json!(["creature"]);
+    config["fail_height"] = json!(true);
+    let mut world = ProbeWorld::new(config.clone());
+    let categories = [EntityCategory::Creature];
+    let mut chunk = chunk_attempt(&config, &categories);
+    let mut random = LegacyRandom::new(42);
+    assert!(chunk.advance(&mut world, &mut random, 10).is_err());
+    assert_ne!(random.state(), original);
+    let events = world.events.clone();
+    let state = random.state();
+    assert!(chunk.advance(&mut world, &mut random, 0).is_err());
+    assert_eq!(world.events, events);
+    assert_eq!(random.state(), state);
+
+    config["fail_height"] = json!(false);
+    config["fail_cost"] = json!(true);
+    let mut world = ProbeWorld::new(config.clone());
+    let mut chunk = chunk_attempt(&config, &categories);
+    let mut random = LegacyRandom::new(42);
+    assert!(chunk.advance(&mut world, &mut random, 1_000).is_err());
+    assert_eq!(world.events.last().unwrap(), "K");
+    let events = world.events.clone();
+    let state = random.state();
+    assert!(chunk.advance(&mut world, &mut random, 1_000).is_err());
+    assert_eq!(world.events, events);
+    assert_eq!(random.state(), state);
+
+    assert!(
+        NaturalSpawnChunk::<i32>::new(ChunkPos { x: 0, z: 0 }, &[EntityCategory::Creature; 8])
+            .is_err()
+    );
+}
+
+#[test]
+fn chunk_attempt_rechecks_caps_after_a_successful_spawn() {
+    let mut config = baseline(42);
+    config["max_total"] = json!(1);
+    let mut world = ProbeWorld::new(config.clone());
+    let categories = [EntityCategory::Creature, EntityCategory::Creature];
+    let mut chunk = chunk_attempt(&config, &categories);
+    let mut random = LegacyRandom::new(42);
+    assert!(matches!(
+        chunk.advance(&mut world, &mut random, 1_000).unwrap(),
+        NaturalSpawnChunkProgress::Finished { spawned: 1.. }
+    ));
+    assert_eq!(
+        world
+            .events
+            .iter()
+            .filter(|event| *event == "Q:creature")
+            .count(),
+        2
+    );
+    assert_eq!(
+        world
+            .events
+            .iter()
+            .filter(|event| event.starts_with("H:"))
+            .count(),
+        1
+    );
+}
+
 fn attempt(config: &Value) -> NaturalSpawnAttempt<i32> {
     let source = &config["source"];
     NaturalSpawnAttempt::new(
@@ -262,6 +397,177 @@ fn callback_failure_is_terminal_and_zero_budget_does_no_work() {
     assert!(spawn.advance(&mut world, &mut random, 100).is_err());
     assert_eq!(world.events, events);
     assert_eq!(random.state(), state);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn chunk_categories_and_resumption_match_java() {
+    use native_resources::packs::ResourceStack;
+    use std::{path::PathBuf, process::Command};
+
+    fn run(command: &mut Command) {
+        let output = command.output().expect("cannot run Java 25");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let mut cases = Vec::new();
+    for seed in [0, 1, 42, -1, 123456, i64::MIN, i64::MAX] {
+        let mut base = baseline(seed);
+        base["categories"] = json!(["monster", "creature", "ambient"]);
+        base["player"] = json!(false);
+        cases.push(base.clone());
+        for (field, value) in [
+            ("categories", json!([])),
+            ("allowed", json!([])),
+            ("allowed", json!(["creature"])),
+            ("conductor", json!(true)),
+            ("source", json!([-1, -1])),
+            ("source", json!([-31, 45])),
+            ("height", json!(-65)),
+            ("height", json!(-64)),
+            ("vary_height", json!(true)),
+        ] {
+            let mut case = base.clone();
+            case[field] = value;
+            cases.push(case);
+        }
+        for (max_total, draw_after) in [(-1, false), (1, false), (1, true)] {
+            let mut case = baseline(seed);
+            case["source"] = json!([-1, -1]);
+            case["categories"] = json!(["creature", "creature"]);
+            case["max_total"] = json!(max_total);
+            case["draw_after"] = json!(draw_after);
+            cases.push(case);
+        }
+    }
+
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+        .or_else(|| std::env::var_os("JAVA_HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
+            "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon"
+        )).join("bin");
+    let _resources = ResourceStack::open(&game).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let version = game.join("versions/26.3");
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(version.join("26.3.json")).unwrap()).unwrap();
+    assert_eq!(manifest["id"], "26.3");
+    let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+    for library in manifest["libraries"].as_array().unwrap() {
+        if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+            let path = game.join("libraries").join(path);
+            if path.is_file() {
+                paths.push(path);
+            }
+        }
+    }
+    let classpath = std::env::join_paths(paths).unwrap();
+    let attempt_source = temp.path().join("NaturalSpawnAttemptOracle.java");
+    let chunk_source = temp.path().join("NaturalSpawnChunkOracle.java");
+    std::fs::write(
+        &attempt_source,
+        include_str!("java/NaturalSpawnAttemptOracle.java"),
+    )
+    .unwrap();
+    std::fs::write(
+        &chunk_source,
+        include_str!("java/NaturalSpawnChunkOracle.java"),
+    )
+    .unwrap();
+    run(Command::new(java.join("javac.exe"))
+        .arg("-cp")
+        .arg(&classpath)
+        .arg(&attempt_source)
+        .arg(&chunk_source));
+    let input = temp.path().join("input.json");
+    let output = temp.path().join("output.json");
+    std::fs::write(&input, serde_json::to_vec(&cases).unwrap()).unwrap();
+    run(Command::new(java.join("java.exe"))
+        .arg("-cp")
+        .arg(classpath)
+        .arg("NaturalSpawnChunkOracle")
+        .arg(input)
+        .arg(&output));
+    let expected: Vec<Value> = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    assert_eq!(expected.len(), cases.len());
+    let successes = expected
+        .iter()
+        .filter(|result| {
+            result["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event == "A")
+        })
+        .count();
+    let capped_after_spawn = cases
+        .iter()
+        .zip(&expected)
+        .filter(|(case, result)| {
+            let events = result["events"].as_array().unwrap();
+            case["max_total"] == 1
+                && events.iter().any(|event| event == "A")
+                && events.iter().filter(|event| *event == "Q:creature").count() == 2
+                && events
+                    .iter()
+                    .filter(|event| event.as_str().unwrap().starts_with("H:"))
+                    .count()
+                    == 1
+        })
+        .count();
+    assert!(successes > 0, "Java did not execute a successful spawn");
+    assert!(
+        capped_after_spawn > 0,
+        "Java did not recheck an updated cap"
+    );
+    for (case, expected) in cases.iter().zip(expected) {
+        let categories: Vec<_> = case["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| match value.as_str().unwrap() {
+                "monster" => EntityCategory::Monster,
+                "creature" => EntityCategory::Creature,
+                "ambient" => EntityCategory::Ambient,
+                other => panic!("unexpected category {other}"),
+            })
+            .collect();
+        for budget in [1, 2, 7, 1_000] {
+            let mut world = ProbeWorld::new(case.clone());
+            let mut chunk = chunk_attempt(case, &categories);
+            let mut random = LegacyRandom::new(case["seed"].as_i64().unwrap());
+            let mut outcome = NaturalSpawnChunkProgress::Pending;
+            for _ in 0..1_000 {
+                outcome = chunk.advance(&mut world, &mut random, budget).unwrap();
+                if matches!(outcome, NaturalSpawnChunkProgress::Finished { .. }) {
+                    break;
+                }
+            }
+            let NaturalSpawnChunkProgress::Finished { spawned } = outcome else {
+                panic!("chunk did not finish: {case}")
+            };
+            assert_eq!(
+                spawned,
+                world.events.iter().filter(|event| *event == "A").count()
+            );
+            let actual = json!({"events":world.events, "next":random.next_int()});
+            assert_eq!(actual, expected, "case={case}, budget={budget}");
+        }
+    }
+    eprintln!(
+        "matched {} Java chunk spawn passes with four budgets each ({successes} successes, {capped_after_spawn} updated caps)",
+        cases.len(),
+    );
 }
 
 #[cfg(target_os = "windows")]

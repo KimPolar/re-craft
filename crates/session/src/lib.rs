@@ -23,6 +23,7 @@ pub mod cactus;
 pub mod camera;
 mod chunk_random_tick;
 pub mod chest_lid;
+pub mod chunk_visibility;
 pub mod chest_placement;
 mod combat;
 pub mod consume_particles;

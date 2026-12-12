@@ -1,32 +1,45 @@
 //! The spawning-chunk pass when the mob spawning game rule is disabled.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use glam::IVec3;
 use native_core::random::{BlockRandomPosition, LegacyRandom};
 use native_world::loaded::ChunkPos;
 
-pub(crate) fn tick(
-    chunks: &mut [ChunkPos],
-    random: &mut LegacyRandom,
-    positions: &mut BlockRandomPosition,
-    mut enter_chunk: impl FnMut(ChunkPos),
-    mut entity_ticking: impl FnMut(ChunkPos) -> bool,
-    mut weather: impl FnMut() -> Result<(bool, bool)>,
-    mut lightning: impl FnMut(IVec3) -> Result<()>,
-) -> Result<()> {
-    crate::simulation_player::PlayerSimulation::shuffle_spawning_chunks(chunks, random);
-    for &chunk in chunks.iter() {
-        // ServerChunkCache.tickSpawningChunk increments inhabited time even
-        // when the chunk is outside the entity-ticking range.
-        enter_chunk(chunk);
-        if !entity_ticking(chunk) {
-            continue;
-        }
-        let (raining, thundering) = weather()?;
-        if !raining || !thundering {
-            continue;
-        }
-        if random.next_int_bound(100_000).expect("positive bound") == 0 {
+use crate::spawning_chunks::{SpawningChunks, SpawningChunksProgress, SpawningChunksWorld};
+
+struct DisabledSpawningWorld<E, R, W, L> {
+    enter_chunk: E,
+    entity_ticking: R,
+    weather: W,
+    lightning: L,
+}
+
+impl<E, R, W, L> SpawningChunksWorld for DisabledSpawningWorld<E, R, W, L>
+where
+    E: FnMut(ChunkPos),
+    R: FnMut(ChunkPos) -> bool,
+    W: FnMut() -> Result<(bool, bool)>,
+    L: FnMut(IVec3) -> Result<()>,
+{
+    type Attempt = ();
+
+    fn enter_chunk(&mut self, chunk: ChunkPos) -> Result<()> {
+        (self.enter_chunk)(chunk);
+        Ok(())
+    }
+
+    fn in_entity_ticking_range(&mut self, chunk: ChunkPos) -> Result<bool> {
+        Ok((self.entity_ticking)(chunk))
+    }
+
+    fn tick_thunder(
+        &mut self,
+        chunk: ChunkPos,
+        random: &mut LegacyRandom,
+        positions: &mut BlockRandomPosition,
+    ) -> Result<()> {
+        let (raining, thundering) = (self.weather)()?;
+        if raining && thundering && random.next_int_bound(100_000).expect("positive bound") == 0 {
             let x = chunk
                 .x
                 .checked_mul(16)
@@ -38,9 +51,49 @@ pub(crate) fn tick(
             let [dx, y, dz] = positions.next_section_offset();
             let x = x.checked_add(dx).context("lightning x overflow")?;
             let z = z.checked_add(dz).context("lightning z overflow")?;
-            lightning(IVec3::new(x, y, z))?;
+            (self.lightning)(IVec3::new(x, y, z))?;
         }
+        Ok(())
     }
+
+    fn can_spawn_entities_in_chunk(&mut self, _: ChunkPos) -> Result<bool> {
+        bail!("disabled mob spawning cannot query spawn eligibility")
+    }
+
+    fn start_natural_spawn(
+        &mut self,
+        _: ChunkPos,
+        _: &[native_resources::entity_category::EntityCategory],
+    ) -> Result<()> {
+        bail!("disabled mob spawning cannot start a spawn attempt")
+    }
+
+    fn advance_natural_spawn(&mut self, _: &mut (), _: &mut LegacyRandom) -> Result<bool> {
+        bail!("disabled mob spawning cannot advance a spawn attempt")
+    }
+}
+
+pub(crate) fn tick(
+    chunks: &mut [ChunkPos],
+    random: &mut LegacyRandom,
+    positions: &mut BlockRandomPosition,
+    enter_chunk: impl FnMut(ChunkPos),
+    entity_ticking: impl FnMut(ChunkPos) -> bool,
+    weather: impl FnMut() -> Result<(bool, bool)>,
+    lightning: impl FnMut(IVec3) -> Result<()>,
+) -> Result<()> {
+    let mut world = DisabledSpawningWorld {
+        enter_chunk,
+        entity_ticking,
+        weather,
+        lightning,
+    };
+    let mut pass = SpawningChunks::<_, ()>::new(chunks, &[])?;
+    ensure!(
+        pass.advance(&mut world, random, positions, usize::MAX)?
+            == SpawningChunksProgress::Finished,
+        "disabled spawning pass did not finish"
+    );
     Ok(())
 }
 

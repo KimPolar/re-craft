@@ -11,6 +11,9 @@ use native_session::natural_spawn_attempt::{
 use native_session::natural_spawn_chunk::{
     NaturalSpawnChunk, NaturalSpawnChunkProgress, NaturalSpawnChunkWorld,
 };
+use native_session::spawning_chunks::{
+    SpawningChunks, SpawningChunksProgress, SpawningChunksWorld,
+};
 use native_world::loaded::ChunkPos;
 use serde_json::{Value, json};
 
@@ -24,7 +27,10 @@ fn baseline(seed: i64) -> Value {
         "draw_list":false, "draw_create":false, "draw_rules":false, "draw_finalize":false, "draw_after":false,
         "fail_cost":false, "min_y":-64, "height":64, "vary_height":false,
         "allowed":["monster", "creature", "ambient"], "max_total":-1,
-        "fail_local":false, "fail_height":false
+        "fail_local":false, "fail_height":false,
+        "phase_chunks":[[-2,3],[0,0],[5,-7],[-1,-1]],
+        "phase_ticking":15, "phase_spawnable":15,
+        "phase_thunder_draw":false, "phase_fail_thunder":false
     })
 }
 
@@ -266,6 +272,372 @@ impl NaturalSpawnChunkWorld for ProbeWorld {
             base
         })
     }
+}
+
+impl ProbeWorld {
+    fn phase_chunk_index(&self, chunk: ChunkPos) -> usize {
+        self.config["phase_chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|value| {
+                value[0].as_i64() == Some(i64::from(chunk.x))
+                    && value[1].as_i64() == Some(i64::from(chunk.z))
+            })
+            .unwrap()
+    }
+}
+
+impl SpawningChunksWorld for ProbeWorld {
+    type Attempt = NaturalSpawnChunk<i32>;
+
+    fn enter_chunk(&mut self, chunk: ChunkPos) -> Result<()> {
+        self.events
+            .push(format!("V:{}", self.phase_chunk_index(chunk)));
+        Ok(())
+    }
+
+    fn in_entity_ticking_range(&mut self, chunk: ChunkPos) -> Result<bool> {
+        Ok(
+            self.config["phase_ticking"].as_u64().unwrap() & (1 << self.phase_chunk_index(chunk))
+                != 0,
+        )
+    }
+
+    fn tick_thunder(
+        &mut self,
+        chunk: ChunkPos,
+        random: &mut LegacyRandom,
+        _: &mut native_core::random::BlockRandomPosition,
+    ) -> Result<()> {
+        self.events
+            .push(format!("T:{}", self.phase_chunk_index(chunk)));
+        self.draw_if_enabled("phase_thunder_draw", random);
+        if self.enabled("phase_fail_thunder") {
+            bail!("injected thunder failure");
+        }
+        Ok(())
+    }
+
+    fn can_spawn_entities_in_chunk(&mut self, chunk: ChunkPos) -> Result<bool> {
+        self.events.push(format!("C:{},{}", chunk.x, chunk.z));
+        Ok(
+            self.config["phase_spawnable"].as_u64().unwrap() & (1 << self.phase_chunk_index(chunk))
+                != 0,
+        )
+    }
+
+    fn start_natural_spawn(
+        &mut self,
+        chunk: ChunkPos,
+        categories: &[EntityCategory],
+    ) -> Result<Self::Attempt> {
+        NaturalSpawnChunk::new(chunk, categories)
+    }
+
+    fn advance_natural_spawn(
+        &mut self,
+        attempt: &mut Self::Attempt,
+        random: &mut LegacyRandom,
+    ) -> Result<bool> {
+        Ok(matches!(
+            attempt.advance(self, random, 1)?,
+            NaturalSpawnChunkProgress::Finished { .. }
+        ))
+    }
+}
+
+fn phase_chunks(config: &Value) -> Vec<ChunkPos> {
+    config["phase_chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| ChunkPos {
+            x: value[0].as_i64().unwrap() as i32,
+            z: value[1].as_i64().unwrap() as i32,
+        })
+        .collect()
+}
+
+#[test]
+fn spawning_chunks_resume_without_skipping_spawns_outside_entity_tick_range() {
+    use native_core::random::BlockRandomPosition;
+
+    let mut config = baseline(42);
+    config["phase_ticking"] = json!(0);
+    config["conductor"] = json!(true);
+    let categories = [EntityCategory::Creature];
+    let mut expected = None;
+    for budget in [1, 2, 7, 1_000] {
+        let mut world = ProbeWorld::new(config.clone());
+        let mut random = LegacyRandom::new(42);
+        let mut positions = BlockRandomPosition::new(123);
+        let mut pass = SpawningChunks::new(phase_chunks(&config), &categories).unwrap();
+        let original = random.state();
+        assert_eq!(
+            pass.advance(&mut world, &mut random, &mut positions, 0)
+                .unwrap(),
+            SpawningChunksProgress::Pending
+        );
+        assert_eq!(random.state(), original);
+        assert!(world.events.is_empty());
+        while pass
+            .advance(&mut world, &mut random, &mut positions, budget)
+            .unwrap()
+            == SpawningChunksProgress::Pending
+        {}
+        assert_eq!(
+            world
+                .events
+                .iter()
+                .filter(|event| *event == "Q:creature")
+                .count(),
+            4
+        );
+        assert!(!world.events.iter().any(|event| event.starts_with("T:")));
+        let result = (world.events, random.state(), positions);
+        if let Some(expected) = &expected {
+            assert_eq!(&result, expected);
+        } else {
+            expected = Some(result);
+        }
+    }
+}
+
+#[test]
+fn spawning_chunks_do_not_retry_failed_work_or_consume_more_random() {
+    use native_core::random::BlockRandomPosition;
+
+    let mut config = baseline(42);
+    config["phase_thunder_draw"] = json!(true);
+    config["phase_fail_thunder"] = json!(true);
+    let mut world = ProbeWorld::new(config.clone());
+    let mut random = LegacyRandom::new(42);
+    let mut positions = BlockRandomPosition::new(123);
+    let mut pass = SpawningChunks::<_, NaturalSpawnChunk<i32>>::new(
+        phase_chunks(&config),
+        &[EntityCategory::Creature],
+    )
+    .unwrap();
+    assert!(
+        pass.advance(&mut world, &mut random, &mut positions, 1_000)
+            .is_err()
+    );
+    let events = world.events.clone();
+    let state = random.state();
+    assert!(
+        pass.advance(&mut world, &mut random, &mut positions, 0)
+            .is_err()
+    );
+    assert_eq!(world.events, events);
+    assert_eq!(random.state(), state);
+
+    config["phase_fail_thunder"] = json!(false);
+    config["phase_ticking"] = json!(0);
+    config["fail_cost"] = json!(true);
+    let mut world = ProbeWorld::new(config.clone());
+    let mut random = LegacyRandom::new(42);
+    let mut positions = BlockRandomPosition::new(123);
+    let mut pass = SpawningChunks::<_, NaturalSpawnChunk<i32>>::new(
+        phase_chunks(&config),
+        &[EntityCategory::Creature],
+    )
+    .unwrap();
+    assert!(
+        pass.advance(&mut world, &mut random, &mut positions, 1_000)
+            .is_err()
+    );
+    assert_eq!(world.events.last().unwrap(), "K");
+    let events = world.events.clone();
+    let state = random.state();
+    assert!(
+        pass.advance(&mut world, &mut random, &mut positions, 1_000)
+            .is_err()
+    );
+    assert_eq!(world.events, events);
+    assert_eq!(random.state(), state);
+
+    assert!(
+        SpawningChunks::<_, ()>::new(Vec::<ChunkPos>::new(), &[EntityCategory::Creature; 8])
+            .is_err()
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn spawning_chunk_pass_and_rng_match_java() {
+    use native_core::random::BlockRandomPosition;
+    use native_resources::packs::ResourceStack;
+    use std::{path::PathBuf, process::Command};
+
+    fn run(command: &mut Command) {
+        let output = command.output().expect("cannot run Java 25");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let mut cases = Vec::new();
+    for seed in [0, 1, 42, -1, 123456, i64::MIN, i64::MAX] {
+        let mut base = baseline(seed);
+        base["categories"] = json!(["monster", "creature", "ambient"]);
+        base["player"] = json!(false);
+        for ticking in [0, 5, 15] {
+            for spawnable in [0, 5, 15] {
+                let mut case = base.clone();
+                case["phase_ticking"] = json!(ticking);
+                case["phase_spawnable"] = json!(spawnable);
+                case["phase_thunder_draw"] = json!(true);
+                cases.push(case);
+            }
+        }
+        for (field, value) in [
+            ("categories", json!([])),
+            ("allowed", json!([])),
+            ("allowed", json!(["creature"])),
+            ("conductor", json!(true)),
+            ("height", json!(-65)),
+            ("vary_height", json!(true)),
+        ] {
+            let mut case = base.clone();
+            case[field] = value;
+            cases.push(case);
+        }
+        for (max_total, thunder_draw) in [(-1, false), (1, false), (1, true)] {
+            let mut case = baseline(seed);
+            case["categories"] = json!(["creature"]);
+            case["phase_ticking"] = json!(5);
+            case["max_total"] = json!(max_total);
+            case["phase_thunder_draw"] = json!(thunder_draw);
+            cases.push(case);
+        }
+    }
+
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+    let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+        .or_else(|| std::env::var_os("JAVA_HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
+            "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon"
+        )).join("bin");
+    let _resources = ResourceStack::open(&game).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let version = game.join("versions/26.3");
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(version.join("26.3.json")).unwrap()).unwrap();
+    assert_eq!(manifest["id"], "26.3");
+    let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+    for library in manifest["libraries"].as_array().unwrap() {
+        if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+            let path = game.join("libraries").join(path);
+            if path.is_file() {
+                paths.push(path);
+            }
+        }
+    }
+    let classpath = std::env::join_paths(paths).unwrap();
+    let sources = [
+        (
+            "NaturalSpawnAttemptOracle.java",
+            include_str!("java/NaturalSpawnAttemptOracle.java"),
+        ),
+        (
+            "NaturalSpawnChunkOracle.java",
+            include_str!("java/NaturalSpawnChunkOracle.java"),
+        ),
+        (
+            "SpawningChunksOracle.java",
+            include_str!("java/SpawningChunksOracle.java"),
+        ),
+    ];
+    let mut compile = Command::new(java.join("javac.exe"));
+    compile.arg("-cp").arg(&classpath);
+    for (name, source) in sources {
+        let path = temp.path().join(name);
+        std::fs::write(&path, source).unwrap();
+        compile.arg(path);
+    }
+    run(&mut compile);
+    let input = temp.path().join("input.json");
+    let output = temp.path().join("output.json");
+    std::fs::write(&input, serde_json::to_vec(&cases).unwrap()).unwrap();
+    run(Command::new(java.join("java.exe"))
+        .arg("-cp")
+        .arg(classpath)
+        .arg("SpawningChunksOracle")
+        .arg(input)
+        .arg(&output));
+    let expected: Vec<Value> = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    assert_eq!(expected.len(), cases.len());
+    let successful = expected
+        .iter()
+        .filter(|result| {
+            result["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event == "A")
+        })
+        .count();
+    let outside_range = cases
+        .iter()
+        .zip(&expected)
+        .filter(|(case, result)| {
+            case["phase_ticking"] == 0
+                && result["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event == "Q:creature")
+        })
+        .count();
+    assert!(successful > 0, "Java did not execute a successful spawn");
+    assert!(
+        outside_range > 0,
+        "Java did not spawn-check outside entity tick range"
+    );
+    for (case, expected) in cases.iter().zip(expected) {
+        let categories: Vec<_> = case["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| match value.as_str().unwrap() {
+                "monster" => EntityCategory::Monster,
+                "creature" => EntityCategory::Creature,
+                "ambient" => EntityCategory::Ambient,
+                other => panic!("unexpected category {other}"),
+            })
+            .collect();
+        for budget in [1, 2, 7, 1_000] {
+            let mut world = ProbeWorld::new(case.clone());
+            let mut random = LegacyRandom::new(case["seed"].as_i64().unwrap());
+            let mut positions = BlockRandomPosition::new(123);
+            let mut pass = SpawningChunks::new(phase_chunks(case), &categories).unwrap();
+            let mut outcome = SpawningChunksProgress::Pending;
+            for _ in 0..10_000 {
+                outcome = pass
+                    .advance(&mut world, &mut random, &mut positions, budget)
+                    .unwrap();
+                if outcome == SpawningChunksProgress::Finished {
+                    break;
+                }
+            }
+            assert_eq!(outcome, SpawningChunksProgress::Finished, "case={case}");
+            assert_eq!(positions, BlockRandomPosition::new(123));
+            let actual = json!({"events":world.events, "next":random.next_int()});
+            assert_eq!(actual, expected, "case={case}, budget={budget}");
+        }
+    }
+    eprintln!(
+        "matched {} Java spawning passes with four budgets each ({successful} successes, {outside_range} outside entity tick range)",
+        cases.len()
+    );
 }
 
 fn chunk_attempt(config: &Value, categories: &[EntityCategory]) -> NaturalSpawnChunk<i32> {

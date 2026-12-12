@@ -99,6 +99,7 @@ pub mod snow;
 mod spawn_entities;
 pub mod spawn_heightmaps;
 pub mod spawn_potential;
+pub mod spawning_chunks;
 pub mod spreading_soil;
 mod stair_items;
 mod stair_mining;

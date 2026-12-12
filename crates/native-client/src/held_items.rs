@@ -142,6 +142,10 @@ struct ModelKey {
     using_item: bool,
     /// Raw numeric-property bits. A missing owner yields zero in Java.
     compass_angle: u32,
+    /// The level used by `context_dimension`; None means there is no level.
+    context_dimension: Option<String>,
+    /// Raw value of the active `minecraft:time` property.
+    time_value: u32,
 }
 
 impl ModelKey {
@@ -157,6 +161,8 @@ impl ModelKey {
             lodestone_tracker: false,
             using_item: false,
             compass_angle: 0.0_f32.to_bits(),
+            context_dimension: None,
+            time_value: 0.0_f32.to_bits(),
         }
     }
 
@@ -194,10 +200,13 @@ impl ModelKey {
                     .is_none(),
             using_item: false,
             compass_angle: 0.0_f32.to_bits(),
+            context_dimension: None,
+            time_value: 0.0_f32.to_bits(),
         }
     }
 }
 
+#[cfg(test)]
 fn selected_model<'a>(entry: &'a Value, key: &ModelKey) -> Result<&'a Value> {
     selected_model_with_transformations(entry, key).map(|(model, _)| model)
 }
@@ -244,26 +253,40 @@ fn selected_model_with_transformations<'a>(
                     .context("item condition has no selected model")?;
             }
             Some("minecraft:range_dispatch" | "range_dispatch") => {
-                ensure!(
-                    matches!(
-                        entry.get("property").and_then(Value::as_str),
-                        Some("minecraft:compass" | "compass")
-                    ),
-                    "unsupported numeric item property"
-                );
-                ensure!(
-                    matches!(
-                        entry.get("target").and_then(Value::as_str),
-                        Some("spawn" | "lodestone" | "recovery")
-                    ),
-                    "unsupported compass target"
-                );
+                let property = match entry.get("property").and_then(Value::as_str) {
+                    Some("minecraft:compass" | "compass") => {
+                        ensure!(
+                            matches!(
+                                entry.get("target").and_then(Value::as_str),
+                                Some("spawn" | "lodestone" | "recovery")
+                            ),
+                            "unsupported compass target"
+                        );
+                        f32::from_bits(key.compass_angle)
+                    }
+                    Some("minecraft:time" | "time") => {
+                        ensure!(
+                            entry
+                                .get("source")
+                                .and_then(Value::as_str)
+                                .and_then(crate::clock_motion::Source::parse)
+                                .is_some(),
+                            "unsupported time source"
+                        );
+                        ensure!(
+                            entry.get("wobble").is_none_or(Value::is_boolean),
+                            "invalid time wobble"
+                        );
+                        f32::from_bits(key.time_value)
+                    }
+                    _ => bail!("unsupported numeric item property"),
+                };
                 let scale = match entry.get("scale") {
                     None => 1.0,
                     Some(value) => value.as_f64().context("invalid item range scale")? as f32,
                 };
                 ensure!(scale.is_finite(), "invalid item range scale");
-                let value = f32::from_bits(key.compass_angle) * scale;
+                let value = property * scale;
                 let entries = entry
                     .get("entries")
                     .and_then(Value::as_array)
@@ -314,14 +337,16 @@ fn selected_model_with_transformations<'a>(
                     .context("item range has no matching model")?;
             }
             Some("minecraft:select" | "select") => {
-                ensure!(
-                    matches!(
-                        entry.get("property").and_then(Value::as_str),
-                        Some("minecraft:trim_material" | "trim_material")
-                    ),
-                    "unsupported item select property"
-                );
-                let selected = key.trim_material.as_deref().and_then(|material| {
+                let value = match entry.get("property").and_then(Value::as_str) {
+                    Some("minecraft:trim_material" | "trim_material") => {
+                        key.trim_material.as_deref()
+                    }
+                    Some("minecraft:context_dimension" | "context_dimension") => {
+                        key.context_dimension.as_deref()
+                    }
+                    _ => bail!("unsupported item select property"),
+                };
+                let selected = value.and_then(|material| {
                     entry
                         .get("cases")?
                         .as_array()?
@@ -379,6 +404,109 @@ fn compass_range_branch<'a>(definition: &'a Value, key: &ModelKey) -> Option<&'a
             .is_some_and(|value| matches!(value, "minecraft:compass" | "compass"))
         && branch.get("wobble").is_none_or(Value::is_boolean))
     .then_some(branch)
+}
+
+/// Locate the active time property and its stable path within the baked item
+/// definition. Different branches have independent Java wobblers and RNGs.
+fn time_range_branch(
+    definition: &Value,
+    key: &ModelKey,
+) -> Option<(String, crate::clock_motion::Source, bool)> {
+    let mut entry = definition.get("model")?;
+    let mut path = key.id.clone();
+    for _ in 0..32 {
+        match entry.get("type")?.as_str()? {
+            "minecraft:select" | "select" => {
+                let value = match entry.get("property")?.as_str()? {
+                    "minecraft:context_dimension" | "context_dimension" => {
+                        key.context_dimension.as_deref()
+                    }
+                    "minecraft:trim_material" | "trim_material" => key.trim_material.as_deref(),
+                    _ => return None,
+                };
+                let selected = value.and_then(|expected| {
+                    entry
+                        .get("cases")?
+                        .as_array()?
+                        .iter()
+                        .enumerate()
+                        .find(|(_, case)| {
+                            let matches = |value: &Value| {
+                                value
+                                    .as_str()
+                                    .and_then(|id| ResourceId::parse(id).ok())
+                                    .is_some_and(|id| {
+                                        format!("{}:{}", id.namespace, id.path) == expected
+                                    })
+                            };
+                            case.get("when").is_some_and(|when| match when {
+                                Value::Array(values) => values.iter().any(matches),
+                                value => matches(value),
+                            })
+                        })
+                });
+                if let Some((index, case)) = selected
+                    && let Some(model) = case.get("model")
+                {
+                    path.push_str(&format!("/case/{index}"));
+                    entry = model;
+                } else {
+                    path.push_str("/fallback");
+                    entry = entry.get("fallback")?;
+                }
+            }
+            "minecraft:condition" | "condition" => {
+                let condition = match entry.get("property")?.as_str()? {
+                    "minecraft:using_item" | "using_item" => key.using_item,
+                    "minecraft:has_component" | "has_component"
+                        if matches!(
+                            entry.get("component")?.as_str()?,
+                            "minecraft:lodestone_tracker" | "lodestone_tracker"
+                        ) =>
+                    {
+                        key.lodestone_tracker
+                    }
+                    _ => return None,
+                };
+                let branch = if condition { "on_true" } else { "on_false" };
+                path.push('/');
+                path.push_str(branch);
+                entry = entry.get(branch)?;
+            }
+            "minecraft:range_dispatch" | "range_dispatch"
+                if matches!(entry.get("property")?.as_str()?, "minecraft:time" | "time") =>
+            {
+                let source = crate::clock_motion::Source::parse(entry.get("source")?.as_str()?)?;
+                let wobble = match entry.get("wobble") {
+                    None => true,
+                    Some(value) => value.as_bool()?,
+                };
+                return Some((path, source, wobble));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn uses_item_property(value: &Value, property: &str) -> bool {
+    match value {
+        Value::Object(object) => {
+            object
+                .get("property")
+                .and_then(Value::as_str)
+                .is_some_and(|value| {
+                    value == property || value.strip_prefix("minecraft:") == Some(property)
+                })
+                || object
+                    .values()
+                    .any(|value| uses_item_property(value, property))
+        }
+        Value::Array(values) => values
+            .iter()
+            .any(|value| uses_item_property(value, property)),
+        _ => false,
+    }
 }
 
 impl Loader {
@@ -713,7 +841,16 @@ impl Loader {
         self.load_visual(&ModelKey::plain(item))
     }
 
+    #[cfg(test)]
     fn load_visual(&mut self, key: &ModelKey) -> Result<HeldModel> {
+        self.load_visual_observing(key, |_| {})
+    }
+
+    fn load_visual_observing(
+        &mut self,
+        key: &ModelKey,
+        observe: impl FnOnce(&Value),
+    ) -> Result<HeldModel> {
         if self.item_registry.is_none() {
             self.item_registry = Some(self.stack.vanilla_item_registry().ok());
         }
@@ -729,6 +866,7 @@ impl Loader {
             .read_asset(&path)?
             .with_context(|| format!("missing {path}"))?;
         let definition: Value = serde_json::from_slice(&bytes)?;
+        observe(&definition);
         let (entry, transformations) = selected_model_with_transformations(
             definition.get("model").context("missing item model")?,
             key,
@@ -1234,6 +1372,13 @@ pub(crate) struct CompassContext {
     pub tick: i64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ClockContext {
+    pub dimension: String,
+    pub game_time: i64,
+    pub environment: crate::clock_motion::Environment,
+}
+
 #[derive(Default)]
 struct CompassCache {
     definitions: HashMap<String, Arc<Value>>,
@@ -1246,6 +1391,10 @@ struct CompassCache {
     random_lodestone: crate::compass_motion::RandomNeedle,
     random_spawn: crate::compass_motion::RandomNeedle,
     random_recovery: crate::compass_motion::RandomNeedle,
+    clock_context: Option<ClockContext>,
+    clock_properties: HashMap<String, crate::clock_motion::TimeProperty>,
+    time_items: HashSet<String>,
+    time_definitions_revision: u64,
 }
 
 impl ItemModelCache {
@@ -1254,21 +1403,28 @@ impl ItemModelCache {
         let (outgoing, response) = mpsc::channel();
         let (definition_tx, definition_rx) = mpsc::channel();
         thread::spawn(move || {
+            let mut inspected = HashSet::new();
             while let Ok(key) = incoming.recv() {
                 let model = loader
                     .lock()
                     .ok()
                     .and_then(|mut loader| {
-                        let model = loader.load_visual(&key).ok();
-                        if matches!(
-                            key.id.as_str(),
-                            "minecraft:compass" | "minecraft:recovery_compass"
-                        ) && let Ok(id) = ResourceId::parse(&key.id)
-                            && let Ok(Some(bytes)) =
-                                loader.stack.read_asset(&id.asset_path("items", "json"))
-                            && let Ok(definition) = serde_json::from_slice::<Value>(&bytes)
-                        {
-                            let _ = definition_tx.send((key.id.clone(), Arc::new(definition)));
+                        let mut captured = None;
+                        let model = loader
+                            .load_visual_observing(&key, |definition| {
+                                if inspected.insert(key.id.clone())
+                                    && (matches!(
+                                        key.id.as_str(),
+                                        "minecraft:compass" | "minecraft:recovery_compass"
+                                    ) || uses_item_property(definition, "time")
+                                        || uses_item_property(definition, "context_dimension"))
+                                {
+                                    captured = Some(Arc::new(definition.clone()));
+                                }
+                            })
+                            .ok();
+                        if let Some(definition) = captured {
+                            let _ = definition_tx.send((key.id.clone(), definition));
                         }
                         model
                     })
@@ -1314,6 +1470,78 @@ impl ItemModelCache {
         changed
     }
 
+    pub(crate) fn set_clock_context(&mut self, context: ClockContext) -> bool {
+        let changed = self.compass.clock_context.as_ref() != Some(&context);
+        self.compass.clock_context = Some(context);
+        changed
+    }
+
+    pub(crate) fn item_uses_time(&self, id: &str) -> bool {
+        id == "minecraft:clock" || self.compass.time_items.contains(id)
+    }
+
+    pub(crate) fn time_definition_revision(&self) -> u64 {
+        self.compass.time_definitions_revision
+    }
+
+    pub(crate) fn time_item_ids(&self) -> impl Iterator<Item = &str> {
+        std::iter::once("minecraft:clock").chain(
+            self.compass
+                .time_items
+                .iter()
+                .map(String::as_str)
+                .filter(|id| *id != "minecraft:clock"),
+        )
+    }
+
+    pub(crate) fn clock_requires_frame_updates(&self) -> bool {
+        let Some(context) = &self.compass.clock_context else {
+            return false;
+        };
+        self.compass.definitions.iter().any(|(id, definition)| {
+            let mut key = ModelKey::plain(id);
+            key.context_dimension = Some(context.dimension.clone());
+            time_range_branch(definition, &key)
+                .is_some_and(|(_, source, _)| source == crate::clock_motion::Source::Random)
+        })
+    }
+
+    fn apply_clock_property(
+        &mut self,
+        key: &mut ModelKey,
+        environment: Option<crate::clock_motion::Environment>,
+    ) {
+        if key.id != "minecraft:clock" && !self.compass.definitions.contains_key(&key.id) {
+            return;
+        }
+        let Some(context) = &self.compass.clock_context else {
+            return;
+        };
+        key.context_dimension = Some(context.dimension.clone());
+        let Some((path, source, wobble)) = self
+            .compass
+            .definitions
+            .get(&key.id)
+            .and_then(|definition| time_range_branch(definition, key))
+        else {
+            return;
+        };
+        if let Some(value) = self
+            .compass
+            .clock_properties
+            .entry(path)
+            .or_default()
+            .sample(
+                source,
+                wobble,
+                context.game_time,
+                environment.unwrap_or(context.environment),
+            )
+        {
+            key.time_value = value.to_bits();
+        }
+    }
+
     /// A non-wobbling compass with no target samples a new random value for
     /// every model evaluation, even when the game tick has not advanced.
     pub(crate) fn compass_requires_frame_updates(&self) -> bool {
@@ -1339,10 +1567,16 @@ impl ItemModelCache {
 
     fn compass_variant(&self, key: &ModelKey) -> Option<(ModelKey, String)> {
         let definition = self.compass.definitions.get(&key.id)?;
-        let selected = selected_model(definition.get("model")?, key).ok()?;
+        let (selected, transformations) =
+            selected_model_with_transformations(definition.get("model")?, key).ok()?;
         let mut base = key.clone();
         base.compass_angle = 0.0_f32.to_bits();
-        Some((base, serde_json::to_string(selected).ok()?))
+        base.time_value = 0.0_f32.to_bits();
+        base.context_dimension = None;
+        Some((
+            base,
+            serde_json::to_string(&(selected, transformations)).ok()?,
+        ))
     }
 
     /// Protect models used in this and the preceding frame. Eviction runs only
@@ -1358,6 +1592,12 @@ impl ItemModelCache {
         let mut changed = false;
         if let Some(receiver) = &self.compass.definition_rx {
             for (id, definition) in receiver.try_iter() {
+                if uses_item_property(&definition, "time")
+                    && self.compass.time_items.insert(id.clone())
+                {
+                    self.compass.time_definitions_revision =
+                        self.compass.time_definitions_revision.wrapping_add(1);
+                }
                 self.compass.definitions.insert(id, definition);
             }
         }
@@ -1404,11 +1644,19 @@ impl ItemModelCache {
     }
 
     pub fn get(&mut self, id: &str) -> Option<Arc<HeldModel>> {
-        self.get_key(ModelKey::plain(id))
+        let mut key = ModelKey::plain(id);
+        self.apply_clock_property(&mut key, None);
+        self.get_key(key)
     }
 
     pub fn get_item(&mut self, item: &ItemStack) -> Option<Arc<HeldModel>> {
         self.get_item_seeded(item, 0)
+    }
+
+    /// Warm an item while it is not yet visible without advancing a baked
+    /// compass or time property for an owner Java has not evaluated.
+    pub(crate) fn prefetch_item(&mut self, item: &ItemStack) {
+        let _ = self.get_key(ModelKey::from_item(item));
     }
 
     pub(crate) fn get_item_seeded(
@@ -1441,6 +1689,7 @@ impl ItemModelCache {
     ) -> Option<Arc<HeldModel>> {
         let mut key = ModelKey::from_item(item);
         key.using_item = using_item;
+        self.apply_clock_property(&mut key, None);
         if let Some(definition) = self.compass.definitions.get(&key.id)
             && let Some(branch) = compass_range_branch(definition, &key)
             && let Some(context) = self.compass.context.as_ref()
@@ -1520,11 +1769,21 @@ impl ItemModelCache {
         self.get_key(key)
     }
 
+    #[cfg(test)]
     pub(crate) fn get_dropped_item(
         &mut self,
         item: &native_session::items::DroppedItem,
     ) -> Option<Arc<HeldModel>> {
+        self.get_dropped_item_with_time(item, crate::clock_motion::Environment::default())
+    }
+
+    pub(crate) fn get_dropped_item_with_time(
+        &mut self,
+        item: &native_session::items::DroppedItem,
+        environment: crate::clock_motion::Environment,
+    ) -> Option<Arc<HeldModel>> {
         let mut key = ModelKey::from_item(&item.stack);
+        self.apply_clock_property(&mut key, Some(environment));
         if let Some(definition) = self.compass.definitions.get(&key.id)
             && let Some(branch) = compass_range_branch(definition, &key)
             && let Some(context) = self.compass.context.as_ref()
@@ -1995,6 +2254,316 @@ mod tests {
         key.compass_angle = 0.12344_f32.to_bits();
         assert!(cache.get_key(key.clone()).is_none());
         assert_eq!(requests.try_recv().unwrap(), key);
+    }
+
+    #[test]
+    fn clock_selects_dimension_and_uses_each_owners_environment() {
+        let (request, requests) = mpsc::sync_channel(16);
+        let (_results, response) = mpsc::channel();
+        let mut cache = ItemModelCache {
+            request,
+            response,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            frame_started: false,
+            active: HashSet::new(),
+            previous_active: HashSet::new(),
+            compass: CompassCache::default(),
+        };
+        let definition = serde_json::json!({"model":{
+            "type":"minecraft:select", "property":"minecraft:context_dimension",
+            "cases":[{"when":["minecraft:overworld", "example:day"], "model":{
+                "type":"minecraft:range_dispatch", "property":"minecraft:time", "source":"daytime", "wobble":false,
+                "entries":[{"threshold":0.0,"model":{"type":"minecraft:model","model":"day_early"}},
+                    {"threshold":0.5,"model":{"type":"minecraft:model","model":"day_late"}}]}}],
+            "fallback":{"type":"minecraft:range_dispatch", "property":"minecraft:time", "source":"moon_phase", "wobble":false,
+                "entries":[{"threshold":0.0,"model":{"type":"minecraft:model","model":"moon_early"}},
+                    {"threshold":0.5,"model":{"type":"minecraft:model","model":"moon_late"}}]}
+        }});
+        cache
+            .compass
+            .definitions
+            .insert("minecraft:clock".into(), Arc::new(definition));
+        let item = ItemStack::new("minecraft:clock".into(), 1, 64, Tag::Compound(vec![])).unwrap();
+        cache.set_clock_context(ClockContext {
+            dimension: "minecraft:overworld".into(),
+            game_time: 8,
+            environment: crate::clock_motion::Environment {
+                sun_angle: Some(90.0),
+                moon_phase: Some(0),
+            },
+        });
+        cache.get_item(&item);
+        let held = requests.try_recv().unwrap();
+        assert_eq!(f32::from_bits(held.time_value), 0.25);
+        assert_eq!(
+            selected_model(
+                &cache.compass.definitions["minecraft:clock"]["model"],
+                &held
+            )
+            .unwrap()["model"],
+            "day_early"
+        );
+        let dropped = native_session::items::DroppedItem {
+            entity_id: 1,
+            item_age: 0,
+            position: glam::DVec3::ZERO,
+            previous_position: glam::DVec3::ZERO,
+            stack: item.clone(),
+            age: 0,
+            bob_offset: 0.0,
+        };
+        cache.get_dropped_item_with_time(
+            &dropped,
+            crate::clock_motion::Environment {
+                sun_angle: Some(270.0),
+                moon_phase: Some(0),
+            },
+        );
+        let dropped = requests.try_recv().unwrap();
+        assert_eq!(f32::from_bits(dropped.time_value), 0.75);
+        assert_eq!(
+            selected_model(
+                &cache.compass.definitions["minecraft:clock"]["model"],
+                &dropped
+            )
+            .unwrap()["model"],
+            "day_late"
+        );
+        cache.set_clock_context(ClockContext {
+            dimension: "minecraft:the_nether".into(),
+            game_time: 8,
+            environment: crate::clock_motion::Environment {
+                sun_angle: Some(0.0),
+                moon_phase: Some(6),
+            },
+        });
+        cache.get_item(&item);
+        let nether = requests.try_recv().unwrap();
+        assert_eq!(f32::from_bits(nether.time_value), 0.75);
+        assert_eq!(
+            selected_model(
+                &cache.compass.definitions["minecraft:clock"]["model"],
+                &nether
+            )
+            .unwrap()["model"],
+            "moon_late"
+        );
+        assert_eq!(cache.compass.clock_properties.len(), 2);
+    }
+
+    #[test]
+    fn dynamic_model_cache_distinguishes_parent_transformations() {
+        let (request, requests) = mpsc::sync_channel(4);
+        let (_results, response) = mpsc::channel();
+        let mut cache = ItemModelCache {
+            request,
+            response,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            frame_started: false,
+            active: HashSet::new(),
+            previous_active: HashSet::new(),
+            compass: CompassCache::default(),
+        };
+        cache.compass.definitions.insert("minecraft:clock".into(), Arc::new(serde_json::json!({
+            "model":{"type":"minecraft:select","property":"minecraft:context_dimension",
+                "cases":[{"when":"minecraft:overworld","model":{
+                    "type":"minecraft:model","model":"example:same","transformation":{"translation":[1,0,0]}}}],
+                "fallback":{"type":"minecraft:model","model":"example:same","transformation":{"translation":[0,1,0]}}}
+        })));
+        let mut first = ModelKey::plain("minecraft:clock");
+        first.context_dimension = Some("minecraft:overworld".into());
+        cache.get_key(first.clone());
+        assert_eq!(requests.try_recv().unwrap(), first);
+        let mut second = first.clone();
+        second.context_dimension = Some("minecraft:the_nether".into());
+        cache.get_key(second.clone());
+        assert_eq!(requests.try_recv().unwrap(), second);
+    }
+
+    #[test]
+    fn prefetch_does_not_advance_clock_and_first_owner_sets_tick_target() {
+        let (request, _requests) = mpsc::sync_channel(4);
+        let (_results, response) = mpsc::channel();
+        let mut cache = ItemModelCache {
+            request,
+            response,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            frame_started: false,
+            active: HashSet::new(),
+            previous_active: HashSet::new(),
+            compass: CompassCache::default(),
+        };
+        cache.compass.definitions.insert("minecraft:clock".into(), Arc::new(serde_json::json!({
+            "model":{"type":"minecraft:range_dispatch","property":"minecraft:time","source":"daytime",
+                "entries":[{"threshold":0.0,"model":{"type":"minecraft:model","model":"first"}}]}
+        })));
+        let item = ItemStack::new("minecraft:clock".into(), 1, 64, Tag::Compound(vec![])).unwrap();
+        let environment = |angle| crate::clock_motion::Environment {
+            sun_angle: Some(angle),
+            moon_phase: Some(0),
+        };
+        cache.set_clock_context(ClockContext {
+            dimension: "minecraft:overworld".into(),
+            game_time: 1,
+            environment: environment(90.0),
+        });
+        cache.prefetch_item(&item);
+        assert!(cache.compass.clock_properties.is_empty());
+        let mut hand = ModelKey::from_item(&item);
+        cache.apply_clock_property(&mut hand, None);
+        let mut dropped = ModelKey::from_item(&item);
+        cache.apply_clock_property(&mut dropped, Some(environment(270.0)));
+        assert_eq!(hand.time_value, dropped.time_value);
+        cache.set_clock_context(ClockContext {
+            dimension: "minecraft:overworld".into(),
+            game_time: 2,
+            environment: environment(90.0),
+        });
+        cache.apply_clock_property(&mut dropped, Some(environment(270.0)));
+        cache.apply_clock_property(&mut hand, None);
+        assert_eq!(hand.time_value, dropped.time_value);
+    }
+
+    #[test]
+    fn random_time_property_is_evaluated_every_frame_with_or_without_wobble() {
+        let (request, _requests) = mpsc::sync_channel(4);
+        let (_results, response) = mpsc::channel();
+        let mut cache = ItemModelCache {
+            request,
+            response,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            frame_started: false,
+            active: HashSet::new(),
+            previous_active: HashSet::new(),
+            compass: CompassCache::default(),
+        };
+        cache.set_clock_context(ClockContext {
+            dimension: "minecraft:the_nether".into(),
+            game_time: 1,
+            environment: crate::clock_motion::Environment::default(),
+        });
+        for wobble in [true, false] {
+            cache.compass.definitions.insert("minecraft:clock".into(), Arc::new(serde_json::json!({
+                "model":{"type":"minecraft:range_dispatch","property":"minecraft:time","source":"random","wobble":wobble}
+            })));
+            assert!(cache.clock_requires_frame_updates());
+        }
+        cache.compass.definitions.insert("minecraft:clock".into(), Arc::new(serde_json::json!({
+            "model":{"type":"minecraft:range_dispatch","property":"minecraft:time","source":"daytime"}
+        })));
+        assert!(!cache.clock_requires_frame_updates());
+    }
+
+    #[test]
+    #[ignore = "requires locally installed Minecraft 26.3 assets"]
+    fn clock_models_load_all_vanilla_frames_in_both_dimension_branches() {
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let mut loader = open_loader(&game, &[]);
+        let definition: Value = serde_json::from_slice(
+            &loader
+                .stack
+                .read_asset("assets/minecraft/items/clock.json")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        for dimension in ["minecraft:overworld", "minecraft:the_nether"] {
+            for frame in 0..64 {
+                let mut key = ModelKey::plain("minecraft:clock");
+                key.context_dimension = Some(dimension.into());
+                key.time_value = (frame as f32 / 64.0).to_bits();
+                assert_eq!(
+                    selected_model(&definition["model"], &key).unwrap()["model"],
+                    format!("minecraft:item/clock_{frame:02}")
+                );
+                let model = loader
+                    .load_visual(&key)
+                    .unwrap_or_else(|error| panic!("{dimension} frame {frame}: {error:#}"));
+                assert_eq!(model.sprite_layers.len(), 1);
+                assert!(!model.quads.is_empty());
+                assert!(crate::item_gui::render(&model).is_some());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires locally installed Minecraft 26.3 assets"]
+    fn clock_resource_pack_animates_other_item_models() {
+        use std::time::{Duration, Instant};
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let pack = tempfile::tempdir().unwrap();
+        let items = pack.path().join("assets/minecraft/items");
+        std::fs::create_dir_all(&items).unwrap();
+        let definition = serde_json::json!({"model":{
+            "type":"minecraft:select", "property":"minecraft:context_dimension",
+            "cases":[{"when":"minecraft:overworld","model":{
+                "type":"minecraft:range_dispatch", "property":"minecraft:time", "source":"daytime", "wobble":false,
+                "entries":[{"threshold":0.0,"model":{"type":"minecraft:model","model":"minecraft:item/clock_00"}},
+                    {"threshold":0.5,"model":{"type":"minecraft:model","model":"minecraft:item/clock_32"}}]}}]
+        }});
+        std::fs::write(
+            items.join("diamond.json"),
+            serde_json::to_vec(&definition).unwrap(),
+        )
+        .unwrap();
+        let mut expected_loader = open_loader(&game, &[]);
+        let mut expected = Vec::new();
+        for frame in ["00", "32"] {
+            let bytes = expected_loader
+                .stack
+                .read_asset(&format!("assets/minecraft/textures/item/clock_{frame}.png"))
+                .unwrap()
+                .unwrap();
+            expected.push(image::load_from_memory(&bytes).unwrap().to_rgba8());
+        }
+        let loader = open_loader(&game, &[pack.path().to_path_buf()]);
+        let mut cache = ItemModelCache::new(Arc::new(Mutex::new(loader)));
+        let item =
+            ItemStack::new("minecraft:diamond".into(), 1, 64, Tag::Compound(vec![])).unwrap();
+        let context = |sun_angle| ClockContext {
+            dimension: "minecraft:overworld".into(),
+            game_time: 5,
+            environment: crate::clock_motion::Environment {
+                sun_angle: Some(sun_angle),
+                moon_phase: Some(0),
+            },
+        };
+        cache.set_clock_context(context(90.0));
+        cache.get_item(&item);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !cache.item_uses_time(item.id()) {
+            cache.poll();
+            assert!(
+                Instant::now() < deadline,
+                "time property was not discovered"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(cache.time_definition_revision() > 0);
+        for (angle, expected) in [(90.0, &expected[0]), (270.0, &expected[1])] {
+            cache.set_clock_context(context(angle));
+            let model = loop {
+                cache.poll();
+                if let Some(model) = cache.get_item(&item) {
+                    break model;
+                }
+                assert!(Instant::now() < deadline, "time model did not load");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(model.sprite_layers[0].texture.as_ref(), expected);
+        }
     }
 
     #[test]

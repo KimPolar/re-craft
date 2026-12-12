@@ -1590,6 +1590,7 @@ impl<'a> Menu<'a> {
                 let loot = crate::load_block_loot(&mut resources, &tools)?;
                 let enchantments =
                     native_resources::enchantments::OxygenEnchantments::load(&mut resources)?;
+                let demo_time = crate::clock_motion::DemoTime::load(&mut resources).ok();
                 Ok(PreparedLaunch::Demo {
                     atlas,
                     content: crate::SessionContent {
@@ -1597,6 +1598,7 @@ impl<'a> Menu<'a> {
                         loot: Some(Arc::new(loot)),
                         enchantments: Some(Arc::new(enchantments)),
                         tools: tools.map(Some),
+                        demo_time: demo_time.map(Arc::new),
                     },
                     assets,
                     video,

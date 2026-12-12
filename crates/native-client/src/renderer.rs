@@ -3046,6 +3046,7 @@ mod tests {
                         snapshot.origin,
                         0.25,
                         None,
+                        None,
                     )
                     .unwrap();
                     if renderer.ground_items.as_ref().is_some_and(|ground| {
@@ -3070,6 +3071,7 @@ mod tests {
                     &snapshot,
                     snapshot.origin,
                     0.25,
+                    None,
                     None,
                 )
                 .unwrap();

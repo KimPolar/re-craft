@@ -782,24 +782,19 @@ impl SkyBackground {
             "visual/star_angle",
             "visual/star_brightness",
         ];
-        let mut celestial_values = if skybox == "overworld" {
-            celestial_names.map(|name| CelestialValue::new(dimension.get("attributes"), name).ok())
-        } else {
-            [None, None, None, None]
-        };
-        let mut moon_phase = if skybox == "overworld" {
-            named_attribute(dimension.get("attributes"), "visual/moon_phase")
-                .and_then(|value| value.map(crate::moon_phase::layer).transpose())
-                .ok()
-                .map(|value| crate::moon_phase::Environment {
-                    base: value.unwrap_or(crate::moon_phase::Phase::FullMoon),
-                    biomes: BTreeMap::new(),
-                    has_biome_layer: false,
-                    tracks: Vec::new(),
-                })
-        } else {
-            None
-        };
+        // Time item properties can read these attributes even when the
+        // dimension does not render an overworld sky.
+        let mut celestial_values =
+            celestial_names.map(|name| CelestialValue::new(dimension.get("attributes"), name).ok());
+        let mut moon_phase = named_attribute(dimension.get("attributes"), "visual/moon_phase")
+            .and_then(|value| value.map(crate::moon_phase::layer).transpose())
+            .ok()
+            .map(|value| crate::moon_phase::Environment {
+                base: value.unwrap_or(crate::moon_phase::Phase::FullMoon),
+                biomes: BTreeMap::new(),
+                has_biome_layer: false,
+                tracks: Vec::new(),
+            });
         let mut fog_sky_biomes = BTreeMap::new();
         let mut fog_color_biomes = BTreeMap::new();
         let fog_color_base = match dimension.get("attributes") {
@@ -1086,6 +1081,52 @@ impl SkyBackground {
     pub fn dark_disc_visible(&self, eye_y: f64, underwater: bool) -> bool {
         self.flat_world
             .is_some_and(|flat| dark_disc_visible_at(self.min_y, flat, eye_y, underwater))
+    }
+
+    /// Sample the item owner's position independently of camera fog and sky
+    /// color, which may be unavailable even when these attributes are known.
+    pub(crate) fn item_time_at(
+        &self,
+        world: &World,
+        position: DVec3,
+        mut clock: impl FnMut(&ResourceId) -> Option<i64>,
+    ) -> crate::clock_motion::Environment {
+        let min_y = self.min_y.div_euclid(4) * 4;
+        let max_y = (self.max_y - 1).div_euclid(4) * 4;
+        let sun_angle = group_biomes(position, |x, y, z| {
+            world.biome(
+                x.checked_mul(4)?,
+                y.checked_mul(4)?.clamp(min_y, max_y),
+                z.checked_mul(4)?,
+            )
+        })
+        .and_then(|grouped| {
+            self.celestial_values[0]
+                .as_ref()?
+                .sample(&grouped, &mut clock)
+        });
+        let moon_phase = self.moon_phase.as_ref().and_then(|phase| {
+            let biome = if phase.has_biome_layer {
+                let p = position.floor();
+                if !p.is_finite()
+                    || p.min_element() < i32::MIN as f64
+                    || p.max_element() > i32::MAX as f64
+                {
+                    return None;
+                }
+                let p = p.as_ivec3();
+                world.biome(p.x, p.y.clamp(self.min_y, self.max_y - 1), p.z)
+            } else {
+                None
+            };
+            phase
+                .sample(biome, &mut clock)
+                .map(|value| value.index() as u8)
+        });
+        crate::clock_motion::Environment {
+            sun_angle,
+            moon_phase,
+        }
     }
 
     pub fn sample(
@@ -2554,6 +2595,47 @@ mod tests {
                 .unwrap()
                 .fog_range,
             None
+        );
+        background.celestial_values[0] = Some(CelestialValue {
+            base: 45.0,
+            biomes: BTreeMap::from([("minecraft:plains".into(), Some(None))]),
+            tracks: vec![
+                FogTrack::parse(
+                    0,
+                    &timeline,
+                    &json!({"modifier":"add","keyframes":[{"ticks":0,"value":45.0}]}),
+                )
+                .unwrap(),
+            ],
+        });
+        background.moon_phase = Some(crate::moon_phase::Environment {
+            base: crate::moon_phase::Phase::FullMoon,
+            biomes: BTreeMap::from([(
+                "minecraft:plains".into(),
+                Some(Some(crate::moon_phase::Phase::NewMoon)),
+            )]),
+            has_biome_layer: true,
+            tracks: Vec::new(),
+        });
+        background.biomes.clear();
+        assert!(
+            background
+                .sample(&world, DVec3::new(0.0, 8.0, 0.0), |_| Some(0))
+                .is_none()
+        );
+        assert_eq!(
+            background.item_time_at(&world, DVec3::new(0.0, 8.0, 0.0), |_| Some(0)),
+            crate::clock_motion::Environment {
+                sun_angle: Some(90.0),
+                moon_phase: Some(4)
+            }
+        );
+        assert_eq!(
+            background.item_time_at(&world, DVec3::new(0.0, 8.0, 0.0), |_| None),
+            crate::clock_motion::Environment {
+                sun_angle: None,
+                moon_phase: Some(4)
+            }
         );
         world.chunks.remove(&ChunkPos { x: -1, z: -1 });
         assert!(

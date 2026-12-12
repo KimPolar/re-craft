@@ -1758,6 +1758,25 @@ impl Viewer {
         ) {
             let size = window.inner_size();
             let snapshot = play.session.snapshot();
+            let mut time_environment = |position| {
+                play.sky_background
+                    .as_ref()
+                    .zip(snapshot.world.loaded())
+                    .map_or_else(
+                        crate::clock_motion::Environment::default,
+                        |(background, world)| {
+                            background.item_time_at(world, position, |id| {
+                                let clock = native_persistence::world::DimensionId {
+                                    namespace: id.namespace.clone(),
+                                    path: id.path.clone(),
+                                };
+                                play.session
+                                    .world_clock(&clock)
+                                    .map(|state| state.total_ticks)
+                            })
+                        },
+                    )
+            };
             if let Err(error) = ui.draw(
                 renderer,
                 (size.width, size.height),
@@ -1765,6 +1784,7 @@ impl Viewer {
                 self.scene.origin,
                 play.session.partial_tick(),
                 Some(&self.scene.biome_colors),
+                Some(&mut time_environment),
             ) {
                 self.fail(event_loop, error);
                 return;
@@ -1786,6 +1806,7 @@ impl Viewer {
                     self.scene.origin,
                     pending.partial_tick,
                     Some(&self.scene.biome_colors),
+                    None,
                 )
             } else if pending.overlay_size != Some(size) {
                 let result = ui.draw_world_saving(renderer, size);

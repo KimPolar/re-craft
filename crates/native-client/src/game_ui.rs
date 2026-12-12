@@ -259,7 +259,11 @@ pub struct GameUi {
     recipe_book: RecipeBookUi,
     last_draw: Option<DrawKey>,
     compass_inventory_revision: Option<u64>,
+    time_definitions_revision: u64,
     compass_visible: bool,
+    clock_visible: bool,
+    clock_hotbar_visible: bool,
+    clock_samples: crate::clock_motion::SampleCache,
     pre_blur_hud: Option<Canvas>,
     hud: HudDisplay,
     effect_source: Arc<[native_session::survival::DisplayEffect]>,
@@ -434,7 +438,11 @@ impl GameUi {
             recipe_book: RecipeBookUi::default(),
             last_draw: None,
             compass_inventory_revision: None,
+            time_definitions_revision: 0,
             compass_visible: false,
+            clock_visible: false,
+            clock_hotbar_visible: false,
+            clock_samples: crate::clock_motion::SampleCache::default(),
             pre_blur_hud: None,
             hud: HudDisplay::default(),
             effect_source: Arc::from([]),
@@ -2777,8 +2785,14 @@ impl GameUi {
         biome_colors: Option<
             &std::collections::BTreeMap<String, native_resources::biomes::BiomeColors>,
         >,
+        mut time_environment: Option<
+            &mut dyn FnMut(glam::DVec3) -> crate::clock_motion::Environment,
+        >,
     ) -> Result<()> {
         self.held_models.begin_frame();
+        if self.held_models.poll() {
+            self.last_draw = None;
+        }
         let dimension = match &snapshot.world {
             native_session::SessionWorld::Demo(_) => "minecraft:overworld",
             native_session::SessionWorld::Loaded(world) => world.dimension.as_str(),
@@ -2792,7 +2806,9 @@ impl GameUi {
             tick: snapshot.tick.min(i64::MAX as u64) as i64,
         };
         let context_changed = self.held_models.set_compass_context(context);
-        if self.compass_inventory_revision != Some(snapshot.inventory.revision()) {
+        if self.compass_inventory_revision != Some(snapshot.inventory.revision())
+            || self.time_definitions_revision != self.held_models.time_definition_revision()
+        {
             let has_linked = |item: &ItemStack| {
                 matches!(
                     item.id(),
@@ -2804,24 +2820,148 @@ impl GameUi {
                 .chain((0..4).map(PlayerSlot::Armor))
                 .chain((0..9).map(PlayerSlot::Crafting))
                 .chain((0..54).map(PlayerSlot::Chest))
+                .chain(std::iter::once(PlayerSlot::CraftResult))
                 .chain(std::iter::once(PlayerSlot::Offhand));
-            self.compass_visible = slots
-                .into_iter()
-                .any(|slot| snapshot.inventory.slot(slot).is_some_and(has_linked))
-                || snapshot.inventory.cursor().is_some_and(has_linked);
+            self.compass_visible = false;
+            self.clock_visible = false;
+            self.clock_hotbar_visible = false;
+            for slot in slots {
+                if let Some(item) = snapshot.inventory.slot(slot) {
+                    self.compass_visible |= has_linked(item);
+                    let animated = self.held_models.item_uses_time(item.id());
+                    self.clock_visible |= animated;
+                    self.clock_hotbar_visible |= animated
+                        && matches!(slot, PlayerSlot::Storage(0..=8) | PlayerSlot::Offhand);
+                }
+            }
+            if let Some(item) = snapshot.inventory.cursor() {
+                self.compass_visible |= has_linked(item);
+                self.clock_visible |= self.held_models.item_uses_time(item.id());
+            }
             self.compass_inventory_revision = Some(snapshot.inventory.revision());
+            self.time_definitions_revision = self.held_models.time_definition_revision();
         }
         if self.compass_visible
             && (context_changed || self.held_models.compass_requires_frame_updates())
         {
             self.last_draw = None;
         }
+        self.recipe_book.sync(&snapshot.inventory, &self.assets);
+        let recipe_clock = snapshot.inventory.is_open()
+            && self
+                .held_models
+                .time_item_ids()
+                .any(|id| self.recipe_book.displays_item(id, snapshot.tick));
+        let clock_ui_visible = if snapshot.inventory.is_open() {
+            self.clock_visible
+        } else {
+            self.clock_hotbar_visible
+        };
+        let clock_in_hand = [
+            &snapshot.first_person.main.item,
+            &snapshot.first_person.off.item,
+        ]
+        .into_iter()
+        .any(|item| {
+            item.as_deref()
+                .is_some_and(|item| self.held_models.item_uses_time(item.id()))
+        });
+        let sample_stamp = (snapshot.tick, snapshot.world_revision, snapshot.game_time);
+        let clock_environment = if clock_ui_visible || clock_in_hand || recipe_clock {
+            time_environment.as_deref_mut().map_or_else(
+                crate::clock_motion::Environment::default,
+                |provider| {
+                    self.clock_samples.sample(
+                        sample_stamp,
+                        dimension,
+                        snapshot.origin.as_dvec3() + snapshot.player.position.as_dvec3(),
+                        provider,
+                    )
+                },
+            )
+        } else {
+            crate::clock_motion::Environment::default()
+        };
+        let clock_changed = self
+            .held_models
+            .set_clock_context(crate::held_items::ClockContext {
+                dimension: dimension.to_owned(),
+                game_time: snapshot.game_time,
+                environment: clock_environment,
+            });
+        if (clock_ui_visible || recipe_clock)
+            && (clock_changed || self.held_models.clock_requires_frame_updates())
+        {
+            self.last_draw = None;
+        }
+        // Java extracts the local player's hands and visible world entities
+        // before the GUI. Time properties share a wobbler across those uses.
+        let inventory = &snapshot.inventory;
+        let hands = &snapshot.first_person;
+        let main = hands.main.item.as_deref();
+        let off = hands.off.item.as_deref();
+        let using = |hand, displayed: &ItemStack, slot| {
+            hands.item_use.is_some_and(|usage| usage.hand == hand)
+                && inventory.slot(slot) == Some(displayed)
+        };
+        let main_model = main.and_then(|item| {
+            self.held_models.get_item_in_use(
+                item,
+                using(
+                    native_session::animation::Hand::Main,
+                    item,
+                    PlayerSlot::Storage(inventory.selected()),
+                ),
+            )
+        });
+        let off_model = off.and_then(|item| {
+            self.held_models.get_item_in_use(
+                item,
+                using(
+                    native_session::animation::Hand::Off,
+                    item,
+                    PlayerSlot::Offhand,
+                ),
+            )
+        });
+        for (slot, displayed) in [
+            (PlayerSlot::Storage(inventory.selected()), main),
+            (PlayerSlot::Offhand, off),
+        ] {
+            if let Some(item) = inventory.slot(slot)
+                && displayed != Some(item)
+            {
+                self.held_models.prefetch_item(item);
+            }
+        }
+        let dropped_models = snapshot
+            .dropped_items
+            .iter()
+            .map(|item| {
+                let environment = if self.held_models.item_uses_time(item.stack.id()) {
+                    time_environment.as_deref_mut().map_or_else(
+                        crate::clock_motion::Environment::default,
+                        |provider| {
+                            self.clock_samples.sample(
+                                sample_stamp,
+                                dimension,
+                                item.position,
+                                provider,
+                            )
+                        },
+                    )
+                } else {
+                    crate::clock_motion::Environment::default()
+                };
+                self.held_models
+                    .get_dropped_item_with_time(item, environment)
+            })
+            .collect::<Vec<_>>();
         self.sync_death(snapshot);
         if !Arc::ptr_eq(&self.snapshot_messages, &snapshot.system_messages) {
             self.snapshot_messages = Arc::clone(&snapshot.system_messages);
             self.merge_chat_messages();
         }
-        let inventory = &snapshot.inventory;
         let tick = snapshot.tick;
         self.locked_chest_message = snapshot.locked_chest_message.clone();
         self.sync_hud(snapshot);
@@ -2862,9 +3002,6 @@ impl GameUi {
                 self.attack_indicator_upload = Some(indicator_key);
             }
             renderer.update_overlay(&canvas, self.paused || inventory.is_open())?;
-        }
-        if self.held_models.poll() {
-            self.last_draw = None;
         }
         if self.smoke_sprites.is_none() {
             match self.smoke_sprite_result.try_recv() {
@@ -3110,11 +3247,6 @@ impl GameUi {
             }
         }
         renderer.set_consume_particles(particle_draws, render_origin, partial);
-        let dropped_models = snapshot
-            .dropped_items
-            .iter()
-            .map(|item| self.held_models.get_dropped_item(item))
-            .collect::<Vec<_>>();
         self.moving_block_models.begin_frame();
         let falling_models = snapshot
             .falling_blocks
@@ -3140,42 +3272,6 @@ impl GameUi {
             snapshot.origin,
             partial,
         )?;
-        // Load the next item while the previous one is being lowered.
-        for slot in [
-            PlayerSlot::Storage(inventory.selected()),
-            PlayerSlot::Offhand,
-        ] {
-            if let Some(item) = inventory.slot(slot) {
-                self.held_models.get_item(item);
-            }
-        }
-        let hands = &snapshot.first_person;
-        let main = hands.main.item.as_deref();
-        let off = hands.off.item.as_deref();
-        let using = |hand, displayed: &ItemStack, slot| {
-            hands.item_use.is_some_and(|usage| usage.hand == hand)
-                && inventory.slot(slot) == Some(displayed)
-        };
-        let main_model = main.and_then(|item| {
-            self.held_models.get_item_in_use(
-                item,
-                using(
-                    native_session::animation::Hand::Main,
-                    item,
-                    PlayerSlot::Storage(inventory.selected()),
-                ),
-            )
-        });
-        let off_model = off.and_then(|item| {
-            self.held_models.get_item_in_use(
-                item,
-                using(
-                    native_session::animation::Hand::Off,
-                    item,
-                    PlayerSlot::Offhand,
-                ),
-            )
-        });
         renderer.update_first_person(FirstPersonInput {
             skin: Arc::clone(&self.skin),
             main_left: self.assets.main_hand_left,
@@ -7778,6 +7874,114 @@ mod inventory_tests {
             visible > 32,
             "inventory should display the loaded compass pixels"
         );
+    }
+
+    #[test]
+    #[ignore = "requires the locally installed Minecraft 26.3 assets"]
+    fn clock_icons_change_in_hotbar_and_appear_in_inventory() {
+        use native_persistence::nbt::Tag;
+        use native_resources::packs::{ResourceProvider, ResourceStack};
+        let directory = std::env::var_os("MINECRAFT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let mut resources = ResourceStack::open(&directory).unwrap();
+        let mut definition: serde_json::Value = serde_json::from_slice(
+            &resources
+                .read_asset("assets/minecraft/items/clock.json")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        definition["model"]["cases"][0]["model"]["wobble"] = serde_json::json!(false);
+        let mut expected = Vec::new();
+        for frame in ["16", "48"] {
+            let bytes = resources
+                .read_asset(&format!("assets/minecraft/textures/item/clock_{frame}.png"))
+                .unwrap()
+                .unwrap();
+            expected.push(image::load_from_memory(&bytes).unwrap().to_rgba8());
+        }
+        let pack = tempfile::tempdir().unwrap();
+        let path = pack.path().join("assets/minecraft/items");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("clock.json"),
+            serde_json::to_vec(&definition).unwrap(),
+        )
+        .unwrap();
+        let mut ui = GameUi::new(Arc::new(
+            MenuAssets::load(&directory, &[pack.path().to_path_buf()]).unwrap(),
+        ));
+        let mut inventory = PlayerInventory::default();
+        let clock = ItemStack::new("minecraft:clock".into(), 1, 64, Tag::Compound(vec![])).unwrap();
+        inventory.set_slot(PlayerSlot::Storage(0), Some(clock.clone()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut hotbar = Vec::new();
+        for (tick, angle, texture) in [(1, 90.0, &expected[0]), (2, 270.0, &expected[1])] {
+            ui.held_models
+                .set_clock_context(crate::held_items::ClockContext {
+                    dimension: "minecraft:overworld".into(),
+                    game_time: tick,
+                    environment: crate::clock_motion::Environment {
+                        sun_angle: Some(angle),
+                        moon_phase: Some(0),
+                    },
+                });
+            let canvas = loop {
+                ui.held_models.poll();
+                ui.last_draw = None;
+                let canvas = ui.compose((1280, 720), &inventory, tick as u64).unwrap();
+                if ui
+                    .held_models
+                    .get_item(&clock)
+                    .is_some_and(|model| model.sprite_layers[0].texture.as_ref() == texture)
+                {
+                    break canvas;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "clock frame did not load"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            let origin = (canvas.width / 2 - 91 + 3, canvas.height - 19);
+            hotbar.push(
+                (0..16)
+                    .flat_map(|dy| (0..16).map(move |dx| (origin.0 + dx, origin.1 + dy)))
+                    .map(|(x, y)| canvas.pixels[(y * canvas.width + x) as usize])
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_ne!(
+            hotbar[0], hotbar[1],
+            "clock time should change the hotbar icon"
+        );
+        inventory.toggle();
+        ui.last_draw = None;
+        let canvas = ui.compose((1280, 720), &inventory, 2).unwrap();
+        let icon = ui
+            .held_models
+            .get_item(&clock)
+            .unwrap()
+            .gui_icon
+            .as_ref()
+            .unwrap()
+            .clone();
+        let (x, y) = (canvas.width / 2 - 88 + 8, canvas.height / 2 - 83 + 142);
+        let matching = (0..16)
+            .flat_map(|dy| (0..16).map(move |dx| (dx, dy)))
+            .filter(|&(dx, dy)| {
+                let pixel = icon.get_pixel(dx, dy).0;
+                if pixel[3] != 255 {
+                    return false;
+                }
+                let value =
+                    canvas.pixels[((y + dy as i32) * canvas.width + x + dx as i32) as usize];
+                value & 0x00ff_ffff
+                    == (((pixel[0] as u32) << 16) | ((pixel[1] as u32) << 8) | pixel[2] as u32)
+            })
+            .count();
+        assert!(matching > 32, "inventory should display the clock icon");
     }
 
     #[test]

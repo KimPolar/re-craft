@@ -3373,6 +3373,7 @@ const STACKABLE_ITEMS: &[&str] = &[
     "redstone",
     "compass",
     "recovery_compass",
+    "clock",
     "quartz",
     "raw_iron",
     "raw_gold",
@@ -4218,6 +4219,35 @@ mod tests {
             }
         }
         CraftingRecipes::load(&mut Pack(json)).unwrap()
+    }
+
+    #[test]
+    fn clock_crafting_result_is_a_resolved_stack() {
+        let recipes = banner_recipes(
+            r##"{"type":"minecraft:crafting_shaped","pattern":[" # ","#X#"," # "],"key":{"#":"minecraft:gold_ingot","X":"minecraft:redstone"},"result":{"id":"minecraft:clock"}}"##,
+        );
+        let mut inventory = PlayerInventory::default();
+        assert!(inventory.open_crafting_table(IVec3::ZERO));
+        for slot in [1, 3, 5, 7] {
+            assert!(inventory.set_slot(
+                PlayerSlot::Crafting(slot),
+                ItemStack::new("minecraft:gold_ingot".into(), 1, 64, Tag::Compound(vec![]))
+            ));
+        }
+        assert!(inventory.set_slot(
+            PlayerSlot::Crafting(4),
+            ItemStack::new("minecraft:redstone".into(), 1, 64, Tag::Compound(vec![]))
+        ));
+        assert!(inventory.take_crafting_result(&recipes).unwrap().is_empty());
+        let result = inventory.cursor().unwrap();
+        assert_eq!(result.id(), "minecraft:clock");
+        assert_eq!(result.max_count(), Some(64));
+        assert_eq!(saved_item_max(result.id(), result.components()), Some(64));
+        assert!(
+            [1, 3, 4, 5, 7]
+                .into_iter()
+                .all(|slot| inventory.slot(PlayerSlot::Crafting(slot)).is_none())
+        );
     }
 
     fn test_banner(color: &str, layers: usize, count: u32) -> ItemStack {

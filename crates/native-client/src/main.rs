@@ -15,6 +15,7 @@ mod chat_input;
 mod chest_model;
 mod chunk_stream;
 mod clipboard;
+mod clock_motion;
 mod compass_motion;
 mod consume_particle_render;
 mod consume_particles;
@@ -475,6 +476,9 @@ fn run_cli() -> Result<()> {
             tools: tools.map(Some),
             loot: Some(Arc::new(loot)),
             enchantments: Some(Arc::new(enchantments)),
+            demo_time: clock_motion::DemoTime::load(&mut resources)
+                .ok()
+                .map(Arc::new),
             ..Default::default()
         },
         menu_settings::VideoSettings::default(),
@@ -491,6 +495,7 @@ struct SessionContent {
     loot: Option<Arc<native_resources::loot::BlockLootTables>>,
     enchantments: Option<Arc<native_resources::enchantments::OxygenEnchantments>>,
     tools: [Option<Arc<BlockTransformers>>; 3],
+    demo_time: Option<Arc<clock_motion::DemoTime>>,
 }
 
 fn load_tool_transformers(resources: &mut ResourceStack) -> Result<[Arc<BlockTransformers>; 3]> {
@@ -2601,6 +2606,7 @@ struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     session: LocalSession,
+    demo_time: Option<Arc<clock_motion::DemoTime>>,
     visual_look: visual_look::VisualLook,
     input: InputState,
     held_keys: toggle_key::HeldMovementKeys,
@@ -2677,6 +2683,7 @@ impl App {
             window: None,
             renderer: None,
             session,
+            demo_time: content.demo_time,
             visual_look: visual_look::VisualLook::default(),
             input: InputState::default(),
             held_keys: toggle_key::HeldMovementKeys::default(),
@@ -3048,6 +3055,13 @@ impl App {
             (&mut self.ui, &mut self.renderer, &self.window)
         {
             let size = window.inner_size();
+            let mut time_environment = |_| {
+                self.demo_time
+                    .as_ref()
+                    .map_or_else(clock_motion::Environment::default, |time| {
+                        time.sample(snapshot.game_time)
+                    })
+            };
             if let Err(error) = ui.draw(
                 renderer,
                 (size.width, size.height),
@@ -3055,6 +3069,7 @@ impl App {
                 snapshot.origin,
                 self.session.partial_tick(),
                 None,
+                Some(&mut time_environment),
             ) {
                 self.fail(event_loop, error);
                 return;

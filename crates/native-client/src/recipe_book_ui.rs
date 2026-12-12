@@ -178,6 +178,49 @@ impl Default for RecipeBookUi {
 }
 
 impl RecipeBookUi {
+    /// Whether an animated item is actually drawn on the current page or in
+    /// its ingredient overlay. This avoids redrawing unrelated recipe pages.
+    pub(crate) fn displays_item(&self, id: &str, tick: u64) -> bool {
+        if !self.open {
+            return false;
+        }
+        let Some(recipes) = &self.recipes else {
+            return false;
+        };
+        let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
+        let matches_result = self
+            .groups
+            .iter()
+            .skip(self.page * 20)
+            .take(20)
+            .any(|group| {
+                let choices = group.selected(self.filtering);
+                if choices.is_empty() {
+                    return false;
+                }
+                recipes
+                    .at(choices[(tick as usize / 30) % choices.len()])
+                    .is_some_and(|recipe| {
+                        recipe.result.id.namespace == namespace && recipe.result.id.path == path
+                    })
+            });
+        matches_result
+            || self.overlay.as_ref().is_some_and(|overlay| {
+                overlay.entries.iter().any(|&(index, _)| {
+                    recipes
+                        .at(index)
+                        .and_then(|recipe| recipe.book_layout(3, 3))
+                        .is_some_and(|layout| {
+                            layout.iter().flatten().any(|ingredient| {
+                                let choices = ingredient.display_items(&recipes.tags);
+                                !choices.is_empty()
+                                    && choices[(tick as usize / 30) % choices.len()] == id
+                            })
+                        })
+                })
+            })
+    }
+
     pub fn set_recipes(&mut self, recipes: Option<Arc<CraftingRecipes>>) {
         self.recipes = recipes;
         self.cache_revision = None;
@@ -782,6 +825,66 @@ fn book_origin(w: i32, h: i32) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_recipe_visibility_follows_selected_page_and_overlay() {
+        use native_resources::packs::{ResourceId, ResourceProvider};
+        struct Pack;
+        impl ResourceProvider for Pack {
+            fn read_asset(&mut self, _: &str) -> anyhow::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn list_data(&mut self, folder: &str) -> anyhow::Result<Vec<ResourceId>> {
+                if folder == "recipe" {
+                    Ok(vec![
+                        ResourceId::parse("example:clock")?,
+                        ResourceId::parse("example:other")?,
+                    ])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            fn read_data(&mut self, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+                let data = match path {
+                    "data/example/recipe/clock.json" => {
+                        r#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:gold_ingot"],"result":{"id":"minecraft:clock"}}"#
+                    }
+                    "data/example/recipe/other.json" => {
+                        r#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:clock"],"result":{"id":"minecraft:diamond"}}"#
+                    }
+                    _ => return Ok(None),
+                };
+                Ok(Some(data.as_bytes().to_vec()))
+            }
+        }
+        let recipes = Arc::new(CraftingRecipes::load(&mut Pack).unwrap());
+        let clock = (0..recipes.len())
+            .find(|&index| recipes.at(index).unwrap().result.id.path == "clock")
+            .unwrap();
+        let other = (0..recipes.len())
+            .find(|&index| recipes.at(index).unwrap().result.id.path == "diamond")
+            .unwrap();
+        let mut ui = RecipeBookUi {
+            recipes: Some(recipes),
+            open: true,
+            groups: vec![Group {
+                recipes: vec![clock],
+                craftable: vec![],
+            }],
+            ..RecipeBookUi::default()
+        };
+        assert!(ui.displays_item("minecraft:clock", 0));
+        ui.filtering = true;
+        assert!(!ui.displays_item("minecraft:clock", 0));
+        ui.overlay = Some(Overlay {
+            anchor: 0,
+            entries: vec![(other, true)],
+        });
+        assert!(ui.displays_item("minecraft:clock", 0));
+        ui.open = false;
+        assert!(!ui.displays_item("minecraft:clock", 0));
+    }
+
     #[test]
     fn positions_follow_vanilla_wide_and_narrow_layout() {
         assert_eq!(inventory_origin(426, 240, false), (125, 37));

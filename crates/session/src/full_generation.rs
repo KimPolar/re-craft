@@ -1,4 +1,4 @@
-//! The FULL generation future owned by a chunk holder.
+//! Generation futures owned by a chunk holder.
 //!
 //! A loading level controls whether a holder can expose FULL, but neither a
 //! ticket nor a saved chunk by itself completes a generation future. The
@@ -8,12 +8,16 @@
 
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
-use crate::ticking_preparation::{FullFuture, FullFutureId, FullFutureResult};
+use crate::{
+    accessible_chunk::{GenerationFuture, GenerationFutureId, GenerationFutureResult},
+    ticking_preparation::{FullFuture, FullFutureId, FullFutureResult},
+    worldgen::schedule::GenerationStage,
+};
 
-/// Allocates identities for FULL futures used by one ticking executor. ID zero
-/// represents Java's shared, already-unavailable generation future.
+/// Allocates identities for generation futures used by one holder coordinator.
+/// ID zero represents Java's shared, already-unavailable generation future.
 pub struct FullFutureIds {
     next: u64,
 }
@@ -47,20 +51,31 @@ impl FullFutureIds {
 #[derive(Clone)]
 pub struct FullGenerationOwner(Arc<()>);
 
-/// State of one holder's FULL generation future. New holders initially have
-/// no allowed status, even if their ticket level has already been assigned.
+/// One source completion delivered in the order the Java holder completes it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GenerationFutureCompletion {
+    pub stage: GenerationStage,
+    pub id: GenerationFutureId,
+    pub result: GenerationFutureResult,
+}
+
+/// Generation future slots for a holder. The non-FULL slots are allocated
+/// only when requested, so existing FULL-only loading avoids that allocation.
+/// New holders initially have no allowed status, even if a ticket was assigned.
 pub struct FullGenerationHolder {
     owner: Arc<()>,
-    allowed: bool,
+    highest_allowed: Option<GenerationStage>,
     full: Option<FullFuture>,
+    stages: Option<Box<[Option<GenerationFuture>; 9]>>,
 }
 
 impl Default for FullGenerationHolder {
     fn default() -> Self {
         Self {
             owner: Arc::new(()),
-            allowed: false,
+            highest_allowed: None,
             full: None,
+            stages: None,
         }
     }
 }
@@ -72,7 +87,11 @@ impl FullGenerationHolder {
 
     /// Whether the last applied holder status permits requesting FULL.
     pub fn allows_full(&self) -> bool {
-        self.allowed
+        self.allows(GenerationStage::Full)
+    }
+
+    pub fn allows(&self, stage: GenerationStage) -> bool {
+        self.highest_allowed.is_some_and(|highest| stage <= highest)
     }
 
     pub(crate) fn owns(&self, owner: &FullGenerationOwner) -> bool {
@@ -84,36 +103,70 @@ impl FullGenerationHolder {
     }
 
     pub(crate) fn full_result(&self) -> Option<FullFutureResult> {
-        if !self.allowed {
+        if !self.allows_full() {
             return None;
         }
         self.full?.result
     }
 
-    /// Apply the holder's ticket level during the highest-status pass. A
-    /// pending future is completed as unavailable and removed when FULL is no
-    /// longer allowed. Already completed FULL futures remain in the holder.
-    ///
-    /// Forward a returned completion before dispatching later executor work.
+    /// Apply the holder's ticket level during the highest-status pass.
+    /// Pending futures are completed in ascending stage order; invoke the
+    /// supplied callback synchronously before proceeding to the next stage.
+    /// Completed futures remain in the holder, even while disallowed.
     pub fn update_highest_allowed_status(
         &mut self,
         ticket_level: i32,
-    ) -> Option<(FullFutureId, FullFutureResult)> {
+        mut completed: impl FnMut(GenerationFutureCompletion),
+    ) {
         // ChunkLevel.generationStatus subtracts 33 using Java int arithmetic.
-        let allowed = ticket_level.wrapping_sub(33) <= 0;
-        let demoted = self.allowed && !allowed;
-        self.allowed = allowed;
-        if demoted && self.full.is_some_and(|future| future.result.is_none()) {
-            let future = self.full.take().expect("pending FULL future");
-            return Some((future.id, FullFutureResult::Unavailable));
+        let distance = ticket_level.wrapping_sub(33);
+        let next = if distance <= 0 {
+            Some(GenerationStage::Full)
+        } else {
+            GenerationStage::Full
+                .accumulated()
+                .get(distance as usize)
+                .copied()
+        };
+        let previous = std::mem::replace(&mut self.highest_allowed, next);
+        if next >= previous {
+            return;
         }
-        None
+        let first = next.map_or(0, |stage| stage as usize + 1);
+        let last = previous.expect("a demotion has a previous status") as usize;
+        if let Some(stages) = self.stages.as_mut() {
+            for index in first..=last.min(stages.len() - 1) {
+                let slot = &mut stages[index];
+                if slot.is_some_and(|future| future.result.is_none()) {
+                    let future = slot.as_mut().expect("pending generation future");
+                    future.result = Some(GenerationFutureResult::Unavailable);
+                    completed(GenerationFutureCompletion {
+                        stage: GenerationStage::ALL[index],
+                        id: future.id,
+                        result: GenerationFutureResult::Unavailable,
+                    });
+                    *slot = None;
+                }
+            }
+        }
+        if last == GenerationStage::Full as usize
+            && self.full.is_some_and(|future| future.result.is_none())
+        {
+            let future = self.full.as_mut().expect("pending FULL future");
+            future.result = Some(FullFutureResult::Unavailable);
+            completed(GenerationFutureCompletion {
+                stage: GenerationStage::Full,
+                id: GenerationFutureId(future.id.0),
+                result: GenerationFutureResult::Unavailable,
+            });
+            self.full = None;
+        }
     }
 
     /// Return this holder's current FULL future, creating it when required.
     /// This only requests generation: it does not complete or start I/O.
     pub fn request_full(&mut self, ids: &mut FullFutureIds) -> Result<FullFuture> {
-        if !self.allowed {
+        if !self.allows_full() {
             return Ok(ids.unavailable());
         }
         if let Some(future) = self.full {
@@ -153,6 +206,135 @@ impl FullGenerationHolder {
             result: Some(FullFutureResult::Full),
         });
         Ok(None)
+    }
+
+    /// Request an actual generation-stage future without marking its work as
+    /// complete. FULL uses the same identity as the existing ticking path.
+    pub fn request_stage(
+        &mut self,
+        stage: GenerationStage,
+        ids: &mut FullFutureIds,
+    ) -> Result<GenerationFuture> {
+        if stage == GenerationStage::Full {
+            let future = self.request_full(ids)?;
+            return Ok(GenerationFuture {
+                id: GenerationFutureId(future.id.0),
+                result: future.result.map(|result| match result {
+                    FullFutureResult::Full => GenerationFutureResult::LevelChunk,
+                    FullFutureResult::Unavailable => GenerationFutureResult::Unavailable,
+                    FullFutureResult::Exceptional => GenerationFutureResult::Exceptional,
+                }),
+            });
+        }
+        if !self.allows(stage) {
+            return Ok(GenerationFuture {
+                id: GenerationFutureId(0),
+                result: Some(GenerationFutureResult::Unavailable),
+            });
+        }
+        let stages = self.stages.get_or_insert_with(|| Box::new([None; 9]));
+        let slot = &mut stages[stage as usize];
+        if let Some(future) = slot {
+            return Ok(*future);
+        }
+        let future = GenerationFuture {
+            id: GenerationFutureId(ids.allocate()?.0),
+            result: None,
+        };
+        *slot = Some(future);
+        Ok(future)
+    }
+
+    /// Publish one independently validated stage result for this exact holder.
+    /// A late result can fill a replacement future on the same holder, but not
+    /// a replacement holder at the same position.
+    pub fn complete_stage(
+        &mut self,
+        owner: &FullGenerationOwner,
+        ids: &mut FullFutureIds,
+        stage: GenerationStage,
+        result: GenerationFutureResult,
+    ) -> Result<Option<GenerationFutureCompletion>> {
+        ensure!(
+            self.owns(owner),
+            "generation result belongs to another holder"
+        );
+        ensure!(
+            matches!(
+                result,
+                GenerationFutureResult::LevelChunk
+                    | GenerationFutureResult::ProtoChunk
+                    | GenerationFutureResult::ImposterProtoChunk
+                    | GenerationFutureResult::OtherChunk
+            ),
+            "only successful chunk results can complete generation"
+        );
+        if stage == GenerationStage::Full {
+            ensure!(
+                result == GenerationFutureResult::LevelChunk,
+                "FULL requires a LevelChunk"
+            );
+            return Ok(self
+                .complete_full(owner, ids)?
+                .map(|(id, _)| GenerationFutureCompletion {
+                    stage,
+                    id: GenerationFutureId(id.0),
+                    result,
+                }));
+        }
+        let stages = self.stages.get_or_insert_with(|| Box::new([None; 9]));
+        let slot = &mut stages[stage as usize];
+        if let Some(future) = slot {
+            ensure!(
+                future.result.is_none(),
+                "generation stage already completed"
+            );
+            future.result = Some(result);
+            return Ok(Some(GenerationFutureCompletion {
+                stage,
+                id: future.id,
+                result,
+            }));
+        }
+        *slot = Some(GenerationFuture {
+            id: GenerationFutureId(ids.allocate()?.0),
+            result: Some(result),
+        });
+        Ok(None)
+    }
+
+    /// Replace the already completed pre-FULL ProtoChunk futures after the
+    /// caller has actually converted this holder's chunk to a LevelChunk.
+    /// Existing subscribers retain their original completed futures.
+    pub fn replace_proto_chunks(
+        &mut self,
+        owner: &FullGenerationOwner,
+        ids: &mut FullFutureIds,
+    ) -> Result<()> {
+        ensure!(self.owns(owner), "conversion belongs to another holder");
+        let replacement = GenerationFuture {
+            id: GenerationFutureId(ids.allocate()?.0),
+            result: Some(GenerationFutureResult::ImposterProtoChunk),
+        };
+        let stages = self
+            .stages
+            .as_mut()
+            .context("generation stages are missing")?;
+        for slot in stages.iter_mut() {
+            let future = slot.context("generation stage future is missing")?;
+            ensure!(
+                matches!(
+                    future.result,
+                    Some(
+                        GenerationFutureResult::ProtoChunk
+                            | GenerationFutureResult::ImposterProtoChunk
+                    )
+                ),
+                "generation stage did not complete with a ProtoChunk"
+            );
+            *slot = Some(replacement);
+        }
+        Ok(())
     }
 }
 

@@ -20,7 +20,7 @@ use crate::{
     simulation_player::{PlayerLoadingRelease, PlayerSimulation},
     ticking_preparation::{
         EntityListenerId, EntityLoadingLinks, EntityRequestId, EntityTickingHolder,
-        EntityTickingTransition, FullFuture, FullFutureResult, TickingExecutorEvent,
+        EntityTickingTransition, FullFuture, FullFutureId, FullFutureResult, TickingExecutorEvent,
         TickingFutureState, TickingHolder, TickingHolderTransition, TickingPreparations,
         TickingRequestId, entity_ticking_dependencies, ticking_dependencies,
     },
@@ -478,11 +478,23 @@ impl DistanceUpdateDriver for LoadingHolders {
         self.required_full_dirty = true;
         self.ticking_ready_dirty = true;
         let holder = self.holders.get_mut(&position).expect("scheduled holder");
-        if let Some((id, result)) = holder
+        let mut notification_error = None;
+        holder
             .generation
-            .update_highest_allowed_status(i32::from(holder.level))
-        {
-            self.preparations.complete_if_registered(id, result)?;
+            .update_highest_allowed_status(i32::from(holder.level), |completion| {
+                if completion.stage != crate::worldgen::schedule::GenerationStage::Full {
+                    notification_error = Some(anyhow::anyhow!(
+                        "generation-stage completion has no holder subscriber"
+                    ));
+                } else if let Err(error) = self.preparations.complete_if_registered(
+                    FullFutureId(completion.id.0),
+                    FullFutureResult::Unavailable,
+                ) {
+                    notification_error = Some(error);
+                }
+            });
+        if let Some(error) = notification_error {
+            return Err(error);
         }
         Ok(())
     }

@@ -272,6 +272,76 @@ fn accessible_completion_drives_the_holder_confirmation() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn accessible_future_uses_real_holder_stage_completions() -> Result<()> {
+    use native_session::full_generation::{FullFutureIds, FullGenerationHolder};
+    use std::collections::BTreeMap;
+
+    let center = ChunkPos { x: 7, z: -4 };
+    for cancel_neighbor in [false, true] {
+        let mut ids = FullFutureIds::default();
+        let mut entries = Vec::new();
+        let mut observed = BTreeMap::new();
+        for (position, stage) in accessible_dependencies(center) {
+            let mut holder = FullGenerationHolder::default();
+            holder.update_highest_allowed_status(
+                if stage == GenerationStage::Full {
+                    33
+                } else {
+                    34
+                },
+                |_| unreachable!(),
+            );
+            let owner = holder.owner();
+            let future = holder.request_stage(stage, &mut ids)?;
+            if stage == GenerationStage::Full {
+                assert_eq!(holder.request_full(&mut ids)?.id.0, future.id.0);
+            }
+            observed.insert(position, (stage, future));
+            entries.push((holder, owner, stage, future));
+        }
+        let mut accessible = AccessibleChunk::start(center, |position, stage| {
+            let &(actual_stage, future) = observed.get(&position)?;
+            assert_eq!(stage, actual_stage);
+            Some(future)
+        })?;
+        for (index, (holder, owner, stage, future)) in entries.iter_mut().enumerate() {
+            let event = if cancel_neighbor && index == 0 {
+                let mut cancelled = None;
+                holder.update_highest_allowed_status(35, |event| cancelled = Some(event));
+                cancelled.unwrap()
+            } else {
+                holder
+                    .complete_stage(
+                        owner,
+                        &mut ids,
+                        *stage,
+                        if *stage == GenerationStage::Full {
+                            GenerationFutureResult::LevelChunk
+                        } else {
+                            GenerationFutureResult::ProtoChunk
+                        },
+                    )?
+                    .unwrap()
+            };
+            assert_eq!(event.id, future.id);
+            assert!(accessible.complete(event.id, event.result)?);
+            if index < 8 {
+                assert_eq!(accessible.state(), AccessibleState::Waiting);
+            }
+        }
+        assert_eq!(
+            accessible.state(),
+            if cancel_neighbor {
+                AccessibleState::Unavailable
+            } else {
+                AccessibleState::Available
+            }
+        );
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]

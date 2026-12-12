@@ -19,6 +19,10 @@ pub struct GenerationFutureId(pub u64);
 pub enum GenerationFutureResult {
     /// A generated LevelChunk; valid for the center and its neighbors.
     LevelChunk,
+    /// A generation-stage ProtoChunk before conversion to a LevelChunk.
+    ProtoChunk,
+    /// Java's post-conversion wrapper around a completed LevelChunk.
+    ImposterProtoChunk,
     /// Another ChunkAccess implementation; valid only for a neighbor.
     OtherChunk,
     Unavailable,

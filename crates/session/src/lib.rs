@@ -16,6 +16,7 @@ use native_resources::transforms::{
 };
 use native_world::{Block, World};
 
+pub mod accessible_chunk;
 pub mod animation;
 pub mod attack_range;
 pub mod bubble_column;

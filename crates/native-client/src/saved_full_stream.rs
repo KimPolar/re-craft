@@ -791,3 +791,7 @@ impl Drop for SavedFullStream {
         self.requests.take();
     }
 }
+
+#[cfg(all(test, target_os = "windows"))]
+#[path = "saved_full_stream_tests.rs"]
+mod tests;

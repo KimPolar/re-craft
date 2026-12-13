@@ -183,7 +183,159 @@ fn unloaded_holder_waits_for_old_work_and_rejects_stale_completion() -> Result<(
         }
     };
     assert!(holders.complete_full_generation(stale).is_err());
-    holders.complete_full_generation(current)?;
+    assert!(holders.complete_full_generation(current)?);
     assert_eq!(holders.block_state(center)?, TickingFutureState::Waiting);
+    Ok(())
+}
+
+fn full_generation_fixture() -> Result<(LoadingHolders, HolderIdentity, ChunkPos)> {
+    let center = ChunkPos { x: 0, z: 0 };
+    let mut holders = LoadingHolders::new()?;
+    let mut identities = BTreeMap::new();
+    for position in ticking_dependencies(center) {
+        let level = if position == center { 32 } else { 33 };
+        let identity = holders
+            .schedule(LoadingLevelChange {
+                position,
+                previous: unloaded_level(),
+                level,
+            })?
+            .context("holder was not created")?;
+        identities.insert(position, identity);
+    }
+    for &identity in identities.values() {
+        holders.update_highest_allowed_status(identity)?;
+    }
+    let center_holder = identities[&center];
+    holders.update_futures(center_holder)?;
+    Ok((holders, center_holder, center))
+}
+
+fn take_generation_at(
+    holders: &mut LoadingHolders,
+    center: ChunkPos,
+) -> Result<FullGenerationRequest> {
+    let mut other = Vec::new();
+    let requested = loop {
+        let request = holders
+            .next_generation_request()
+            .context("generation request missing")?;
+        if request.position() == center {
+            break request;
+        }
+        other.push(request);
+    };
+    for request in other {
+        holders.defer_generation_request(request)?;
+    }
+    Ok(requested)
+}
+
+fn set_holder_level(
+    holders: &mut LoadingHolders,
+    holder: HolderIdentity,
+    position: ChunkPos,
+    previous: u8,
+    level: u8,
+) -> Result<()> {
+    assert_eq!(
+        holders.schedule(LoadingLevelChange {
+            position,
+            previous,
+            level
+        })?,
+        Some(holder)
+    );
+    holders.update_highest_allowed_status(holder)?;
+    holders.update_futures(holder)?;
+    Ok(())
+}
+
+fn restarted_generation_trace() -> Result<String> {
+    let (mut holders, holder, center) = full_generation_fixture()?;
+    let old = take_generation_at(&mut holders, center)?;
+    set_holder_level(&mut holders, holder, center, 32, 34)?;
+    assert!(!holders.generation_request_needed(&old)?);
+    set_holder_level(&mut holders, holder, center, 34, 32)?;
+    let current = take_generation_at(&mut holders, center)?;
+    let trace = format!(
+        "restart|{}|{}|{}|{}",
+        !holders.generation_request_needed(&old)?,
+        old.task != current.task,
+        holders.generation_request_needed(&current)?,
+        holders.holders[&center]
+            .generation_task
+            .is_some_and(|task| task.id == current.task)
+    );
+    assert!(!holders.complete_full_generation(old)?);
+    assert!(holders.retired_generation_tasks.is_empty());
+    assert!(holders.generation_request_needed(&current)?);
+    assert!(holders.complete_full_generation(current)?);
+    assert_eq!(holders.full_result(center), Some(FullFutureResult::Full));
+    Ok(trace)
+}
+
+#[test]
+fn cancelled_full_read_does_not_revive_after_holder_repromotion() -> Result<()> {
+    assert_eq!(restarted_generation_trace()?, "restart|true|true|true|true");
+    let (mut holders, holder, center) = full_generation_fixture()?;
+    let old = take_generation_at(&mut holders, center)?;
+    set_holder_level(&mut holders, holder, center, 32, 34)?;
+    set_holder_level(&mut holders, holder, center, 34, 32)?;
+    holders.defer_generation_request(old)?;
+    assert!(holders.retired_generation_tasks.is_empty());
+    let current = take_generation_at(&mut holders, center)?;
+    assert!(holders.generation_request_needed(&current)?);
+
+    let (mut holders, holder, center) = full_generation_fixture()?;
+    let old_task = holders.holders[&center]
+        .generation_task
+        .context("queued task missing")?
+        .id;
+    set_holder_level(&mut holders, holder, center, 32, 34)?;
+    set_holder_level(&mut holders, holder, center, 34, 32)?;
+    let current = take_generation_at(&mut holders, center)?;
+    assert_ne!(current.task, old_task);
+    assert!(holders.generation_request_needed(&current)?);
+
+    let (mut holders, holder, center) = full_generation_fixture()?;
+    let first = take_generation_at(&mut holders, center)?;
+    set_holder_level(&mut holders, holder, center, 32, 34)?;
+    set_holder_level(&mut holders, holder, center, 34, 32)?;
+    let second = take_generation_at(&mut holders, center)?;
+    set_holder_level(&mut holders, holder, center, 32, 34)?;
+    set_holder_level(&mut holders, holder, center, 34, 32)?;
+    let current = take_generation_at(&mut holders, center)?;
+    assert!(!holders.generation_request_needed(&first)?);
+    assert!(!holders.generation_request_needed(&second)?);
+    assert_eq!(holders.retired_generation_tasks.len(), 2);
+    holders.discard_unneeded_generation_request(second)?;
+    holders.discard_unneeded_generation_request(first)?;
+    assert!(holders.retired_generation_tasks.is_empty());
+    assert!(holders.generation_request_needed(&current)?);
+
+    let (mut holders, holder, center) = full_generation_fixture()?;
+    let cancelled = take_generation_at(&mut holders, center)?;
+    set_holder_level(&mut holders, holder, center, 32, unloaded_level())?;
+    assert!(holders.retire_unloaded_holder(center).is_err());
+    assert!(!holders.complete_full_generation(cancelled)?);
+    assert!(holders.retire_unloaded_holder(center)?);
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn restarted_full_generation_matches_java_task_replacement() -> Result<()> {
+    let java = crate::worldgen::postprocessing_java_results(
+        "GenerationTaskSchedulingOracle",
+        include_str!("../tests/java/GenerationTaskSchedulingOracle.java"),
+        &[],
+    );
+    let expected = java
+        .iter()
+        .find(|row| row.starts_with("restart|"))
+        .context("Java restart result missing")?;
+    assert_eq!(&restarted_generation_trace()?, expected);
     Ok(())
 }

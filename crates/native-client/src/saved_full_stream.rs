@@ -414,8 +414,9 @@ impl SavedFullStream {
                 false
             };
             if ready {
-                holders.complete_full_generation(pending.request)?;
-                completed += 1;
+                if holders.complete_full_generation(pending.request)? {
+                    completed += 1;
+                }
             } else {
                 self.pending.push_back(pending);
             }

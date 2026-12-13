@@ -77,6 +77,9 @@ pub struct LoadingHolders {
     preparations: TickingPreparations,
     links: EntityLoadingLinks,
     requests: VecDeque<FullGenerationRequest>,
+    /// Dispatched tasks cancelled by a later ticket demotion. Their owner
+    /// must release them before the corresponding holder may be retired.
+    retired_generation_tasks: BTreeSet<(ChunkPos, u64)>,
     retired_blocks: BTreeMap<TickingRequestId, ChunkPos>,
     retired_entities: BTreeMap<EntityRequestId, ChunkPos>,
     required_full: Arc<BTreeSet<ChunkPos>>,
@@ -103,6 +106,7 @@ impl LoadingHolders {
             preparations,
             links,
             requests: VecDeque::new(),
+            retired_generation_tasks: BTreeSet::new(),
             retired_blocks: BTreeMap::new(),
             retired_entities: BTreeMap::new(),
             required_full: Arc::new(BTreeSet::new()),
@@ -125,20 +129,29 @@ impl LoadingHolders {
         Arc::ptr_eq(&self.owner, &owner.0)
     }
 
-    /// Check a dispatched request without completing it. A demoted holder may
-    /// no longer need a saved read, while a replacement holder cannot reuse it.
+    /// Check a dispatched request without completing it. Once demoted, its
+    /// task stays cancelled even if the same holder is promoted again.
     pub fn generation_request_needed(&self, request: &FullGenerationRequest) -> Result<bool> {
         let holder = self
             .holders
             .get(&request.position)
             .context("FULL request holder no longer exists")?;
         ensure!(
+            holder.generation.owns(&request.owner),
+            "FULL generation request belongs to another holder"
+        );
+        if self
+            .retired_generation_tasks
+            .contains(&(request.position, request.task))
+        {
+            return Ok(false);
+        }
+        ensure!(
             holder.generation_task
                 == Some(GenerationTask {
                     id: request.task,
                     state: GenerationTaskState::Dispatched,
-                })
-                && holder.generation.owns(&request.owner),
+                }),
             "FULL generation request is no longer current"
         );
         Ok(holder.generation.allows_full())
@@ -220,20 +233,29 @@ impl LoadingHolders {
         None
     }
 
-    /// Return a not-yet-completed request to the end of the worker queue.
-    /// Callers should apply their own retry/backoff policy before doing this.
+    /// Return a current request to the worker queue, or release it if its
+    /// task was cancelled. Callers control retry and backoff for current work.
     pub fn defer_generation_request(&mut self, request: FullGenerationRequest) -> Result<()> {
         let holder = self
             .holders
             .get_mut(&request.position)
             .context("FULL request holder no longer exists")?;
         ensure!(
+            holder.generation.owns(&request.owner),
+            "FULL generation request belongs to another holder"
+        );
+        if self
+            .retired_generation_tasks
+            .remove(&(request.position, request.task))
+        {
+            return Ok(());
+        }
+        ensure!(
             holder.generation_task
                 == Some(GenerationTask {
                     id: request.task,
                     state: GenerationTaskState::Dispatched,
-                })
-                && holder.generation.owns(&request.owner),
+                }),
             "FULL generation request is no longer current"
         );
         holder.generation_task = Some(GenerationTask {
@@ -244,8 +266,8 @@ impl LoadingHolders {
         Ok(())
     }
 
-    /// Drop an in-flight request only after its holder no longer permits FULL.
-    /// A request still needed by a holder must instead be deferred for retry.
+    /// Release a cancelled task, including after the holder is promoted again.
+    /// A current request still needed by a holder must be deferred for retry.
     pub fn discard_unneeded_generation_request(
         &mut self,
         request: FullGenerationRequest,
@@ -255,27 +277,48 @@ impl LoadingHolders {
             .get_mut(&request.position)
             .context("FULL request holder no longer exists")?;
         ensure!(
+            holder.generation.owns(&request.owner),
+            "FULL generation request belongs to another holder"
+        );
+        if self
+            .retired_generation_tasks
+            .remove(&(request.position, request.task))
+        {
+            return Ok(());
+        }
+        ensure!(
             holder.generation_task
                 == Some(GenerationTask {
                     id: request.task,
                     state: GenerationTaskState::Dispatched,
                 })
-                && holder.generation.owns(&request.owner)
                 && !holder.generation.allows_full(),
-            "FULL generation request is current or belongs to another holder"
+            "FULL generation request is current"
         );
         holder.generation_task = None;
         Ok(())
     }
 
-    /// Deliver one independently validated FULL result. An old task may finish
-    /// after a level change, but it cannot complete a replacement holder.
-    pub fn complete_full_generation(&mut self, request: FullGenerationRequest) -> Result<()> {
+    /// Deliver a validated FULL result for the current task and holder. A
+    /// cancelled saved read alone does not prove that Java had started its
+    /// FULL stage; release it and return false instead of publishing it. An
+    /// actual late stage result needs a separate verified path.
+    pub fn complete_full_generation(&mut self, request: FullGenerationRequest) -> Result<bool> {
         self.ticking_ready_dirty = true;
         let holder = self
             .holders
             .get_mut(&request.position)
             .context("FULL request holder no longer exists")?;
+        ensure!(
+            holder.generation.owns(&request.owner),
+            "FULL generation request belongs to another holder"
+        );
+        if self
+            .retired_generation_tasks
+            .remove(&(request.position, request.task))
+        {
+            return Ok(false);
+        }
         ensure!(
             holder.generation_task
                 == Some(GenerationTask {
@@ -291,7 +334,7 @@ impl LoadingHolders {
         if let Some((id, result)) = completion {
             self.preparations.complete_if_registered(id, result)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn block_state(&self, position: ChunkPos) -> Result<TickingFutureState> {
@@ -366,6 +409,11 @@ impl LoadingHolders {
         ensure!(
             holder.level >= unloaded_level()
                 && holder.generation_task.is_none()
+                && self
+                    .retired_generation_tasks
+                    .range((position, u64::MIN)..=(position, u64::MAX))
+                    .next()
+                    .is_none()
                 && holder.block.current_request().is_none()
                 && holder.entity.current_request().is_none()
                 && !self.retired_blocks.values().any(|&pos| pos == position)
@@ -478,6 +526,7 @@ impl DistanceUpdateDriver for LoadingHolders {
         self.required_full_dirty = true;
         self.ticking_ready_dirty = true;
         let holder = self.holders.get_mut(&position).expect("scheduled holder");
+        let was_full = holder.generation.allows_full();
         let mut notification_error = None;
         holder
             .generation
@@ -489,6 +538,16 @@ impl DistanceUpdateDriver for LoadingHolders {
                     notification_error = Some(error);
                 }
             });
+        if was_full && !holder.generation.allows_full() {
+            if let Some(task) = holder.generation_task.take() {
+                if task.state == GenerationTaskState::Dispatched {
+                    ensure!(
+                        self.retired_generation_tasks.insert((position, task.id)),
+                        "cancelled generation task is already retired"
+                    );
+                }
+            }
+        }
         if let Some(error) = notification_error {
             return Err(error);
         }

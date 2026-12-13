@@ -15,6 +15,10 @@ use crate::{
 
 use super::{FullFutureId, FullSubscriber, TickingPreparations};
 
+#[path = "accessible_confirmation.rs"]
+mod confirmation;
+pub use confirmation::{AccessibleConfirmationLinks, AccessibleStatusNotification};
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct AccessibleRequestId(pub u64);
 
@@ -22,6 +26,7 @@ pub struct AccessibleRequestId(pub u64);
 pub struct AccessibleListenerId(pub u64);
 
 struct AccessibleRequest {
+    center: ChunkPos,
     preparation: AccessibleChunk,
     listeners: Vec<AccessibleListenerId>,
 }
@@ -30,6 +35,7 @@ struct AccessibleRequest {
 pub(super) struct AccessibleTracker {
     requests: BTreeMap<AccessibleRequestId, AccessibleRequest>,
     claimed_listeners: BTreeSet<AccessibleListenerId>,
+    next_listener: u64,
 }
 
 impl TickingPreparations {
@@ -95,6 +101,7 @@ impl TickingPreparations {
             .insert(
                 id,
                 AccessibleRequest {
+                    center,
                     preparation,
                     listeners: Vec::new(),
                 },
@@ -227,6 +234,23 @@ impl TickingPreparations {
             .expect("accessible tracker exists")
             .claimed_listeners
             .remove(&listener);
+    }
+
+    fn allocate_accessible_listener(&mut self) -> Result<AccessibleListenerId> {
+        let tracker = self
+            .accessible
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("accessible tracking is not enabled"))?;
+        loop {
+            let listener = AccessibleListenerId(tracker.next_listener);
+            tracker.next_listener = tracker
+                .next_listener
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("accessible listener identity overflow"))?;
+            if !tracker.claimed_listeners.contains(&listener) {
+                return Ok(listener);
+            }
+        }
     }
 
     /// Discard a completed request after its holder no longer references it.

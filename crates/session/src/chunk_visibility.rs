@@ -4,7 +4,10 @@
 //! entity manager are separate. In particular, cancelling a confirmation
 //! cannot retract a notification that has already entered the executor queue.
 
-use std::sync::Arc;
+use std::{
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 
 use anyhow::{Result, ensure};
 
@@ -66,6 +69,21 @@ impl StatusConfirmation {
     /// Confirmations from different holder instances are never interchangeable.
     pub fn same_confirmation(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.owner, &other.owner) && self.sequence == other.sequence
+    }
+}
+
+impl PartialEq for StatusConfirmation {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_confirmation(other)
+    }
+}
+
+impl Eq for StatusConfirmation {}
+
+impl Hash for StatusConfirmation {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::ptr::hash(Arc::as_ptr(&self.owner), state);
+        self.sequence.hash(state);
     }
 }
 
@@ -165,6 +183,33 @@ impl HolderStatus {
                 Err(error)
             }
         }
+    }
+
+    /// A shared executor already queued this confirmation's notification at
+    /// source completion. Mark it delivered without queueing it a second time.
+    /// A notification for a demoted or replaced holder still belongs to the
+    /// executor but does not update this holder's current confirmation.
+    pub fn acknowledge_queued(&mut self, token: &StatusConfirmation) -> Result<bool> {
+        ensure!(!self.failed, "holder status tracking has already failed");
+        if !Arc::ptr_eq(&self.owner, &token.owner) {
+            return Ok(false);
+        }
+        let Some(pending) = &mut self.pending else {
+            return Ok(false);
+        };
+        if pending.sequence != token.sequence {
+            return Ok(false);
+        }
+        if pending.source_completed {
+            if !pending.confirmation_completed {
+                self.failed = true;
+                anyhow::bail!("a failed source cannot queue a status confirmation");
+            }
+            return Ok(false);
+        }
+        pending.source_completed = true;
+        pending.confirmation_completed = true;
+        Ok(true)
     }
 
     fn update_inner<C: HolderStatusCallbacks>(

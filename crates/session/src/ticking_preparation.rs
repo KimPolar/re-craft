@@ -18,7 +18,10 @@ use crate::accessible_chunk::{GenerationFutureId, GenerationFutureResult};
 mod accessible;
 #[path = "entity_ticking.rs"]
 mod entity;
-pub use accessible::{AccessibleListenerId, AccessibleRequestId};
+pub use accessible::{
+    AccessibleConfirmationLinks, AccessibleListenerId, AccessibleRequestId,
+    AccessibleStatusNotification,
+};
 pub use entity::{
     EntityListenerId, EntityLoadingLinks, EntityRequestId, EntityTickingHolder,
     EntityTickingTransition, TickingExecutorEvent, entity_ticking_dependencies,

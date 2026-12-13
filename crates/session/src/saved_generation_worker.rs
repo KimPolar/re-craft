@@ -5,7 +5,7 @@
 //! stages still require their own real workers.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc,
@@ -21,6 +21,7 @@ use native_persistence::{
     save::{WorldIoBusy, WorldReadStamp, WorldSessionGuard},
     world::{DimensionId, TARGET_DATA_VERSION, WorldReader},
 };
+use native_resources::packs::ResourceId;
 use native_world::loaded::ChunkPos;
 
 use crate::{
@@ -31,6 +32,7 @@ use crate::{
     },
     loaded::LoadedSession,
     loading_holders::{LoadingHolders, LoadingHoldersOwner, StartedGenerationStage},
+    structure_check::{StructureStorageScan, scan_saved_starts},
     worldgen::schedule::GenerationStage,
 };
 
@@ -209,6 +211,26 @@ impl SavedGenerationWorker {
             "saved EMPTY chunk is no longer attached at {position:?}"
         );
         Ok(Some(inspect(&entry.source.document)))
+    }
+
+    /// Scan a completed saved chunk with the same registry used by its world.
+    /// `None` means this worker has no current completed source at the holder.
+    pub fn scan_completed_saved_starts(
+        &self,
+        holders: &LoadingHolders,
+        session: &LoadedSession,
+        position: ChunkPos,
+        registry: &BTreeSet<ResourceId>,
+    ) -> Result<Option<StructureStorageScan>> {
+        let scanned = self
+            .with_completed_saved_source(holders, session, position, |document| {
+                scan_saved_starts(document, registry)
+            })?
+            .transpose()?;
+        Ok(scanned.map(|starts| match starts {
+            Some(starts) => StructureStorageScan::Starts(starts),
+            None => StructureStorageScan::NoStarts,
+        }))
     }
 
     /// Drive any task through EMPTY and stop at the next layer. Later stages

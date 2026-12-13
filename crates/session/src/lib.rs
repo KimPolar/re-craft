@@ -92,6 +92,7 @@ pub mod saved_falling_block;
 pub mod saved_item;
 pub mod saved_orb;
 pub mod saved_sculk;
+pub mod structure_check;
 pub mod sculk_sensor;
 pub mod simulation_chunks;
 pub mod simulation_player;

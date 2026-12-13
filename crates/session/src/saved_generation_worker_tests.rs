@@ -233,6 +233,10 @@ fn saved_empty_waits_for_the_same_live_chunk_before_publishing() -> Result<()> {
             .transpose()?,
         fixture.source
     );
+    assert_eq!(
+        worker.scan_completed_saved_starts(&holders, &fixture.session, CENTER, &BTreeSet::new())?,
+        Some(StructureStorageScan::NoStarts)
+    );
     assert!(matches!(
         worker.poll_through_empty(&mut task, &mut holders, &fixture.session, 8)?,
         GenerationTaskPoll::Finished { cancelled: false }
@@ -291,6 +295,11 @@ fn cancelled_saved_empty_drains_before_its_holder_is_retired() -> Result<()> {
     assert!(
         worker
             .with_completed_saved_source(&holders, &fixture.session, CENTER, |_| ())?
+            .is_none()
+    );
+    assert!(
+        worker
+            .scan_completed_saved_starts(&holders, &fixture.session, CENTER, &BTreeSet::new())?
             .is_none()
     );
     worker.service(&mut holders, &fixture.session, 16)?;
@@ -568,6 +577,8 @@ fn saved_empty_does_not_dispatch_unsupported_later_stages() -> Result<()> {
 #[cfg(windows)]
 #[ignore = "requires a private generated 26.3 world with a FULL chunk at 20,20"]
 fn saved_empty_reads_a_real_world_copy_and_uses_its_materialized_chunk() -> Result<()> {
+    use native_resources::packs::{ResourceProvider, ResourceStack};
+
     let root = std::fs::canonicalize(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/region-test-temp"),
     )?;
@@ -622,6 +633,15 @@ fn saved_empty_reads_a_real_world_copy_and_uses_its_materialized_chunk() -> Resu
     })?;
     assert_eq!(watch.state(), GenerationStepState::Success);
     assert_eq!(worker.completed.len(), 9);
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(std::path::PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(native_resources::default_minecraft_dir)?;
+    let mut resources = ResourceStack::open(&game)?;
+    let registry = resources
+        .list_data("worldgen/structure")?
+        .into_iter()
+        .collect();
     for (saved_position, chunk) in &area.chunks {
         let position = ChunkPos {
             x: saved_position.x,
@@ -633,6 +653,14 @@ fn saved_empty_reads_a_real_world_copy_and_uses_its_materialized_chunk() -> Resu
                 .with_completed_saved_source(&holders, &session, position, nbt::fingerprint)?
                 .transpose()?,
             Some(original)
+        );
+        let expected = match scan_saved_starts(&chunk.document, &registry)? {
+            Some(starts) => StructureStorageScan::Starts(starts),
+            None => StructureStorageScan::NoStarts,
+        };
+        assert_eq!(
+            worker.scan_completed_saved_starts(&holders, &session, position, &registry)?,
+            Some(expected)
         );
     }
     assert!(matches!(

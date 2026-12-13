@@ -147,6 +147,7 @@ fn unloaded_holder_waits_for_old_work_and_rejects_stale_completion() -> Result<(
         position: request.position,
         owner: request.owner.clone(),
         task: request.task,
+        read_permit: request.read_permit.clone(),
     };
     holders.schedule(LoadingLevelChange {
         position: center,
@@ -254,10 +255,16 @@ fn set_holder_level(
 fn restarted_generation_trace() -> Result<String> {
     let (mut holders, holder, center) = full_generation_fixture()?;
     let old = take_generation_at(&mut holders, center)?;
+    let old_permit = old.read_permit();
+    assert!(old_permit.is_active());
     set_holder_level(&mut holders, holder, center, 32, 34)?;
     assert!(!holders.generation_request_needed(&old)?);
+    assert!(!old_permit.is_active());
     set_holder_level(&mut holders, holder, center, 34, 32)?;
     let current = take_generation_at(&mut holders, center)?;
+    let current_permit = current.read_permit();
+    assert!(!old_permit.is_active());
+    assert!(current_permit.is_active());
     let trace = format!(
         "restart|{}|{}|{}|{}",
         !holders.generation_request_needed(&old)?,
@@ -265,12 +272,14 @@ fn restarted_generation_trace() -> Result<String> {
         holders.generation_request_needed(&current)?,
         holders.holders[&center]
             .generation_task
+            .as_ref()
             .is_some_and(|task| task.id == current.task)
     );
     assert!(!holders.complete_full_generation(old)?);
     assert!(holders.retired_generation_tasks.is_empty());
     assert!(holders.generation_request_needed(&current)?);
     assert!(holders.complete_full_generation(current)?);
+    assert!(!current_permit.is_active());
     assert_eq!(holders.full_result(center), Some(FullFutureResult::Full));
     Ok(trace)
 }
@@ -280,8 +289,14 @@ fn cancelled_full_read_does_not_revive_after_holder_repromotion() -> Result<()> 
     assert_eq!(restarted_generation_trace()?, "restart|true|true|true|true");
     let (mut holders, holder, center) = full_generation_fixture()?;
     let old = take_generation_at(&mut holders, center)?;
+    let permit = old.read_permit();
+    holders.defer_generation_request(old)?;
+    assert!(permit.is_active());
+    let old = take_generation_at(&mut holders, center)?;
+    assert!(permit.is_active());
     set_holder_level(&mut holders, holder, center, 32, 34)?;
     set_holder_level(&mut holders, holder, center, 34, 32)?;
+    assert!(!permit.is_active());
     holders.defer_generation_request(old)?;
     assert!(holders.retired_generation_tasks.is_empty());
     let current = take_generation_at(&mut holders, center)?;
@@ -290,9 +305,18 @@ fn cancelled_full_read_does_not_revive_after_holder_repromotion() -> Result<()> 
     let (mut holders, holder, center) = full_generation_fixture()?;
     let old_task = holders.holders[&center]
         .generation_task
+        .as_ref()
         .context("queued task missing")?
         .id;
+    let queued_permit = holders
+        .requests
+        .iter()
+        .find(|request| request.task == old_task)
+        .context("queued request missing")?
+        .read_permit();
+    assert!(queued_permit.is_active());
     set_holder_level(&mut holders, holder, center, 32, 34)?;
+    assert!(!queued_permit.is_active());
     set_holder_level(&mut holders, holder, center, 34, 32)?;
     let current = take_generation_at(&mut holders, center)?;
     assert_ne!(current.task, old_task);
@@ -320,6 +344,13 @@ fn cancelled_full_read_does_not_revive_after_holder_repromotion() -> Result<()> 
     assert!(holders.retire_unloaded_holder(center).is_err());
     assert!(!holders.complete_full_generation(cancelled)?);
     assert!(holders.retire_unloaded_holder(center)?);
+
+    let (mut holders, _, center) = full_generation_fixture()?;
+    let request = take_generation_at(&mut holders, center)?;
+    let permit = request.read_permit();
+    assert!(permit.is_active());
+    drop(holders);
+    assert!(!permit.is_active());
     Ok(())
 }
 

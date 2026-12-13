@@ -3,9 +3,118 @@ use std::time::{Duration, Instant};
 use super::*;
 use native_persistence::chunk_tickets::TicketKind;
 use native_session::{
-    GameSession, distance_updates::DistanceUpdates, simulation_player::PlayerSimulation,
-    simulation_tickets::SimulationTickets, ticking_preparation::FullFutureResult,
+    GameSession,
+    distance_updates::{DistanceUpdateDriver, DistanceUpdates},
+    loading_chunks::{LoadingLevelChange, unloaded_level},
+    simulation_player::PlayerSimulation,
+    simulation_tickets::SimulationTickets,
+    ticking_preparation::{FullFutureResult, ticking_dependencies},
 };
+
+#[test]
+fn cancelled_reads_do_not_block_current_requests() -> Result<()> {
+    use flate2::{Compression, write::GzEncoder};
+    use native_persistence::nbt::{NamedTag, Tag};
+    use std::io::Write;
+
+    let world = tempfile::tempdir()?;
+    let level = NamedTag {
+        name: "".into(),
+        value: Tag::Compound(vec![(
+            "Data".into(),
+            Tag::Compound(vec![("DataVersion".into(), Tag::Int(5023))]),
+        )]),
+    };
+    let mut compressed = GzEncoder::new(Vec::new(), Compression::default());
+    compressed.write_all(&nbt::write(&level)?)?;
+    std::fs::write(world.path().join("level.dat"), compressed.finish()?)?;
+    let reader = WorldReader::open_for_session(world.path(), DimensionId::parse("overworld")?)?;
+    let stamp = reader
+        .session_guard()
+        .context("test world lock missing")?
+        .read_stamp()?;
+    let center = ChunkPos { x: 0, z: 0 };
+    let mut holders = LoadingHolders::new()?;
+    let mut identities = std::collections::BTreeMap::new();
+    for position in ticking_dependencies(center) {
+        let level = if position == center { 32 } else { 33 };
+        let identity = holders
+            .schedule(LoadingLevelChange {
+                position,
+                previous: unloaded_level(),
+                level,
+            })?
+            .context("holder was not created")?;
+        identities.insert(position, (identity, level));
+    }
+    for &(identity, _) in identities.values() {
+        holders.update_highest_allowed_status(identity)?;
+    }
+    holders.update_futures(identities[&center].0)?;
+    let mut generation = Vec::new();
+    while let Some(request) = holders.next_generation_request() {
+        generation.push(request);
+    }
+    ensure!(
+        generation.len() == READER_QUEUE + 1,
+        "unexpected request count"
+    );
+    let (request_sender, requests) = mpsc::sync_channel(READER_QUEUE);
+    let (reply_sender, replies) = mpsc::channel();
+    let (observed_sender, observed) = mpsc::channel();
+    let (started_sender, started) = mpsc::sync_channel(1);
+    let (release_sender, release) = mpsc::sync_channel(1);
+    let worker = thread::spawn(move || {
+        serve_reads(requests, reply_sender, &AtomicBool::new(false), |request| {
+            observed_sender.send(request.id).unwrap();
+            if request.id == 0 {
+                started_sender.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            Some(ReadResult::Missing)
+        });
+    });
+    request_sender.send(ReadRequest {
+        id: 0,
+        position: generation[0].position(),
+        stamp: stamp.clone(),
+        permit: generation[0].read_permit(),
+    })?;
+    started.recv_timeout(Duration::from_secs(5))?;
+    for id in 1..=READER_QUEUE as u64 {
+        request_sender.send(ReadRequest {
+            id,
+            position: generation[id as usize].position(),
+            stamp: stamp.clone(),
+            permit: generation[id as usize].read_permit(),
+        })?;
+    }
+    // The first read is already running. Half the queued requests are
+    // cancelled while the worker is held, before the current requests run.
+    for index in [0, 1, 3, 5, 7] {
+        let position = generation[index].position();
+        let (identity, previous) = identities[&position];
+        holders.schedule(LoadingLevelChange {
+            position,
+            previous,
+            level: 34,
+        })?;
+        holders.update_highest_allowed_status(identity)?;
+        holders.update_futures(identity)?;
+        assert!(!generation[index].read_permit().is_active());
+    }
+    release_sender.send(())?;
+    drop(request_sender);
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("reader panicked"))?;
+    assert_eq!(observed.try_iter().collect::<Vec<_>>(), [0, 2, 4, 6, 8]);
+    assert_eq!(
+        replies.try_iter().map(|reply| reply.id).collect::<Vec<_>>(),
+        [2, 4, 6, 8]
+    );
+    Ok(())
+}
 
 fn take_read_request(
     bridge: &mut SavedFullStream,
@@ -111,8 +220,10 @@ fn late_saved_read_does_not_complete_repromoted_holder() -> Result<()> {
 
     assert!(player.remove_ticket(center, TicketKind::Forced, 32));
     while updates.run(&mut player, &mut holders)? {}
+    assert!(old_read.abandoned());
     player.add_ticket(center, TicketKind::Forced, 32);
     while updates.run(&mut player, &mut holders)? {}
+    assert!(old_read.abandoned());
     let old = bridge
         .pending
         .iter()
@@ -124,6 +235,7 @@ fn late_saved_read_does_not_complete_repromoted_holder() -> Result<()> {
         result: ReadResult::Full(source),
     })?;
     bridge.service(&mut holders, &mut streamer, &mut session)?;
+    assert!(old_read.abandoned());
     assert_ne!(holders.full_result(center), Some(FullFutureResult::Full));
 
     let current = bridge
@@ -143,6 +255,7 @@ fn late_saved_read_does_not_complete_repromoted_holder() -> Result<()> {
         current_id,
     )?;
     assert_eq!(current_read.position, center);
+    assert!(!current_read.abandoned());
     replies.send(ReadReply {
         id: current_read.id,
         result: ReadResult::Full(source),

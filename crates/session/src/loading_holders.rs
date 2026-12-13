@@ -7,7 +7,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, ensure};
@@ -41,10 +44,23 @@ enum GenerationTaskState {
     Dispatched,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
 struct GenerationTask {
     id: u64,
     state: GenerationTaskState,
+    // Readers can observe task cancellation without waiting for the stream.
+    read_cancelled: Arc<AtomicBool>,
+}
+
+impl GenerationTask {
+    fn matches(&self, id: u64, state: GenerationTaskState) -> bool {
+        self.id == id && self.state == state
+    }
+}
+
+impl Drop for GenerationTask {
+    fn drop(&mut self) {
+        self.read_cancelled.store(true, Ordering::Release);
+    }
 }
 
 /// One request to produce a FULL chunk for a particular live holder. The
@@ -54,6 +70,18 @@ pub struct FullGenerationRequest {
     position: ChunkPos,
     owner: FullGenerationOwner,
     task: u64,
+    read_permit: FullReadPermit,
+}
+
+/// A saved FULL read is needed only while this task remains current. An
+/// already-started Java generation stage needs a separate completion path.
+#[derive(Clone)]
+pub struct FullReadPermit(Arc<AtomicBool>);
+
+impl FullReadPermit {
+    pub fn is_active(&self) -> bool {
+        !self.0.load(Ordering::Acquire)
+    }
 }
 
 /// Identity of one holder coordinator, including across world reopenings.
@@ -63,6 +91,10 @@ pub struct LoadingHoldersOwner(Arc<()>);
 impl FullGenerationRequest {
     pub fn position(&self) -> ChunkPos {
         self.position
+    }
+
+    pub fn read_permit(&self) -> FullReadPermit {
+        self.read_permit.clone()
     }
 }
 
@@ -147,11 +179,9 @@ impl LoadingHolders {
             return Ok(false);
         }
         ensure!(
-            holder.generation_task
-                == Some(GenerationTask {
-                    id: request.task,
-                    state: GenerationTaskState::Dispatched,
-                }),
+            holder.generation_task.as_ref().is_some_and(|task| {
+                task.matches(request.task, GenerationTaskState::Dispatched)
+            }),
             "FULL generation request is no longer current"
         );
         Ok(holder.generation.allows_full())
@@ -212,11 +242,10 @@ impl LoadingHolders {
             let Some(holder) = self.holders.get_mut(&request.position) else {
                 continue;
             };
-            if holder.generation_task
-                != Some(GenerationTask {
-                    id: request.task,
-                    state: GenerationTaskState::Queued,
-                })
+            if !holder
+                .generation_task
+                .as_ref()
+                .is_some_and(|task| task.matches(request.task, GenerationTaskState::Queued))
             {
                 continue;
             }
@@ -224,10 +253,8 @@ impl LoadingHolders {
                 holder.generation_task = None;
                 continue;
             }
-            holder.generation_task = Some(GenerationTask {
-                id: request.task,
-                state: GenerationTaskState::Dispatched,
-            });
+            holder.generation_task.as_mut().expect("queued task").state =
+                GenerationTaskState::Dispatched;
             return Some(request);
         }
         None
@@ -250,18 +277,12 @@ impl LoadingHolders {
         {
             return Ok(());
         }
-        ensure!(
-            holder.generation_task
-                == Some(GenerationTask {
-                    id: request.task,
-                    state: GenerationTaskState::Dispatched,
-                }),
-            "FULL generation request is no longer current"
-        );
-        holder.generation_task = Some(GenerationTask {
-            id: request.task,
-            state: GenerationTaskState::Queued,
-        });
+        let task = holder
+            .generation_task
+            .as_mut()
+            .filter(|task| task.matches(request.task, GenerationTaskState::Dispatched))
+            .context("FULL generation request is no longer current")?;
+        task.state = GenerationTaskState::Queued;
         self.requests.push_back(request);
         Ok(())
     }
@@ -287,12 +308,9 @@ impl LoadingHolders {
             return Ok(());
         }
         ensure!(
-            holder.generation_task
-                == Some(GenerationTask {
-                    id: request.task,
-                    state: GenerationTaskState::Dispatched,
-                })
-                && !holder.generation.allows_full(),
+            holder.generation_task.as_ref().is_some_and(|task| {
+                task.matches(request.task, GenerationTaskState::Dispatched)
+            }) && !holder.generation.allows_full(),
             "FULL generation request is current"
         );
         holder.generation_task = None;
@@ -320,11 +338,9 @@ impl LoadingHolders {
             return Ok(false);
         }
         ensure!(
-            holder.generation_task
-                == Some(GenerationTask {
-                    id: request.task,
-                    state: GenerationTaskState::Dispatched,
-                }),
+            holder.generation_task.as_ref().is_some_and(|task| {
+                task.matches(request.task, GenerationTaskState::Dispatched)
+            }),
             "FULL generation request is no longer current"
         );
         let completion = holder
@@ -459,14 +475,17 @@ impl LoadingHolders {
                     .next_task
                     .checked_add(1)
                     .context("FULL generation task identity exhausted")?;
+                let cancelled = Arc::new(AtomicBool::new(false));
                 holder.generation_task = Some(GenerationTask {
                     id: task,
                     state: GenerationTaskState::Queued,
+                    read_cancelled: Arc::clone(&cancelled),
                 });
                 self.requests.push_back(FullGenerationRequest {
                     position,
                     owner: holder.generation.owner(),
                     task,
+                    read_permit: FullReadPermit(cancelled),
                 });
             }
             futures.insert(position, future);

@@ -21,7 +21,7 @@ use native_persistence::{
 };
 use native_session::{
     loaded::LoadedSession,
-    loading_holders::{FullGenerationRequest, LoadingHolders, LoadingHoldersOwner},
+    loading_holders::{FullGenerationRequest, FullReadPermit, LoadingHolders, LoadingHoldersOwner},
 };
 use native_world::loaded::ChunkPos;
 
@@ -37,6 +37,13 @@ struct ReadRequest {
     id: u64,
     position: ChunkPos,
     stamp: WorldReadStamp,
+    permit: FullReadPermit,
+}
+
+impl ReadRequest {
+    fn abandoned(&self) -> bool {
+        !self.permit.is_active()
+    }
 }
 
 struct ReadReply {
@@ -71,6 +78,42 @@ enum PendingState {
     Incomplete,
     Generating,
     Failed(String),
+}
+
+/// Cancelled queued reads never enter the world reader. A read already in
+/// progress can finish, but its result is discarded if its owner went away.
+fn serve_reads(
+    requests: Receiver<ReadRequest>,
+    replies: mpsc::Sender<ReadReply>,
+    stopped: &AtomicBool,
+    mut read: impl FnMut(&ReadRequest) -> Option<ReadResult>,
+) {
+    while let Ok(request) = requests.recv() {
+        if stopped.load(Ordering::Acquire) {
+            break;
+        }
+        if request.abandoned() {
+            continue;
+        }
+        let Some(result) = read(&request) else {
+            continue;
+        };
+        if stopped.load(Ordering::Acquire) {
+            break;
+        }
+        if request.abandoned() {
+            continue;
+        }
+        if replies
+            .send(ReadReply {
+                id: request.id,
+                result,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
 }
 
 struct Pending {
@@ -218,10 +261,7 @@ impl SavedFullStream {
             .name("minecraft-holder-full-reader".into())
             .spawn(move || {
                 let mut reader = None;
-                while let Ok(request) = receiver.recv() {
-                    if worker_stopped.load(Ordering::Acquire) {
-                        break;
-                    }
+                serve_reads(receiver, sender, &worker_stopped, |request| {
                     let result = if !request.stamp.is_current() {
                         ReadResult::Stale
                     } else {
@@ -236,15 +276,23 @@ impl SavedFullStream {
                                 Err(error) => opening_error = Some(error),
                             }
                         }
+                        if request.abandoned() {
+                            return None;
+                        }
                         match &mut reader {
                             Some(reader) => {
                                 match reader.read_chunk(request.position.x, request.position.z) {
                                     Ok(None) => ReadResult::Missing,
                                     Ok(Some(chunk)) if !chunk.is_full() => ReadResult::Incomplete,
-                                    Ok(Some(chunk)) => match nbt::fingerprint(&chunk.document) {
-                                        Ok(source) => ReadResult::Full(source),
-                                        Err(error) => ReadResult::Failed(format!("{error:#}")),
-                                    },
+                                    Ok(Some(chunk)) => {
+                                        if request.abandoned() {
+                                            return None;
+                                        }
+                                        match nbt::fingerprint(&chunk.document) {
+                                            Ok(source) => ReadResult::Full(source),
+                                            Err(error) => ReadResult::Failed(format!("{error:#}")),
+                                        }
+                                    }
                                     Err(error) => ReadResult::from_error(error),
                                 }
                             }
@@ -256,21 +304,12 @@ impl SavedFullStream {
                         // repaired path or recover from a transient read.
                         reader = None;
                     }
-                    let result = if request.stamp.is_current() {
+                    Some(if request.stamp.is_current() {
                         result
                     } else {
                         ReadResult::Stale
-                    };
-                    if sender
-                        .send(ReadReply {
-                            id: request.id,
-                            result,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+                    })
+                });
             })
             .context("cannot start saved FULL reader")?;
         Ok(Self {
@@ -447,6 +486,7 @@ impl SavedFullStream {
                 id: pending.id,
                 position: pending.request.position(),
                 stamp: self.stamp.clone(),
+                permit: pending.request.read_permit(),
             };
             match self
                 .requests

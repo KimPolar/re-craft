@@ -39,6 +39,7 @@ mod fire_contact;
 mod frosted_ice;
 pub mod full_generation;
 mod gameplay_keys;
+pub mod generation_task;
 mod honey;
 pub use equipment_attributes::ArmorValues;
 pub mod crop;

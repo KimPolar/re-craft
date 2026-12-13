@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
 
@@ -150,6 +150,95 @@ impl StageGenerationRequest {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
+
+    pub(crate) fn mark_for_cancellation(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+const STEP_PENDING: u8 = 0;
+const STEP_SUCCESS: u8 = 1;
+const STEP_UNAVAILABLE: u8 = 2;
+const STEP_EXCEPTIONAL: u8 = 3;
+
+/// Completion of one Java generation operation or shared holder future.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GenerationStepState {
+    Pending,
+    Success,
+    Unavailable,
+    Exceptional,
+}
+
+impl GenerationStepState {
+    fn from_result(result: GenerationFutureResult) -> Self {
+        match result {
+            GenerationFutureResult::Unavailable => Self::Unavailable,
+            GenerationFutureResult::Exceptional => Self::Exceptional,
+            _ => Self::Success,
+        }
+    }
+
+    fn encoded(self) -> u8 {
+        match self {
+            Self::Pending => STEP_PENDING,
+            Self::Success => STEP_SUCCESS,
+            Self::Unavailable => STEP_UNAVAILABLE,
+            Self::Exceptional => STEP_EXCEPTIONAL,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum GenerationWatchValue {
+    Ready(GenerationStepState),
+    Pending(Arc<AtomicU8>),
+}
+
+/// A started operation and a holder's shared future have different watches.
+#[derive(Clone, Debug)]
+pub struct GenerationStepWatch(GenerationWatchValue);
+
+impl GenerationStepWatch {
+    pub fn state(&self) -> GenerationStepState {
+        match &self.0 {
+            GenerationWatchValue::Ready(state) => *state,
+            GenerationWatchValue::Pending(signal) => match signal.load(Ordering::Acquire) {
+                STEP_PENDING => GenerationStepState::Pending,
+                STEP_SUCCESS => GenerationStepState::Success,
+                STEP_UNAVAILABLE => GenerationStepState::Unavailable,
+                STEP_EXCEPTIONAL => GenerationStepState::Exceptional,
+                _ => unreachable!("invalid generation completion signal"),
+            },
+        }
+    }
+}
+
+struct GenerationFutureWait {
+    signal: Arc<AtomicU8>,
+    neighborhoods: Vec<Arc<GenerationNeighborhood>>,
+}
+
+impl Default for GenerationFutureWait {
+    fn default() -> Self {
+        Self {
+            signal: Arc::new(AtomicU8::new(STEP_PENDING)),
+            neighborhoods: Vec::new(),
+        }
+    }
+}
+
+fn complete_generation_wait(
+    waits: &mut BTreeMap<u64, GenerationFutureWait>,
+    id: u64,
+    result: GenerationFutureResult,
+) {
+    if let Some(wait) = waits.remove(&id) {
+        wait.signal.store(
+            GenerationStepState::from_result(result).encoded(),
+            Ordering::Release,
+        );
+    }
 }
 
 /// A successful stage needs a validated worker result; requesting or starting
@@ -166,6 +255,7 @@ pub struct StartedGenerationStage {
     position: ChunkPos,
     owner: FullGenerationOwner,
     stage: GenerationStage,
+    signal: Arc<AtomicU8>,
 }
 
 impl StartedGenerationStage {
@@ -175,6 +265,17 @@ impl StartedGenerationStage {
 
     pub fn stage(&self) -> GenerationStage {
         self.stage
+    }
+
+    pub(crate) fn watch(&self) -> GenerationStepWatch {
+        GenerationStepWatch(GenerationWatchValue::Pending(Arc::clone(&self.signal)))
+    }
+
+    pub(crate) fn matches_watch(&self, watch: &GenerationStepWatch) -> bool {
+        match &watch.0 {
+            GenerationWatchValue::Pending(signal) => Arc::ptr_eq(&self.signal, signal),
+            GenerationWatchValue::Ready(_) => false,
+        }
     }
 }
 
@@ -216,7 +317,7 @@ pub struct LoadingHolders {
     requests: VecDeque<GenerationRequest>,
     /// Pending holder futures can be shared by different generation tasks.
     /// Each subscriber retains its task neighborhood until that future ends.
-    generation_waits: BTreeMap<u64, Vec<Arc<GenerationNeighborhood>>>,
+    generation_waits: BTreeMap<u64, GenerationFutureWait>,
     /// Dispatched tasks cancelled by a later ticket demotion. Their owner
     /// must release them before the corresponding holder may be retired.
     retired_generation_tasks: BTreeSet<(ChunkPos, u64)>,
@@ -395,6 +496,33 @@ impl LoadingHolders {
         self.take_generation_work(false)
     }
 
+    pub(crate) fn validate_stage_generation_request(
+        &self,
+        request: &StageGenerationRequest,
+    ) -> Result<()> {
+        let holder = self
+            .holders
+            .get(&request.position)
+            .context("generation task holder no longer exists")?;
+        ensure!(
+            holder.generation.owns(&request.owner),
+            "generation task belongs to another holder"
+        );
+        let current = holder.generation_task.as_ref().is_some_and(|task| {
+            task.matches(request.task, GenerationTaskState::Dispatched)
+                && task.target == request.target
+        });
+        let retired = self
+            .retired_generation_tasks
+            .contains(&(request.position, request.task));
+        ensure!(current || retired, "generation task is no longer tracked");
+        ensure!(
+            !retired || request.is_cancelled(),
+            "retired task is not cancelled"
+        );
+        Ok(())
+    }
+
     /// Take a FULL request for the existing saved reader. Earlier staged work,
     /// including staged FULL, waits for a stage-aware worker.
     pub fn next_generation_request(&mut self) -> Option<FullGenerationRequest> {
@@ -561,7 +689,12 @@ impl LoadingHolders {
         holder.generation_task = None;
         if let Some((id, result)) = completion {
             self.preparations.complete_if_registered(id, result)?;
-            self.generation_waits.remove(&id.0);
+            let result = match result {
+                FullFutureResult::Full => GenerationFutureResult::LevelChunk,
+                FullFutureResult::Unavailable => GenerationFutureResult::Unavailable,
+                FullFutureResult::Exceptional => GenerationFutureResult::Exceptional,
+            };
+            complete_generation_wait(&mut self.generation_waits, id.0, result);
         }
         Ok(true)
     }
@@ -980,6 +1113,7 @@ impl LoadingHolders {
             position,
             owner: holder.generation.owner(),
             stage,
+            signal: Arc::new(AtomicU8::new(STEP_PENDING)),
         })))
     }
 
@@ -1036,11 +1170,37 @@ impl LoadingHolders {
                 self.generation_waits
                     .entry(future.id.0)
                     .or_default()
+                    .neighborhoods
                     .push(Arc::clone(&request.neighborhood));
             }
             _ => {}
         }
         Ok(step)
+    }
+
+    pub(crate) fn watch_claimed_generation_future(
+        &self,
+        request: &StageGenerationRequest,
+        future: GenerationFuture,
+    ) -> Result<GenerationStepWatch> {
+        if let Some(result) = future.result {
+            return Ok(GenerationStepWatch(GenerationWatchValue::Ready(
+                GenerationStepState::from_result(result),
+            )));
+        }
+        let wait = self
+            .generation_waits
+            .get(&future.id.0)
+            .context("generation future is not being watched")?;
+        ensure!(
+            wait.neighborhoods
+                .iter()
+                .any(|claim| Arc::ptr_eq(claim, &request.neighborhood)),
+            "generation future belongs to another task"
+        );
+        Ok(GenerationStepWatch(GenerationWatchValue::Pending(
+            Arc::clone(&wait.signal),
+        )))
     }
 
     /// Deliver a real stage result even after its task was cancelled. The
@@ -1050,6 +1210,10 @@ impl LoadingHolders {
         started: &StartedGenerationStage,
         result: GenerationFutureResult,
     ) -> Result<()> {
+        ensure!(
+            started.signal.load(Ordering::Acquire) == STEP_PENDING,
+            "generation operation is already finished"
+        );
         let holder = self
             .holders
             .get_mut(&started.position)
@@ -1074,11 +1238,44 @@ impl LoadingHolders {
         if let Some(completion) = completion {
             self.preparations
                 .complete_generation_if_registered(completion.id, completion.result)?;
-            self.generation_waits.remove(&completion.id.0);
+            complete_generation_wait(
+                &mut self.generation_waits,
+                completion.id.0,
+                completion.result,
+            );
         }
         drop(running_claim);
+        started.signal.store(STEP_SUCCESS, Ordering::Release);
         self.required_full_dirty = true;
         self.ticking_ready_dirty = true;
+        Ok(())
+    }
+
+    /// A failed Java operation completes its own future exceptionally without
+    /// publishing a successful holder future. The holder remains retained until
+    /// the owning session is stopped or explicitly recovers the failure.
+    pub fn fail_generation_stage(&mut self, started: &StartedGenerationStage) -> Result<()> {
+        let holder = self
+            .holders
+            .get(&started.position)
+            .context("generation holder no longer exists")?;
+        ensure!(
+            holder.generation.owns(&started.owner)
+                && holder.started_stages & stage_bit(started.stage) != 0,
+            "generation stage is not running on this holder"
+        );
+        ensure!(
+            started
+                .signal
+                .compare_exchange(
+                    STEP_PENDING,
+                    STEP_EXCEPTIONAL,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok(),
+            "generation operation is already finished"
+        );
         Ok(())
     }
 
@@ -1208,7 +1405,7 @@ impl DistanceUpdateDriver for LoadingHolders {
                 {
                     notification_error = Some(error);
                 } else {
-                    generation_waits.remove(&completion.id.0);
+                    complete_generation_wait(generation_waits, completion.id.0, completion.result);
                 }
             });
         let replacement = (holder.generation.highest_allowed() < previous

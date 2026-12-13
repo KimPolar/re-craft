@@ -52,7 +52,11 @@ pub trait GenerationTaskWorker {
     /// Real disk results still need a current read lease when attached.
     fn validate(&self, holders: &LoadingHolders) -> Result<()>;
 
-    fn persisted_status(&mut self, position: ChunkPos) -> Result<Option<GenerationStage>>;
+    fn persisted_status(
+        &mut self,
+        holders: &LoadingHolders,
+        position: ChunkPos,
+    ) -> Result<Option<GenerationStage>>;
 
     fn start(
         &mut self,
@@ -71,6 +75,10 @@ pub enum GenerationTaskPoll {
         position: ChunkPos,
         stage: GenerationStage,
         watch: GenerationStepWatch,
+    },
+    /// The next layer is above the caller's current stage limit.
+    StageBoundary {
+        next: GenerationStage,
     },
     Finished {
         cancelled: bool,
@@ -145,6 +153,10 @@ impl GenerationTaskRunner {
         Ok(())
     }
 
+    pub fn target(&self) -> Option<GenerationStage> {
+        self.request.as_ref().map(StageGenerationRequest::target)
+    }
+
     /// Advance by at most `budget` layer visits or completed future drains.
     /// A failed worker poisons this task; its session must stop or recover
     /// without publishing unverified chunk data.
@@ -154,8 +166,30 @@ impl GenerationTaskRunner {
         worker: &mut impl GenerationTaskWorker,
         budget: usize,
     ) -> Result<GenerationTaskPoll> {
+        self.poll_with_limit(holders, worker, budget, None)
+    }
+
+    /// Advance through a supported stage and stop before dispatching any
+    /// later layer. Resume with the same limit until the boundary is reached.
+    pub fn poll_through(
+        &mut self,
+        holders: &mut LoadingHolders,
+        worker: &mut impl GenerationTaskWorker,
+        budget: usize,
+        limit: GenerationStage,
+    ) -> Result<GenerationTaskPoll> {
+        self.poll_with_limit(holders, worker, budget, Some(limit))
+    }
+
+    fn poll_with_limit(
+        &mut self,
+        holders: &mut LoadingHolders,
+        worker: &mut impl GenerationTaskWorker,
+        budget: usize,
+        limit: Option<GenerationStage>,
+    ) -> Result<GenerationTaskPoll> {
         ensure!(!self.failed, "generation task has failed");
-        let result = self.poll_inner(holders, worker, budget);
+        let result = self.poll_inner(holders, worker, budget, limit);
         if result.is_err() {
             self.failed = true;
         }
@@ -167,6 +201,7 @@ impl GenerationTaskRunner {
         holders: &mut LoadingHolders,
         worker: &mut impl GenerationTaskWorker,
         mut budget: usize,
+        limit: Option<GenerationStage>,
     ) -> Result<GenerationTaskPoll> {
         let request = self
             .request
@@ -190,6 +225,9 @@ impl GenerationTaskRunner {
                     self.layer = None;
                     continue;
                 }
+                if limit.is_some_and(|limit| layer.stage > limit) {
+                    return Ok(GenerationTaskPoll::StageBoundary { next: layer.stage });
+                }
                 if budget == 0 {
                     return Ok(GenerationTaskPoll::Yielded);
                 }
@@ -199,7 +237,7 @@ impl GenerationTaskRunner {
                 layer.next += 1;
                 budget -= 1;
 
-                let persisted = worker.persisted_status(position)?;
+                let persisted = worker.persisted_status(holders, position)?;
                 let generates = persisted.is_some_and(|status| stage > status);
                 ensure!(
                     !generates || generation,
@@ -300,7 +338,7 @@ impl GenerationTaskRunner {
                 None => GenerationStage::Empty,
                 Some(GenerationStage::Empty) if !self.needs_generation => {
                     if target.can_load_without_generation(center, |position| {
-                        worker.persisted_status(position)
+                        worker.persisted_status(holders, position)
                     })? {
                         GenerationStage::Empty
                             .next()

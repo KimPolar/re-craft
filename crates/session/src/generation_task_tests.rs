@@ -65,7 +65,11 @@ impl GenerationTaskWorker for Worker {
         Ok(())
     }
 
-    fn persisted_status(&mut self, position: ChunkPos) -> Result<Option<GenerationStage>> {
+    fn persisted_status(
+        &mut self,
+        _holders: &LoadingHolders,
+        position: ChunkPos,
+    ) -> Result<Option<GenerationStage>> {
         Ok(self.loaded.get(&position).copied())
     }
 
@@ -145,6 +149,7 @@ fn immediate_trace(saved: GenerationStage, budget: usize) -> Result<String> {
         match task.poll(&mut holders, &mut worker, budget)? {
             GenerationTaskPoll::Yielded => {}
             GenerationTaskPoll::Waiting { .. } => anyhow::bail!("immediate work waited"),
+            GenerationTaskPoll::StageBoundary { .. } => anyhow::bail!("unlimited work stopped"),
             GenerationTaskPoll::Finished { cancelled } => {
                 ensure!(!cancelled, "immediate task was cancelled");
                 finished = true;
@@ -274,6 +279,27 @@ fn cancelled_unstarted_task_releases_without_dispatching_work() -> Result<()> {
         GenerationTaskPoll::Finished { cancelled: true }
     ));
     assert_eq!(worker.calls, 0);
+    Ok(())
+}
+
+#[test]
+fn stage_boundary_resumes_without_rescheduling_an_earlier_layer() -> Result<()> {
+    let (mut holders, mut task, _) = prepare(GenerationStage::StructureStarts)?;
+    let mut worker = Worker::new(GenerationStage::Full, false, &holders);
+    assert!(matches!(
+        task.poll_through(&mut holders, &mut worker, 8, GenerationStage::Empty)?,
+        GenerationTaskPoll::StageBoundary {
+            next: GenerationStage::StructureStarts
+        }
+    ));
+    assert_eq!(worker.counts[GenerationStage::Empty as usize], 1);
+    assert_eq!(worker.counts[GenerationStage::StructureStarts as usize], 0);
+    assert!(matches!(
+        task.poll(&mut holders, &mut worker, 8)?,
+        GenerationTaskPoll::Finished { cancelled: false }
+    ));
+    assert_eq!(worker.counts[GenerationStage::Empty as usize], 1);
+    assert_eq!(worker.counts[GenerationStage::StructureStarts as usize], 1);
     Ok(())
 }
 

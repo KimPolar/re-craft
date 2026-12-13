@@ -1,0 +1,510 @@
+//! Read an existing FULL chunk for the EMPTY generation stage.
+//!
+//! The disk result is only published after the same saved source is attached
+//! to the live session. Missing or incomplete chunks and later generation
+//! stages still require their own real workers.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+    },
+    thread,
+};
+
+use anyhow::{Context, Result, ensure};
+use native_persistence::{
+    nbt,
+    save::{WorldIoBusy, WorldReadStamp, WorldSessionGuard},
+    world::{DimensionId, TARGET_DATA_VERSION, WorldReader},
+};
+use native_world::loaded::ChunkPos;
+
+use crate::{
+    accessible_chunk::GenerationFutureResult,
+    generation_task::{
+        GenerationDispatch, GenerationDispatchError, GenerationStepMode, GenerationTaskPoll,
+        GenerationTaskRunner, GenerationTaskWorker, GenerationTaskWorkerIdentity,
+    },
+    loaded::LoadedSession,
+    loading_holders::{LoadingHolders, LoadingHoldersOwner, StartedGenerationStage},
+    worldgen::schedule::GenerationStage,
+};
+
+const READER_QUEUE: usize = 8;
+const MAX_PENDING: usize = 128;
+const REAP_PER_SERVICE: usize = 32;
+
+struct ReadRequest {
+    id: u64,
+    position: ChunkPos,
+}
+
+struct SavedFullSource {
+    fingerprint: [u8; 32],
+    document: Arc<nbt::NamedTag>,
+}
+
+enum ReadResult {
+    Full(SavedFullSource),
+    Busy,
+    Failed(String),
+}
+
+struct ReadReply {
+    id: u64,
+    result: ReadResult,
+}
+
+enum PendingState {
+    Unsent,
+    Reading,
+    AwaitingAttachment(SavedFullSource),
+    Failed(String),
+}
+
+struct PendingRead {
+    started: StartedGenerationStage,
+    state: PendingState,
+}
+
+struct CompletedRead {
+    started: StartedGenerationStage,
+    source: SavedFullSource,
+}
+
+/// One reader is tied to a world revision, dimension and holder coordinator.
+/// It must outlive its running tasks; dropping it does not complete them.
+pub struct SavedGenerationWorker {
+    identity: GenerationTaskWorkerIdentity,
+    owner: LoadingHoldersOwner,
+    session_identity: Arc<()>,
+    stamp: WorldReadStamp,
+    dimension: DimensionId,
+    sender: Option<SyncSender<ReadRequest>>,
+    replies: Receiver<ReadReply>,
+    stopped: Arc<AtomicBool>,
+    pending: BTreeMap<u64, PendingRead>,
+    pending_order: VecDeque<u64>,
+    completed: BTreeMap<ChunkPos, CompletedRead>,
+    completed_order: VecDeque<ChunkPos>,
+    next_id: u64,
+    failed: bool,
+}
+
+impl SavedGenerationWorker {
+    /// Open region files on the background thread, never the event loop.
+    pub fn start(
+        world_dir: PathBuf,
+        dimension: DimensionId,
+        guard: WorldSessionGuard,
+        session: &LoadedSession,
+        holders: &LoadingHolders,
+    ) -> Result<Self> {
+        let stamp = guard.read_stamp()?;
+        session.validate_saved_holder_world(&stamp, &dimension)?;
+        let (sender, requests) = mpsc::sync_channel::<ReadRequest>(READER_QUEUE);
+        let (reply_sender, replies) = mpsc::channel();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let thread_stopped = Arc::clone(&stopped);
+        let thread_stamp = stamp.clone();
+        let thread_dimension = dimension.clone();
+        thread::Builder::new()
+            .name("saved-generation-reader".into())
+            .spawn(move || {
+                let mut reader = None;
+                while let Ok(request) = requests.recv() {
+                    if thread_stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let result = read_full_source(
+                        &mut reader,
+                        &world_dir,
+                        &thread_dimension,
+                        &guard,
+                        &thread_stamp,
+                        request.position,
+                    );
+                    if thread_stopped.load(Ordering::Acquire)
+                        || reply_sender
+                            .send(ReadReply {
+                                id: request.id,
+                                result,
+                            })
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .context("cannot start saved generation reader")?;
+        Ok(Self {
+            identity: GenerationTaskWorkerIdentity::default(),
+            owner: holders.owner(),
+            session_identity: Arc::clone(session.generation_session_identity()),
+            stamp,
+            dimension,
+            sender: Some(sender),
+            replies,
+            stopped,
+            pending: BTreeMap::new(),
+            pending_order: VecDeque::new(),
+            completed: BTreeMap::new(),
+            completed_order: VecDeque::new(),
+            next_id: 0,
+            failed: false,
+        })
+    }
+
+    fn validate(&self, holders: &LoadingHolders, session: &LoadedSession) -> Result<()> {
+        ensure!(!self.failed, "saved generation reader has failed");
+        ensure!(
+            self.sender.is_some() && !self.stopped.load(Ordering::Acquire),
+            "saved generation reader is closed"
+        );
+        ensure!(
+            holders.belongs_to_owner(&self.owner),
+            "saved generation reader belongs to another holder coordinator"
+        );
+        ensure!(
+            Arc::ptr_eq(
+                &self.session_identity,
+                session.generation_session_identity()
+            ),
+            "saved generation reader belongs to another live session"
+        );
+        session.validate_saved_holder_world(&self.stamp, &self.dimension)
+    }
+
+    /// Inspect the original saved document only while its holder, session and
+    /// world revision still match. It is not a snapshot of later live edits.
+    /// Keep the callback short; long parsing should capture its own inputs and
+    /// revalidate before applying any result to the live world.
+    pub fn with_completed_saved_source<R>(
+        &self,
+        holders: &LoadingHolders,
+        session: &LoadedSession,
+        position: ChunkPos,
+        inspect: impl FnOnce(&nbt::NamedTag) -> R,
+    ) -> Result<Option<R>> {
+        self.validate(holders, session)?;
+        let stamp = self.stamp.clone();
+        let _lease = stamp.lock_current()?;
+        let Some(entry) = self.completed.get(&position) else {
+            return Ok(None);
+        };
+        if !holders.owns_completed_generation_stage(&entry.started) {
+            return Ok(None);
+        }
+        ensure!(
+            session.saved_full_chunk_attached(
+                &self.stamp,
+                &self.dimension,
+                position,
+                entry.source.fingerprint,
+            )?,
+            "saved EMPTY chunk is no longer attached at {position:?}"
+        );
+        Ok(Some(inspect(&entry.source.document)))
+    }
+
+    /// Drive any task through EMPTY and stop at the next layer. Later stages
+    /// need their own real load and generation operations.
+    pub fn poll_through_empty(
+        &mut self,
+        task: &mut GenerationTaskRunner,
+        holders: &mut LoadingHolders,
+        session: &LoadedSession,
+        budget: usize,
+    ) -> Result<GenerationTaskPoll> {
+        self.validate(holders, session)?;
+        let stamp = self.stamp.clone();
+        let _lease = stamp.lock_current()?;
+        let budget = budget.min(MAX_PENDING.saturating_sub(self.pending.len()));
+        task.poll_through(
+            holders,
+            &mut WorkerView {
+                worker: self,
+                session,
+            },
+            budget,
+            GenerationStage::Empty,
+        )
+    }
+
+    /// Progress bounded disk replies and requests without waiting for I/O.
+    /// The caller must also stream the requested chunk into the live session.
+    pub fn service(
+        &mut self,
+        holders: &mut LoadingHolders,
+        session: &LoadedSession,
+        budget: usize,
+    ) -> Result<usize> {
+        self.validate(holders, session)?;
+        for _ in 0..budget {
+            let reply = match self.replies.try_recv() {
+                Ok(reply) => reply,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    anyhow::bail!("saved generation reader stopped unexpectedly")
+                }
+            };
+            let pending = self
+                .pending
+                .get_mut(&reply.id)
+                .context("unknown saved generation reply")?;
+            ensure!(
+                matches!(pending.state, PendingState::Reading),
+                "saved generation read completed twice"
+            );
+            pending.state = match reply.result {
+                ReadResult::Full(source) => PendingState::AwaitingAttachment(source),
+                ReadResult::Busy => PendingState::Unsent,
+                ReadResult::Failed(error) => PendingState::Failed(error),
+            };
+        }
+
+        let stamp = self.stamp.clone();
+        let _lease = stamp.lock_current()?;
+        let mut finished = 0;
+        let mut queue_full = false;
+        for _ in 0..budget.min(self.pending_order.len()) {
+            let id = self.pending_order.pop_front().expect("pending id exists");
+            let mut pending = self.pending.remove(&id).expect("pending read exists");
+            let result = match &pending.state {
+                PendingState::AwaitingAttachment(source) => session
+                    .saved_full_chunk_attached(
+                        &self.stamp,
+                        &self.dimension,
+                        pending.started.position(),
+                        source.fingerprint,
+                    )
+                    .and_then(|attached| {
+                        if attached {
+                            holders.finish_generation_stage(
+                                &pending.started,
+                                GenerationFutureResult::ImposterProtoChunk,
+                            )?;
+                        }
+                        Ok(attached)
+                    }),
+                PendingState::Failed(error) => {
+                    let error = anyhow::anyhow!(
+                        "saved EMPTY read failed at {:?}: {error}",
+                        pending.started.position()
+                    );
+                    holders
+                        .fail_generation_stage(&pending.started)
+                        .and(Err(error))
+                }
+                PendingState::Unsent if !queue_full => {
+                    let request = ReadRequest {
+                        id,
+                        position: pending.started.position(),
+                    };
+                    match self
+                        .sender
+                        .as_ref()
+                        .expect("reader is open")
+                        .try_send(request)
+                    {
+                        Ok(()) => pending.state = PendingState::Reading,
+                        Err(TrySendError::Full(_)) => queue_full = true,
+                        Err(TrySendError::Disconnected(_)) => {
+                            self.pending.insert(id, pending);
+                            self.pending_order.push_front(id);
+                            anyhow::bail!("saved generation reader stopped unexpectedly")
+                        }
+                    }
+                    Ok(false)
+                }
+                _ => Ok(false),
+            };
+            match result {
+                Ok(true) => {
+                    let PendingState::AwaitingAttachment(source) = pending.state else {
+                        unreachable!("completed read has a source")
+                    };
+                    let position = pending.started.position();
+                    if self
+                        .completed
+                        .insert(
+                            position,
+                            CompletedRead {
+                                started: pending.started,
+                                source,
+                            },
+                        )
+                        .is_none()
+                    {
+                        self.completed_order.push_back(position);
+                    }
+                    finished += 1;
+                }
+                Ok(false) => {
+                    self.pending.insert(id, pending);
+                    self.pending_order.push_back(id);
+                }
+                Err(error) => {
+                    let _ = holders.fail_generation_stage(&pending.started);
+                    self.pending.insert(id, pending);
+                    self.pending_order.push_front(id);
+                    self.failed = true;
+                    return Err(error);
+                }
+            }
+        }
+        for _ in 0..REAP_PER_SERVICE.min(self.completed_order.len()) {
+            let position = self
+                .completed_order
+                .pop_front()
+                .expect("completed position exists");
+            let entry = self
+                .completed
+                .get(&position)
+                .expect("completed read exists");
+            if holders.owns_completed_generation_stage(&entry.started) {
+                self.completed_order.push_back(position);
+            } else {
+                self.completed.remove(&position);
+            }
+        }
+        Ok(finished)
+    }
+}
+
+impl Drop for SavedGenerationWorker {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        self.sender.take();
+    }
+}
+
+struct WorkerView<'a> {
+    worker: &'a mut SavedGenerationWorker,
+    session: &'a LoadedSession,
+}
+
+impl GenerationTaskWorker for WorkerView<'_> {
+    fn identity(&self) -> &GenerationTaskWorkerIdentity {
+        &self.worker.identity
+    }
+
+    fn validate(&self, holders: &LoadingHolders) -> Result<()> {
+        self.worker.validate(holders, self.session)
+    }
+
+    fn persisted_status(
+        &mut self,
+        holders: &LoadingHolders,
+        position: ChunkPos,
+    ) -> Result<Option<GenerationStage>> {
+        if let Some(entry) = self.worker.completed.get(&position) {
+            if holders.owns_completed_generation_stage(&entry.started) {
+                ensure!(
+                    self.session.saved_full_chunk_attached(
+                        &self.worker.stamp,
+                        &self.worker.dimension,
+                        position,
+                        entry.source.fingerprint,
+                    )?,
+                    "saved EMPTY chunk is no longer attached at {position:?}"
+                );
+                return Ok(Some(GenerationStage::Full));
+            }
+        }
+        ensure!(
+            !holders.generation_stage_succeeded(position, GenerationStage::Empty),
+            "completed EMPTY chunk belongs to another worker"
+        );
+        Ok(None)
+    }
+
+    fn start(
+        &mut self,
+        started: StartedGenerationStage,
+        mode: GenerationStepMode,
+    ) -> std::result::Result<GenerationDispatch, GenerationDispatchError> {
+        let error =
+            if started.stage() != GenerationStage::Empty || mode != GenerationStepMode::Loading {
+                Some(anyhow::anyhow!("only saved EMPTY loads are supported"))
+            } else if self.worker.pending.len() >= MAX_PENDING {
+                Some(anyhow::anyhow!("saved generation queue is full"))
+            } else if self.worker.next_id == u64::MAX {
+                Some(anyhow::anyhow!(
+                    "saved generation request identity exhausted"
+                ))
+            } else {
+                None
+            };
+        if let Some(error) = error {
+            return Err(GenerationDispatchError { started, error });
+        }
+        let id = self.worker.next_id;
+        self.worker.next_id += 1;
+        self.worker.pending.insert(
+            id,
+            PendingRead {
+                started,
+                state: PendingState::Unsent,
+            },
+        );
+        self.worker.pending_order.push_back(id);
+        Ok(GenerationDispatch::Pending)
+    }
+}
+
+fn read_full_source(
+    reader: &mut Option<WorldReader>,
+    world_dir: &std::path::Path,
+    dimension: &DimensionId,
+    guard: &WorldSessionGuard,
+    stamp: &WorldReadStamp,
+    position: ChunkPos,
+) -> ReadResult {
+    let mut read = || -> Result<SavedFullSource> {
+        ensure!(stamp.is_current(), "saved generation world changed");
+        if reader.is_none() {
+            *reader = Some(WorldReader::open_with_session(
+                world_dir,
+                dimension.clone(),
+                guard.clone(),
+            )?);
+        }
+        let chunk = reader
+            .as_mut()
+            .expect("reader was opened")
+            .read_chunk(position.x, position.z)?
+            .context("missing chunk requires generation")?;
+        ensure!(
+            chunk.position.x == position.x && chunk.position.z == position.z,
+            "saved chunk position differs"
+        );
+        ensure!(
+            chunk.data_version == TARGET_DATA_VERSION,
+            "unsupported saved chunk data version"
+        );
+        ensure!(chunk.is_full(), "incomplete chunk requires generation");
+        let source = nbt::fingerprint(&chunk.document)?;
+        ensure!(stamp.is_current(), "saved generation world changed");
+        Ok(SavedFullSource {
+            fingerprint: source,
+            document: Arc::clone(&chunk.document),
+        })
+    };
+    match read() {
+        Ok(source) => ReadResult::Full(source),
+        Err(error) if error.is::<WorldIoBusy>() => ReadResult::Busy,
+        Err(error) => {
+            *reader = None;
+            ReadResult::Failed(format!("{error:#}"))
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "saved_generation_worker_tests.rs"]
+mod tests;

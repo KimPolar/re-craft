@@ -15963,6 +15963,10 @@ impl LoadedSession {
         &self.holder_dependencies
     }
 
+    pub(crate) fn generation_session_identity(&self) -> &Arc<()> {
+        &self.generation_identity
+    }
+
     /// Check the identity and epoch of a saved-world holder request. A caller
     /// attaching a result must also keep the stamp's read lease during attach.
     pub fn validate_saved_holder_world(

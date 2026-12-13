@@ -371,6 +371,24 @@ impl LoadingHolders {
         Arc::ptr_eq(&self.owner, &owner.0)
     }
 
+    /// A worker's cached stage belongs only to the holder that produced it.
+    pub(crate) fn owns_completed_generation_stage(&self, started: &StartedGenerationStage) -> bool {
+        self.holders.get(&started.position).is_some_and(|holder| {
+            holder.generation.owns(&started.owner)
+                && holder.generation.stage_succeeded(started.stage)
+        })
+    }
+
+    pub(crate) fn generation_stage_succeeded(
+        &self,
+        position: ChunkPos,
+        stage: GenerationStage,
+    ) -> bool {
+        self.holders
+            .get(&position)
+            .is_some_and(|holder| holder.generation.stage_succeeded(stage))
+    }
+
     /// Check a dispatched request without completing it. Once demoted, its
     /// task stays cancelled even if the same holder is promoted again.
     pub fn generation_request_needed(&self, request: &FullGenerationRequest) -> Result<bool> {

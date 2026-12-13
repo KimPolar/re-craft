@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Result, ensure};
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum FullChunkStatus {
     Inaccessible,
     Full,
@@ -63,12 +63,19 @@ pub enum FutureObservation {
 pub struct StatusConfirmation {
     owner: Arc<()>,
     sequence: u64,
+    status: FullChunkStatus,
 }
 
 impl StatusConfirmation {
     /// Confirmations from different holder instances are never interchangeable.
     pub fn same_confirmation(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.owner, &other.owner) && self.sequence == other.sequence
+        Arc::ptr_eq(&self.owner, &other.owner)
+            && self.sequence == other.sequence
+            && self.status == other.status
+    }
+
+    pub fn status(&self) -> FullChunkStatus {
+        self.status
     }
 }
 
@@ -84,6 +91,29 @@ impl Hash for StatusConfirmation {
     fn hash<H: Hasher>(&self, state: &mut H) {
         std::ptr::hash(Arc::as_ptr(&self.owner), state);
         self.sequence.hash(state);
+        self.status.hash(state);
+    }
+}
+
+/// A confirmation proven to belong to the holder's FULL status.
+#[derive(Clone, Debug)]
+pub struct FullStatusConfirmation(StatusConfirmation);
+
+impl TryFrom<StatusConfirmation> for FullStatusConfirmation {
+    type Error = anyhow::Error;
+
+    fn try_from(confirmation: StatusConfirmation) -> Result<Self> {
+        ensure!(
+            confirmation.status == FullChunkStatus::Full,
+            "accessible confirmation must belong to FULL status"
+        );
+        Ok(Self(confirmation))
+    }
+}
+
+impl FullStatusConfirmation {
+    pub(crate) fn into_confirmation(self) -> StatusConfirmation {
+        self.0
     }
 }
 
@@ -197,7 +227,7 @@ impl HolderStatus {
         let Some(pending) = &mut self.pending else {
             return Ok(false);
         };
-        if pending.sequence != token.sequence {
+        if pending.sequence != token.sequence || pending.status != token.status {
             return Ok(false);
         }
         if pending.source_completed {
@@ -238,6 +268,7 @@ impl HolderStatus {
                 let token = StatusConfirmation {
                     owner: Arc::clone(&self.owner),
                     sequence,
+                    status,
                 };
                 if let FutureObservation::Completed(completion) =
                     callbacks.subscribe(future, token.clone())?
@@ -266,6 +297,7 @@ impl HolderStatus {
                 &StatusConfirmation {
                     owner: Arc::clone(&self.owner),
                     sequence: pending.sequence,
+                    status: pending.status,
                 },
             )?;
         }
@@ -285,7 +317,10 @@ impl HolderStatus {
         let Some(pending) = &mut self.pending else {
             return Ok(false);
         };
-        if pending.sequence != token.sequence || pending.source_completed {
+        if pending.sequence != token.sequence
+            || pending.status != token.status
+            || pending.source_completed
+        {
             return Ok(false);
         }
         pending.source_completed = true;

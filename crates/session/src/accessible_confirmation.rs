@@ -11,7 +11,8 @@ use native_world::loaded::ChunkPos;
 use crate::{
     accessible_chunk::AccessibleState,
     chunk_visibility::{
-        FullChunkStatus, FutureCompletion, FutureObservation, HolderStatus, StatusConfirmation,
+        FullChunkStatus, FullStatusConfirmation, FutureCompletion, FutureObservation, HolderStatus,
+        StatusConfirmation,
     },
 };
 
@@ -61,9 +62,10 @@ impl AccessibleConfirmationLinks {
         queue: &mut TickingPreparations,
         request: AccessibleRequestId,
         position: ChunkPos,
-        confirmation: StatusConfirmation,
+        confirmation: FullStatusConfirmation,
     ) -> Result<FutureObservation> {
         self.check_queue(queue)?;
+        let confirmation = confirmation.into_confirmation();
         ensure!(
             !self.by_confirmation.contains_key(&confirmation),
             "accessible confirmation is already subscribed"

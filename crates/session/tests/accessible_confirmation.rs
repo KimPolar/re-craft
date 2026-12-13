@@ -4,7 +4,8 @@ use native_session::{
         GenerationFuture, GenerationFutureId, GenerationFutureResult, accessible_dependencies,
     },
     chunk_visibility::{
-        FullChunkStatus, FutureObservation, HolderStatus, HolderStatusCallbacks, StatusConfirmation,
+        FullChunkStatus, FullStatusConfirmation, FutureObservation, HolderStatus,
+        HolderStatusCallbacks, StatusConfirmation,
     },
     ticking_preparation::{
         AccessibleConfirmationLinks, AccessibleRequestId, TickingExecutorEvent, TickingPreparations,
@@ -141,8 +142,12 @@ impl HolderStatusCallbacks for Bridge {
         confirmation: StatusConfirmation,
     ) -> Result<FutureObservation> {
         self.token = Some(confirmation.clone());
-        self.links
-            .subscribe(&mut self.queue, future, self.center, confirmation)
+        self.links.subscribe(
+            &mut self.queue,
+            future,
+            self.center,
+            FullStatusConfirmation::try_from(confirmation)?,
+        )
     }
 
     fn cancel_confirmation(
@@ -290,6 +295,62 @@ fn accessible_confirmations_survive_only_queued_promotions() -> Result<()> {
     assert!(confirmations.insert(first.clone()));
     assert!(confirmations.insert(second));
     assert!(!confirmations.insert(first));
+    Ok(())
+}
+
+#[test]
+fn accessible_links_only_accept_full_status_confirmations() -> Result<()> {
+    #[derive(Default)]
+    struct Capture {
+        token: Option<StatusConfirmation>,
+    }
+    impl HolderStatusCallbacks for Capture {
+        type Future = FullChunkStatus;
+
+        fn prepare_future(&mut self, status: FullChunkStatus) -> Result<Self::Future> {
+            Ok(status)
+        }
+        fn subscribe(
+            &mut self,
+            _: Self::Future,
+            token: StatusConfirmation,
+        ) -> Result<FutureObservation> {
+            self.token = Some(token);
+            Ok(FutureObservation::Pending)
+        }
+        fn cancel_confirmation(
+            &mut self,
+            _: FullChunkStatus,
+            _: &StatusConfirmation,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn demote_future(&mut self, _: FullChunkStatus) -> Result<()> {
+            Ok(())
+        }
+        fn enqueue_notification(&mut self, _: FullChunkStatus) -> Result<()> {
+            Ok(())
+        }
+        fn notify_immediately(&mut self, _: FullChunkStatus) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    for (level, expected) in [
+        (33, FullChunkStatus::Full),
+        (32, FullChunkStatus::BlockTicking),
+        (31, FullChunkStatus::EntityTicking),
+    ] {
+        let mut holder = HolderStatus::default();
+        let mut callbacks = Capture::default();
+        holder.update(level, &mut callbacks)?;
+        let token = callbacks.token.context("confirmation was not subscribed")?;
+        assert_eq!(token.status(), expected);
+        assert_eq!(
+            FullStatusConfirmation::try_from(token).is_ok(),
+            expected == FullChunkStatus::Full
+        );
+    }
     Ok(())
 }
 

@@ -19,7 +19,12 @@ fn name(status: FullChunkStatus) -> &'static str {
 struct Callbacks {
     ready: bool,
     fail_enqueue: bool,
+    fail_cancel: bool,
+    trace_preparations: bool,
+    trace_cancellations: bool,
+    trace_demotions: bool,
     confirmations: Vec<(FullChunkStatus, StatusConfirmation)>,
+    cancelled: Vec<FullChunkStatus>,
     demoted: Vec<FullChunkStatus>,
     queue: VecDeque<FullChunkStatus>,
     events: Vec<String>,
@@ -64,6 +69,9 @@ impl HolderStatusCallbacks for Callbacks {
     type Future = FullChunkStatus;
 
     fn prepare_future(&mut self, status: FullChunkStatus) -> Result<Self::Future> {
+        if self.trace_preparations {
+            self.events.push(format!("prepare:{}", name(status)));
+        }
         Ok(status)
     }
 
@@ -80,8 +88,29 @@ impl HolderStatusCallbacks for Callbacks {
         })
     }
 
+    fn cancel_confirmation(
+        &mut self,
+        status: FullChunkStatus,
+        confirmation: &StatusConfirmation,
+    ) -> Result<()> {
+        assert!(self.confirmations.iter().any(|(candidate, token)| {
+            *candidate == status && token.same_confirmation(confirmation)
+        }));
+        self.cancelled.push(status);
+        if self.trace_cancellations {
+            self.events.push(format!("cancel:{}", name(status)));
+        }
+        if self.fail_cancel {
+            bail!("injected confirmation cancellation failure");
+        }
+        Ok(())
+    }
+
     fn demote_future(&mut self, status: FullChunkStatus) -> Result<()> {
         self.demoted.push(status);
+        if self.trace_demotions {
+            self.events.push(format!("source:{}", name(status)));
+        }
         Ok(())
     }
 
@@ -186,6 +215,27 @@ fn cases() -> Result<Vec<(&'static str, String)>> {
     assert!(callbacks.complete(&mut holder, EntityTicking, 1, Available, true)?);
     callbacks.drain()?;
     output.push(("retry", callbacks.events.join(",")));
+
+    let mut holder = HolderStatus::default();
+    let mut callbacks = Callbacks {
+        trace_preparations: true,
+        trace_cancellations: true,
+        ..Default::default()
+    };
+    holder.update(33, &mut callbacks)?;
+    holder.update(32, &mut callbacks)?;
+    holder.update(31, &mut callbacks)?;
+    callbacks.drain()?;
+    output.push(("cancel-order", callbacks.events.join(",")));
+
+    let mut holder = HolderStatus::default();
+    let mut callbacks = Callbacks::default();
+    holder.update(31, &mut callbacks)?;
+    callbacks.trace_cancellations = true;
+    callbacks.trace_demotions = true;
+    holder.update(34, &mut callbacks)?;
+    callbacks.drain()?;
+    output.push(("demote-order", callbacks.events.join(",")));
     Ok(output)
 }
 
@@ -246,6 +296,26 @@ fn queued_promotions_survive_demotion_and_failures_are_terminal() -> Result<()> 
             .is_err()
     );
     assert!(second.queue.is_empty());
+
+    for completion in [FutureCompletion::Unavailable, FutureCompletion::Exceptional] {
+        let mut holder = HolderStatus::default();
+        let mut callbacks = Callbacks::default();
+        holder.update(33, &mut callbacks)?;
+        assert!(callbacks.complete(&mut holder, FullChunkStatus::Full, 0, completion, false)?);
+        holder.update(34, &mut callbacks)?;
+        assert_eq!(callbacks.cancelled, [FullChunkStatus::Full]);
+        assert!(callbacks.queue.is_empty());
+    }
+
+    let mut holder = HolderStatus::default();
+    let mut callbacks = Callbacks {
+        fail_cancel: true,
+        ..Default::default()
+    };
+    holder.update(33, &mut callbacks)?;
+    assert!(holder.update(34, &mut callbacks).is_err());
+    assert!(holder.update(34, &mut callbacks).is_err());
+    assert_eq!(callbacks.cancelled, [FullChunkStatus::Full]);
     Ok(())
 }
 

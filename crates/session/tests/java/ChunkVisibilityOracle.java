@@ -28,23 +28,25 @@ public final class ChunkVisibilityOracle {
         List<CompletableFuture<ChunkResult<LevelChunk>>> accessible;
         List<CompletableFuture<ChunkResult<LevelChunk>>> block;
         List<CompletableFuture<ChunkResult<LevelChunk>>> entity;
+        List<String> prepareEvents;
         LevelChunk chunk;
         boolean alreadyReady;
         MapView() { super(null, null, null, null, null, null, null, null, null, null, 0, false); }
-        CompletableFuture<ChunkResult<LevelChunk>> make(List<CompletableFuture<ChunkResult<LevelChunk>>> list) {
+        CompletableFuture<ChunkResult<LevelChunk>> make(List<CompletableFuture<ChunkResult<LevelChunk>>> list, String status) {
+            if (prepareEvents != null) prepareEvents.add("prepare:" + status);
             var future = new CompletableFuture<ChunkResult<LevelChunk>>();
             list.add(future);
             if (alreadyReady) future.complete(ChunkResult.of(chunk));
             return future;
         }
         @Override public CompletableFuture<ChunkResult<LevelChunk>> prepareAccessibleChunk(ChunkHolder holder) {
-            return make(accessible);
+            return make(accessible, "FULL");
         }
         @Override public CompletableFuture<ChunkResult<LevelChunk>> prepareTickingChunk(ChunkHolder holder) {
-            return make(block);
+            return make(block, "BLOCK_TICKING");
         }
         @Override public CompletableFuture<ChunkResult<LevelChunk>> prepareEntityTickingChunk(ChunkHolder holder) {
-            return make(entity);
+            return make(entity, "ENTITY_TICKING");
         }
     }
 
@@ -82,6 +84,14 @@ public final class ChunkVisibilityOracle {
         void success(List<CompletableFuture<ChunkResult<LevelChunk>>> list, int index) {
             queue.events.add("complete");
             list.get(index).complete(ChunkResult.of(map.chunk));
+        }
+        void trackConfirmation(String name) throws Exception {
+            var field = ChunkHolder.class.getDeclaredField("pendingFullStateConfirmation");
+            field.setAccessible(true);
+            var pending = (CompletableFuture<?>) field.get(holder);
+            pending.whenComplete((value, error) -> {
+                if (pending.isCancelled()) queue.events.add("cancel:" + name);
+            });
         }
         void finish(String name) {
             queue.drain();
@@ -158,5 +168,23 @@ public final class ChunkVisibilityOracle {
         retry.level(31);
         retry.success(retry.map.entity, 1);
         retry.finish("retry");
+
+        var promotionOrder = new Fixture(unsafe, false);
+        promotionOrder.map.prepareEvents = promotionOrder.queue.events;
+        promotionOrder.level(33);
+        promotionOrder.trackConfirmation("FULL");
+        promotionOrder.level(32);
+        promotionOrder.trackConfirmation("BLOCK_TICKING");
+        promotionOrder.level(31);
+        promotionOrder.finish("cancel-order");
+
+        var demotionOrder = new Fixture(unsafe, false);
+        demotionOrder.level(31);
+        demotionOrder.map.accessible.get(0).thenAccept(value -> demotionOrder.queue.events.add("source:FULL"));
+        demotionOrder.map.block.get(0).thenAccept(value -> demotionOrder.queue.events.add("source:BLOCK_TICKING"));
+        demotionOrder.map.entity.get(0).thenAccept(value -> demotionOrder.queue.events.add("source:ENTITY_TICKING"));
+        demotionOrder.trackConfirmation("ENTITY_TICKING");
+        demotionOrder.level(34);
+        demotionOrder.finish("demote-order");
     }
 }

@@ -62,10 +62,18 @@ pub struct StatusConfirmation {
     sequence: u64,
 }
 
+impl StatusConfirmation {
+    /// Confirmations from different holder instances are never interchangeable.
+    pub fn same_confirmation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owner, &other.owner) && self.sequence == other.sequence
+    }
+}
+
 struct PendingConfirmation {
     sequence: u64,
     status: FullChunkStatus,
     source_completed: bool,
+    confirmation_completed: bool,
 }
 
 /// Connect holder updates to their real futures and the shared main executor.
@@ -82,6 +90,13 @@ pub trait HolderStatusCallbacks {
         future: Self::Future,
         confirmation: StatusConfirmation,
     ) -> Result<FutureObservation>;
+    /// Cancel a still-pending confirmation. An already queued notification
+    /// must not be removed from the executor.
+    fn cancel_confirmation(
+        &mut self,
+        status: FullChunkStatus,
+        confirmation: &StatusConfirmation,
+    ) -> Result<()>;
     fn demote_future(&mut self, status: FullChunkStatus) -> Result<()>;
     /// Enqueue the status callback in the same executor as other chunk work.
     fn enqueue_notification(&mut self, status: FullChunkStatus) -> Result<()>;
@@ -164,7 +179,7 @@ impl HolderStatus {
         ] {
             if self.applied < status && next >= status {
                 let future = callbacks.prepare_future(status)?;
-                self.pending = None;
+                self.cancel_pending(callbacks)?;
                 let sequence = self.next_sequence;
                 self.next_sequence = self.next_sequence.checked_add(1).ok_or_else(|| {
                     anyhow::anyhow!("holder status confirmation identity exhausted")
@@ -173,6 +188,7 @@ impl HolderStatus {
                     sequence,
                     status,
                     source_completed: false,
+                    confirmation_completed: false,
                 });
                 let token = StatusConfirmation {
                     owner: Arc::clone(&self.owner),
@@ -188,10 +204,26 @@ impl HolderStatus {
             }
         }
         if next < self.applied {
-            self.pending = None;
+            self.cancel_pending(callbacks)?;
             callbacks.notify_immediately(next)?;
         }
         self.applied = next;
+        Ok(())
+    }
+
+    fn cancel_pending<C: HolderStatusCallbacks>(&mut self, callbacks: &mut C) -> Result<()> {
+        let Some(pending) = self.pending.take() else {
+            return Ok(());
+        };
+        if !pending.confirmation_completed {
+            callbacks.cancel_confirmation(
+                pending.status,
+                &StatusConfirmation {
+                    owner: Arc::clone(&self.owner),
+                    sequence: pending.sequence,
+                },
+            )?;
+        }
         Ok(())
     }
 
@@ -213,6 +245,7 @@ impl HolderStatus {
         }
         pending.source_completed = true;
         if completion == FutureCompletion::Available {
+            pending.confirmation_completed = true;
             callbacks.enqueue_notification(pending.status)?;
         }
         Ok(true)

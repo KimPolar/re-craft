@@ -212,6 +212,19 @@ fn accessible_completion_drives_the_holder_confirmation() -> Result<()> {
             self.token = Some(token);
             Ok(self.accessible.observation())
         }
+        fn cancel_confirmation(
+            &mut self,
+            _: FullChunkStatus,
+            token: &StatusConfirmation,
+        ) -> Result<()> {
+            assert!(
+                self.token
+                    .as_ref()
+                    .is_some_and(|current| current.same_confirmation(token))
+            );
+            self.token = None;
+            Ok(())
+        }
         fn demote_future(&mut self, status: FullChunkStatus) -> Result<()> {
             assert_eq!(status, FullChunkStatus::Full);
             self.accessible.cancel();

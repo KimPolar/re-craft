@@ -14,7 +14,32 @@ fn single_holder(level: u8) -> Result<(LoadingHolders, HolderIdentity, ChunkPos)
         })?
         .context("holder was not created")?;
     holders.update_highest_allowed_status(identity)?;
+    populate_neighborhood(&mut holders, position, 11)?;
     Ok((holders, identity, position))
+}
+
+fn populate_neighborhood(
+    holders: &mut LoadingHolders,
+    center: ChunkPos,
+    radius: i32,
+) -> Result<()> {
+    for x in center.x - radius..=center.x + radius {
+        for z in center.z - radius..=center.z + radius {
+            let position = ChunkPos { x, z };
+            if holders.holders.contains_key(&position) {
+                continue;
+            }
+            let identity = holders
+                .schedule(LoadingLevelChange {
+                    position,
+                    previous: unloaded_level(),
+                    level: unloaded_level() - 1,
+                })?
+                .context("neighbor holder was not created")?;
+            holders.update_highest_allowed_status(identity)?;
+        }
+    }
+    Ok(())
 }
 
 fn change_level(
@@ -243,6 +268,7 @@ fn accessible_future_waits_for_real_holder_stage_results() -> Result<()> {
             .context("accessible holder missing")?;
         holders.update_highest_allowed_status(identity)?;
     }
+    populate_neighborhood(&mut holders, center, 12)?;
     let accessible = AccessibleRequestId(91);
     holders.start_accessible(accessible, center)?;
     assert_eq!(
@@ -287,6 +313,7 @@ fn accessible_future_rejects_unverified_legacy_full_without_starting_neighbors()
             .context("accessible holder missing")?;
         holders.update_highest_allowed_status(identity)?;
     }
+    populate_neighborhood(&mut holders, center, 12)?;
     holders.request_generation_stage(center, GenerationStage::Full)?;
     let read = holders
         .next_generation_request()
@@ -296,6 +323,33 @@ fn accessible_future_rejects_unverified_legacy_full_without_starting_neighbors()
     assert!(holders.start_accessible(accessible, center).is_err());
     assert_eq!(holders.preparations.accessible_state(accessible), None);
     assert!(holders.next_generation_work().is_none());
+    Ok(())
+}
+
+#[test]
+fn accessible_future_rejects_a_missing_task_neighborhood_before_scheduling() -> Result<()> {
+    let center = ChunkPos { x: 0, z: 0 };
+    let mut holders = LoadingHolders::new()?;
+    for (position, _) in accessible_dependencies(center) {
+        let level = if position == center { 33 } else { 34 };
+        let identity = holders
+            .schedule(LoadingLevelChange {
+                position,
+                previous: unloaded_level(),
+                level,
+            })?
+            .context("accessible holder missing")?;
+        holders.update_highest_allowed_status(identity)?;
+    }
+    let request = AccessibleRequestId(93);
+    assert!(holders.start_accessible(request, center).is_err());
+    assert_eq!(holders.preparations.accessible_state(request), None);
+    assert!(holders.requests.is_empty());
+    assert!(holders.holders.values().all(|holder| {
+        !holder.staged_generation
+            && holder.generation_task.is_none()
+            && holder.generation_claim.is_none()
+    }));
     Ok(())
 }
 
@@ -540,5 +594,397 @@ fn a_started_stage_can_retry_an_invalid_result_without_losing_ownership() -> Res
             .finish_generation_stage(&empty, GenerationFutureResult::ProtoChunk)
             .is_err()
     );
+    Ok(())
+}
+
+fn claim_count(holders: &LoadingHolders, position: ChunkPos) -> usize {
+    holders.holders[&position]
+        .generation_claim
+        .as_ref()
+        .map_or(0, |claim| Arc::strong_count(claim) - 1)
+}
+
+fn claim_trace() -> Result<Vec<String>> {
+    let mut rows = Vec::new();
+    for target in GenerationStage::ALL {
+        let (mut holders, _, center) = single_holder(33)?;
+        holders.enable_staged_generation(center)?;
+        holders.request_generation_stage(center, target)?;
+        let Some(GenerationRequest::Stage(task)) = holders.next_generation_work() else {
+            anyhow::bail!("stage task missing")
+        };
+        let first = ChunkPos {
+            x: task.neighborhood.min_x,
+            z: task.neighborhood.min_z,
+        };
+        let last = ChunkPos {
+            x: first.x + task.neighborhood.width as i32 - 1,
+            z: first.z + task.neighborhood.width as i32 - 1,
+        };
+        let count = task.neighborhood.holders.len();
+        let claimed = task
+            .neighborhood
+            .holders
+            .iter()
+            .all(|claim| Arc::strong_count(claim) == 2);
+        holders.finish_stage_generation(task)?;
+        let released = target
+            .generation_layer_positions(GenerationStage::Empty, center)?
+            .all(|position| claim_count(&holders, position) == 0);
+        rows.push(format!(
+            "{}|{count}|{},{}|{},{}|{claimed}|{released}",
+            target.id(),
+            first.x,
+            first.z,
+            last.x,
+            last.z
+        ));
+    }
+
+    let (mut holders, _, left) = single_holder(33)?;
+    let right = ChunkPos { x: 1, z: 0 };
+    let identity = holders.holders[&right].identity;
+    change_level(&mut holders, identity, right, unloaded_level() - 1, 33)?;
+    populate_neighborhood(&mut holders, right, 11)?;
+    for position in [left, right] {
+        holders.enable_staged_generation(position)?;
+        holders.request_generation_stage(position, GenerationStage::Full)?;
+    }
+    let Some(GenerationRequest::Stage(left_task)) = holders.next_generation_work() else {
+        anyhow::bail!("left task missing")
+    };
+    let Some(GenerationRequest::Stage(right_task)) = holders.next_generation_work() else {
+        anyhow::bail!("right task missing")
+    };
+    let before = [
+        claim_count(&holders, left),
+        claim_count(&holders, ChunkPos { x: -11, z: 0 }),
+        claim_count(&holders, ChunkPos { x: 12, z: 0 }),
+    ];
+    holders.finish_stage_generation(left_task)?;
+    let after_left = [
+        claim_count(&holders, left),
+        claim_count(&holders, ChunkPos { x: -11, z: 0 }),
+        claim_count(&holders, ChunkPos { x: 12, z: 0 }),
+    ];
+    holders.finish_stage_generation(right_task)?;
+    rows.push(format!(
+        "overlap|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        holders.holders.len(),
+        before[0],
+        before[1],
+        before[2],
+        after_left[0],
+        after_left[1],
+        after_left[2],
+        claim_count(&holders, left),
+        claim_count(&holders, ChunkPos { x: 12, z: 0 }),
+    ));
+    Ok(rows)
+}
+
+#[test]
+fn stage_tasks_retain_overlapping_holder_neighborhoods() -> Result<()> {
+    let trace = claim_trace()?;
+    assert!(
+        trace
+            .iter()
+            .any(|row| row == "minecraft:empty|1|0,0|0,0|true|true")
+    );
+    assert!(
+        trace
+            .iter()
+            .any(|row| row == "minecraft:full|529|-11,-11|11,11|true|true")
+    );
+    assert!(trace.iter().any(|row| row == "overlap|552|2|1|1|1|0|1|0|0"));
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn stage_task_neighborhood_claims_match_java() -> Result<()> {
+    let expected = crate::worldgen::postprocessing_java_results(
+        "GenerationTaskClaimOracle",
+        include_str!("../tests/java/GenerationTaskClaimOracle.java"),
+        &[],
+    );
+    assert_eq!(claim_trace()?, expected);
+    Ok(())
+}
+
+#[test]
+fn cancelled_task_retains_the_neighborhood_until_its_started_stage_finishes() -> Result<()> {
+    let (mut holders, identity, center) = single_holder(33)?;
+    holders.request_generation_stage(center, GenerationStage::InitializeLight)?;
+    let Some(GenerationRequest::Stage(task)) = holders.next_generation_work() else {
+        anyhow::bail!("stage task missing")
+    };
+    let Some(GenerationStep::Started(started)) =
+        holders.begin_claimed_generation_stage(&task, center, GenerationStage::Empty)?
+    else {
+        anyhow::bail!("EMPTY stage did not start")
+    };
+    let far = ChunkPos { x: 10, z: 10 };
+    let far_identity = holders.holders[&far].identity;
+    change_level(
+        &mut holders,
+        far_identity,
+        far,
+        unloaded_level() - 1,
+        unloaded_level(),
+    )?;
+    assert!(holders.retire_unloaded_holder(far).is_err());
+    change_level(&mut holders, identity, center, 33, unloaded_level())?;
+    assert!(task.is_cancelled());
+    assert!(
+        holders
+            .begin_claimed_generation_stage(&task, center, GenerationStage::Empty)
+            .is_err()
+    );
+    holders.finish_stage_generation(task)?;
+    assert_eq!(claim_count(&holders, far), 1);
+    assert!(holders.retire_unloaded_holder(far).is_err());
+    holders.finish_generation_stage(&started, GenerationFutureResult::ProtoChunk)?;
+    assert_eq!(claim_count(&holders, far), 0);
+    assert!(holders.retire_unloaded_holder(far)?);
+    Ok(())
+}
+
+#[test]
+fn missing_stage_neighbors_do_not_cancel_a_legacy_full_read() -> Result<()> {
+    let mut holders = LoadingHolders::new()?;
+    let center = ChunkPos { x: 0, z: 0 };
+    let identity = holders
+        .schedule(LoadingLevelChange {
+            position: center,
+            previous: unloaded_level(),
+            level: 33,
+        })?
+        .context("holder missing")?;
+    holders.update_highest_allowed_status(identity)?;
+    holders.request_generation_stage(center, GenerationStage::Full)?;
+    let read = holders
+        .next_generation_request()
+        .context("FULL read missing")?;
+    let permit = read.read_permit();
+    assert!(
+        holders
+            .begin_generation_stage(center, GenerationStage::Empty)
+            .is_err()
+    );
+    assert!(permit.is_active());
+    assert!(holders.generation_request_needed(&read)?);
+    assert!(!holders.holders[&center].staged_generation);
+    assert!(holders.complete_full_generation(read)?);
+    Ok(())
+}
+
+#[test]
+fn cancelled_queued_task_releases_its_neighborhood_on_dispatch() -> Result<()> {
+    let (mut holders, identity, center) = single_holder(33)?;
+    holders.request_generation_stage(center, GenerationStage::InitializeLight)?;
+    let far = ChunkPos { x: 10, z: 10 };
+    assert_eq!(claim_count(&holders, far), 1);
+    change_level(&mut holders, identity, center, 33, unloaded_level())?;
+    assert_eq!(claim_count(&holders, far), 1);
+    assert!(holders.next_generation_work().is_none());
+    assert_eq!(claim_count(&holders, far), 0);
+    Ok(())
+}
+
+fn shared_layer_trace(demote: bool) -> Result<String> {
+    let (mut holders, identity, center) = single_holder(33)?;
+    let requested = holders
+        .request_generation_stage(center, GenerationStage::Empty)?
+        .context("EMPTY future missing")?;
+    let Some(GenerationRequest::Stage(first)) = holders.next_generation_work() else {
+        anyhow::bail!("first stage task missing")
+    };
+    let Some(GenerationStep::Started(started)) =
+        holders.begin_claimed_generation_stage(&first, center, GenerationStage::Empty)?
+    else {
+        anyhow::bail!("first task did not start EMPTY")
+    };
+    holders.request_generation_stage(center, GenerationStage::StructureStarts)?;
+    assert!(first.is_cancelled());
+    let Some(GenerationRequest::Stage(second)) = holders.next_generation_work() else {
+        anyhow::bail!("second stage task missing")
+    };
+    let Some(GenerationStep::Existing(shared)) =
+        holders.begin_claimed_generation_stage(&second, center, GenerationStage::Empty)?
+    else {
+        anyhow::bail!("second task did not share EMPTY")
+    };
+    assert_eq!(shared.id, requested.id);
+    assert_eq!(shared.result, None);
+    if demote {
+        change_level(&mut holders, identity, center, 33, unloaded_level())?;
+    } else {
+        holders.holders[&center]
+            .generation_task
+            .as_ref()
+            .context("second task is not current")?
+            .read_cancelled
+            .store(true, Ordering::Release);
+    }
+    let first_done =
+        holders.holders[&center].started_stages & stage_bit(GenerationStage::Empty) == 0;
+    let second_done = !holders.generation_waits.contains_key(&shared.id.0);
+    let mut second = Some(second);
+    let second_stopped = if second_done {
+        holders.finish_stage_generation(second.take().expect("second task exists"))?;
+        true
+    } else {
+        false
+    };
+    let after_second = claim_count(&holders, center);
+    let first_waiting =
+        holders.holders[&center].started_stages & stage_bit(GenerationStage::Empty) != 0;
+    holders.finish_generation_stage(&started, GenerationFutureResult::ProtoChunk)?;
+    if let Some(second) = second {
+        holders.finish_stage_generation(second)?;
+    }
+    let after_second_finished = claim_count(&holders, center);
+    holders.finish_stage_generation(first)?;
+    let remaining = claim_count(&holders, center);
+    Ok(format!(
+        "{}|1|true|{first_done}|{second_done}|{second_stopped}|{after_second}|{first_waiting}|true|{after_second_finished}|true|{remaining}",
+        if demote { "demote" } else { "cancel" }
+    ))
+}
+
+#[test]
+fn shared_layer_waits_release_when_the_actual_future_completes() -> Result<()> {
+    assert_eq!(
+        shared_layer_trace(false)?,
+        "cancel|1|true|false|false|false|2|true|true|1|true|0"
+    );
+    assert_eq!(
+        shared_layer_trace(true)?,
+        "demote|1|true|false|true|true|1|true|true|1|true|0"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn shared_layer_waits_match_java_task_cancellation_and_demotion() -> Result<()> {
+    let expected = crate::worldgen::postprocessing_java_results(
+        "GenerationTaskLayerOracle",
+        include_str!("../tests/java/GenerationTaskLayerOracle.java"),
+        &[],
+    );
+    assert_eq!(
+        vec![shared_layer_trace(false)?, shared_layer_trace(true)?],
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn shared_future_keeps_a_task_neighborhood_until_completion_even_if_released_early() -> Result<()> {
+    let (mut holders, _, center) = single_holder(33)?;
+    holders.request_generation_stage(center, GenerationStage::Empty)?;
+    let Some(GenerationRequest::Stage(first)) = holders.next_generation_work() else {
+        anyhow::bail!("first task missing")
+    };
+    let Some(GenerationStep::Started(started)) =
+        holders.begin_claimed_generation_stage(&first, center, GenerationStage::Empty)?
+    else {
+        anyhow::bail!("first stage did not start")
+    };
+    holders.request_generation_stage(center, GenerationStage::StructureStarts)?;
+    let Some(GenerationRequest::Stage(second)) = holders.next_generation_work() else {
+        anyhow::bail!("second task missing")
+    };
+    let Some(GenerationStep::Existing(shared)) =
+        holders.begin_claimed_generation_stage(&second, center, GenerationStage::Empty)?
+    else {
+        anyhow::bail!("second task did not share the stage")
+    };
+    assert_eq!(claim_count(&holders, center), 2);
+    holders.finish_stage_generation(second)?;
+    assert!(holders.generation_waits.contains_key(&shared.id.0));
+    assert_eq!(claim_count(&holders, center), 2);
+    holders.finish_generation_stage(&started, GenerationFutureResult::ProtoChunk)?;
+    assert!(!holders.generation_waits.contains_key(&shared.id.0));
+    assert_eq!(claim_count(&holders, center), 1);
+    holders.finish_stage_generation(first)?;
+    assert_eq!(claim_count(&holders, center), 0);
+    Ok(())
+}
+
+#[test]
+fn repromoted_shared_future_retains_its_new_task_until_late_completion() -> Result<()> {
+    let (mut holders, identity, center) = single_holder(33)?;
+    holders.request_generation_stage(center, GenerationStage::Empty)?;
+    let Some(GenerationRequest::Stage(first)) = holders.next_generation_work() else {
+        anyhow::bail!("first task missing")
+    };
+    let Some(GenerationStep::Started(started)) =
+        holders.begin_claimed_generation_stage(&first, center, GenerationStage::Empty)?
+    else {
+        anyhow::bail!("first stage did not start")
+    };
+    holders.request_generation_stage(center, GenerationStage::StructureStarts)?;
+    let Some(GenerationRequest::Stage(second)) = holders.next_generation_work() else {
+        anyhow::bail!("second task missing")
+    };
+    let Some(GenerationStep::Existing(old)) =
+        holders.begin_claimed_generation_stage(&second, center, GenerationStage::Empty)?
+    else {
+        anyhow::bail!("old future was not shared")
+    };
+    change_level(&mut holders, identity, center, 33, unloaded_level())?;
+    assert!(!holders.generation_waits.contains_key(&old.id.0));
+    holders.finish_stage_generation(second)?;
+    change_level(&mut holders, identity, center, unloaded_level(), 33)?;
+    let replacement = holders
+        .request_generation_stage(center, GenerationStage::Empty)?
+        .context("replacement future missing")?;
+    assert_ne!(old.id, replacement.id);
+    let Some(GenerationRequest::Stage(third)) = holders.next_generation_work() else {
+        anyhow::bail!("replacement task missing")
+    };
+    let Some(GenerationStep::Existing(waiting)) =
+        holders.begin_claimed_generation_stage(&third, center, GenerationStage::Empty)?
+    else {
+        anyhow::bail!("replacement future was not shared")
+    };
+    assert_eq!(waiting.id, replacement.id);
+    holders.finish_stage_generation(third)?;
+    assert!(holders.generation_waits.contains_key(&replacement.id.0));
+    assert_eq!(claim_count(&holders, center), 2);
+    holders.finish_generation_stage(&started, GenerationFutureResult::ProtoChunk)?;
+    assert!(!holders.generation_waits.contains_key(&replacement.id.0));
+    assert_eq!(claim_count(&holders, center), 1);
+    holders.finish_stage_generation(first)?;
+    assert_eq!(claim_count(&holders, center), 0);
+    Ok(())
+}
+
+#[test]
+fn claimed_stage_rejects_foreign_and_outside_holders() -> Result<()> {
+    let (mut holders, _, center) = single_holder(33)?;
+    holders.request_generation_stage(center, GenerationStage::Empty)?;
+    let Some(GenerationRequest::Stage(task)) = holders.next_generation_work() else {
+        anyhow::bail!("task missing")
+    };
+    let outside = ChunkPos { x: 1, z: 0 };
+    assert!(
+        holders
+            .begin_claimed_generation_stage(&task, outside, GenerationStage::Empty)
+            .is_err()
+    );
+    let (mut foreign, _, _) = single_holder(33)?;
+    assert!(
+        foreign
+            .begin_claimed_generation_stage(&task, center, GenerationStage::Empty)
+            .is_err()
+    );
+    assert_eq!(holders.holders[&outside].started_stages, 0);
+    holders.finish_stage_generation(task)?;
     Ok(())
 }

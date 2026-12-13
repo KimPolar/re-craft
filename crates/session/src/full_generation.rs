@@ -138,6 +138,16 @@ impl FullGenerationHolder {
         self.started_work.is_some_and(|started| stage <= started)
     }
 
+    pub(crate) fn stage_pending_or_missing(&self, stage: GenerationStage) -> bool {
+        if stage == GenerationStage::Full {
+            return self.full.is_none_or(|future| future.result.is_none());
+        }
+        self.stages
+            .as_ref()
+            .and_then(|slots| slots[stage as usize])
+            .is_none_or(|future| future.result.is_none())
+    }
+
     pub(crate) fn stage_succeeded(&self, stage: GenerationStage) -> bool {
         if stage == GenerationStage::Full {
             return self

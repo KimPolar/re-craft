@@ -40,6 +40,8 @@ struct Holder {
     generation_task: Option<GenerationTask>,
     staged_generation: bool,
     started_stages: u16,
+    generation_claim: Option<Arc<()>>,
+    running_stage_claim: Option<Arc<GenerationNeighborhood>>,
 }
 
 fn stage_bit(stage: GenerationStage) -> u16 {
@@ -90,6 +92,36 @@ pub struct StageGenerationRequest {
     task: u64,
     target: GenerationStage,
     cancelled: Arc<AtomicBool>,
+    neighborhood: Arc<GenerationNeighborhood>,
+}
+
+/// The markers are held for the lifetime of one Java generation task. A
+/// started stage can retain the same neighborhood after task cancellation.
+struct GenerationNeighborhood {
+    min_x: i32,
+    min_z: i32,
+    width: usize,
+    holders: Box<[Arc<()>]>,
+}
+
+impl GenerationNeighborhood {
+    fn contains(&self, position: ChunkPos, holder: &Holder) -> bool {
+        let x = i64::from(position.x) - i64::from(self.min_x);
+        let z = i64::from(position.z) - i64::from(self.min_z);
+        let Ok(x) = usize::try_from(x) else {
+            return false;
+        };
+        let Ok(z) = usize::try_from(z) else {
+            return false;
+        };
+        if x >= self.width || z >= self.width {
+            return false;
+        }
+        holder
+            .generation_claim
+            .as_ref()
+            .is_some_and(|claim| Arc::ptr_eq(claim, &self.holders[x * self.width + z]))
+    }
 }
 
 pub enum GenerationRequest {
@@ -182,6 +214,9 @@ pub struct LoadingHolders {
     preparations: TickingPreparations,
     links: EntityLoadingLinks,
     requests: VecDeque<GenerationRequest>,
+    /// Pending holder futures can be shared by different generation tasks.
+    /// Each subscriber retains its task neighborhood until that future ends.
+    generation_waits: BTreeMap<u64, Vec<Arc<GenerationNeighborhood>>>,
     /// Dispatched tasks cancelled by a later ticket demotion. Their owner
     /// must release them before the corresponding holder may be retired.
     retired_generation_tasks: BTreeSet<(ChunkPos, u64)>,
@@ -211,6 +246,7 @@ impl LoadingHolders {
             preparations,
             links,
             requests: VecDeque::new(),
+            generation_waits: BTreeMap::new(),
             retired_generation_tasks: BTreeSet::new(),
             retired_blocks: BTreeMap::new(),
             retired_entities: BTreeMap::new(),
@@ -525,6 +561,7 @@ impl LoadingHolders {
         holder.generation_task = None;
         if let Some((id, result)) = completion {
             self.preparations.complete_if_registered(id, result)?;
+            self.generation_waits.remove(&id.0);
         }
         Ok(true)
     }
@@ -602,6 +639,10 @@ impl LoadingHolders {
             holder.level >= unloaded_level()
                 && holder.generation_task.is_none()
                 && holder.started_stages == 0
+                && holder
+                    .generation_claim
+                    .as_ref()
+                    .is_none_or(|claim| Arc::strong_count(claim) == 1)
                 && self
                     .retired_generation_tasks
                     .range((position, u64::MIN)..=(position, u64::MAX))
@@ -635,6 +676,55 @@ impl LoadingHolders {
         Ok(position)
     }
 
+    fn validate_generation_neighborhood(
+        &self,
+        center: ChunkPos,
+        target: GenerationStage,
+    ) -> Result<()> {
+        for position in target.generation_layer_positions(GenerationStage::Empty, center)? {
+            ensure!(
+                self.holders.contains_key(&position),
+                "generation task holder is missing at {position:?}"
+            );
+        }
+        Ok(())
+    }
+
+    fn claim_generation_neighborhood(
+        &mut self,
+        center: ChunkPos,
+        target: GenerationStage,
+    ) -> Result<Arc<GenerationNeighborhood>> {
+        self.validate_generation_neighborhood(center, target)?;
+        let radius = if target == GenerationStage::Empty {
+            0
+        } else {
+            target.accumulated().len() - 1
+        };
+        let width = radius * 2 + 1;
+        let positions = target.generation_layer_positions(GenerationStage::Empty, center)?;
+        let mut holders = Vec::with_capacity(width * width);
+        let mut first = None;
+        for position in positions {
+            first.get_or_insert(position);
+            let holder = self
+                .holders
+                .get_mut(&position)
+                .expect("neighborhood validated");
+            holders.push(Arc::clone(
+                holder.generation_claim.get_or_insert_with(|| Arc::new(())),
+            ));
+        }
+        let first = first.expect("a generation neighborhood contains its center");
+        debug_assert_eq!(holders.len(), width * width);
+        Ok(Arc::new(GenerationNeighborhood {
+            min_x: first.x,
+            min_z: first.z,
+            width,
+            holders: holders.into_boxed_slice(),
+        }))
+    }
+
     /// Replace the holder's task after a higher request or ticket demotion.
     /// Java schedules the replacement before cancelling the previous task.
     fn reschedule_generation(
@@ -642,10 +732,31 @@ impl LoadingHolders {
         position: ChunkPos,
         target: Option<GenerationStage>,
     ) -> Result<()> {
-        let holder = self
+        self.reschedule_generation_with_claim(position, target, None)
+    }
+
+    fn reschedule_generation_with_claim(
+        &mut self,
+        position: ChunkPos,
+        target: Option<GenerationStage>,
+        prepared: Option<Arc<GenerationNeighborhood>>,
+    ) -> Result<()> {
+        let staged = self
             .holders
-            .get_mut(&position)
-            .context("generation holder is missing")?;
+            .get(&position)
+            .context("generation holder is missing")?
+            .staged_generation;
+        let neighborhood = match target {
+            Some(target) if target != GenerationStage::Full || staged => Some(match prepared {
+                Some(claim) => claim,
+                None => self.claim_generation_neighborhood(position, target)?,
+            }),
+            _ => {
+                ensure!(prepared.is_none(), "unexpected generation neighborhood");
+                None
+            }
+        };
+        let holder = self.holders.get_mut(&position).expect("holder was checked");
         let next = if let Some(target) = target {
             let id = self.next_task;
             self.next_task = self
@@ -668,6 +779,7 @@ impl LoadingHolders {
                     task: id,
                     target,
                     cancelled: Arc::clone(&cancelled),
+                    neighborhood: neighborhood.expect("stage neighborhood was claimed"),
                 })
             };
             self.requests.push_back(request);
@@ -699,7 +811,7 @@ impl LoadingHolders {
     fn enable_staged_generation(&mut self, position: ChunkPos) -> Result<()> {
         let holder = self
             .holders
-            .get_mut(&position)
+            .get(&position)
             .context("generation holder is missing")?;
         if holder.staged_generation {
             return Ok(());
@@ -713,9 +825,17 @@ impl LoadingHolders {
             .generation_task
             .as_ref()
             .is_some_and(|task| task.target == GenerationStage::Full);
-        holder.staged_generation = true;
+        let prepared = if replace_full {
+            Some(self.claim_generation_neighborhood(position, GenerationStage::Full)?)
+        } else {
+            None
+        };
+        self.holders
+            .get_mut(&position)
+            .expect("holder was checked")
+            .staged_generation = true;
         if replace_full {
-            self.reschedule_generation(position, Some(GenerationStage::Full))?;
+            self.reschedule_generation_with_claim(position, Some(GenerationStage::Full), prepared)?;
         }
         Ok(())
     }
@@ -762,12 +882,30 @@ impl LoadingHolders {
             let Some(holder) = self.holders.get(&position) else {
                 break;
             };
-            if holder.generation.allows(stage) && !holder.staged_generation {
+            if !holder.generation.allows(stage) {
+                continue;
+            }
+            if !holder.staged_generation {
                 ensure!(
                     holder.generation.full_result_unchecked() != Some(FullFutureResult::Full)
                         || holder.generation.stage_was_started(GenerationStage::Full),
                     "legacy FULL read has no verified generation-stage history"
                 );
+            }
+            let task = holder.generation_task.as_ref();
+            let switches_full = !holder.staged_generation
+                && task.is_some_and(|task| task.target == GenerationStage::Full);
+            let needs_task = holder.generation.stage_pending_or_missing(stage)
+                && task.is_none_or(|task| stage > task.target);
+            let target = if switches_full {
+                Some(GenerationStage::Full)
+            } else if needs_task {
+                Some(stage)
+            } else {
+                None
+            };
+            if let Some(target) = target {
+                self.validate_generation_neighborhood(position, target)?;
             }
         }
         let mut sources = [None; 9];
@@ -798,7 +936,7 @@ impl LoadingHolders {
 
     /// Acquire a stage on this exact holder. Only a real worker may finish a
     /// started token, after validating its world and generation inputs.
-    pub fn begin_generation_stage(
+    fn begin_generation_stage(
         &mut self,
         position: ChunkPos,
         stage: GenerationStage,
@@ -845,6 +983,66 @@ impl LoadingHolders {
         })))
     }
 
+    /// Start or share one stage within the exact neighborhood retained by a
+    /// dispatched task. The worker must still check its world inputs and the
+    /// layer's dependencies before doing any generation or loading.
+    pub fn begin_claimed_generation_stage(
+        &mut self,
+        request: &StageGenerationRequest,
+        position: ChunkPos,
+        stage: GenerationStage,
+    ) -> Result<Option<GenerationStep>> {
+        let center = self
+            .holders
+            .get(&request.position)
+            .context("generation task holder no longer exists")?;
+        ensure!(
+            center.generation.owns(&request.owner),
+            "generation task belongs to another holder"
+        );
+        ensure!(
+            !request.is_cancelled()
+                && center.generation_task.as_ref().is_some_and(|task| {
+                    task.matches(request.task, GenerationTaskState::Dispatched)
+                        && task.target == request.target
+                }),
+            "generation task is cancelled or no longer current"
+        );
+        ensure!(
+            stage <= request.target,
+            "stage exceeds the generation task target"
+        );
+        let holder = self
+            .holders
+            .get(&position)
+            .context("generation holder is missing")?;
+        ensure!(
+            request.neighborhood.contains(position, holder),
+            "generation holder is outside the task neighborhood"
+        );
+        if holder.generation.allows(stage) && !holder.generation.stage_was_started(stage) {
+            ensure!(
+                holder.running_stage_claim.is_none(),
+                "holder already has a running stage"
+            );
+        }
+        let step = self.begin_generation_stage(position, stage)?;
+        match &step {
+            Some(GenerationStep::Started(_)) => {
+                let holder = self.holders.get_mut(&position).expect("holder was checked");
+                holder.running_stage_claim = Some(Arc::clone(&request.neighborhood));
+            }
+            Some(GenerationStep::Existing(future)) if future.result.is_none() => {
+                self.generation_waits
+                    .entry(future.id.0)
+                    .or_default()
+                    .push(Arc::clone(&request.neighborhood));
+            }
+            _ => {}
+        }
+        Ok(step)
+    }
+
     /// Deliver a real stage result even after its task was cancelled. The
     /// token prevents a later holder at the same position accepting it.
     pub fn finish_generation_stage(
@@ -872,10 +1070,13 @@ impl LoadingHolders {
             result,
         )?;
         holder.started_stages &= !bit;
+        let running_claim = holder.running_stage_claim.take();
         if let Some(completion) = completion {
             self.preparations
                 .complete_generation_if_registered(completion.id, completion.result)?;
+            self.generation_waits.remove(&completion.id.0);
         }
+        drop(running_claim);
         self.required_full_dirty = true;
         self.ticking_ready_dirty = true;
         Ok(())
@@ -982,6 +1183,8 @@ impl DistanceUpdateDriver for LoadingHolders {
                 generation_task: None,
                 staged_generation: false,
                 started_stages: 0,
+                generation_claim: None,
+                running_stage_claim: None,
             },
         );
         self.positions.insert(id, change.position);
@@ -995,6 +1198,7 @@ impl DistanceUpdateDriver for LoadingHolders {
         let holder = self.holders.get_mut(&position).expect("scheduled holder");
         let previous = holder.generation.highest_allowed();
         let mut notification_error = None;
+        let generation_waits = &mut self.generation_waits;
         holder
             .generation
             .update_highest_allowed_status(i32::from(holder.level), |completion| {
@@ -1003,6 +1207,8 @@ impl DistanceUpdateDriver for LoadingHolders {
                     .complete_generation_if_registered(completion.id, completion.result)
                 {
                     notification_error = Some(error);
+                } else {
+                    generation_waits.remove(&completion.id.0);
                 }
             });
         let replacement = (holder.generation.highest_allowed() < previous

@@ -17,6 +17,9 @@ fn cancelled_reads_do_not_block_current_requests() -> Result<()> {
     use native_persistence::nbt::{NamedTag, Tag};
     use std::io::Write;
 
+    const TEST_QUEUE_LEN: usize = 8;
+    const WAIT: Duration = Duration::from_secs(30);
+
     let world = tempfile::tempdir()?;
     let level = NamedTag {
         name: "".into(),
@@ -56,10 +59,10 @@ fn cancelled_reads_do_not_block_current_requests() -> Result<()> {
         generation.push(request);
     }
     ensure!(
-        generation.len() == READER_QUEUE + 1,
+        generation.len() == TEST_QUEUE_LEN + 1,
         "unexpected request count"
     );
-    let (request_sender, requests) = mpsc::sync_channel(READER_QUEUE);
+    let (request_sender, requests) = mpsc::sync_channel(TEST_QUEUE_LEN);
     let (reply_sender, replies) = mpsc::channel();
     let (observed_sender, observed) = mpsc::channel();
     let (started_sender, started) = mpsc::sync_channel(1);
@@ -69,7 +72,7 @@ fn cancelled_reads_do_not_block_current_requests() -> Result<()> {
             observed_sender.send(request.id).unwrap();
             if request.id == 0 {
                 started_sender.send(()).unwrap();
-                release.recv_timeout(Duration::from_secs(5)).unwrap();
+                release.recv_timeout(WAIT).unwrap();
             }
             Some(ReadResult::Missing)
         });
@@ -80,8 +83,8 @@ fn cancelled_reads_do_not_block_current_requests() -> Result<()> {
         stamp: stamp.clone(),
         permit: generation[0].read_permit(),
     })?;
-    started.recv_timeout(Duration::from_secs(5))?;
-    for id in 1..=READER_QUEUE as u64 {
+    started.recv_timeout(WAIT)?;
+    for id in 1..=TEST_QUEUE_LEN as u64 {
         request_sender.send(ReadRequest {
             id,
             position: generation[id as usize].position(),

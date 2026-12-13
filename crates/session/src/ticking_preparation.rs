@@ -12,8 +12,13 @@ use std::{
 use anyhow::{Result, ensure};
 use native_world::loaded::ChunkPos;
 
+use crate::accessible_chunk::{GenerationFutureId, GenerationFutureResult};
+
+#[path = "accessible_preparation.rs"]
+mod accessible;
 #[path = "entity_ticking.rs"]
 mod entity;
+pub use accessible::{AccessibleListenerId, AccessibleRequestId};
 pub use entity::{
     EntityListenerId, EntityLoadingLinks, EntityRequestId, EntityTickingHolder,
     EntityTickingTransition, TickingExecutorEvent, entity_ticking_dependencies,
@@ -358,6 +363,47 @@ pub struct TickingRequestId(pub u64);
 enum FullSubscriber {
     Block(TickingRequestId),
     Entity(EntityRequestId),
+    Accessible(AccessibleRequestId),
+}
+
+fn generation_result(result: FullFutureResult) -> GenerationFutureResult {
+    match result {
+        FullFutureResult::Full => GenerationFutureResult::LevelChunk,
+        FullFutureResult::Unavailable => GenerationFutureResult::Unavailable,
+        FullFutureResult::Exceptional => GenerationFutureResult::Exceptional,
+    }
+}
+
+fn full_result(result: GenerationFutureResult) -> Option<FullFutureResult> {
+    match result {
+        GenerationFutureResult::LevelChunk => Some(FullFutureResult::Full),
+        GenerationFutureResult::Unavailable => Some(FullFutureResult::Unavailable),
+        GenerationFutureResult::Exceptional => Some(FullFutureResult::Exceptional),
+        GenerationFutureResult::ProtoChunk
+        | GenerationFutureResult::ImposterProtoChunk
+        | GenerationFutureResult::OtherChunk => None,
+    }
+}
+
+fn reconcile_full_future(
+    known: Option<Option<GenerationFutureResult>>,
+    future: &mut FullFuture,
+) -> bool {
+    let Some(known) = known else { return true };
+    match (known, future.result) {
+        (Some(expected), observed) => {
+            let Some(expected) = full_result(expected) else {
+                return false;
+            };
+            if observed.is_some_and(|observed| observed != expected) {
+                return false;
+            }
+            future.result = Some(expected);
+        }
+        (None, Some(_)) => return false,
+        (None, None) => {}
+    }
+    true
 }
 
 /// Coordinate overlapping ticking requests and the ordered main-thread queue.
@@ -365,12 +411,13 @@ enum FullSubscriber {
 #[derive(Default)]
 pub struct TickingPreparations {
     identity: Arc<()>,
-    futures: BTreeMap<FullFutureId, Option<FullFutureResult>>,
+    futures: BTreeMap<FullFutureId, Option<GenerationFutureResult>>,
     subscribers: BTreeMap<FullFutureId, Vec<FullSubscriber>>,
     requests: BTreeMap<TickingRequestId, TickingPreparation>,
     queued: VecDeque<TickingRequestId>,
     running: Option<TickingRequestId>,
     entity: Option<entity::EntityTracker>,
+    accessible: Option<Box<accessible::AccessibleTracker>>,
 }
 
 impl TickingPreparations {
@@ -389,19 +436,15 @@ impl TickingPreparations {
         let mut inconsistent = false;
         let preparation = TickingPreparation::start(center, |position| {
             let mut future = request(position)?;
-            if let Some(known) = self.futures.get(&future.id) {
-                match (*known, future.result) {
-                    (Some(expected), Some(observed)) if expected != observed => inconsistent = true,
-                    (Some(expected), None) => future.result = Some(expected),
-                    (None, Some(_)) => inconsistent = true,
-                    _ => {}
-                }
-            }
+            inconsistent |=
+                !reconcile_full_future(self.futures.get(&future.id).copied(), &mut future);
             Some(future)
         })?;
         ensure!(!inconsistent, "shared FULL future observations disagree");
         for (_, future) in preparation.dependencies() {
-            self.futures.entry(future.id).or_insert(future.result);
+            self.futures
+                .entry(future.id)
+                .or_insert(future.result.map(generation_result));
         }
         if preparation.has_queued_callback() {
             self.queued.push_back(id);
@@ -429,10 +472,21 @@ impl TickingPreparations {
     /// Deliver one FULL completion to dependent requests. CompletableFuture's
     /// dependent stack wakes later registrations first for the same future.
     pub fn complete(&mut self, id: FullFutureId, result: FullFutureResult) -> Result<bool> {
+        self.complete_generation(GenerationFutureId(id.0), generation_result(result))
+    }
+
+    /// Deliver a generation-stage completion to every dependent request in the
+    /// same order as FULL work. This includes overlapping accessible requests.
+    pub fn complete_generation(
+        &mut self,
+        id: GenerationFutureId,
+        result: GenerationFutureResult,
+    ) -> Result<bool> {
+        let id = FullFutureId(id.0);
         let state = self
             .futures
             .get_mut(&id)
-            .ok_or_else(|| anyhow::anyhow!("unknown FULL future"))?;
+            .ok_or_else(|| anyhow::anyhow!("unknown generation future"))?;
         if state.is_some() {
             return Ok(false);
         }
@@ -446,6 +500,9 @@ impl TickingPreparations {
         {
             match subscriber {
                 FullSubscriber::Block(request_id) => {
+                    let result = full_result(result).ok_or_else(|| {
+                        anyhow::anyhow!("FULL dependency returned a non-level chunk")
+                    })?;
                     let preparation = self
                         .requests
                         .get_mut(&request_id)
@@ -458,7 +515,17 @@ impl TickingPreparations {
                     }
                 }
                 FullSubscriber::Entity(request_id) => {
+                    let result = full_result(result).ok_or_else(|| {
+                        anyhow::anyhow!("FULL dependency returned a non-level chunk")
+                    })?;
                     self.complete_entity_dependency(request_id, id, result)?;
+                }
+                FullSubscriber::Accessible(request_id) => {
+                    self.complete_accessible_dependency(
+                        request_id,
+                        GenerationFutureId(id.0),
+                        result,
+                    )?;
                 }
             }
         }
@@ -473,8 +540,16 @@ impl TickingPreparations {
         id: FullFutureId,
         result: FullFutureResult,
     ) -> Result<bool> {
-        if self.futures.contains_key(&id) {
-            self.complete(id, result)
+        self.complete_generation_if_registered(GenerationFutureId(id.0), generation_result(result))
+    }
+
+    pub(crate) fn complete_generation_if_registered(
+        &mut self,
+        id: GenerationFutureId,
+        result: GenerationFutureResult,
+    ) -> Result<bool> {
+        if self.futures.contains_key(&FullFutureId(id.0)) {
+            self.complete_generation(id, result)
         } else {
             Ok(false)
         }
@@ -630,21 +705,23 @@ impl TickingPreparations {
             self.requests.values().all(|preparation| preparation
                 .dependencies()
                 .all(|(_, future)| future.id != id))
-                && self.entity_future_is_unused(id),
+                && self.entity_future_is_unused(id)
+                && self.accessible_future_is_unused(id),
             "FULL future is still used by a ticking request"
         );
         Ok(self.futures.remove(&id).is_some())
     }
 
-    /// Remove cached future identities that no active or draining block or
-    /// entity request still references. A holder retains its own completion
-    /// and can register the same future again if it is requested later.
-    pub(crate) fn prune_unused_full_futures(&mut self) {
+    /// Remove cached source identities that no active or draining request
+    /// still references. Holders retain their own results and can register a
+    /// future again later. Call after a batch of requests has been retired.
+    pub fn prune_unused_generation_futures(&mut self) {
         let mut used = BTreeSet::new();
         for request in self.requests.values() {
             used.extend(request.dependencies().map(|(_, future)| future.id));
         }
         self.collect_entity_full_futures(&mut used);
+        self.collect_accessible_futures(&mut used);
         self.futures.retain(|id, _| used.contains(id));
     }
 
@@ -656,6 +733,7 @@ impl TickingPreparations {
             }));
         }
         self.collect_entity_full_positions(&mut positions);
+        self.collect_accessible_full_positions(&mut positions);
         positions
     }
 }

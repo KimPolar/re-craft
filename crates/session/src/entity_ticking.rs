@@ -16,8 +16,9 @@ use crate::simulation_player::{
 };
 
 use super::{
-    Dependency, FullFuture, FullFutureId, FullFutureResult, FullSubscriber, TickingFutureState,
-    TickingPreparations, TickingRequestId,
+    AccessibleListenerId, Dependency, FullFuture, FullFutureId, FullFutureResult, FullSubscriber,
+    TickingFutureState, TickingPreparations, TickingRequestId, generation_result,
+    reconcile_full_future,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -31,6 +32,8 @@ pub struct EntityListenerId(pub u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TickingExecutorEvent {
     BlockQueued(TickingRequestId),
+    /// A successful accessible future has already queued this status callback.
+    AccessibleStatus(AccessibleListenerId),
     EntityListener {
         listener: EntityListenerId,
         state: TickingFutureState,
@@ -167,6 +170,14 @@ impl TickingPreparations {
         }
     }
 
+    pub(super) fn note_accessible_status(&mut self, listener: AccessibleListenerId) {
+        self.entity
+            .as_mut()
+            .expect("accessible tracking requires an executor")
+            .events
+            .push_back(TickingExecutorEvent::AccessibleStatus(listener));
+    }
+
     /// Inspect the next event without changing the shared executor order.
     pub fn peek_executor_event(&self) -> Option<TickingExecutorEvent> {
         self.entity.as_ref()?.events.front().copied()
@@ -175,10 +186,19 @@ impl TickingPreparations {
     /// Pop one observed event. Normal entity events schedule the listener on
     /// its owning executor; exceptional events only discard its registration.
     pub fn next_executor_event(&mut self) -> Option<TickingExecutorEvent> {
-        let entity = self.entity.as_mut()?;
-        let event = entity.events.pop_front()?;
-        if let TickingExecutorEvent::EntityListener { listener, .. } = event {
-            entity.claimed_listeners.remove(&listener);
+        let event = self.entity.as_mut()?.events.pop_front()?;
+        match event {
+            TickingExecutorEvent::EntityListener { listener, .. } => {
+                self.entity
+                    .as_mut()
+                    .expect("executor exists")
+                    .claimed_listeners
+                    .remove(&listener);
+            }
+            TickingExecutorEvent::AccessibleStatus(listener) => {
+                self.release_accessible_listener(listener);
+            }
+            TickingExecutorEvent::BlockQueued(_) => {}
         }
         Some(event)
     }
@@ -202,21 +222,15 @@ impl TickingPreparations {
         let mut inconsistent = false;
         let preparation = EntityPreparation::start(center, |position| {
             let mut future = request(position)?;
-            if let Some(known) = self.futures.get(&future.id) {
-                match (*known, future.result) {
-                    (Some(expected), Some(observed)) if expected != observed => inconsistent = true,
-                    (Some(expected), None) => future.result = Some(expected),
-                    (None, Some(_)) => inconsistent = true,
-                    _ => {}
-                }
-            }
+            inconsistent |=
+                !reconcile_full_future(self.futures.get(&future.id).copied(), &mut future);
             Some(future)
         })?;
         ensure!(!inconsistent, "shared FULL future observations disagree");
         for entry in &preparation.dependencies {
             self.futures
                 .entry(entry.future.id)
-                .or_insert(entry.future.result);
+                .or_insert(entry.future.result.map(generation_result));
         }
         if preparation.state == TickingFutureState::Waiting {
             let mut subscribed = [FullFutureId(0); 25];

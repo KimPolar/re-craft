@@ -172,6 +172,9 @@ impl SavedHolderRuntime {
         for _ in 0..max_steps {
             if let Some(event) = self.holders.peek_executor_event() {
                 match event {
+                    TickingExecutorEvent::AccessibleStatus(_) => {
+                        anyhow::bail!("accessible holder status is not connected to this session");
+                    }
                     TickingExecutorEvent::EntityListener { listener, state } => {
                         ensure!(
                             self.holders.next_executor_event() == Some(event),

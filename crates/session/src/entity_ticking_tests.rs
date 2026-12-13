@@ -22,6 +22,7 @@ fn event_labels(queue: &mut TickingPreparations) -> Vec<String> {
     while let Some(event) = queue.next_executor_event() {
         match event {
             TickingExecutorEvent::BlockQueued(_) => result.push("block-queued".into()),
+            TickingExecutorEvent::AccessibleStatus(_) => panic!("unexpected accessible callback"),
             TickingExecutorEvent::EntityListener { listener, state } => {
                 if state != TickingFutureState::Exceptional {
                     result.push(format!(

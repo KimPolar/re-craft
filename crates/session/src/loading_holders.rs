@@ -20,7 +20,7 @@ use crate::{
     simulation_player::{PlayerLoadingRelease, PlayerSimulation},
     ticking_preparation::{
         EntityListenerId, EntityLoadingLinks, EntityRequestId, EntityTickingHolder,
-        EntityTickingTransition, FullFuture, FullFutureId, FullFutureResult, TickingExecutorEvent,
+        EntityTickingTransition, FullFuture, FullFutureResult, TickingExecutorEvent,
         TickingFutureState, TickingHolder, TickingHolderTransition, TickingPreparations,
         TickingRequestId, entity_ticking_dependencies, ticking_dependencies,
     },
@@ -351,7 +351,7 @@ impl LoadingHolders {
         self.retired_entities
             .retain(|id, _| !matches!(self.preparations.retire_entity(*id), Ok(true) | Ok(false)));
         if before != self.retired_blocks.len() + self.retired_entities.len() {
-            self.preparations.prune_unused_full_futures();
+            self.preparations.prune_unused_generation_futures();
             self.required_full_dirty = true;
         }
     }
@@ -482,14 +482,10 @@ impl DistanceUpdateDriver for LoadingHolders {
         holder
             .generation
             .update_highest_allowed_status(i32::from(holder.level), |completion| {
-                if completion.stage != crate::worldgen::schedule::GenerationStage::Full {
-                    notification_error = Some(anyhow::anyhow!(
-                        "generation-stage completion has no holder subscriber"
-                    ));
-                } else if let Err(error) = self.preparations.complete_if_registered(
-                    FullFutureId(completion.id.0),
-                    FullFutureResult::Unavailable,
-                ) {
+                if let Err(error) = self
+                    .preparations
+                    .complete_generation_if_registered(completion.id, completion.result)
+                {
                     notification_error = Some(error);
                 }
             });

@@ -65,6 +65,7 @@ pub struct GenerationFutureCompletion {
 pub struct FullGenerationHolder {
     owner: Arc<()>,
     highest_allowed: Option<GenerationStage>,
+    started_work: Option<GenerationStage>,
     full: Option<FullFuture>,
     stages: Option<Box<[Option<GenerationFuture>; 9]>>,
 }
@@ -74,6 +75,7 @@ impl Default for FullGenerationHolder {
         Self {
             owner: Arc::new(()),
             highest_allowed: None,
+            started_work: None,
             full: None,
             stages: None,
         }
@@ -94,6 +96,70 @@ impl FullGenerationHolder {
         self.highest_allowed.is_some_and(|highest| stage <= highest)
     }
 
+    pub(crate) fn highest_allowed(&self) -> Option<GenerationStage> {
+        self.highest_allowed
+    }
+
+    /// Java searches the requested future slots above the latest started work,
+    /// including a completed slot, when a ticket demotion replaces a task.
+    pub(crate) fn highest_unstarted_request(&self) -> Option<GenerationStage> {
+        let highest = self.highest_allowed?;
+        GenerationStage::ALL[..=highest as usize]
+            .iter()
+            .rev()
+            .copied()
+            .find(|stage| {
+                self.started_work.is_none_or(|started| *stage > started)
+                    && if *stage == GenerationStage::Full {
+                        self.full.is_some()
+                    } else {
+                        self.stages
+                            .as_ref()
+                            .is_some_and(|slots| slots[*stage as usize].is_some())
+                    }
+            })
+    }
+
+    /// Acquire exactly the next generation stage. A stage already started by
+    /// another task is shared rather than started again.
+    pub(crate) fn acquire_stage(&mut self, stage: GenerationStage) -> Result<bool> {
+        if self.started_work == stage.previous() {
+            self.started_work = Some(stage);
+            return Ok(true);
+        }
+        ensure!(
+            self.started_work.is_some_and(|started| stage <= started),
+            "generation stage started before its predecessor"
+        );
+        Ok(false)
+    }
+
+    pub(crate) fn stage_was_started(&self, stage: GenerationStage) -> bool {
+        self.started_work.is_some_and(|started| stage <= started)
+    }
+
+    pub(crate) fn stage_succeeded(&self, stage: GenerationStage) -> bool {
+        if stage == GenerationStage::Full {
+            return self
+                .full
+                .is_some_and(|future| future.result == Some(FullFutureResult::Full));
+        }
+        self.stages
+            .as_ref()
+            .and_then(|slots| slots[stage as usize])
+            .is_some_and(|future| {
+                matches!(
+                    future.result,
+                    Some(
+                        GenerationFutureResult::LevelChunk
+                            | GenerationFutureResult::ProtoChunk
+                            | GenerationFutureResult::ImposterProtoChunk
+                            | GenerationFutureResult::OtherChunk
+                    )
+                )
+            })
+    }
+
     pub(crate) fn owns(&self, owner: &FullGenerationOwner) -> bool {
         Arc::ptr_eq(&self.owner, &owner.0)
     }
@@ -106,6 +172,10 @@ impl FullGenerationHolder {
         if !self.allows_full() {
             return None;
         }
+        self.full_result_unchecked()
+    }
+
+    pub(crate) fn full_result_unchecked(&self) -> Option<FullFutureResult> {
         self.full?.result
     }
 
@@ -312,15 +382,11 @@ impl FullGenerationHolder {
         ids: &mut FullFutureIds,
     ) -> Result<()> {
         ensure!(self.owns(owner), "conversion belongs to another holder");
-        let replacement = GenerationFuture {
-            id: GenerationFutureId(ids.allocate()?.0),
-            result: Some(GenerationFutureResult::ImposterProtoChunk),
-        };
         let stages = self
             .stages
             .as_mut()
             .context("generation stages are missing")?;
-        for slot in stages.iter_mut() {
+        for slot in stages.iter() {
             let future = slot.context("generation stage future is missing")?;
             ensure!(
                 matches!(
@@ -332,6 +398,12 @@ impl FullGenerationHolder {
                 ),
                 "generation stage did not complete with a ProtoChunk"
             );
+        }
+        let replacement = GenerationFuture {
+            id: GenerationFutureId(ids.allocate()?.0),
+            result: Some(GenerationFutureResult::ImposterProtoChunk),
+        };
+        for slot in stages.iter_mut() {
             *slot = Some(replacement);
         }
         Ok(())

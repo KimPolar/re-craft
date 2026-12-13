@@ -17,16 +17,18 @@ use anyhow::{Context, Result, ensure};
 use native_world::loaded::ChunkPos;
 
 use crate::{
+    accessible_chunk::{GenerationFuture, GenerationFutureResult, accessible_dependencies},
     distance_updates::{DistanceDriverIdentity, DistanceUpdateDriver, HolderIdentity},
     full_generation::{FullFutureIds, FullGenerationHolder, FullGenerationOwner},
     loading_chunks::{LoadingLevelChange, unloaded_level},
     simulation_player::{PlayerLoadingRelease, PlayerSimulation},
     ticking_preparation::{
-        EntityListenerId, EntityLoadingLinks, EntityRequestId, EntityTickingHolder,
-        EntityTickingTransition, FullFuture, FullFutureResult, TickingExecutorEvent,
-        TickingFutureState, TickingHolder, TickingHolderTransition, TickingPreparations,
-        TickingRequestId, entity_ticking_dependencies, ticking_dependencies,
+        AccessibleRequestId, EntityListenerId, EntityLoadingLinks, EntityRequestId,
+        EntityTickingHolder, EntityTickingTransition, FullFuture, FullFutureId, FullFutureResult,
+        TickingExecutorEvent, TickingFutureState, TickingHolder, TickingHolderTransition,
+        TickingPreparations, TickingRequestId, entity_ticking_dependencies, ticking_dependencies,
     },
+    worldgen::schedule::GenerationStage,
 };
 
 struct Holder {
@@ -36,6 +38,12 @@ struct Holder {
     block: TickingHolder,
     entity: EntityTickingHolder,
     generation_task: Option<GenerationTask>,
+    staged_generation: bool,
+    started_stages: u16,
+}
+
+fn stage_bit(stage: GenerationStage) -> u16 {
+    1 << (stage as u8)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -46,6 +54,7 @@ enum GenerationTaskState {
 
 struct GenerationTask {
     id: u64,
+    target: GenerationStage,
     state: GenerationTaskState,
     // Readers can observe task cancellation without waiting for the stream.
     read_cancelled: Arc<AtomicBool>,
@@ -71,6 +80,70 @@ pub struct FullGenerationRequest {
     owner: FullGenerationOwner,
     task: u64,
     read_permit: FullReadPermit,
+}
+
+/// A task assigned to the stage-aware generation worker. Cancellation prevents
+/// new layers, but a layer already started must still be drained.
+pub struct StageGenerationRequest {
+    position: ChunkPos,
+    owner: FullGenerationOwner,
+    task: u64,
+    target: GenerationStage,
+    cancelled: Arc<AtomicBool>,
+}
+
+pub enum GenerationRequest {
+    Full(FullGenerationRequest),
+    Stage(StageGenerationRequest),
+}
+
+impl GenerationRequest {
+    fn identity(&self) -> (ChunkPos, u64, GenerationStage) {
+        match self {
+            Self::Full(request) => (request.position, request.task, GenerationStage::Full),
+            Self::Stage(request) => (request.position, request.task, request.target),
+        }
+    }
+}
+
+impl StageGenerationRequest {
+    pub fn position(&self) -> ChunkPos {
+        self.position
+    }
+
+    pub fn target(&self) -> GenerationStage {
+        self.target
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+/// A successful stage needs a validated worker result; requesting or starting
+/// the stage does not itself make its future available.
+pub enum GenerationStep {
+    Started(StartedGenerationStage),
+    Existing(GenerationFuture),
+}
+
+/// Ownership of one started stage on one holder, even if its parent task is
+/// later cancelled or replaced. The owner must deliver the validated result.
+#[must_use]
+pub struct StartedGenerationStage {
+    position: ChunkPos,
+    owner: FullGenerationOwner,
+    stage: GenerationStage,
+}
+
+impl StartedGenerationStage {
+    pub fn position(&self) -> ChunkPos {
+        self.position
+    }
+
+    pub fn stage(&self) -> GenerationStage {
+        self.stage
+    }
 }
 
 /// A saved FULL read is needed only while this task remains current. An
@@ -108,7 +181,7 @@ pub struct LoadingHolders {
     full_ids: FullFutureIds,
     preparations: TickingPreparations,
     links: EntityLoadingLinks,
-    requests: VecDeque<FullGenerationRequest>,
+    requests: VecDeque<GenerationRequest>,
     /// Dispatched tasks cancelled by a later ticket demotion. Their owner
     /// must release them before the corresponding holder may be retired.
     retired_generation_tasks: BTreeSet<(ChunkPos, u64)>,
@@ -184,7 +257,10 @@ impl LoadingHolders {
             }),
             "FULL generation request is no longer current"
         );
-        Ok(holder.generation.allows_full())
+        Ok(!holder.staged_generation
+            && holder.generation.allows_full()
+            && holder.generation.full_result() != Some(FullFutureResult::Full)
+            && holder.started_stages & stage_bit(GenerationStage::Full) == 0)
     }
 
     /// Chunks whose FULL data is still needed by a live holder or by an older
@@ -235,29 +311,61 @@ impl LoadingHolders {
         ))
     }
 
-    /// Take one FULL request without waiting for generation or disk I/O.
-    /// A request not yet dispatched is discarded if its holder was demoted.
-    pub fn next_generation_request(&mut self) -> Option<FullGenerationRequest> {
-        while let Some(request) = self.requests.pop_front() {
-            let Some(holder) = self.holders.get_mut(&request.position) else {
+    fn take_generation_work(&mut self, full_only: bool) -> Option<GenerationRequest> {
+        loop {
+            let queued = self.requests.front()?;
+            let (position, task_id, target) = queued.identity();
+            let is_full_read = matches!(queued, GenerationRequest::Full(_));
+            let Some(holder) = self.holders.get_mut(&position) else {
+                self.requests.pop_front();
                 continue;
             };
-            if !holder
-                .generation_task
-                .as_ref()
-                .is_some_and(|task| task.matches(request.task, GenerationTaskState::Queued))
-            {
+            if !holder.generation_task.as_ref().is_some_and(|task| {
+                task.matches(task_id, GenerationTaskState::Queued) && task.target == target
+            }) {
+                self.requests.pop_front();
                 continue;
             }
-            if !holder.generation.allows_full() {
+            if !holder.generation.allows(target) {
                 holder.generation_task = None;
+                self.requests.pop_front();
                 continue;
+            }
+            if full_only
+                && is_full_read
+                && target == GenerationStage::Full
+                && (holder.generation.full_result() == Some(FullFutureResult::Full)
+                    || holder.started_stages & stage_bit(GenerationStage::Full) != 0)
+            {
+                holder.generation_task = None;
+                self.requests.pop_front();
+                continue;
+            }
+            if full_only && is_full_read && holder.staged_generation {
+                return None;
+            }
+            if full_only && !is_full_read {
+                return None;
             }
             holder.generation_task.as_mut().expect("queued task").state =
                 GenerationTaskState::Dispatched;
-            return Some(request);
+            return self.requests.pop_front();
         }
-        None
+    }
+
+    /// Take the next task in shared scheduling order. A stage-aware owner must
+    /// dispatch each variant to the matching worker and later release it.
+    pub fn next_generation_work(&mut self) -> Option<GenerationRequest> {
+        self.take_generation_work(false)
+    }
+
+    /// Take a FULL request for the existing saved reader. Earlier staged work,
+    /// including staged FULL, waits for a stage-aware worker.
+    pub fn next_generation_request(&mut self) -> Option<FullGenerationRequest> {
+        match self.take_generation_work(true)? {
+            GenerationRequest::Full(request) => Some(request),
+            GenerationRequest::Stage(_) => unreachable!("FULL-only dispatch"),
+        }
     }
 
     /// Return a current request to the worker queue, or release it if its
@@ -283,7 +391,65 @@ impl LoadingHolders {
             .filter(|task| task.matches(request.task, GenerationTaskState::Dispatched))
             .context("FULL generation request is no longer current")?;
         task.state = GenerationTaskState::Queued;
-        self.requests.push_back(request);
+        self.requests.push_back(GenerationRequest::Full(request));
+        Ok(())
+    }
+
+    /// Return a stage task for retry, or release it once cancellation is
+    /// observed and all of its already-started work has drained.
+    pub fn defer_stage_generation(&mut self, request: StageGenerationRequest) -> Result<()> {
+        let holder = self
+            .holders
+            .get_mut(&request.position)
+            .context("generation request holder no longer exists")?;
+        ensure!(
+            holder.generation.owns(&request.owner),
+            "generation request belongs to another holder"
+        );
+        if self
+            .retired_generation_tasks
+            .remove(&(request.position, request.task))
+        {
+            return Ok(());
+        }
+        let task = holder
+            .generation_task
+            .as_mut()
+            .filter(|task| {
+                task.matches(request.task, GenerationTaskState::Dispatched)
+                    && task.target == request.target
+            })
+            .context("generation request is no longer current")?;
+        task.state = GenerationTaskState::Queued;
+        self.requests.push_back(GenerationRequest::Stage(request));
+        Ok(())
+    }
+
+    /// Release a stage task after its scheduled layer has drained. Successful
+    /// stage results are delivered independently with their started tokens.
+    pub fn finish_stage_generation(&mut self, request: StageGenerationRequest) -> Result<()> {
+        let holder = self
+            .holders
+            .get_mut(&request.position)
+            .context("generation request holder no longer exists")?;
+        ensure!(
+            holder.generation.owns(&request.owner),
+            "generation request belongs to another holder"
+        );
+        if self
+            .retired_generation_tasks
+            .remove(&(request.position, request.task))
+        {
+            return Ok(());
+        }
+        ensure!(
+            holder.generation_task.as_ref().is_some_and(|task| {
+                task.matches(request.task, GenerationTaskState::Dispatched)
+                    && task.target == request.target
+            }),
+            "generation request is no longer current"
+        );
+        holder.generation_task = None;
         Ok(())
     }
 
@@ -310,7 +476,10 @@ impl LoadingHolders {
         ensure!(
             holder.generation_task.as_ref().is_some_and(|task| {
                 task.matches(request.task, GenerationTaskState::Dispatched)
-            }) && !holder.generation.allows_full(),
+            }) && (holder.staged_generation
+                || !holder.generation.allows_full()
+                || holder.generation.full_result() == Some(FullFutureResult::Full)
+                || holder.started_stages & stage_bit(GenerationStage::Full) != 0),
             "FULL generation request is current"
         );
         holder.generation_task = None;
@@ -343,6 +512,13 @@ impl LoadingHolders {
             }),
             "FULL generation request is no longer current"
         );
+        if holder.staged_generation
+            || holder.generation.full_result() == Some(FullFutureResult::Full)
+            || holder.started_stages & stage_bit(GenerationStage::Full) != 0
+        {
+            holder.generation_task = None;
+            return Ok(false);
+        }
         let completion = holder
             .generation
             .complete_full(&request.owner, &mut self.full_ids)?;
@@ -425,6 +601,7 @@ impl LoadingHolders {
         ensure!(
             holder.level >= unloaded_level()
                 && holder.generation_task.is_none()
+                && holder.started_stages == 0
                 && self
                     .retired_generation_tasks
                     .range((position, u64::MIN)..=(position, u64::MAX))
@@ -458,37 +635,306 @@ impl LoadingHolders {
         Ok(position)
     }
 
+    /// Replace the holder's task after a higher request or ticket demotion.
+    /// Java schedules the replacement before cancelling the previous task.
+    fn reschedule_generation(
+        &mut self,
+        position: ChunkPos,
+        target: Option<GenerationStage>,
+    ) -> Result<()> {
+        let holder = self
+            .holders
+            .get_mut(&position)
+            .context("generation holder is missing")?;
+        let next = if let Some(target) = target {
+            let id = self.next_task;
+            self.next_task = self
+                .next_task
+                .checked_add(1)
+                .context("generation task identity exhausted")?;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let owner = holder.generation.owner();
+            let request = if target == GenerationStage::Full && !holder.staged_generation {
+                GenerationRequest::Full(FullGenerationRequest {
+                    position,
+                    owner,
+                    task: id,
+                    read_permit: FullReadPermit(Arc::clone(&cancelled)),
+                })
+            } else {
+                GenerationRequest::Stage(StageGenerationRequest {
+                    position,
+                    owner,
+                    task: id,
+                    target,
+                    cancelled: Arc::clone(&cancelled),
+                })
+            };
+            self.requests.push_back(request);
+            Some(GenerationTask {
+                id,
+                target,
+                state: GenerationTaskState::Queued,
+                read_cancelled: cancelled,
+            })
+        } else {
+            None
+        };
+        let previous = std::mem::replace(&mut holder.generation_task, next);
+        if let Some(previous) = previous {
+            if previous.state == GenerationTaskState::Dispatched {
+                ensure!(
+                    self.retired_generation_tasks
+                        .insert((position, previous.id)),
+                    "cancelled generation task is already retired"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A raw saved FULL read cannot supply the ordering or intermediate
+    /// results required by stage-aware work. Replace an outstanding legacy
+    /// read before handing this holder to the staged worker.
+    fn enable_staged_generation(&mut self, position: ChunkPos) -> Result<()> {
+        let holder = self
+            .holders
+            .get_mut(&position)
+            .context("generation holder is missing")?;
+        if holder.staged_generation {
+            return Ok(());
+        }
+        ensure!(
+            holder.generation.full_result_unchecked() != Some(FullFutureResult::Full)
+                || holder.generation.stage_was_started(GenerationStage::Full),
+            "legacy FULL read has no verified generation-stage history"
+        );
+        let replace_full = holder
+            .generation_task
+            .as_ref()
+            .is_some_and(|task| task.target == GenerationStage::Full);
+        holder.staged_generation = true;
+        if replace_full {
+            self.reschedule_generation(position, Some(GenerationStage::Full))?;
+        }
+        Ok(())
+    }
+
+    /// Request a stage from the actual holder. Non-FULL requests activate the
+    /// stage-aware path. Missing holders stop the Java range request;
+    /// disallowed stages return the shared unavailable future.
+    pub fn request_generation_stage(
+        &mut self,
+        position: ChunkPos,
+        stage: GenerationStage,
+    ) -> Result<Option<GenerationFuture>> {
+        let Some(holder) = self.holders.get(&position) else {
+            return Ok(None);
+        };
+        if stage != GenerationStage::Full && holder.generation.allows(stage) {
+            self.enable_staged_generation(position)?;
+        }
+        let Some(holder) = self.holders.get_mut(&position) else {
+            return Ok(None);
+        };
+        let future = holder.generation.request_stage(stage, &mut self.full_ids)?;
+        let needs_task = future.result.is_none()
+            && holder
+                .generation_task
+                .as_ref()
+                .is_none_or(|task| stage > task.target);
+        if needs_task {
+            self.reschedule_generation(position, Some(stage))?;
+        }
+        self.required_full_dirty = true;
+        Ok(Some(future))
+    }
+
+    /// Prepare the accessible future from these holders' actual stage slots.
+    /// Stage work and holder visibility still need their real session owners.
+    pub fn start_accessible(&mut self, id: AccessibleRequestId, center: ChunkPos) -> Result<()> {
+        ensure!(
+            self.preparations.accessible_state(id).is_none(),
+            "accessible request identity is already registered"
+        );
+        let dependencies = accessible_dependencies(center);
+        for &(position, stage) in &dependencies {
+            let Some(holder) = self.holders.get(&position) else {
+                break;
+            };
+            if holder.generation.allows(stage) && !holder.staged_generation {
+                ensure!(
+                    holder.generation.full_result_unchecked() != Some(FullFutureResult::Full)
+                        || holder.generation.stage_was_started(GenerationStage::Full),
+                    "legacy FULL read has no verified generation-stage history"
+                );
+            }
+        }
+        let mut sources = [None; 9];
+        for (index, (position, stage)) in dependencies.into_iter().enumerate() {
+            if self
+                .holders
+                .get(&position)
+                .is_some_and(|holder| holder.generation.allows(stage))
+            {
+                self.enable_staged_generation(position)?;
+            }
+            let Some(future) = self.request_generation_stage(position, stage)? else {
+                break;
+            };
+            sources[index] = Some(future);
+        }
+        let mut index = 0;
+        self.preparations
+            .start_accessible(id, center, |position, stage| {
+                debug_assert_eq!(dependencies[index], (position, stage));
+                let result = sources[index];
+                index += 1;
+                result
+            })?;
+        self.required_full_dirty = true;
+        Ok(())
+    }
+
+    /// Acquire a stage on this exact holder. Only a real worker may finish a
+    /// started token, after validating its world and generation inputs.
+    pub fn begin_generation_stage(
+        &mut self,
+        position: ChunkPos,
+        stage: GenerationStage,
+    ) -> Result<Option<GenerationStep>> {
+        let Some(holder) = self.holders.get(&position) else {
+            return Ok(None);
+        };
+        if !holder.generation.allows(stage) {
+            let holder = self.holders.get_mut(&position).expect("holder was checked");
+            return Ok(Some(GenerationStep::Existing(
+                holder.generation.request_stage(stage, &mut self.full_ids)?,
+            )));
+        }
+        ensure!(
+            holder.generation.full_result_unchecked() != Some(FullFutureResult::Full)
+                || holder.generation.stage_was_started(stage),
+            "legacy FULL read has no verified generation-stage history"
+        );
+        if !holder.generation.stage_was_started(stage) {
+            if let Some(parent) = stage.previous() {
+                ensure!(
+                    holder.generation.stage_succeeded(parent),
+                    "generation stage parent is not complete"
+                );
+            }
+        }
+        self.enable_staged_generation(position)?;
+        let holder = self.holders.get_mut(&position).expect("holder was checked");
+        if !holder.generation.acquire_stage(stage)? {
+            return Ok(Some(GenerationStep::Existing(
+                holder.generation.request_stage(stage, &mut self.full_ids)?,
+            )));
+        }
+        let bit = stage_bit(stage);
+        ensure!(
+            holder.started_stages & bit == 0,
+            "stage already has an owner"
+        );
+        holder.started_stages |= bit;
+        Ok(Some(GenerationStep::Started(StartedGenerationStage {
+            position,
+            owner: holder.generation.owner(),
+            stage,
+        })))
+    }
+
+    /// Deliver a real stage result even after its task was cancelled. The
+    /// token prevents a later holder at the same position accepting it.
+    pub fn finish_generation_stage(
+        &mut self,
+        started: &StartedGenerationStage,
+        result: GenerationFutureResult,
+    ) -> Result<()> {
+        let holder = self
+            .holders
+            .get_mut(&started.position)
+            .context("generation holder no longer exists")?;
+        ensure!(
+            holder.generation.owns(&started.owner),
+            "generation stage belongs to another holder"
+        );
+        let bit = stage_bit(started.stage);
+        ensure!(
+            holder.started_stages & bit != 0,
+            "generation stage is not running"
+        );
+        let completion = holder.generation.complete_stage(
+            &started.owner,
+            &mut self.full_ids,
+            started.stage,
+            result,
+        )?;
+        holder.started_stages &= !bit;
+        if let Some(completion) = completion {
+            self.preparations
+                .complete_generation_if_registered(completion.id, completion.result)?;
+        }
+        self.required_full_dirty = true;
+        self.ticking_ready_dirty = true;
+        Ok(())
+    }
+
+    /// Replace prior ProtoChunk futures only after the worker actually turns
+    /// this holder's ProtoChunk into a LevelChunk. Loading an already wrapped
+    /// LevelChunk must not call this. Java performs the replacement during the
+    /// FULL stage, before that stage's future completes.
+    pub fn replace_generation_proto_chunks(
+        &mut self,
+        started: &StartedGenerationStage,
+    ) -> Result<()> {
+        ensure!(
+            started.stage == GenerationStage::Full,
+            "only a running FULL stage can convert a ProtoChunk"
+        );
+        let holder = self
+            .holders
+            .get_mut(&started.position)
+            .context("generation holder no longer exists")?;
+        ensure!(
+            holder.generation.owns(&started.owner),
+            "generation stage belongs to another holder"
+        );
+        ensure!(
+            holder.started_stages & stage_bit(GenerationStage::Full) != 0,
+            "FULL generation stage is not running"
+        );
+        holder
+            .generation
+            .replace_proto_chunks(&started.owner, &mut self.full_ids)
+    }
+
     fn full_futures(
         &mut self,
         positions: impl IntoIterator<Item = ChunkPos>,
     ) -> Result<BTreeMap<ChunkPos, FullFuture>> {
         let mut futures = BTreeMap::new();
         for position in positions {
-            let Some(holder) = self.holders.get_mut(&position) else {
+            let Some(future) = self.request_generation_stage(position, GenerationStage::Full)?
+            else {
                 // Java stops requesting the range at the first missing holder.
                 break;
             };
-            let future = holder.generation.request_full(&mut self.full_ids)?;
-            if future.result.is_none() && holder.generation_task.is_none() {
-                let task = self.next_task;
-                self.next_task = self
-                    .next_task
-                    .checked_add(1)
-                    .context("FULL generation task identity exhausted")?;
-                let cancelled = Arc::new(AtomicBool::new(false));
-                holder.generation_task = Some(GenerationTask {
-                    id: task,
-                    state: GenerationTaskState::Queued,
-                    read_cancelled: Arc::clone(&cancelled),
-                });
-                self.requests.push_back(FullGenerationRequest {
-                    position,
-                    owner: holder.generation.owner(),
-                    task,
-                    read_permit: FullReadPermit(cancelled),
-                });
-            }
-            futures.insert(position, future);
+            let result = match future.result {
+                None => None,
+                Some(GenerationFutureResult::LevelChunk) => Some(FullFutureResult::Full),
+                Some(GenerationFutureResult::Unavailable) => Some(FullFutureResult::Unavailable),
+                Some(GenerationFutureResult::Exceptional) => Some(FullFutureResult::Exceptional),
+                Some(_) => anyhow::bail!("FULL future contains a non-LevelChunk"),
+            };
+            futures.insert(
+                position,
+                FullFuture {
+                    id: FullFutureId(future.id.0),
+                    result,
+                },
+            );
         }
         Ok(futures)
     }
@@ -534,6 +980,8 @@ impl DistanceUpdateDriver for LoadingHolders {
                 block: TickingHolder::new(change.position, level, &self.preparations),
                 entity: EntityTickingHolder::new(change.position, level, &self.preparations),
                 generation_task: None,
+                staged_generation: false,
+                started_stages: 0,
             },
         );
         self.positions.insert(id, change.position);
@@ -545,7 +993,7 @@ impl DistanceUpdateDriver for LoadingHolders {
         self.required_full_dirty = true;
         self.ticking_ready_dirty = true;
         let holder = self.holders.get_mut(&position).expect("scheduled holder");
-        let was_full = holder.generation.allows_full();
+        let previous = holder.generation.highest_allowed();
         let mut notification_error = None;
         holder
             .generation
@@ -557,15 +1005,11 @@ impl DistanceUpdateDriver for LoadingHolders {
                     notification_error = Some(error);
                 }
             });
-        if was_full && !holder.generation.allows_full() {
-            if let Some(task) = holder.generation_task.take() {
-                if task.state == GenerationTaskState::Dispatched {
-                    ensure!(
-                        self.retired_generation_tasks.insert((position, task.id)),
-                        "cancelled generation task is already retired"
-                    );
-                }
-            }
+        let replacement = (holder.generation.highest_allowed() < previous
+            && holder.generation_task.is_some())
+        .then(|| holder.generation.highest_unstarted_request());
+        if let Some(target) = replacement {
+            self.reschedule_generation(position, target)?;
         }
         if let Some(error) = notification_error {
             return Err(error);
@@ -648,3 +1092,7 @@ impl DistanceUpdateDriver for LoadingHolders {
 #[cfg(test)]
 #[path = "loading_holders_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "loading_stage_tests.rs"]
+mod stage_tests;

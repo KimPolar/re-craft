@@ -420,6 +420,40 @@ fn stage_futures_preserve_holder_identity_and_completion_order() -> Result<()> {
 }
 
 #[test]
+fn incomplete_conversion_leaves_completed_stage_futures_unchanged() -> Result<()> {
+    let mut holder = FullGenerationHolder::default();
+    let mut ids = FullFutureIds::default();
+    let owner = holder.owner();
+    holder.update_highest_allowed_status(33, |_| unreachable!());
+    for stage in GenerationStage::ALL
+        .into_iter()
+        .filter(|&stage| stage != GenerationStage::Spawn && stage != GenerationStage::Full)
+    {
+        holder.complete_stage(&owner, &mut ids, stage, GenerationFutureResult::ProtoChunk)?;
+    }
+    let empty = holder.request_stage(GenerationStage::Empty, &mut ids)?;
+    assert!(holder.replace_proto_chunks(&owner, &mut ids).is_err());
+    let unchanged = holder.request_stage(GenerationStage::Empty, &mut ids)?;
+    assert_eq!(unchanged.id, empty.id);
+    assert_eq!(unchanged.result, Some(GenerationFutureResult::ProtoChunk));
+
+    holder.complete_stage(
+        &owner,
+        &mut ids,
+        GenerationStage::Spawn,
+        GenerationFutureResult::ProtoChunk,
+    )?;
+    holder.replace_proto_chunks(&owner, &mut ids)?;
+    let replaced = holder.request_stage(GenerationStage::Empty, &mut ids)?;
+    assert_ne!(replaced.id, empty.id);
+    assert_eq!(
+        replaced.result,
+        Some(GenerationFutureResult::ImposterProtoChunk)
+    );
+    Ok(())
+}
+
+#[test]
 #[cfg(target_os = "windows")]
 #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
 fn generation_stage_holder_matches_java_26_3() -> Result<()> {

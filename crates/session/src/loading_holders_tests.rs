@@ -311,7 +311,10 @@ fn cancelled_full_read_does_not_revive_after_holder_repromotion() -> Result<()> 
     let queued_permit = holders
         .requests
         .iter()
-        .find(|request| request.task == old_task)
+        .find_map(|request| match request {
+            GenerationRequest::Full(request) if request.task == old_task => Some(request),
+            _ => None,
+        })
         .context("queued request missing")?
         .read_permit();
     assert!(queued_permit.is_active());

@@ -3132,14 +3132,16 @@ fn live_callback_binds_the_actual_session_data_packs() -> Result<()> {
     let ids = provider.vanilla_block_ids()?;
     let registry = provider.vanilla_generated_block_registry()?;
     let defaults = registry.default_states();
-    let begin = |provider: &mut native_resources::packs::ResourceStack| {
+    let begin = |provider: &mut native_resources::packs::ResourceStack,
+                 ids: &BTreeSet<String>,
+                 defaults: &BTreeMap<String, BTreeMap<String, String>>| {
         SavedTickingBatch::begin_with_bound_live_session(
             provider,
             SavedPostprocessingInputs {
                 area: &area,
                 dimension: &DimensionId::parse("overworld")?,
-                defaults: &defaults,
-                block_ids: &ids,
+                defaults,
+                block_ids: ids,
                 bounds: BuildBounds {
                     min_y: 0,
                     max_y: 16,
@@ -3172,19 +3174,25 @@ fn live_callback_binds_the_actual_session_data_packs() -> Result<()> {
             .configure_snapshot_data(other, &settings)?
             .is_empty()
     );
-    assert!(begin(&mut provider).is_err());
+    assert!(begin(&mut provider, &ids, &defaults).is_err());
     let mut different_selection = settings.clone();
     different_selection
         .disabled
         .push("file/disabled.zip".into());
     provider.configure_snapshot_data(Arc::clone(packs.packs()), &different_selection)?;
-    assert!(begin(&mut provider).is_err());
+    assert!(begin(&mut provider, &ids, &defaults).is_err());
     assert!(
         provider
             .configure_snapshot_data(Arc::clone(packs.packs()), &settings)?
             .is_empty()
     );
-    let mut batch = begin(&mut provider)?;
+    let mut wrong_ids = ids.clone();
+    wrong_ids.insert("example:not_a_vanilla_block".into());
+    assert!(begin(&mut provider, &wrong_ids, &defaults).is_err());
+    let mut wrong_defaults = defaults.clone();
+    wrong_defaults.insert("example:not_a_vanilla_block".into(), BTreeMap::new());
+    assert!(begin(&mut provider, &ids, &wrong_defaults).is_err());
+    let mut batch = begin(&mut provider, &ids, &defaults)?;
     let center = ChunkPos { x: 0, z: 0 };
     let mut original = ready_future(center, &registration)?;
     let mut worker = original.fork_queued_callback()?;

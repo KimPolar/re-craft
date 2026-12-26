@@ -233,10 +233,8 @@ fn prepare(mut work: Work, cancelled: &AtomicBool) -> Result<PreparedSavedTickin
         "saved ticking data packs could not be restored: {}",
         warnings.join("; ")
     );
-    let ids = provider.vanilla_block_ids()?;
-    let defaults = provider
-        .vanilla_generated_block_registry()?
-        .default_states();
+    let ids = provider.vanilla_block_ids_shared()?;
+    let defaults = provider.vanilla_block_defaults_shared()?;
     check()?;
     let mut reader = WorldReader::open_with_session(
         &work.request.world_dir,

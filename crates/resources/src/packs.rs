@@ -1,9 +1,9 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -138,6 +138,9 @@ pub(crate) enum Pack {
 
 pub struct ResourceStack {
     base: ZipArchive<File>,
+    vanilla_block_ids: OnceLock<Arc<BTreeSet<String>>>,
+    vanilla_block_registry: Option<Arc<crate::block_registry::GeneratedBlockRegistry>>,
+    vanilla_block_defaults: Option<Arc<BTreeMap<String, BTreeMap<String, String>>>>,
     packs: Vec<Pack>,
     world_data: Option<crate::datapacks::DataPackStack>,
     world_snapshot: Option<Arc<crate::datapack_snapshot::DataPackSnapshot>>,
@@ -151,6 +154,9 @@ impl ResourceStack {
     pub fn open(minecraft_dir: &Path) -> Result<Self> {
         Ok(Self {
             base: open_verified_client(minecraft_dir)?,
+            vanilla_block_ids: OnceLock::new(),
+            vanilla_block_registry: None,
+            vanilla_block_defaults: None,
             packs: Vec::new(),
             world_data: None,
             world_snapshot: None,
@@ -328,6 +334,15 @@ impl ResourceStack {
     /// assets describe entities and are not entries in the block registry.
     /// This is intentionally read from the installed JAR at runtime.
     pub fn vanilla_block_ids(&self) -> Result<BTreeSet<String>> {
+        Ok(self.vanilla_block_ids_shared()?.as_ref().clone())
+    }
+
+    /// Share identifiers derived from this stack's verified client. User
+    /// resource and data packs cannot alter the built-in block registry.
+    pub fn vanilla_block_ids_shared(&self) -> Result<Arc<BTreeSet<String>>> {
+        if let Some(ids) = self.vanilla_block_ids.get() {
+            return Ok(Arc::clone(ids));
+        }
         let mut ids = BTreeSet::new();
         for name in self.base.file_names() {
             let Some(name) = name
@@ -343,7 +358,10 @@ impl ResourceStack {
             ids.insert(format!("{}:{}", id.namespace, id.path));
         }
         ensure!(!ids.is_empty(), "verified client has no blockstate assets");
-        Ok(ids)
+        let _ = self.vanilla_block_ids.set(Arc::new(ids));
+        Ok(Arc::clone(
+            self.vanilla_block_ids.get().expect("block IDs were set"),
+        ))
     }
 
     /// Entity type inheritance is read from the verified client itself. Packs
@@ -373,7 +391,40 @@ impl ResourceStack {
     pub fn vanilla_generated_block_registry(
         &mut self,
     ) -> Result<crate::block_registry::GeneratedBlockRegistry> {
+        if let Some(registry) = &self.vanilla_block_registry {
+            return Ok(registry.as_ref().clone());
+        }
         crate::block_registry::GeneratedBlockRegistry::load(|path| read_zip(&mut self.base, path))
+    }
+
+    /// Reuse the built-in registry only within the verified client stack
+    /// that produced it. Failed parses are not cached.
+    pub fn vanilla_generated_block_registry_shared(
+        &mut self,
+    ) -> Result<Arc<crate::block_registry::GeneratedBlockRegistry>> {
+        if let Some(registry) = &self.vanilla_block_registry {
+            return Ok(Arc::clone(registry));
+        }
+        let registry = Arc::new(crate::block_registry::GeneratedBlockRegistry::load(
+            |path| read_zip(&mut self.base, path),
+        )?);
+        self.vanilla_block_registry = Some(Arc::clone(&registry));
+        Ok(registry)
+    }
+
+    /// Default states from the same cached, verified built-in registry.
+    pub fn vanilla_block_defaults_shared(
+        &mut self,
+    ) -> Result<Arc<BTreeMap<String, BTreeMap<String, String>>>> {
+        if let Some(defaults) = &self.vanilla_block_defaults {
+            return Ok(Arc::clone(defaults));
+        }
+        let defaults = Arc::new(
+            self.vanilla_generated_block_registry_shared()?
+                .default_states(),
+        );
+        self.vanilla_block_defaults = Some(Arc::clone(&defaults));
+        Ok(defaults)
     }
 }
 
@@ -814,6 +865,103 @@ fn read_limited(reader: impl Read, asset: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stack_with_names(names: &[&str]) -> Result<ResourceStack> {
+        let file = tempfile::tempfile()?;
+        let mut writer = zip::ZipWriter::new(file);
+        for name in names {
+            writer.start_file(*name, zip::write::SimpleFileOptions::default())?;
+        }
+        Ok(ResourceStack {
+            base: ZipArchive::new(writer.finish()?)?,
+            vanilla_block_ids: OnceLock::new(),
+            vanilla_block_registry: None,
+            vanilla_block_defaults: None,
+            packs: Vec::new(),
+            world_data: None,
+            world_snapshot: None,
+            world_snapshot_selection: None,
+            enabled_world_features: BTreeSet::new(),
+        })
+    }
+
+    #[test]
+    fn cached_builtin_block_ids_ignore_packs_and_owned_copies() -> Result<()> {
+        let mut stack = stack_with_names(&[
+            "assets/minecraft/blockstates/stone.json",
+            "assets/minecraft/blockstates/item_frame.json",
+            "assets/minecraft/blockstates/nested/invalid.json",
+        ])?;
+        let ids = stack.vanilla_block_ids_shared()?;
+        assert_eq!(ids.as_ref(), &BTreeSet::from(["minecraft:stone".into()]));
+        assert!(Arc::ptr_eq(&ids, &stack.vanilla_block_ids_shared()?));
+
+        let mut owned = stack.vanilla_block_ids()?;
+        owned.clear();
+        let pack = tempfile::tempdir()?;
+        let override_path = pack.path().join("assets/minecraft/blockstates/other.json");
+        std::fs::create_dir_all(override_path.parent().unwrap())?;
+        std::fs::write(override_path, "{}")?;
+        stack.push_pack(pack.path())?;
+        assert!(Arc::ptr_eq(&ids, &stack.vanilla_block_ids_shared()?));
+        assert_eq!(stack.vanilla_block_ids()?, *ids);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_builtin_block_reads_are_not_cached() -> Result<()> {
+        let mut stack = stack_with_names(&["assets/minecraft/blockstates/INVALID.json"])?;
+        for _ in 0..2 {
+            assert!(stack.vanilla_block_ids_shared().is_err());
+            assert!(stack.vanilla_block_ids.get().is_none());
+            assert!(stack.vanilla_generated_block_registry_shared().is_err());
+            assert!(stack.vanilla_block_registry.is_none());
+            assert!(stack.vanilla_block_defaults_shared().is_err());
+            assert!(stack.vanilla_block_defaults.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed Minecraft Java Edition 26.3"]
+    fn verified_builtin_block_data_is_shared_per_client_stack() -> Result<()> {
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .map_or_else(crate::default_minecraft_dir, Ok)?;
+        let mut first = ResourceStack::open(&game)?;
+        let mut second = ResourceStack::open(&game)?;
+        let start = std::time::Instant::now();
+        let ids = first.vanilla_block_ids_shared()?;
+        let registry = first.vanilla_generated_block_registry_shared()?;
+        let defaults = first.vanilla_block_defaults_shared()?;
+        let cold = start.elapsed();
+        let start = std::time::Instant::now();
+        assert!(Arc::ptr_eq(&ids, &first.vanilla_block_ids_shared()?));
+        assert!(Arc::ptr_eq(
+            &registry,
+            &first.vanilla_generated_block_registry_shared()?
+        ));
+        assert!(Arc::ptr_eq(
+            &defaults,
+            &first.vanilla_block_defaults_shared()?
+        ));
+        let warm = start.elapsed();
+        let other_ids = second.vanilla_block_ids_shared()?;
+        let other_registry = second.vanilla_generated_block_registry_shared()?;
+        let other_defaults = second.vanilla_block_defaults_shared()?;
+        assert!(!Arc::ptr_eq(&ids, &other_ids));
+        assert!(!Arc::ptr_eq(&registry, &other_registry));
+        assert!(!Arc::ptr_eq(&defaults, &other_defaults));
+        assert_eq!(ids, other_ids);
+        assert_eq!(defaults, other_defaults);
+        assert_eq!(*defaults, registry.default_states());
+        assert_eq!(
+            *defaults,
+            first.vanilla_generated_block_registry()?.default_states()
+        );
+        eprintln!("verified block data: first parse {cold:?}; cached access {warm:?}");
+        Ok(())
+    }
 
     #[test]
     fn identifiers_are_namespaced_and_cannot_escape_asset_roots() {

@@ -597,10 +597,11 @@ impl SavedTickingBatch {
             "postprocessing resources differ from the session data packs"
         );
         packs.packs().verify()?;
-        let block_ids = provider.vanilla_block_ids()?;
-        let registry = Arc::new(provider.vanilla_generated_block_registry()?);
+        let block_ids = provider.vanilla_block_ids_shared()?;
+        let registry = provider.vanilla_generated_block_registry_shared()?;
+        let defaults = provider.vanilla_block_defaults_shared()?;
         ensure!(
-            input.block_ids == &block_ids && input.defaults == &registry.default_states(),
+            input.block_ids == block_ids.as_ref() && input.defaults == defaults.as_ref(),
             "postprocessing block registry differs from the session resources"
         );
         let mut batch = Self::begin_with_live_session(

@@ -287,20 +287,7 @@ impl SavedGenerationWorker {
         session: &LoadedSession,
         budget: usize,
     ) -> Result<GenerationTaskPoll> {
-        self.validate(holders, session)?;
-        let stamp = self.stamp.clone();
-        let _lease = stamp.lock_current()?;
-        let budget = budget.min(MAX_PENDING.saturating_sub(self.pending.len()));
-        task.poll_through(
-            holders,
-            &mut WorkerView {
-                worker: self,
-                session,
-                allow_structures: false,
-            },
-            budget,
-            GenerationStage::Empty,
-        )
+        self.poll_through_saved(task, holders, session, budget, GenerationStage::Empty)
     }
 
     /// Advance saved FULL chunks through STRUCTURE_STARTS. The successful
@@ -313,9 +300,38 @@ impl SavedGenerationWorker {
         session: &LoadedSession,
         budget: usize,
     ) -> Result<GenerationTaskPoll> {
+        self.poll_through_saved(
+            task,
+            holders,
+            session,
+            budget,
+            GenerationStage::StructureStarts,
+        )
+    }
+
+    /// Pass already-saved FULL chunks through their reference, biome, terrain
+    /// and feature loading steps. Stop before the real light-engine work.
+    pub fn poll_through_saved_features(
+        &mut self,
+        task: &mut GenerationTaskRunner,
+        holders: &mut LoadingHolders,
+        session: &LoadedSession,
+        budget: usize,
+    ) -> Result<GenerationTaskPoll> {
+        self.poll_through_saved(task, holders, session, budget, GenerationStage::Features)
+    }
+
+    fn poll_through_saved(
+        &mut self,
+        task: &mut GenerationTaskRunner,
+        holders: &mut LoadingHolders,
+        session: &LoadedSession,
+        budget: usize,
+        limit: GenerationStage,
+    ) -> Result<GenerationTaskPoll> {
         self.validate(holders, session)?;
         ensure!(
-            self.structures_enabled,
+            limit == GenerationStage::Empty || self.structures_enabled,
             "saved structure loading is not configured"
         );
         let stamp = self.stamp.clone();
@@ -326,10 +342,10 @@ impl SavedGenerationWorker {
             &mut WorkerView {
                 worker: self,
                 session,
-                allow_structures: true,
+                limit,
             },
             budget,
-            GenerationStage::StructureStarts,
+            limit,
         )
     }
 
@@ -501,7 +517,7 @@ impl Drop for SavedGenerationWorker {
 struct WorkerView<'a> {
     worker: &'a mut SavedGenerationWorker,
     session: &'a LoadedSession,
-    allow_structures: bool,
+    limit: GenerationStage,
 }
 
 impl GenerationTaskWorker for WorkerView<'_> {
@@ -544,8 +560,37 @@ impl GenerationTaskWorker for WorkerView<'_> {
         started: StartedGenerationStage,
         mode: GenerationStepMode,
     ) -> std::result::Result<GenerationDispatch, GenerationDispatchError> {
+        if mode == GenerationStepMode::Loading
+            && started.stage() <= self.limit
+            && matches!(
+                started.stage(),
+                GenerationStage::StructureReferences
+                    | GenerationStage::Biomes
+                    | GenerationStage::Terrain
+                    | GenerationStage::Features
+            )
+        {
+            let present = self
+                .worker
+                .completed
+                .get(&started.position())
+                .is_some_and(|entry| entry.source.structures.is_some());
+            return if present {
+                Ok(GenerationDispatch::Complete(
+                    started,
+                    GenerationFutureResult::ImposterProtoChunk,
+                ))
+            } else {
+                Err(GenerationDispatchError {
+                    started,
+                    error: anyhow::anyhow!("saved chunk is not retained for loading"),
+                })
+            };
+        }
         let state = if mode != GenerationStepMode::Loading {
             Err(anyhow::anyhow!("saved stage requires generation"))
+        } else if started.stage() > self.limit {
+            Err(anyhow::anyhow!("saved stage exceeds the worker limit"))
         } else if self.worker.pending.len() >= MAX_PENDING {
             Err(anyhow::anyhow!("saved generation queue is full"))
         } else if self.worker.next_id == u64::MAX {
@@ -555,7 +600,7 @@ impl GenerationTaskWorker for WorkerView<'_> {
         } else {
             match started.stage() {
                 GenerationStage::Empty => Ok(PendingState::Unsent),
-                GenerationStage::StructureStarts if self.allow_structures => self
+                GenerationStage::StructureStarts => self
                     .worker
                     .completed
                     .get(&started.position())

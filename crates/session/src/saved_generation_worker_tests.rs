@@ -605,11 +605,23 @@ fn structure_task() -> Result<(
     SavedGenerationWorker,
     ResourceId,
 )> {
+    structure_task_target(GenerationStage::StructureStarts)
+}
+
+fn structure_task_target(
+    target: GenerationStage,
+) -> Result<(
+    Fixture,
+    LoadingHolders,
+    GenerationTaskRunner,
+    SavedGenerationWorker,
+    ResourceId,
+)> {
     use crate::worldgen::saved_structure_starts::{RestoredStructurePiece, RestoredStructureStart};
     use native_core::beardifier::{BoundingBox, TerrainAdjustment};
 
     let fixture = fixture(Some("minecraft:full"), true)?;
-    let (mut holders, mut task) = prepare_target(CENTER, GenerationStage::StructureStarts)?;
+    let (mut holders, mut task) = prepare_target(CENTER, target)?;
     let mut worker = start(&fixture, &holders)?;
     assert!(matches!(
         worker.poll_through_empty(&mut task, &mut holders, &fixture.session, 16)?,
@@ -649,6 +661,167 @@ fn structure_task() -> Result<(
         BTreeMap::from([(id.clone(), restored)]),
     )));
     Ok((fixture, holders, task, worker, id))
+}
+
+fn saved_loading_trace() -> Result<Vec<String>> {
+    use crate::ticking_preparation::TickingExecutorEvent;
+
+    let (fixture, mut holders, mut task, mut worker, structure) =
+        structure_task_target(GenerationStage::Features)?;
+    let source = worker
+        .completed
+        .get(&CENTER)
+        .context("saved source missing")?;
+    let document = Arc::clone(&source.source.document);
+    let starts = Arc::clone(
+        source
+            .source
+            .structures
+            .as_ref()
+            .context("saved starts missing")?,
+    );
+    let GenerationTaskPoll::Waiting {
+        stage: GenerationStage::StructureStarts,
+        ..
+    } = worker.poll_through_saved_features(&mut task, &mut holders, &fixture.session, 16)?
+    else {
+        anyhow::bail!("saved structure stage did not start")
+    };
+    assert_eq!(worker.service(&mut holders, &fixture.session, 16)?, 1);
+    let Some(TickingExecutorEvent::StructureLoad(event)) = holders.peek_executor_event() else {
+        anyhow::bail!("saved structure notification missing")
+    };
+    let stages = [
+        GenerationStage::StructureReferences,
+        GenerationStage::Biomes,
+        GenerationStage::Terrain,
+        GenerationStage::Features,
+    ];
+    let mut rows = Vec::new();
+    let mut finished = false;
+    for _ in 0..100 {
+        let outcome =
+            worker.poll_through_saved_features(&mut task, &mut holders, &fixture.session, 1)?;
+        let before = rows.len();
+        while rows.len() < stages.len()
+            && holders.generation_stage_succeeded(CENTER, stages[rows.len()])
+        {
+            let stage = stages[rows.len()];
+            let future = holders
+                .request_generation_stage(CENTER, stage)?
+                .context("stage future missing")?;
+            assert_eq!(
+                future.result,
+                Some(GenerationFutureResult::ImposterProtoChunk)
+            );
+            let source = worker
+                .completed
+                .get(&CENTER)
+                .context("saved source disappeared")?;
+            let same_document = Arc::ptr_eq(&document, &source.source.document);
+            let same_starts = Arc::ptr_eq(
+                &starts,
+                source
+                    .source
+                    .structures
+                    .as_ref()
+                    .context("saved starts disappeared")?,
+            );
+            let status = match source.source.document.value.get("Status") {
+                Some(Tag::String(status)) if status.matches("minecraft:full") => "minecraft:full",
+                _ => anyhow::bail!("saved status changed"),
+            };
+            rows.push(format!(
+                "{}|{}|{}|{}|{}",
+                stage.id(),
+                future.result.is_some(),
+                same_document,
+                status,
+                same_starts
+            ));
+        }
+        ensure!(
+            rows.len() - before <= 1,
+            "one visit completed multiple loading stages"
+        );
+        assert!(worker.pending.is_empty());
+        assert_eq!(
+            holders.peek_executor_event(),
+            Some(TickingExecutorEvent::StructureLoad(event))
+        );
+        match outcome {
+            GenerationTaskPoll::Yielded => {}
+            GenerationTaskPoll::Finished { cancelled: false } => {
+                finished = true;
+                break;
+            }
+            other => anyhow::bail!("unexpected saved loading result: {other:?}"),
+        }
+    }
+    ensure!(
+        finished && rows.len() == stages.len(),
+        "saved loading did not finish"
+    );
+    assert!(!holders.generation_stage_succeeded(CENTER, GenerationStage::InitializeLight));
+    fixture
+        .session
+        .dispatch_saved_structure_load(&mut holders, event)?;
+    assert_eq!(
+        holders
+            .preparations_mut()
+            .loaded_structures_for_test(fixture.session.generation_session_identity(), CENTER)?,
+        Some(BTreeMap::from([(structure, 4)]))
+    );
+    Ok(rows)
+}
+
+#[test]
+fn saved_full_loading_reuses_source_through_features() -> Result<()> {
+    assert_eq!(
+        saved_loading_trace()?,
+        [
+            "minecraft:structure_references|true|true|minecraft:full|true",
+            "minecraft:biomes|true|true|minecraft:full|true",
+            "minecraft:terrain|true|true|minecraft:full|true",
+            "minecraft:features|true|true|minecraft:full|true",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn saved_full_loading_steps_match_java_26_3() -> Result<()> {
+    let java = crate::worldgen::postprocessing_java_results(
+        "SavedLoadingStepsOracle",
+        include_str!("../tests/java/SavedLoadingStepsOracle.java"),
+        &[],
+    );
+    assert_eq!(saved_loading_trace()?, java);
+    Ok(())
+}
+
+#[test]
+fn saved_loading_rejects_a_stale_world_before_the_next_stage() -> Result<()> {
+    let (fixture, mut holders, mut task, mut worker, _) =
+        structure_task_target(GenerationStage::Features)?;
+    assert!(matches!(
+        worker.poll_through_saved_features(&mut task, &mut holders, &fixture.session, 16)?,
+        GenerationTaskPoll::Waiting {
+            stage: GenerationStage::StructureStarts,
+            ..
+        }
+    ));
+    worker.service(&mut holders, &fixture.session, 16)?;
+    drop(fixture.guard.acquire_write()?);
+    assert!(
+        worker
+            .poll_through_saved_features(&mut task, &mut holders, &fixture.session, 16)
+            .is_err()
+    );
+    assert!(!holders.generation_stage_succeeded(CENTER, GenerationStage::StructureReferences));
+    Ok(())
 }
 
 #[test]
@@ -1091,6 +1264,35 @@ fn saved_empty_reads_a_real_world_copy_and_uses_its_materialized_chunk() -> Resu
     }
     ensure!(compared > 0, "fixture has no saved structure starts");
     println!("compared saved structure cache for {compared} chunks");
+    loop {
+        match worker.poll_through_saved_features(&mut task, &mut holders, &session, 64)? {
+            GenerationTaskPoll::Yielded => {}
+            GenerationTaskPoll::StageBoundary {
+                next: GenerationStage::InitializeLight,
+            } => break,
+            other => anyhow::bail!("unexpected saved loading result: {other:?}"),
+        }
+    }
+    for saved_position in area.chunks.keys() {
+        let position = ChunkPos {
+            x: saved_position.x,
+            z: saved_position.z,
+        };
+        for stage in [
+            GenerationStage::StructureReferences,
+            GenerationStage::Biomes,
+            GenerationStage::Terrain,
+            GenerationStage::Features,
+        ] {
+            ensure!(
+                holders.generation_stage_succeeded(position, stage),
+                "saved loading stage did not complete"
+            );
+        }
+        assert!(!holders.generation_stage_succeeded(position, GenerationStage::InitializeLight));
+    }
+    assert!(worker.pending.is_empty());
+    assert_eq!(holders.peek_executor_event(), None);
     assert_eq!(
         holders
             .request_generation_stage(position, GenerationStage::Empty)?

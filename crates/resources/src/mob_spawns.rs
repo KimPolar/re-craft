@@ -288,7 +288,7 @@ impl MobSpawnList {
     }
 }
 
-fn category_index(category: EntityCategory) -> usize {
+pub(crate) fn category_index(category: EntityCategory) -> usize {
     match category {
         EntityCategory::Monster => 0,
         EntityCategory::Creature => 1,
@@ -301,7 +301,7 @@ fn category_index(category: EntityCategory) -> usize {
     }
 }
 
-fn spawn_category(name: &str) -> Result<EntityCategory> {
+pub(crate) fn spawn_category(name: &str) -> Result<EntityCategory> {
     Ok(match name {
         "monster" => EntityCategory::Monster,
         "creature" => EntityCategory::Creature,
@@ -415,7 +415,7 @@ fn spawn_settings_maps(
     Ok((categories, costs))
 }
 
-fn parse_spawn_list(
+pub(crate) fn parse_spawn_list(
     value: &Value,
     entity_is_misc: &mut impl FnMut(&ResourceId) -> Option<bool>,
 ) -> Result<MobSpawnList> {

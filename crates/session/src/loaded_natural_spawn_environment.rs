@@ -5,10 +5,15 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use glam::IVec3;
 use native_resources::{
-    mob_spawns::NaturalMobSpawns, natural_spawn_environment::NaturalSpawnEnvironmentRegistry,
+    entity_category::EntityCategory,
+    mob_spawns::{MobSpawnList, NaturalMobSpawns},
+    natural_spawn_environment::NaturalSpawnEnvironmentRegistry,
+    packs::ResourceId,
+    structure_spawn_overrides::StructureSpawnBounds,
 };
 
 use super::LoadedSession;
+use crate::worldgen::saved_structure_starts::RestoredStructureStart;
 
 impl LoadedSession {
     /// Bind inputs prepared from the same active world data-pack snapshot.
@@ -38,6 +43,71 @@ impl LoadedSession {
                 .find(|(clock, _)| clock.namespace == id.namespace && clock.path == id.path)
                 .map(|(_, clock)| clock.total_ticks)
         })
+    }
+
+    /// Resolve the category list for a position using complete, current starts
+    /// referenced by that position's chunk. If two different structures match,
+    /// their Java identity-map order is unknown, so the result is not guessed.
+    /// This does not load references, select an entry, or spawn an entity.
+    pub fn natural_spawn_list_for_starts<'a>(
+        &self,
+        position: IVec3,
+        category: EntityCategory,
+        starts: impl IntoIterator<Item = (&'a ResourceId, &'a RestoredStructureStart)>,
+    ) -> Result<MobSpawnList> {
+        let environment = self
+            .natural_spawn_environment
+            .as_ref()
+            .context("natural spawn environment is unavailable")?;
+        let point = position.to_array();
+        let mut selected: Option<(&ResourceId, &MobSpawnList)> = None;
+        for (structure, start) in starts {
+            let Some(override_) = environment.structure_override(structure, category)? else {
+                continue;
+            };
+            let matches = match (override_.bounds(), start) {
+                (_, RestoredStructureStart::Invalid { .. }) => false,
+                (StructureSpawnBounds::Piece, RestoredStructureStart::Present { pieces, .. }) => {
+                    let mut found = false;
+                    for piece in pieces {
+                        let bounds = piece.bounds();
+                        ensure!(
+                            (0..3).all(|axis| bounds.min[axis] <= bounds.max[axis]),
+                            "invalid structure piece bounds"
+                        );
+                        found |= (0..3).all(|axis| {
+                            (bounds.min[axis]..=bounds.max[axis]).contains(&point[axis])
+                        });
+                    }
+                    found
+                }
+                (StructureSpawnBounds::Full, _) => {
+                    start.reference_bounds(structure)?.is_some_and(|start| {
+                        (0..3).all(|axis| {
+                            (start.bounds.min[axis]..=start.bounds.max[axis]).contains(&point[axis])
+                        })
+                    })
+                }
+            };
+            if matches {
+                if let Some((previous, _)) = selected {
+                    ensure!(
+                        previous == structure,
+                        "overlapping structure spawn overrides have unknown Java order"
+                    );
+                } else {
+                    selected = Some((structure, override_.spawns()));
+                }
+            }
+        }
+        if let Some((_, list)) = selected {
+            return Ok(list.clone());
+        }
+        Ok(self
+            .natural_spawn_settings_at(position)?
+            .category(category)
+            .cloned()
+            .unwrap_or_default())
     }
 
     fn natural_spawn_biome_at(&self, position: IVec3) -> Result<&str> {

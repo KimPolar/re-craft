@@ -7,9 +7,10 @@ use serde_json::{Value, json};
 
 use crate::{
     creature_timeline::CreatureSpawnEnvironment,
-    entity_category::EntityCategoryRegistry,
+    entity_category::{EntityCategory, EntityCategoryRegistry},
     mob_spawns::{NaturalMobSpawnLayer, NaturalMobSpawns, resolve_natural_mob_spawns},
     packs::{ResourceId, ResourceProvider},
+    structure_spawn_overrides::{StructureSpawnOverride, StructureSpawnOverrides},
 };
 
 /// Dimension, biome and timeline inputs for one world's natural spawning.
@@ -19,6 +20,7 @@ pub struct NaturalSpawnEnvironmentRegistry {
     dimension: NaturalMobSpawns,
     biomes: BTreeMap<String, Option<NaturalMobSpawnLayer>>,
     categories: Arc<EntityCategoryRegistry>,
+    structure_overrides: StructureSpawnOverrides,
 }
 
 impl NaturalSpawnEnvironmentRegistry {
@@ -69,11 +71,13 @@ impl NaturalSpawnEnvironmentRegistry {
             );
         }
         ensure!(!biomes.is_empty(), "biome registry is empty");
+        let structure_overrides = StructureSpawnOverrides::load(provider, &categories)?;
         Ok(Self {
             environment,
             dimension,
             biomes,
             categories,
+            structure_overrides,
         })
     }
 
@@ -105,6 +109,16 @@ impl NaturalSpawnEnvironmentRegistry {
         }
         Ok(result)
     }
+
+    /// This only looks up the data-pack definition; callers must separately
+    /// inspect the target chunk's complete, current structure references.
+    pub fn structure_override(
+        &self,
+        structure: &ResourceId,
+        category: EntityCategory,
+    ) -> Result<Option<&StructureSpawnOverride>> {
+        self.structure_overrides.get(structure, category)
+    }
 }
 
 #[cfg(test)]
@@ -133,8 +147,11 @@ mod tests {
         }
 
         fn list_data(&mut self, folder: &str) -> Result<Vec<ResourceId>> {
-            ensure!(folder == "worldgen/biome", "unexpected registry");
-            Ok(self.biomes.clone())
+            match folder {
+                "worldgen/biome" => Ok(self.biomes.clone()),
+                "worldgen/structure" => Ok(Vec::new()),
+                _ => anyhow::bail!("unexpected registry"),
+            }
         }
     }
 

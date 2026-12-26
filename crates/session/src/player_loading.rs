@@ -9,6 +9,7 @@ use std::{
     sync::Arc,
 };
 
+use native_core::chunk_task_queue::ChunkTaskPriorityQueue;
 use native_persistence::chunk_tickets::TicketKind;
 use native_world::loaded::ChunkPos;
 
@@ -114,71 +115,6 @@ impl OrderedLongSet {
 }
 
 #[derive(Clone, Debug)]
-struct QueuedChunk {
-    previous: Option<u64>,
-    next: Option<u64>,
-    tasks: usize,
-}
-
-/// A priority bucket preserves insertion order while allowing constant-time
-/// cancellation and movement between priorities.
-#[derive(Clone, Debug, Default)]
-struct PriorityBucket {
-    nodes: HashMap<u64, QueuedChunk>,
-    first: Option<u64>,
-    last: Option<u64>,
-}
-
-impl PriorityBucket {
-    fn append(&mut self, key: u64, tasks: usize) {
-        if let Some(existing) = self.nodes.get_mut(&key) {
-            existing.tasks += tasks;
-            return;
-        }
-        if let Some(last) = self.last {
-            self.nodes.get_mut(&last).expect("last queued chunk").next = Some(key);
-        } else {
-            self.first = Some(key);
-        }
-        self.nodes.insert(
-            key,
-            QueuedChunk {
-                previous: self.last,
-                next: None,
-                tasks,
-            },
-        );
-        self.last = Some(key);
-    }
-
-    fn remove(&mut self, key: u64) -> Option<usize> {
-        let node = self.nodes.remove(&key)?;
-        if let Some(previous) = node.previous {
-            self.nodes
-                .get_mut(&previous)
-                .expect("previous queued chunk")
-                .next = node.next;
-        } else {
-            self.first = node.next;
-        }
-        if let Some(next) = node.next {
-            self.nodes
-                .get_mut(&next)
-                .expect("next queued chunk")
-                .previous = node.previous;
-        } else {
-            self.last = node.previous;
-        }
-        Some(node.tasks)
-    }
-
-    fn pop(&mut self) -> Option<(u64, usize)> {
-        let first = self.first?;
-        Some((first, self.remove(first).expect("first queued chunk")))
-    }
-}
-
-#[derive(Clone, Debug)]
 enum DispatcherTask {
     Reprioritize {
         key: u64,
@@ -242,7 +178,7 @@ pub(crate) struct PlayerLoading {
     view_distance: u8,
     queue_levels: HashMap<u64, u8>,
     commands: [VecDeque<DispatcherTask>; 4],
-    priorities: Vec<PriorityBucket>,
+    priorities: ChunkTaskPriorityQueue<()>,
     sleeping: bool,
     acquired: BTreeSet<ChunkPos>,
     main: VecDeque<MainTask>,
@@ -263,7 +199,7 @@ impl Default for PlayerLoading {
             view_distance: 0,
             queue_levels: HashMap::new(),
             commands: std::array::from_fn(|_| VecDeque::new()),
-            priorities: vec![PriorityBucket::default(); usize::from(unloaded_level()) + 1],
+            priorities: ChunkTaskPriorityQueue::new(usize::from(unloaded_level()) + 1),
             sleeping: true,
             acquired: BTreeSet::new(),
             main: VecDeque::new(),
@@ -373,11 +309,9 @@ impl PlayerLoading {
                     .get(&key)
                     .copied()
                     .unwrap_or(ABSENT_PLAYER_DISTANCE);
-                if let Some(bucket) = self.priorities.get_mut(usize::from(old))
-                    && let Some(tasks) = bucket.remove(key)
-                {
-                    self.priorities[usize::from(level)].append(key, tasks);
-                }
+                self.priorities
+                    .resort(key, usize::from(old), usize::from(level))
+                    .expect("player loading priority in range");
                 if level >= ABSENT_PLAYER_DISTANCE {
                     self.queue_levels.remove(&key);
                 } else {
@@ -385,7 +319,9 @@ impl PlayerLoading {
                 }
             }
             DispatcherTask::Submit { key, priority } => {
-                self.priorities[usize::from(priority)].append(key, 1);
+                self.priorities
+                    .submit(key, usize::from(priority), ())
+                    .expect("player loading priority in range");
                 self.wake();
             }
             DispatcherTask::Release {
@@ -393,11 +329,7 @@ impl PlayerLoading {
                 clear,
                 remove_ticket,
             } => {
-                if clear {
-                    for bucket in &mut self.priorities {
-                        bucket.remove(key);
-                    }
-                }
+                self.priorities.release(key, clear);
                 self.acquired.remove(&unpack(key));
                 self.wake();
                 if remove_ticket {
@@ -406,11 +338,13 @@ impl PlayerLoading {
             }
             DispatcherTask::Poll => {
                 let next = if self.acquired.len() < MAX_IN_FLIGHT {
-                    self.priorities.iter_mut().find_map(PriorityBucket::pop)
+                    self.priorities.pop()
                 } else {
                     None
                 };
-                if let Some((key, count)) = next {
+                if let Some(batch_tasks) = next {
+                    let key = batch_tasks.key;
+                    let count = batch_tasks.tasks.len();
                     self.acquired.insert(unpack(key));
                     let batch = self.next_batch;
                     self.next_batch = self

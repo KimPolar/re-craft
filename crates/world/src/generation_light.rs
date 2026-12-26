@@ -14,8 +14,13 @@ use std::{
     sync::Arc,
 };
 
+mod dispatcher;
 mod queued;
 mod threaded;
+pub use dispatcher::{
+    DispatchedLightTask, LightDispatchError, LightDispatchStep, LightPriority, LightPriorityLevels,
+    LightScheduleReceipt, LightTaskDispatcher, LightTaskReceipt,
+};
 pub use queued::{LightChannel, QueuedLightEvent, QueuedSectionLightTracker, StoredLightLayer};
 pub use threaded::{
     LightQueueTask, LightQueueView, THREADED_LIGHT_BATCH_SIZE, ThreadedSectionLightQueue,

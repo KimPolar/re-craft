@@ -54,15 +54,11 @@ fn snapshot(
             .collect::<Vec<_>>()
             .join(";")
     };
-    let mut queued = Vec::new();
-    for (priority, bucket) in loading.priorities.iter().enumerate() {
-        let mut current = bucket.first;
-        while let Some(key) = current {
-            let node = &bucket.nodes[&key];
-            queued.push(format!("{priority}:{}:{}", pos(key), node.tasks));
-            current = node.next;
-        }
-    }
+    let queued: Vec<_> = loading
+        .priorities
+        .iter()
+        .map(|(priority, key, tasks)| format!("{priority}:{}:{}", pos(key), tasks.len()))
+        .collect();
     let releases = loading
         .pending_releases
         .ordered()

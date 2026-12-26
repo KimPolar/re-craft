@@ -4,6 +4,7 @@ import java.nio.file.*;
 import java.util.*;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.Holder;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.attribute.*;
@@ -15,6 +16,14 @@ import net.minecraft.world.timeline.AttributeTrack;
 public class CreatureTimelineOracle {
     public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion(); Bootstrap.bootStrap();
+        var independent = EnvironmentAttributeSystem.builder();
+        independent.addTimeBasedLayer(EnvironmentAttributes.CREATURE_WORLD_GEN_SPAWN_PROBABILITY,
+            (value, tick) -> { throw new AssertionError("unrelated probability layer sampled"); });
+        int[] naturalCalls = {0};
+        independent.addTimeBasedLayer(EnvironmentAttributes.NATURAL_MOB_SPAWNS,
+            (value, tick) -> { naturalCalls[0]++; return value; });
+        independent.build().getValue(EnvironmentAttributes.NATURAL_MOB_SPAWNS, BlockPos.ZERO);
+        if (naturalCalls[0] != 1) throw new AssertionError("natural layer was not sampled");
         var cases=JsonParser.parseString(Files.readString(Path.of(args[0]))).getAsJsonArray();
         var output=new JsonArray(); int tickId=0;
         for (var item:cases) {

@@ -117,6 +117,32 @@ fn natural_spawn_environment_uses_biome_and_current_timeline() {
 }
 
 #[test]
+fn natural_spawn_does_not_sample_unrelated_probability_clock() {
+    let mut data = Data {
+        dimension: json!({"timelines":["example:test"]}),
+        timeline: json!({"clock":"example:unavailable","tracks":{
+            "gameplay/creature_world_gen_spawn_probability":{
+                "keyframes":[{"ticks":0,"value":0.5}]
+            }
+        }}),
+    };
+    let environment =
+        CreatureSpawnEnvironment::load(&mut data, "example:test", |_| Some(false)).unwrap();
+    assert!(environment.sample_layers(|_| None).is_err());
+    let mut clock_reads = 0;
+    let result = environment.resolve_natural_spawns(
+        &json!({}),
+        |_| {
+            clock_reads += 1;
+            None
+        },
+        |_| Some(false),
+    );
+    assert!(result.is_ok());
+    assert_eq!(clock_reads, 0);
+}
+
+#[test]
 #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
 fn creature_timeline_tracks_match_java() {
     let game = std::env::var_os("MINECRAFT_DIR")

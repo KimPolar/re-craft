@@ -135,7 +135,7 @@ impl CreatureSpawnEnvironment {
         clock_ticks: impl FnMut(&ResourceId) -> Option<i64>,
         entity_is_misc: impl FnMut(&ResourceId) -> Option<bool>,
     ) -> Result<NaturalMobSpawns> {
-        let layers = self.sample_layers(clock_ticks)?;
+        let layers = self.sample_natural_layers(clock_ticks)?;
         resolve_natural_mob_spawns(
             &self.dimension_attributes,
             spawn_biome,
@@ -148,11 +148,28 @@ impl CreatureSpawnEnvironment {
     /// are errors, including when another track happens to override the result.
     pub fn sample_layers(
         &self,
+        clock_ticks: impl FnMut(&ResourceId) -> Option<i64>,
+    ) -> Result<Vec<Value>> {
+        self.sample_selected_layers(clock_ticks, None)
+    }
+
+    /// Only clocks belonging to natural-spawn tracks affect this attribute.
+    pub fn sample_natural_layers(
+        &self,
+        clock_ticks: impl FnMut(&ResourceId) -> Option<i64>,
+    ) -> Result<Vec<Value>> {
+        self.sample_selected_layers(clock_ticks, Some(Kind::Spawns))
+    }
+
+    fn sample_selected_layers(
+        &self,
         mut clock_ticks: impl FnMut(&ResourceId) -> Option<i64>,
+        kind: Option<Kind>,
     ) -> Result<Vec<Value>> {
         let mut sampled_clocks = std::collections::BTreeMap::new();
         self.tracks
             .iter()
+            .filter(|track| kind.is_none_or(|kind| track.kind == kind))
             .map(|track| {
                 let ticks = match sampled_clocks.get(&track.clock) {
                     Some(&ticks) => ticks,
@@ -173,7 +190,7 @@ impl CreatureSpawnEnvironment {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum Kind {
     Spawns,
     Probability,

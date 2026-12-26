@@ -5609,7 +5609,7 @@ impl TerrainGenerator {
             classify,
             |x, y, z| {
                 let quart = biome_zoom.quart_position(IVec3::new(x, y, z));
-                Ok(neighborhood.biome_at_quart(quart)?.clone())
+                neighborhood.biome_at_quart(quart)
             },
         )
     }

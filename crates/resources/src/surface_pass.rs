@@ -1,6 +1,6 @@
 //! Apply material rules to a noise-stage chunk. Features, carvers, structures,
 //! biome generation are separate.
-use std::{collections::HashMap, sync::Arc};
+use std::{borrow::Borrow, collections::HashMap, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -223,14 +223,14 @@ fn cached_noise_kind(
 /// Apply a rule to noise-stage blocks using already sampled biome identities.
 /// `preliminary` is the chunk surface-level density in Z, X order; its volume
 /// sampling must match the noise generator. Unknown block classifications fail.
-pub fn apply_surface<P: ResourceProvider>(
+pub fn apply_surface<P: ResourceProvider, B: Borrow<ResourceId>>(
     chunk: &NoiseStageChunk,
     rule: &SurfaceRule,
     inputs: &mut SeededSurfaceInputs<'_, P>,
     preliminary: &[f32],
     sea_level: i32,
     mut classify: impl FnMut(&Value) -> Result<SurfaceBlockKind>,
-    mut biome_at: impl FnMut(i32, i32, i32) -> Result<ResourceId>,
+    mut biome_at: impl FnMut(i32, i32, i32) -> Result<B>,
 ) -> Result<SurfaceStageChunk> {
     let [chunk_x, chunk_z] = chunk.chunk_position();
     let origin_x = chunk_x.checked_mul(16).context("chunk X overflow")?;
@@ -297,6 +297,7 @@ pub fn apply_surface<P: ResourceProvider>(
             let world_z = origin_z.checked_add(z as i32).context("block Z overflow")?;
             let start = heights[column] + 1;
             let top_biome = biome_at(world_x, start, world_z)?;
+            let top_biome = top_biome.borrow();
             if top_biome.namespace == "minecraft" && top_biome.path == "eroded_badlands" {
                 if let Some(peak) = inputs.badlands_peak(world_x, world_z)? {
                     let range = column * h..(column + 1) * h;
@@ -345,7 +346,7 @@ pub fn apply_surface<P: ResourceProvider>(
             original_kinds.clear();
             original_kinds.extend_from_slice(&kinds[range.clone()]);
             scan_column(&original_kinds, min_y, |step| {
-                inputs.set_biome(biome_at(world_x, step.y, world_z)?)?;
+                inputs.set_biome_ref(biome_at(world_x, step.y, world_z)?.borrow())?;
                 let p = SurfacePosition {
                     x: world_x,
                     y: step.y,
@@ -387,7 +388,7 @@ pub fn apply_surface<P: ResourceProvider>(
                 )
             {
                 if let Some((top, bottom)) =
-                    inputs.iceberg_bounds(&top_biome, world_x, world_z, sea_level)?
+                    inputs.iceberg_bounds(top_biome, world_x, world_z, sea_level)?
                 {
                     let mut material = |name: &str| -> Result<(Arc<Value>, SurfaceBlockKind)> {
                         let value = Arc::new(json!(name));

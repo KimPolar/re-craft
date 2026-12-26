@@ -1015,6 +1015,23 @@ impl<'a, P: ResourceProvider> SeededSurfaceInputs<'a, P> {
         self.biome = Some(biome);
         Ok(())
     }
+    pub(crate) fn set_biome_ref(&mut self, biome: &ResourceId) -> Result<()> {
+        // The selected biome was already checked against this immutable registry.
+        if self.biome.as_ref() == Some(biome) {
+            return Ok(());
+        }
+        ensure!(
+            self.biomes.contains_biome(biome),
+            "selected biome is not in the active registry"
+        );
+        if let Some(current) = &mut self.biome {
+            current.namespace.clone_from(&biome.namespace);
+            current.path.clone_from(&biome.path);
+        } else {
+            self.biome = Some(biome.clone());
+        }
+        Ok(())
+    }
     pub fn set_single_position(&mut self, position: [i32; 3]) -> Result<()> {
         self.density.set_single_position(position)
     }

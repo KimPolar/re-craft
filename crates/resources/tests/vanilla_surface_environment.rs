@@ -79,6 +79,7 @@ fn seeded_context_loads_vanilla_rules_and_evaluates_biomes() {
             .set_biome(ResourceId::parse("example:missing").unwrap())
             .is_err()
     );
+    assert!(test_rule.evaluate(&p, &mut inputs).unwrap().is_none());
     drop(inputs);
     let settings = json!({"noise":{"min_y":0,"height":16},"legacy_random_source":false,
         "default_block":"minecraft:stone","default_fluid":"minecraft:water","sea_level":8,
@@ -127,6 +128,88 @@ fn seeded_context_loads_vanilla_rules_and_evaluates_biomes() {
             .iter()
             .all(|state| state.as_str() == Some("minecraft:snow_block"))
     );
+    let snowy = ResourceId::parse("minecraft:snowy_plains").unwrap();
+    let plains = ResourceId::parse("minecraft:plains").unwrap();
+    let selected_snowy = |x: i32, y: i32, z: i32| (x / 3 + y / 4 + z / 5) % 2 == 0;
+    let owned = apply_surface(
+        &chunk,
+        &test_rule,
+        &mut inputs,
+        &preliminary,
+        generator.sea_level(),
+        classify,
+        |x, y, z| {
+            Ok(if selected_snowy(x, y, z) {
+                snowy.clone()
+            } else {
+                plains.clone()
+            })
+        },
+    )
+    .unwrap();
+    drop(inputs);
+    let mut inputs = SeededSurfaceInputs::without_terrain_adjustments(
+        &mut resources,
+        &test_rule,
+        42,
+        generator.random_algorithm(),
+        [0, 0, 0],
+        [16, 16, 16],
+    )
+    .unwrap();
+    let borrowed = apply_surface(
+        &chunk,
+        &test_rule,
+        &mut inputs,
+        &preliminary,
+        generator.sea_level(),
+        classify,
+        |x, y, z| {
+            Ok(if selected_snowy(x, y, z) {
+                &snowy
+            } else {
+                &plains
+            })
+        },
+    )
+    .unwrap();
+    assert!(
+        owned
+            .states
+            .iter()
+            .any(|state| state.as_str() == Some("minecraft:snow_block"))
+    );
+    assert!(
+        owned
+            .states
+            .iter()
+            .any(|state| state.as_str() == Some("minecraft:stone"))
+    );
+    assert_eq!(borrowed.states, owned.states);
+    assert_eq!(borrowed.fluid_updates, owned.fluid_updates);
+    assert_eq!(borrowed.noise_postprocessing, owned.noise_postprocessing);
+    assert_eq!(
+        borrowed.surface_postprocessing,
+        owned.surface_postprocessing
+    );
+    let unknown = ResourceId::parse("example:missing").unwrap();
+    let mut selections = 0;
+    assert!(
+        apply_surface(
+            &chunk,
+            &test_rule,
+            &mut inputs,
+            &preliminary,
+            generator.sea_level(),
+            classify,
+            |_, _, _| {
+                selections += 1;
+                Ok(if selections <= 2 { &snowy } else { &unknown })
+            },
+        )
+        .is_err()
+    );
+    assert!(test_rule.evaluate(&p, &mut inputs).unwrap().is_some());
     assert!(
         apply_surface(
             &chunk,

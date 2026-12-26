@@ -5,7 +5,9 @@ use std::{collections::BTreeSet, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use native_world::{
     block_light::LightBounds,
-    generation_light::{QueuedLightEvent, QueuedSectionLightTracker},
+    generation_light::{
+        LightQueueTask, LightQueueView, QueuedSectionLightTracker, ThreadedSectionLightQueue,
+    },
     loaded::{BlockState, ChunkPos, World},
 };
 
@@ -88,8 +90,7 @@ impl QueuedGenerationLightEngine {
             .context("light height overflow")?;
         let bounds = LightBounds::new(self.min_y, max_y).context("unsupported light bounds")?;
         let mut saved = Vec::new();
-        let mut initialized = Vec::new();
-        let mut callbacks = Vec::new();
+        let mut initialized = Vec::with_capacity(positions.len());
         let mut sky_sources = Vec::new();
         for &position in positions {
             saved.extend(
@@ -101,7 +102,7 @@ impl QueuedGenerationLightEngine {
                 )
                 .context("saved light data is incomplete or unsupported")?,
             );
-            initialized.extend(
+            initialized.push(
                 QueuedSectionLightTracker::initialization_events(
                     world,
                     position,
@@ -118,17 +119,6 @@ impl QueuedGenerationLightEngine {
             } else {
                 None
             };
-            callbacks.push(QueuedLightEvent::Enable {
-                position,
-                enabled: true,
-                highest_source_y: sources
-                    .as_ref()
-                    .map(|heights| *heights.iter().max().expect("256 sky heights")),
-            });
-            callbacks.push(QueuedLightEvent::Retain {
-                position,
-                retain: false,
-            });
             sky_sources.push((position, sources));
         }
         let tasks = positions
@@ -157,10 +147,58 @@ impl QueuedGenerationLightEngine {
                 "saved light chunk already has observed engine state"
             );
         }
-        saved.extend(initialized);
-        tracker
-            .apply_event_drains(&[&saved, &callbacks])
-            .context("saved light batch or callbacks could not be drained")?;
+        let mut queue = ThreadedSectionLightQueue::new(tracker);
+        let mut completed = Vec::with_capacity(positions.len());
+        let mut complete = |id, _view: LightQueueView<'_>| {
+            completed.push(id);
+            Some(())
+        };
+        for event in saved {
+            queue
+                .submit(LightQueueTask::PreEvent(event), &mut complete)
+                .context("saved light task could not be delivered")?;
+        }
+        for (index, ((position, sources), events)) in
+            sky_sources.iter().zip(initialized).enumerate()
+        {
+            queue
+                .submit(LightQueueTask::PreUpdate(events), &mut complete)
+                .context("saved light initialization could not be delivered")?;
+            queue
+                .submit(
+                    LightQueueTask::PostInitialize {
+                        position: *position,
+                        is_lighted: true,
+                        highest_source_y: sources
+                            .as_ref()
+                            .map(|heights| *heights.iter().max().expect("256 sky heights")),
+                        completion: u64::try_from(index)
+                            .context("light callback index overflow")?,
+                    },
+                    &mut complete,
+                )
+                .context("saved light callback could not be delivered")?;
+        }
+        if queue.pending_tasks() != 0 {
+            queue
+                .run_update(&mut complete)
+                .context("saved light batch could not be drained")?;
+        }
+        ensure!(
+            queue.has_deferred_changes(),
+            "saved light callbacks did not run"
+        );
+        queue
+            .run_update(&mut complete)
+            .context("saved light callback changes could not be drained")?;
+        drop(complete);
+        ensure!(
+            completed.iter().copied().eq(0..positions.len() as u64),
+            "saved light callback order differs"
+        );
+        let tracker = queue
+            .try_into_tracker()
+            .map_err(|_| anyhow::anyhow!("saved light queue is not fully drained"))?;
 
         self.tracker = tracker;
         self.observed_world = Arc::clone(world);

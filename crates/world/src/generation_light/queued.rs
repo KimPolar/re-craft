@@ -426,10 +426,33 @@ impl QueuedSectionLightTracker {
     pub fn apply_event_drains(&mut self, drains: &[&[QueuedLightEvent]]) -> Option<()> {
         let mut draft = self.clone();
         for events in drains {
-            let (removed, _) = draft.apply_events_inner(events)?;
-            draft.drain(removed)?;
+            draft.apply_drain_in_place(events)?;
         }
         *self = draft;
+        Some(())
+    }
+
+    /// Apply one drain to a private draft. A failure may leave the draft
+    /// changed, so callers must discard it instead of publishing it.
+    pub(super) fn apply_drain_in_place(&mut self, events: &[QueuedLightEvent]) -> Option<()> {
+        let (removed, _) = self.apply_events_inner(events)?;
+        self.drain(removed)
+    }
+
+    /// A post-initialization callback changes only this column's enabled and
+    /// retained state. These checks also make its later deferred application
+    /// valid as long as the owning executor remains exclusive.
+    pub(super) fn validate_post_initialization(
+        &self,
+        position: ChunkPos,
+        is_lighted: bool,
+        highest_source_y: Option<i32>,
+    ) -> Option<()> {
+        self.valid_position(position, 0)?;
+        self.tracker.visible.columns.get(&position)?;
+        if is_lighted && self.enabled(LightChannel::Sky) {
+            highest_source_y?;
+        }
         Some(())
     }
 
@@ -975,6 +998,217 @@ mod tests {
         }];
         assert!(unchanged.apply_event_drains(&[&first, &invalid]).is_none());
         assert!(unchanged == before);
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    #[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
+    fn threaded_section_callbacks_match_installed_java() {
+        use crate::generation_light::{LightQueueTask, LightQueueView, ThreadedSectionLightQueue};
+        use std::{path::PathBuf, process::Command};
+
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("APPDATA").unwrap()).join(".minecraft")
+            });
+        let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+            .or_else(|| std::env::var_os("JAVA_HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap())
+                .join("AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon"))
+            .join("bin");
+        let version = game.join("versions/26.3");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(version.join("26.3.json")).unwrap()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+        for library in manifest["libraries"].as_array().unwrap() {
+            if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+                let path = game.join("libraries").join(path);
+                if path.is_file() {
+                    paths.push(path);
+                }
+            }
+        }
+        let classpath = std::env::join_paths(paths).unwrap();
+        let mut compiler = Command::new(java.join("javac.exe"));
+        compiler.arg("-cp").arg(&classpath);
+        for (name, source) in [
+            (
+                "QueuedSectionLightOracle.java",
+                include_str!("../../tests/java/QueuedSectionLightOracle.java"),
+            ),
+            (
+                "SavedLiveLightOracle.java",
+                include_str!("../../tests/java/SavedLiveLightOracle.java"),
+            ),
+            (
+                "ThreadedSectionLightOracle.java",
+                include_str!("../../tests/java/ThreadedSectionLightOracle.java"),
+            ),
+        ] {
+            let path = temp.path().join(name);
+            std::fs::write(&path, source).unwrap();
+            compiler.arg(path);
+        }
+        let compiled = compiler.output().unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let output = Command::new(java.join("java.exe"))
+            .arg("-cp")
+            .arg(classpath)
+            .arg("ThreadedSectionLightOracle")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = String::from_utf8(output.stdout).unwrap();
+        let highest: i32 = output
+            .lines()
+            .find_map(|line| line.strip_prefix("Y "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let expected_callbacks: Vec<u64> = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("CALLBACK "))
+            .map(|id| id.parse().unwrap())
+            .collect();
+        let mut lines = output
+            .lines()
+            .filter(|line| line.starts_with("H ") || line.starts_with("L "))
+            .peekable();
+        let mut callbacks = Vec::new();
+        let mut executor = ThreadedSectionLightQueue::new(fresh(true, true));
+        {
+            let mut complete = |id, view: LightQueueView<'_>| {
+                callbacks.push(id);
+                match id {
+                    101 => compare_capture(&mut lines, "before_callback", view.tracker()),
+                    103 => compare_capture(&mut lines, "after_callback", view.tracker()),
+                    104 => compare_capture(&mut lines, "during_next_callback", view.tracker()),
+                    _ => {}
+                }
+                Some(())
+            };
+            for task in [
+                LightQueueTask::PreEvent(QueuedLightEvent::Retain {
+                    position: center(),
+                    retain: true,
+                }),
+                LightQueueTask::PostNotify { completion: 101 },
+                LightQueueTask::PreEvent(queue(LightChannel::Block, 0, 1)),
+                LightQueueTask::PreEvent(queue(LightChannel::Sky, 0, 2)),
+                LightQueueTask::PostInitialize {
+                    position: center(),
+                    is_lighted: true,
+                    highest_source_y: Some(highest),
+                    completion: 102,
+                },
+                LightQueueTask::PreUpdate(vec![status(0, true)]),
+                LightQueueTask::PostNotify { completion: 103 },
+            ] {
+                executor.submit(task, &mut complete).unwrap();
+            }
+            assert_eq!(executor.run_update(&mut complete), Some(7));
+            assert!(executor.has_deferred_changes());
+            executor
+                .submit(
+                    LightQueueTask::PreEvent(queue(LightChannel::Sky, 1, 1)),
+                    &mut complete,
+                )
+                .unwrap();
+            executor
+                .submit(
+                    LightQueueTask::PreUpdate(vec![QueuedLightEvent::SectionStatus {
+                        position: ChunkPos { x: 1, z: 0 },
+                        section_y: 0,
+                        nonempty: true,
+                    }]),
+                    &mut complete,
+                )
+                .unwrap();
+            executor
+                .submit(
+                    LightQueueTask::PostNotify { completion: 104 },
+                    &mut complete,
+                )
+                .unwrap();
+            assert_eq!(executor.run_update(&mut complete), Some(3));
+        }
+        compare_capture(
+            &mut lines,
+            "after_next_update",
+            executor.view().unwrap().tracker(),
+        );
+        {
+            let mut complete = |id, _: LightQueueView<'_>| {
+                callbacks.push(id);
+                Some(())
+            };
+            for _ in 0..999 {
+                executor
+                    .submit(LightQueueTask::PreUpdate(Vec::new()), &mut complete)
+                    .unwrap();
+            }
+            assert_eq!(executor.pending_tasks(), 999);
+            executor
+                .submit(
+                    LightQueueTask::PostNotify { completion: 555 },
+                    &mut complete,
+                )
+                .unwrap();
+            assert_eq!(executor.pending_tasks(), 0);
+        }
+        let mut unlit = ThreadedSectionLightQueue::new(fresh(true, true));
+        {
+            let mut complete = |id, view: LightQueueView<'_>| {
+                assert_eq!(id, 666);
+                callbacks.push(id);
+                compare_capture(&mut lines, "unlit_callback", view.tracker());
+                Some(())
+            };
+            unlit
+                .submit(
+                    LightQueueTask::PreUpdate(vec![status(0, true)]),
+                    &mut complete,
+                )
+                .unwrap();
+            unlit
+                .submit(
+                    LightQueueTask::PostInitialize {
+                        position: center(),
+                        is_lighted: false,
+                        highest_source_y: None,
+                        completion: 666,
+                    },
+                    &mut complete,
+                )
+                .unwrap();
+            assert_eq!(unlit.run_update(&mut complete), Some(2));
+            assert_eq!(unlit.run_update(&mut complete), Some(0));
+        }
+        compare_capture(
+            &mut lines,
+            "unlit_after_next",
+            unlit.view().unwrap().tracker(),
+        );
+        assert!(lines.next().is_none());
+        assert!(output.lines().any(|line| line == "FUTURE before false"));
+        assert!(output.lines().any(|line| line == "FUTURE after true"));
+        assert!(output.lines().any(|line| line == "FUTURE unlit true"));
+        assert!(output.lines().any(|line| line == "AUTO before 0"));
+        assert!(output.lines().any(|line| line == "AUTO after 1000"));
+        assert_eq!(callbacks, expected_callbacks);
+        assert!(executor.try_into_tracker().is_ok());
+        assert!(unlit.try_into_tracker().is_ok());
     }
 
     #[test]

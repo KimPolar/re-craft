@@ -15,7 +15,11 @@ use std::{
 };
 
 mod queued;
+mod threaded;
 pub use queued::{LightChannel, QueuedLightEvent, QueuedSectionLightTracker, StoredLightLayer};
+pub use threaded::{
+    LightQueueTask, LightQueueView, THREADED_LIGHT_BATCH_SIZE, ThreadedSectionLightQueue,
+};
 
 /// Nibble-packed visible layers indexed by absolute section Y.
 pub type VisibleLayers = BTreeMap<i32, Arc<[u8; LIGHT_BYTES]>>;

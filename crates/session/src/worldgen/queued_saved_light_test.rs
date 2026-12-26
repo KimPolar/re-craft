@@ -305,6 +305,60 @@ fn saved_light_batch_replays_arrivals_and_rolls_back_invalid_work() {
 }
 
 #[test]
+fn saved_light_batch_finishes_when_the_thousandth_task_runs_automatically() {
+    let mut world = World::new("minecraft:overworld");
+    let air = world.intern_state(BlockState {
+        name: "minecraft:air".into(),
+        properties: BTreeMap::new(),
+    });
+    let section = Arc::new(Section {
+        blocks: Some(Box::new([air; BLOCK_COUNT])),
+        biomes: None,
+        block_light: None,
+        sky_light: None,
+    });
+    let mut positions = Vec::new();
+    for z in 0..20 {
+        for x in 0..25 {
+            let position = ChunkPos { x, z };
+            positions.push(position);
+            world.chunks.insert(
+                position,
+                Arc::new(Chunk {
+                    position,
+                    status: Some("minecraft:full".into()),
+                    block_light_correct: true,
+                    sections: BTreeMap::from([(0, Arc::clone(&section))]),
+                }),
+            );
+        }
+    }
+    let mut empty = world.clone();
+    empty.chunks.clear();
+    let world = Arc::new(world);
+    let tracker = QueuedSectionLightTracker::fresh(true, false, []).unwrap();
+    let mut engine = QueuedGenerationLightEngine::new_from_world(
+        Arc::new(empty),
+        42,
+        crate::loaded::BuildBounds {
+            min_y: 0,
+            max_y: 16,
+        },
+        tracker,
+        [],
+        BTreeMap::new(),
+        false,
+        is_air,
+    )
+    .unwrap();
+    engine
+        .load_saved_world_batch(&world, &positions, is_air)
+        .unwrap();
+    engine.verify_complete_saved_world(&world).unwrap();
+    assert_eq!(engine.registered_positions().count(), 500);
+}
+
+#[test]
 #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25"]
 fn saved_light_batch_matches_java_shared_update() {
     let mut script = String::new();

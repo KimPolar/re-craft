@@ -417,9 +417,18 @@ impl QueuedSectionLightTracker {
     /// Replay one task batch and publish it atomically. Missing coverage or
     /// invalid coordinates reject the complete batch without changing state.
     pub fn apply_events(&mut self, events: &[QueuedLightEvent]) -> Option<()> {
+        self.apply_event_drains(&[events])
+    }
+
+    /// Replay several explicitly observed drains as one transaction. Each
+    /// slice is drained separately, preserving the intervening light state;
+    /// an invalid later drain leaves the original tracker untouched.
+    pub fn apply_event_drains(&mut self, drains: &[&[QueuedLightEvent]]) -> Option<()> {
         let mut draft = self.clone();
-        let (removed, _) = draft.apply_events_inner(events)?;
-        draft.drain(removed)?;
+        for events in drains {
+            let (removed, _) = draft.apply_events_inner(events)?;
+            draft.drain(removed)?;
+        }
         *self = draft;
         Some(())
     }
@@ -944,6 +953,28 @@ mod tests {
                 .bytes(),
             &pattern(1)
         );
+    }
+
+    #[test]
+    fn multiple_drains_keep_boundaries_and_reject_a_later_failure() {
+        let first = [queue(LightChannel::Sky, 2, 1), status(2, true)];
+        let second = [queue(LightChannel::Block, 2, 3), status(2, false)];
+        let mut separate = fresh(true, true);
+        separate.apply_events(&first).unwrap();
+        separate.apply_events(&second).unwrap();
+        let mut combined = fresh(true, true);
+        combined.apply_event_drains(&[&first, &second]).unwrap();
+        assert!(combined == separate);
+
+        let mut unchanged = fresh(true, true);
+        let before = unchanged.clone();
+        let invalid = [QueuedLightEvent::SectionStatus {
+            position: ChunkPos { x: 3, z: 0 },
+            section_y: 2,
+            nonempty: true,
+        }];
+        assert!(unchanged.apply_event_drains(&[&first, &invalid]).is_none());
+        assert!(unchanged == before);
     }
 
     #[test]

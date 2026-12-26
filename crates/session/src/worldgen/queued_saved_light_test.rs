@@ -79,6 +79,419 @@ fn is_air(state: &BlockState) -> Option<bool> {
     }
 }
 
+fn saved_batch_fixture(has_sky: bool) -> (Arc<World>, Arc<World>, [ChunkPos; 2]) {
+    let terrain = fixture(has_sky);
+    let positions = [ChunkPos { x: 0, z: 0 }, ChunkPos { x: 1, z: 0 }];
+    let mut full = terrain.world.as_ref().clone();
+    let mut neighbor = full.chunks[&positions[0]].as_ref().clone();
+    neighbor.position = positions[1];
+    let center = Arc::make_mut(full.chunks.get_mut(&positions[0]).unwrap());
+    let center_blocks = center.sections[&2].blocks.as_ref().unwrap();
+    let torch = center_blocks[0];
+    let air = center_blocks[1];
+    Arc::make_mut(center.sections.get_mut(&2).unwrap())
+        .blocks
+        .as_mut()
+        .unwrap()[0] = air;
+    Arc::make_mut(center.sections.get_mut(&3).unwrap())
+        .blocks
+        .as_mut()
+        .unwrap()[0] = torch;
+    let section = Arc::make_mut(neighbor.sections.get_mut(&2).unwrap());
+    section.block_light = Some(Box::new(std::array::from_fn(|i| {
+        (i as u8).wrapping_mul(19).wrapping_add(7)
+    })));
+    if has_sky {
+        section.sky_light = Some(Box::new(std::array::from_fn(|i| {
+            (i as u8).wrapping_mul(37).wrapping_add(11)
+        })));
+    }
+    full.chunks.insert(positions[1], Arc::new(neighbor));
+    let mut empty = full.clone();
+    empty.chunks.clear();
+    (Arc::new(empty), Arc::new(full), positions)
+}
+
+fn saved_batch_engine(world: Arc<World>, has_sky: bool) -> QueuedGenerationLightEngine {
+    saved_batch_engine_with_height(world, has_sky, 80)
+}
+
+fn saved_batch_engine_with_height(
+    world: Arc<World>,
+    has_sky: bool,
+    max_y: i32,
+) -> QueuedGenerationLightEngine {
+    let tracker = QueuedSectionLightTracker::fresh(
+        true,
+        has_sky,
+        (-2..=2).flat_map(|x| (-2..=2).map(move |z| ChunkPos { x, z })),
+    )
+    .unwrap();
+    QueuedGenerationLightEngine::new_from_world(
+        world,
+        42,
+        crate::loaded::BuildBounds { min_y: 0, max_y },
+        tracker,
+        [],
+        BTreeMap::new(),
+        has_sky,
+        is_air,
+    )
+    .unwrap()
+}
+
+#[test]
+fn saved_light_batch_replays_arrivals_and_rolls_back_invalid_work() {
+    use crate::{
+        loaded::{LoadedSession, SavedEntityData, SavedPoiData},
+        observed_terrain::{SessionLightReplay, SessionLightStep},
+    };
+
+    for has_sky in [false, true] {
+        let (empty, full, positions) = saved_batch_fixture(has_sky);
+        let mut engine = saved_batch_engine(Arc::clone(&empty), has_sky);
+        let before = engine.clone();
+        assert!(engine.load_saved_world_batch(&full, &[], is_air).is_err());
+        assert!(
+            engine
+                .load_saved_world_batch(&full, &[positions[0], positions[0]], is_air)
+                .is_err()
+        );
+        assert!(
+            engine
+                .load_saved_world_batch(&full, &positions, |_| None)
+                .is_err()
+        );
+        let mut wrong_registry = World::new("minecraft:overworld");
+        for name in ["torch", "air"] {
+            wrong_registry.intern_state(BlockState {
+                name: format!("minecraft:{name}"),
+                properties: BTreeMap::new(),
+            });
+        }
+        wrong_registry.chunks = full.chunks.clone();
+        assert!(
+            engine
+                .load_saved_world_batch(&Arc::new(wrong_registry), &positions, is_air)
+                .is_err()
+        );
+        let too_many: Vec<_> = (0..501).map(|x| ChunkPos { x, z: 8 }).collect();
+        assert!(
+            engine
+                .load_saved_world_batch(&full, &too_many, is_air)
+                .is_err()
+        );
+        assert!(engine.tracker() == before.tracker());
+        assert_eq!(engine.registered_positions().count(), 0);
+        engine.verify_world(&empty).unwrap();
+
+        let mut first = full.as_ref().clone();
+        first.chunks.remove(&positions[1]);
+        let first = Arc::new(first);
+        let mut single = saved_batch_engine(Arc::clone(&empty), has_sky);
+        single
+            .load_saved_world_batch(&first, &positions[..1], is_air)
+            .unwrap();
+        let mut serial = saved_batch_engine(Arc::clone(&empty), has_sky);
+        serial
+            .load_saved_world_chunk(&first, positions[0], SavedLightLoadOrder::SameDrain, is_air)
+            .unwrap();
+        assert!(single.tracker() == serial.tracker());
+        let mut stale = full.as_ref().clone();
+        let replaced = Arc::new(stale.chunks[&positions[0]].as_ref().clone());
+        stale.chunks.insert(positions[0], replaced);
+        let before_stale = single.clone();
+        assert!(
+            single
+                .load_saved_world_batch(&Arc::new(stale), &positions[1..], is_air)
+                .is_err()
+        );
+        assert!(single.tracker() == before_stale.tracker());
+        single.verify_world(&first).unwrap();
+
+        let south = ChunkPos { x: 0, z: 1 };
+        let mut three = full.as_ref().clone();
+        let mut added = three.chunks[&positions[1]].as_ref().clone();
+        added.position = south;
+        three.chunks.insert(south, Arc::new(added));
+        let three = Arc::new(three);
+        assert!(
+            single
+                .load_saved_world_batch(&three, &positions[1..], is_air)
+                .is_err()
+        );
+        assert!(single.tracker() == before_stale.tracker());
+        single
+            .load_saved_world_batch(&three, &[positions[1], south], is_air)
+            .unwrap();
+        single.verify_complete_saved_world(&three).unwrap();
+
+        let player = crate::PlayerState {
+            position: glam::Vec3::new(8.5, 10.0, 8.5),
+            yaw: 0.0,
+            pitch: 0.0,
+            vertical_velocity: 0.0,
+            on_ground: false,
+            pose: crate::PlayerPose::Standing,
+        };
+        let mut session = LoadedSession::new(
+            empty.as_ref().clone(),
+            glam::IVec3::ZERO,
+            crate::loaded::BuildBounds {
+                min_y: 0,
+                max_y: 80,
+            },
+            player,
+        )
+        .unwrap();
+        let (mut observation, shadow) = session.begin_terrain_observation().unwrap();
+        let replay_engine = saved_batch_engine(Arc::clone(&shadow), has_sky);
+        let mut replay = SessionLightReplay::new(&observation, shadow, replay_engine).unwrap();
+        for position in positions {
+            session
+                .import_initial_spawn_chunk(
+                    position,
+                    full.as_ref().clone(),
+                    SavedEntityData::Empty,
+                    SavedPoiData::Missing,
+                    None,
+                )
+                .unwrap();
+        }
+        let batch = session.take_terrain_events(&mut observation).unwrap();
+        assert_eq!(batch.events().len(), 2);
+        assert!(
+            replay
+                .apply_batch(
+                    &observation,
+                    &batch,
+                    &[SessionLightStep::LoadSavedBatch { chunks: 1 }],
+                    is_air,
+                )
+                .is_err()
+        );
+        assert_eq!(replay.sequence(), 0);
+        assert!(
+            replay
+                .apply_batch(
+                    &observation,
+                    &batch,
+                    &[SessionLightStep::LoadSavedBatch { chunks: 2 }],
+                    |_| None,
+                )
+                .is_err()
+        );
+        assert_eq!(replay.sequence(), 0);
+        assert!(replay.world().chunks.is_empty());
+        assert!(replay.engine().tracker() == before.tracker());
+        replay
+            .apply_batch(
+                &observation,
+                &batch,
+                &[SessionLightStep::LoadSavedBatch { chunks: 2 }],
+                is_air,
+            )
+            .unwrap();
+        session
+            .verify_terrain_light_replay(&observation, &replay)
+            .unwrap();
+        engine
+            .load_saved_world_batch(&full, &positions, is_air)
+            .unwrap();
+        engine.verify_complete_saved_world(&full).unwrap();
+        assert!(engine.tracker() == replay.engine().tracker());
+        session.end_terrain_observation(&observation).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25"]
+fn saved_light_batch_matches_java_shared_update() {
+    let mut script = String::new();
+    let append_saved = |script: &mut String, x: i32, pattern: i32, has_sky: bool| {
+        writeln!(script, "R {x} 0 1\nQ B {x} 2 0 {pattern}").unwrap();
+        if has_sky {
+            let sky_pattern = if x == 0 { 2 } else { 1 };
+            writeln!(script, "Q S {x} 2 0 {sky_pattern}").unwrap();
+        }
+        writeln!(script, "Q B {x} 4 0 3").unwrap();
+    };
+    for (index, has_sky) in [false, true].into_iter().enumerate() {
+        writeln!(script, "N 1 {}", u8::from(has_sky)).unwrap();
+        for (x, pattern) in [(0, 1), (1, 3)] {
+            append_saved(&mut script, x, pattern, has_sky);
+        }
+        script.push_str("T 0 3 0 1\nT 1 2 0 1\nD\n");
+        script.push_str("E 0 0 1\nR 0 0 0\nE 1 0 1\nR 1 0 0\nD\n");
+        writeln!(script, "C batch_{index}").unwrap();
+        writeln!(script, "N 1 {}", u8::from(has_sky)).unwrap();
+        for (x, pattern, y) in [(0, 1, 3), (1, 3, 2)] {
+            append_saved(&mut script, x, pattern, has_sky);
+            writeln!(script, "T {x} {y} 0 1\nD\nE {x} 0 1\nR {x} 0 0\nD").unwrap();
+        }
+        writeln!(script, "C serialized_{index}").unwrap();
+    }
+    let output = run_java_oracle(
+        "QueuedSectionLightOracle",
+        &[(
+            "QueuedSectionLightOracle.java",
+            include_str!("../../../world/tests/java/QueuedSectionLightOracle.java"),
+        )],
+        Some(&script),
+    );
+    let mut lines = output
+        .lines()
+        .filter(|line| line.starts_with("H ") || line.starts_with("L "))
+        .peekable();
+    for (index, has_sky) in [false, true].into_iter().enumerate() {
+        let (empty, full, positions) = saved_batch_fixture(has_sky);
+        let mut engine = saved_batch_engine(Arc::clone(&empty), has_sky);
+        engine
+            .load_saved_world_batch(&full, &positions, is_air)
+            .unwrap();
+        compare_capture(&mut lines, &format!("batch_{index}"), engine.tracker());
+
+        let mut first = full.as_ref().clone();
+        first.chunks.remove(&positions[1]);
+        let mut serial = saved_batch_engine(empty, has_sky);
+        serial
+            .load_saved_world_chunk(
+                &Arc::new(first),
+                positions[0],
+                SavedLightLoadOrder::SameDrain,
+                is_air,
+            )
+            .unwrap();
+        serial
+            .load_saved_world_chunk(&full, positions[1], SavedLightLoadOrder::SameDrain, is_air)
+            .unwrap();
+        compare_capture(&mut lines, &format!("serialized_{index}"), serial.tracker());
+        if has_sky {
+            let grouped = engine
+                .tracker()
+                .visible_layer(LightChannel::Sky, positions[1], 1)
+                .unwrap()
+                .unwrap();
+            let separated = serial
+                .tracker()
+                .visible_layer(LightChannel::Sky, positions[1], 1)
+                .unwrap()
+                .unwrap();
+            assert_ne!(grouped.bytes(), separated.bytes());
+        }
+    }
+    assert!(lines.next().is_none());
+}
+
+#[test]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25"]
+fn saved_light_batch_matches_java_with_active_neighbor() {
+    let output = run_java_oracle(
+        "SharedSavedLightBatchOracle",
+        &[
+            (
+                "QueuedSectionLightOracle.java",
+                include_str!("../../../world/tests/java/QueuedSectionLightOracle.java"),
+            ),
+            (
+                "SavedLiveLightOracle.java",
+                include_str!("../../../world/tests/java/SavedLiveLightOracle.java"),
+            ),
+            (
+                "StreamedSavedLightOracle.java",
+                include_str!("../../tests/java/StreamedSavedLightOracle.java"),
+            ),
+            (
+                "SharedSavedLightBatchOracle.java",
+                include_str!("../../tests/java/SharedSavedLightBatchOracle.java"),
+            ),
+        ],
+        None,
+    );
+    let mut lines = output
+        .lines()
+        .filter(|line| line.starts_with("H ") || line.starts_with("L "))
+        .peekable();
+    let west = ChunkPos { x: -1, z: 0 };
+    let positions = [ChunkPos { x: 0, z: 0 }, ChunkPos { x: 1, z: 0 }];
+    for (index, has_sky) in [false, true].into_iter().enumerate() {
+        let mut full = World::new("minecraft:overworld");
+        let state = |name: &str| BlockState {
+            name: format!("minecraft:{name}"),
+            properties: BTreeMap::new(),
+        };
+        let air = full.intern_state(state("air"));
+        let stone = full.intern_state(state("stone"));
+        for position in [west, positions[0], positions[1]] {
+            let mut sections = BTreeMap::new();
+            for y in 0..2 {
+                let mut blocks = Box::new([air; BLOCK_COUNT]);
+                if y == 0 {
+                    blocks[256] = stone;
+                }
+                let block_light = (y == 0).then(|| {
+                    Box::new(std::array::from_fn(|i| {
+                        if position == positions[1] {
+                            (i as u8).wrapping_mul(19).wrapping_add(7)
+                        } else {
+                            (i as u8).wrapping_mul(37).wrapping_add(11)
+                        }
+                    }))
+                });
+                sections.insert(
+                    y,
+                    Arc::new(Section {
+                        blocks: Some(blocks),
+                        biomes: None,
+                        block_light,
+                        sky_light: (has_sky && y == 0).then(|| Box::new([0xff; LIGHT_BYTES])),
+                    }),
+                );
+            }
+            sections.insert(
+                2,
+                Arc::new(Section {
+                    blocks: None,
+                    biomes: None,
+                    block_light: Some(Box::new(std::array::from_fn(|i| {
+                        (i as u8).wrapping_mul(19).wrapping_add(7)
+                    }))),
+                    sky_light: None,
+                }),
+            );
+            full.chunks.insert(
+                position,
+                Arc::new(Chunk {
+                    position,
+                    status: Some("minecraft:full".into()),
+                    block_light_correct: true,
+                    sections,
+                }),
+            );
+        }
+        let mut previous = full.clone();
+        previous.chunks.retain(|position, _| *position == west);
+        let mut empty = full.clone();
+        empty.chunks.clear();
+        let full = Arc::new(full);
+        let mut engine = saved_batch_engine_with_height(Arc::new(empty), has_sky, 32);
+        engine
+            .load_saved_world_chunk(
+                &Arc::new(previous),
+                west,
+                SavedLightLoadOrder::SameDrain,
+                is_air,
+            )
+            .unwrap();
+        engine
+            .load_saved_world_batch(&full, &positions, is_air)
+            .unwrap();
+        engine.verify_complete_saved_world(&full).unwrap();
+        compare_capture(&mut lines, &format!("active_{index}"), engine.tracker());
+    }
+    assert!(lines.next().is_none());
+}
+
 fn compare_capture<'a>(
     lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
     name: &str,

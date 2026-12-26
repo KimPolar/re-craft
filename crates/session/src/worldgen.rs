@@ -113,6 +113,7 @@ pub(crate) use postprocessing_world::{
     wall_shape_after_neighbor,
 };
 pub mod ruined_portal;
+mod saved_light_batch;
 pub mod saved_postprocessing;
 pub mod saved_structure_starts;
 pub mod schedule;
@@ -1570,13 +1571,28 @@ impl QueuedGenerationLightEngine {
         arriving: Option<native_world::loaded::ChunkPos>,
         departing: Option<native_world::loaded::ChunkPos>,
     ) -> Result<()> {
+        self.validate_world_changes_from(
+            &self.observed_world,
+            world,
+            |position| arriving == Some(position),
+            |position| departing == Some(position),
+        )
+    }
+
+    fn validate_world_changes_from(
+        &self,
+        previous: &Arc<native_world::loaded::World>,
+        world: &Arc<native_world::loaded::World>,
+        arriving: impl Fn(native_world::loaded::ChunkPos) -> bool,
+        departing: impl Fn(native_world::loaded::ChunkPos) -> bool,
+    ) -> Result<()> {
         ensure!(world.dimension == self.dimension, "light world differs");
         ensure!(
-            world.state_registry_extends(&self.observed_world),
+            world.state_registry_extends(previous),
             "light block registry changed"
         );
         for (position, before) in &self.registered {
-            if departing == Some(*position) {
+            if departing(*position) {
                 ensure!(
                     world
                         .chunks
@@ -1595,8 +1611,8 @@ impl QueuedGenerationLightEngine {
                 "registered light chunk changed at {position:?}"
             );
         }
-        StagedGenerationLightEngine::validate_active_world_parts_with_transition(
-            Some(&self.observed_world),
+        StagedGenerationLightEngine::validate_active_world_parts_with_changes(
+            Some(previous),
             self.tracker.active_chunks(),
             self.min_y,
             self.height,
@@ -2097,6 +2113,28 @@ impl StagedGenerationLightEngine {
         arriving: Option<native_world::loaded::ChunkPos>,
         departing: Option<native_world::loaded::ChunkPos>,
     ) -> Result<()> {
+        Self::validate_active_world_parts_with_changes(
+            frozen,
+            active,
+            min_y,
+            height,
+            world,
+            check_stored_light,
+            |position| arriving == Some(position),
+            |position| departing == Some(position),
+        )
+    }
+
+    fn validate_active_world_parts_with_changes(
+        frozen: Option<&Arc<native_world::loaded::World>>,
+        active: &BTreeSet<native_world::loaded::ChunkPos>,
+        min_y: i32,
+        height: i32,
+        world: &native_world::loaded::World,
+        check_stored_light: bool,
+        arriving: impl Fn(native_world::loaded::ChunkPos) -> bool,
+        departing: impl Fn(native_world::loaded::ChunkPos) -> bool,
+    ) -> Result<()> {
         if let Some(frozen) = frozen {
             if !std::ptr::eq(frozen.as_ref(), world) {
                 for active in active {
@@ -2117,8 +2155,8 @@ impl StagedGenerationLightEngine {
                                                 )?)
                                     }
                                     (None, None) => true,
-                                    (None, Some(_)) if arriving == Some(neighbor) => true,
-                                    (Some(_), None) if departing == Some(neighbor) => true,
+                                    (None, Some(_)) if arriving(neighbor) => true,
+                                    (Some(_), None) if departing(neighbor) => true,
                                     _ => false,
                                 };
                             ensure!(unchanged, "active light neighborhood changed");

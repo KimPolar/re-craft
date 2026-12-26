@@ -16,12 +16,19 @@ use super::{
 };
 use crate::worldgen::{QueuedGenerationLightEngine, SavedLightLoadOrder};
 
-/// One explicitly observed engine operation. Each operation consumes the next
-/// terrain event, except a block drain which consumes `edits` consecutive writes.
+/// One explicitly observed engine operation. Block drains and saved batches
+/// consume the indicated number of consecutive terrain events; other steps
+/// consume one event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionLightStep {
     LoadSaved {
         order: SavedLightLoadOrder,
+    },
+    /// Consecutive arrivals whose saved tasks and initialization callbacks
+    /// were observed in one isolated engine batch, in arrival order.
+    /// The caller must also have observed the subsequent callback drain.
+    LoadSavedBatch {
+        chunks: usize,
     },
     Unload,
     BlockDrain {
@@ -192,6 +199,26 @@ impl SessionLightReplay {
                     );
                     offset += 1;
                 }
+                SessionLightStep::LoadSavedBatch { chunks } => {
+                    ensure!(
+                        chunks != 0,
+                        "an empty saved light batch has no terrain events"
+                    );
+                    let end = offset
+                        .checked_add(chunks)
+                        .context("light event range overflow")?;
+                    let events = batch
+                        .events()
+                        .get(offset..end)
+                        .context("light event range is invalid")?;
+                    ensure!(
+                        events
+                            .iter()
+                            .all(|event| matches!(event.change, TerrainChange::Loaded { .. })),
+                        "saved light batch includes a non-load event"
+                    );
+                    offset = end;
+                }
                 SessionLightStep::Unload => {
                     ensure!(
                         matches!(
@@ -271,6 +298,25 @@ impl SessionLightReplay {
                     current.missing_chunks.remove(position);
                     engine.load_saved_world_chunk(&world, *position, order, &mut is_air)?;
                     offset += 1;
+                }
+                SessionLightStep::LoadSavedBatch { chunks } => {
+                    let end = offset + chunks;
+                    let mut positions = Vec::with_capacity(chunks);
+                    for event in &batch.events()[offset..end] {
+                        let TerrainChange::Loaded { position, chunk } = &event.change else {
+                            unreachable!("event type was checked")
+                        };
+                        let current = Arc::make_mut(&mut world);
+                        ensure!(
+                            chunk.position == *position && !current.chunks.contains_key(position),
+                            "saved light chunk arrival differs"
+                        );
+                        current.chunks.insert(*position, Arc::clone(chunk));
+                        current.missing_chunks.remove(position);
+                        positions.push(*position);
+                    }
+                    engine.load_saved_world_batch(&world, &positions, &mut is_air)?;
+                    offset = end;
                 }
                 SessionLightStep::Unload => {
                     let TerrainChange::Unloaded { position } = batch.events()[offset].change else {

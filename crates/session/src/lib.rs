@@ -88,6 +88,7 @@ pub mod saved_chest;
 mod saved_chunk_activation;
 mod saved_entity;
 pub mod saved_generation_worker;
+mod saved_structure_loader;
 pub mod saved_falling_block;
 pub mod saved_item;
 pub mod saved_orb;

@@ -248,6 +248,9 @@ mod tests {
         assert_eq!(holders.block_state(center)?, TickingFutureState::Waiting);
         while let Some(event) = holders.next_executor_event() {
             match event {
+                TickingExecutorEvent::StructureLoad(_) => {
+                    anyhow::bail!("unexpected structure callback")
+                }
                 TickingExecutorEvent::AccessibleStatus(_) => {
                     anyhow::bail!("unexpected accessible callback")
                 }
@@ -343,6 +346,9 @@ mod tests {
         );
         while let Some(event) = holders.next_executor_event() {
             match event {
+                TickingExecutorEvent::StructureLoad(_) => {
+                    anyhow::bail!("unexpected structure callback")
+                }
                 TickingExecutorEvent::AccessibleStatus(_) => {
                     anyhow::bail!("unexpected accessible callback")
                 }

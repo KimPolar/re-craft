@@ -18,6 +18,8 @@ use crate::accessible_chunk::{GenerationFutureId, GenerationFutureResult};
 mod accessible;
 #[path = "entity_ticking.rs"]
 mod entity;
+#[path = "structure_load.rs"]
+mod structure_load;
 pub use accessible::{
     AccessibleConfirmationLinks, AccessibleListenerId, AccessibleRequestId,
     AccessibleStatusNotification,
@@ -26,6 +28,8 @@ pub use entity::{
     EntityListenerId, EntityLoadingLinks, EntityRequestId, EntityTickingHolder,
     EntityTickingTransition, TickingExecutorEvent, entity_ticking_dependencies,
 };
+pub(crate) use structure_load::LoadedStructureStarts;
+pub use structure_load::StructureLoadId;
 
 /// Identity of a specific FULL generation future. Holder futures include their
 /// epoch; Java can return the same unavailable future for different holders.
@@ -421,6 +425,7 @@ pub struct TickingPreparations {
     running: Option<TickingRequestId>,
     entity: Option<entity::EntityTracker>,
     accessible: Option<Box<accessible::AccessibleTracker>>,
+    structure_loads: Option<structure_load::StructureLoadTracker>,
 }
 
 impl TickingPreparations {

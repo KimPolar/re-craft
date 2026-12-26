@@ -23,6 +23,9 @@ fn dispatch_events(holders: &mut LoadingHolders, player: &mut PlayerSimulation) 
     while let Some(event) = holders.peek_executor_event() {
         assert_eq!(holders.next_executor_event(), Some(event));
         match event {
+            TickingExecutorEvent::StructureLoad(_) => {
+                anyhow::bail!("unexpected structure callback")
+            }
             TickingExecutorEvent::AccessibleStatus(_) => {
                 anyhow::bail!("unexpected accessible callback")
             }

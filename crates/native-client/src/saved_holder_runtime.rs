@@ -172,6 +172,9 @@ impl SavedHolderRuntime {
         for _ in 0..max_steps {
             if let Some(event) = self.holders.peek_executor_event() {
                 match event {
+                    TickingExecutorEvent::StructureLoad(id) => {
+                        session.dispatch_saved_structure_load(&mut self.holders, id)?;
+                    }
                     TickingExecutorEvent::AccessibleStatus(_) => {
                         anyhow::bail!("accessible holder status is not connected to this session");
                     }

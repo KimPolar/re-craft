@@ -17,7 +17,7 @@ use crate::simulation_player::{
 
 use super::{
     AccessibleListenerId, Dependency, FullFuture, FullFutureId, FullFutureResult, FullSubscriber,
-    TickingFutureState, TickingPreparations, TickingRequestId, generation_result,
+    StructureLoadId, TickingFutureState, TickingPreparations, TickingRequestId, generation_result,
     reconcile_full_future,
 };
 
@@ -32,6 +32,8 @@ pub struct EntityListenerId(pub u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TickingExecutorEvent {
     BlockQueued(TickingRequestId),
+    /// A structure-start load has queued its world cache notification.
+    StructureLoad(StructureLoadId),
     /// A successful accessible future has already queued this status callback.
     AccessibleStatus(AccessibleListenerId),
     EntityListener {
@@ -178,14 +180,30 @@ impl TickingPreparations {
             .push_back(TickingExecutorEvent::AccessibleStatus(listener));
     }
 
+    pub(super) fn note_structure_load(&mut self, id: StructureLoadId) {
+        self.entity
+            .as_mut()
+            .expect("structure tracking requires an executor")
+            .events
+            .push_back(TickingExecutorEvent::StructureLoad(id));
+    }
+
     /// Inspect the next event without changing the shared executor order.
     pub fn peek_executor_event(&self) -> Option<TickingExecutorEvent> {
         self.entity.as_ref()?.events.front().copied()
     }
 
-    /// Pop one observed event. Normal entity events schedule the listener on
-    /// its owning executor; exceptional events only discard its registration.
+    /// Pop one observed event. Returns None when the next event is a structure
+    /// notification, which must be delivered through `dispatch_saved_structure_load`.
+    /// Normal entity events schedule the listener on its owning executor;
+    /// exceptional events only discard its registration.
     pub fn next_executor_event(&mut self) -> Option<TickingExecutorEvent> {
+        if matches!(
+            self.peek_executor_event(),
+            Some(TickingExecutorEvent::StructureLoad(_))
+        ) {
+            return None;
+        }
         let event = self.entity.as_mut()?.events.pop_front()?;
         match event {
             TickingExecutorEvent::EntityListener { listener, .. } => {
@@ -198,9 +216,20 @@ impl TickingPreparations {
             TickingExecutorEvent::AccessibleStatus(listener) => {
                 self.release_accessible_listener(listener);
             }
-            TickingExecutorEvent::BlockQueued(_) => {}
+            TickingExecutorEvent::BlockQueued(_) | TickingExecutorEvent::StructureLoad(_) => {}
         }
         Some(event)
+    }
+
+    pub(super) fn consume_structure_load_event(&mut self, id: StructureLoadId) -> bool {
+        let Some(entity) = &mut self.entity else {
+            return false;
+        };
+        if entity.events.front() != Some(&TickingExecutorEvent::StructureLoad(id)) {
+            return false;
+        }
+        entity.events.pop_front();
+        true
     }
 
     /// Start one actual holder's entity-ticking request. A missing holder

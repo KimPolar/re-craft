@@ -25,8 +25,9 @@ use crate::{
     ticking_preparation::{
         AccessibleRequestId, EntityListenerId, EntityLoadingLinks, EntityRequestId,
         EntityTickingHolder, EntityTickingTransition, FullFuture, FullFutureId, FullFutureResult,
-        TickingExecutorEvent, TickingFutureState, TickingHolder, TickingHolderTransition,
-        TickingPreparations, TickingRequestId, entity_ticking_dependencies, ticking_dependencies,
+        LoadedStructureStarts, StructureLoadId, TickingExecutorEvent, TickingFutureState,
+        TickingHolder, TickingHolderTransition, TickingPreparations, TickingRequestId,
+        entity_ticking_dependencies, ticking_dependencies,
     },
     worldgen::schedule::GenerationStage,
 };
@@ -753,6 +754,26 @@ impl LoadingHolders {
         self.required_full_dirty = true;
         self.ticking_ready_dirty = true;
         &mut self.preparations
+    }
+
+    pub(crate) fn can_queue_structure_load(&self) -> bool {
+        self.preparations.can_queue_structure_load()
+    }
+
+    pub(crate) fn queue_structure_load(
+        &mut self,
+        owner: &Arc<()>,
+        starts: Arc<LoadedStructureStarts>,
+    ) -> Result<StructureLoadId> {
+        self.preparations.queue_structure_load(owner, starts)
+    }
+
+    pub(crate) fn dispatch_structure_load(
+        &mut self,
+        owner: &Arc<()>,
+        id: StructureLoadId,
+    ) -> Result<()> {
+        self.preparations.dispatch_structure_load(owner, id)
     }
 
     pub fn deliver_entity_event(

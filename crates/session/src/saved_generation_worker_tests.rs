@@ -69,6 +69,14 @@ fn make_session(world: World, guard: &WorldSessionGuard) -> Result<LoadedSession
 }
 
 fn fixture(status: Option<&str>, attached: bool) -> Result<Fixture> {
+    fixture_with_starts(status, attached, None)
+}
+
+fn fixture_with_starts(
+    status: Option<&str>,
+    attached: bool,
+    starts: Option<Tag>,
+) -> Result<Fixture> {
     let directory = tempfile::tempdir()?;
     let level = NamedTag {
         name: "".into(),
@@ -82,14 +90,21 @@ fn fixture(status: Option<&str>, attached: bool) -> Result<Fixture> {
     std::fs::write(directory.path().join("level.dat"), gzip.finish()?)?;
     let dimension = DimensionId::parse("overworld")?;
     let source = if let Some(status) = status {
+        let mut fields = vec![
+            ("DataVersion".into(), Tag::Int(TARGET_DATA_VERSION)),
+            ("xPos".into(), Tag::Int(CENTER.x)),
+            ("zPos".into(), Tag::Int(CENTER.z)),
+            ("Status".into(), Tag::String(status.into())),
+        ];
+        if let Some(starts) = starts {
+            fields.push((
+                "structures".into(),
+                Tag::Compound(vec![("starts".into(), starts)]),
+            ));
+        }
         let document = NamedTag {
             name: "".into(),
-            value: Tag::Compound(vec![
-                ("DataVersion".into(), Tag::Int(TARGET_DATA_VERSION)),
-                ("xPos".into(), Tag::Int(CENTER.x)),
-                ("zPos".into(), Tag::Int(CENTER.z)),
-                ("Status".into(), Tag::String(status.into())),
-            ]),
+            value: Tag::Compound(fields),
         };
         let bytes = nbt::write(&document)?;
         ensure!(bytes.len() + 5 <= 4096, "fixture chunk is too large");
@@ -122,6 +137,16 @@ fn fixture(status: Option<&str>, attached: bool) -> Result<Fixture> {
         session,
         source,
     })
+}
+
+fn structure_pack_settings(
+    packs: &native_persistence::world::WorldDataPackSnapshot,
+) -> native_resources::datapacks::DataPackSettings {
+    native_resources::datapacks::DataPackSettings {
+        enabled: packs.selection().enabled.clone(),
+        disabled: packs.selection().disabled.clone(),
+        enabled_features: packs.selection().enabled_features.clone(),
+    }
 }
 
 fn prepare() -> Result<(LoadingHolders, GenerationTaskRunner)> {
@@ -573,9 +598,336 @@ fn saved_empty_does_not_dispatch_unsupported_later_stages() -> Result<()> {
     Ok(())
 }
 
+fn structure_task() -> Result<(
+    Fixture,
+    LoadingHolders,
+    GenerationTaskRunner,
+    SavedGenerationWorker,
+    ResourceId,
+)> {
+    use crate::worldgen::saved_structure_starts::{RestoredStructurePiece, RestoredStructureStart};
+    use native_core::beardifier::{BoundingBox, TerrainAdjustment};
+
+    let fixture = fixture(Some("minecraft:full"), true)?;
+    let (mut holders, mut task) = prepare_target(CENTER, GenerationStage::StructureStarts)?;
+    let mut worker = start(&fixture, &holders)?;
+    assert!(matches!(
+        worker.poll_through_empty(&mut task, &mut holders, &fixture.session, 16)?,
+        GenerationTaskPoll::Waiting {
+            stage: GenerationStage::Empty,
+            ..
+        }
+    ));
+    wait_until(&mut worker, &mut holders, &fixture.session, |worker| {
+        worker.pending.is_empty()
+    })?;
+    assert!(matches!(
+        worker.poll_through_empty(&mut task, &mut holders, &fixture.session, 16)?,
+        GenerationTaskPoll::StageBoundary {
+            next: GenerationStage::StructureStarts
+        }
+    ));
+    let id = ResourceId::parse("test:structure")?;
+    let restored = RestoredStructureStart::Present {
+        chunk: CENTER,
+        references: 4,
+        adjustment: TerrainAdjustment::None,
+        pieces: vec![RestoredStructurePiece::BuriedTreasure(BoundingBox {
+            min: [0, 0, 0],
+            max: [0, 0, 0],
+        })],
+        original: Tag::Compound(Vec::new()),
+    };
+    worker.structures_enabled = true;
+    worker
+        .completed
+        .get_mut(&CENTER)
+        .context("saved EMPTY missing")?
+        .source
+        .structures = Some(Arc::new(LoadedStructureStarts::new(
+        CENTER,
+        BTreeMap::from([(id.clone(), restored)]),
+    )));
+    Ok((fixture, holders, task, worker, id))
+}
+
+#[test]
+fn saved_structure_stage_finishes_before_its_main_executor_notification() -> Result<()> {
+    use crate::ticking_preparation::TickingExecutorEvent;
+
+    let (fixture, mut holders, mut task, mut worker, id) = structure_task()?;
+    let GenerationTaskPoll::Waiting {
+        watch,
+        stage: GenerationStage::StructureStarts,
+        ..
+    } = worker.poll_through_structure_starts(&mut task, &mut holders, &fixture.session, 16)?
+    else {
+        anyhow::bail!("saved structure stage did not start")
+    };
+    assert_eq!(watch.state(), GenerationStepState::Pending);
+    assert_eq!(holders.peek_executor_event(), None);
+    assert_eq!(worker.service(&mut holders, &fixture.session, 16)?, 1);
+    assert_eq!(watch.state(), GenerationStepState::Success);
+    assert!(matches!(
+        worker.poll_through_structure_starts(&mut task, &mut holders, &fixture.session, 16)?,
+        GenerationTaskPoll::Finished { cancelled: false }
+    ));
+    let Some(TickingExecutorEvent::StructureLoad(event)) = holders.peek_executor_event() else {
+        anyhow::bail!("saved structure notification missing")
+    };
+    assert_eq!(
+        holders
+            .preparations_mut()
+            .loaded_structures_for_test(fixture.session.generation_session_identity(), CENTER)?,
+        None
+    );
+    let other = make_session(chunk_world(fixture.source), &fixture.guard)?;
+    assert!(
+        other
+            .dispatch_saved_structure_load(&mut holders, event)
+            .is_err()
+    );
+    assert_eq!(
+        holders.peek_executor_event(),
+        Some(TickingExecutorEvent::StructureLoad(event))
+    );
+    fixture
+        .session
+        .dispatch_saved_structure_load(&mut holders, event)?;
+    assert_eq!(
+        holders
+            .preparations_mut()
+            .loaded_structures_for_test(fixture.session.generation_session_identity(), CENTER)?,
+        Some(BTreeMap::from([(id, 4)]))
+    );
+    assert_eq!(holders.peek_executor_event(), None);
+    Ok(())
+}
+
+#[test]
+fn cancelled_saved_structure_task_still_delivers_started_notification() -> Result<()> {
+    use crate::ticking_preparation::TickingExecutorEvent;
+
+    let (mut fixture, mut holders, mut task, mut worker, id) = structure_task()?;
+    let GenerationTaskPoll::Waiting { watch, .. } =
+        worker.poll_through_structure_starts(&mut task, &mut holders, &fixture.session, 16)?
+    else {
+        anyhow::bail!("saved structure stage did not start")
+    };
+    task.cancel()?;
+    fixture
+        .session
+        .queue_chunk_window(ChunkPos { x: 2, z: 0 }, 0);
+    fixture.session.update(Duration::from_millis(50));
+    assert!(!fixture.session.has_resident_or_parked_chunk(CENTER));
+    worker.service(&mut holders, &fixture.session, 16)?;
+    assert_eq!(watch.state(), GenerationStepState::Success);
+    assert!(matches!(
+        worker.poll_through_structure_starts(&mut task, &mut holders, &fixture.session, 16)?,
+        GenerationTaskPoll::Finished { cancelled: true }
+    ));
+    let Some(TickingExecutorEvent::StructureLoad(event)) = holders.peek_executor_event() else {
+        anyhow::bail!("cancelled structure notification missing")
+    };
+    drop(worker);
+    let old = holders
+        .schedule(LoadingLevelChange {
+            position: CENTER,
+            previous: 33,
+            level: unloaded_level(),
+        })?
+        .context("demoted holder missing")?;
+    holders.update_highest_allowed_status(old)?;
+    assert!(holders.retire_unloaded_holder(CENTER)?);
+    let replacement = holders
+        .schedule(LoadingLevelChange {
+            position: CENTER,
+            previous: unloaded_level(),
+            level: 33,
+        })?
+        .context("replacement holder missing")?;
+    holders.update_highest_allowed_status(replacement)?;
+    assert_ne!(old.id, replacement.id);
+    assert_eq!(
+        holders.peek_executor_event(),
+        Some(TickingExecutorEvent::StructureLoad(event))
+    );
+    fixture
+        .session
+        .dispatch_saved_structure_load(&mut holders, event)?;
+    assert_eq!(
+        holders
+            .preparations_mut()
+            .loaded_structures_for_test(fixture.session.generation_session_identity(), CENTER)?,
+        Some(BTreeMap::from([(id, 4)]))
+    );
+    Ok(())
+}
+
+#[test]
+fn saved_structure_stage_waits_when_the_executor_queue_is_full() -> Result<()> {
+    use crate::ticking_preparation::TickingExecutorEvent;
+
+    let (fixture, mut holders, mut task, mut worker, _) = structure_task()?;
+    let empty = Arc::new(LoadedStructureStarts::new(CENTER, BTreeMap::new()));
+    let mut queued = 0;
+    while holders.preparations_mut().can_queue_structure_load() {
+        holders.preparations_mut().queue_structure_load(
+            fixture.session.generation_session_identity(),
+            Arc::clone(&empty),
+        )?;
+        queued += 1;
+        ensure!(queued <= 256, "structure queue did not apply its limit");
+    }
+    let GenerationTaskPoll::Waiting { watch, .. } =
+        worker.poll_through_structure_starts(&mut task, &mut holders, &fixture.session, 16)?
+    else {
+        anyhow::bail!("saved structure stage did not start")
+    };
+    assert_eq!(worker.service(&mut holders, &fixture.session, 16)?, 0);
+    assert_eq!(watch.state(), GenerationStepState::Pending);
+    let Some(TickingExecutorEvent::StructureLoad(first)) = holders.peek_executor_event() else {
+        anyhow::bail!("first structure notification is missing")
+    };
+    fixture
+        .session
+        .dispatch_saved_structure_load(&mut holders, first)?;
+    assert_eq!(worker.service(&mut holders, &fixture.session, 16)?, 1);
+    assert_eq!(watch.state(), GenerationStepState::Success);
+    assert!(matches!(
+        worker.poll_through_structure_starts(&mut task, &mut holders, &fixture.session, 16)?,
+        GenerationTaskPoll::Finished { cancelled: false }
+    ));
+    Ok(())
+}
+
+#[test]
+fn saved_structure_worker_rejects_different_session_pack_inputs() -> Result<()> {
+    let mut fixture = fixture(Some("minecraft:full"), true)?;
+    let reader = WorldReader::open_with_session(
+        fixture.directory.path(),
+        fixture.dimension.clone(),
+        fixture.guard.clone(),
+    )?;
+    let packs = reader.capture_world_data_packs()?;
+    let other = reader.capture_world_data_packs()?;
+    let (holders, _) = prepare_target(CENTER, GenerationStage::StructureStarts)?;
+    let resources =
+        |snapshot: &native_persistence::world::WorldDataPackSnapshot| SavedStructureResources {
+            minecraft_dir: fixture.directory.path().to_path_buf(),
+            packs: Arc::clone(snapshot.packs()),
+            selection: structure_pack_settings(snapshot),
+        };
+    assert!(
+        SavedGenerationWorker::start_with_structures(
+            fixture.directory.path().to_path_buf(),
+            fixture.dimension.clone(),
+            fixture.guard.clone(),
+            &fixture.session,
+            &holders,
+            resources(&packs),
+        )
+        .is_err()
+    );
+    fixture.session.bind_world_data_packs(packs.clone())?;
+    assert!(
+        SavedGenerationWorker::start_with_structures(
+            fixture.directory.path().to_path_buf(),
+            fixture.dimension.clone(),
+            fixture.guard.clone(),
+            &fixture.session,
+            &holders,
+            resources(&other),
+        )
+        .is_err()
+    );
+    let mut wrong_selection = resources(&packs);
+    wrong_selection
+        .selection
+        .enabled
+        .push("file:different".into());
+    assert!(
+        SavedGenerationWorker::start_with_structures(
+            fixture.directory.path().to_path_buf(),
+            fixture.dimension.clone(),
+            fixture.guard.clone(),
+            &fixture.session,
+            &holders,
+            wrong_selection,
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
 #[test]
 #[cfg(windows)]
-#[ignore = "requires a private generated 26.3 world with a FULL chunk at 20,20"]
+#[ignore = "requires installed Minecraft Java Edition 26.3"]
+fn unsupported_saved_start_fails_without_publishing_a_structure_stage() -> Result<()> {
+    let starts = Tag::Compound(vec![(
+        "minecraft:recraft_unknown".into(),
+        Tag::Compound(vec![(
+            "id".into(),
+            Tag::String("minecraft:recraft_unknown".into()),
+        )]),
+    )]);
+    let mut fixture = fixture_with_starts(Some("minecraft:full"), true, Some(starts))?;
+    let reader = WorldReader::open_with_session(
+        fixture.directory.path(),
+        fixture.dimension.clone(),
+        fixture.guard.clone(),
+    )?;
+    let packs = reader.capture_world_data_packs()?;
+    fixture.session.bind_world_data_packs(packs.clone())?;
+    let (mut holders, mut task) = prepare_target(CENTER, GenerationStage::StructureStarts)?;
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(std::path::PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(native_resources::default_minecraft_dir)?;
+    let mut worker = SavedGenerationWorker::start_with_structures(
+        fixture.directory.path().to_path_buf(),
+        fixture.dimension.clone(),
+        fixture.guard.clone(),
+        &fixture.session,
+        &holders,
+        SavedStructureResources {
+            minecraft_dir: game,
+            packs: Arc::clone(packs.packs()),
+            selection: structure_pack_settings(&packs),
+        },
+    )?;
+    let GenerationTaskPoll::Waiting { watch, .. } =
+        worker.poll_through_structure_starts(&mut task, &mut holders, &fixture.session, 16)?
+    else {
+        anyhow::bail!("saved read did not start")
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let error = loop {
+        match worker.service(&mut holders, &fixture.session, 16) {
+            Err(error) => break error,
+            Ok(_) => {
+                ensure!(
+                    Instant::now() < deadline,
+                    "unsupported start was not rejected"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    };
+    assert!(format!("{error:#}").contains("unknown saved structure minecraft:recraft_unknown"));
+    assert_eq!(watch.state(), GenerationStepState::Exceptional);
+    assert_eq!(holders.peek_executor_event(), None);
+    assert!(
+        worker
+            .poll_through_structure_starts(&mut task, &mut holders, &fixture.session, 16)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires Minecraft 26.3, Java 25 and a private world with FULL chunks and structures near 20,20"]
 fn saved_empty_reads_a_real_world_copy_and_uses_its_materialized_chunk() -> Result<()> {
     use native_resources::packs::{ResourceProvider, ResourceStack};
 
@@ -609,19 +961,30 @@ fn saved_empty_reads_a_real_world_copy_and_uses_its_materialized_chunk() -> Resu
             && area.chunks.values().all(|chunk| chunk.is_full()),
         "fixture needs nine FULL chunks"
     );
+    let packs = reader.capture_world_data_packs()?;
     let world = area.materialize(&dimension)?;
-    let session = make_session(world, &guard)?;
+    let mut session = make_session(world, &guard)?;
+    session.bind_world_data_packs(packs.clone())?;
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(std::path::PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(native_resources::default_minecraft_dir)?;
     let position = ChunkPos {
         x: saved.x,
         z: saved.z,
     };
     let (mut holders, mut task) = prepare_target(position, GenerationStage::Full)?;
-    let mut worker = SavedGenerationWorker::start(
+    let mut worker = SavedGenerationWorker::start_with_structures(
         copy.path().to_path_buf(),
         dimension,
         guard,
         &session,
         &holders,
+        SavedStructureResources {
+            minecraft_dir: game.clone(),
+            packs: Arc::clone(packs.packs()),
+            selection: structure_pack_settings(&packs),
+        },
     )?;
     let GenerationTaskPoll::Waiting { watch, .. } =
         worker.poll_through_empty(&mut task, &mut holders, &session, 64)?
@@ -633,10 +996,6 @@ fn saved_empty_reads_a_real_world_copy_and_uses_its_materialized_chunk() -> Resu
     })?;
     assert_eq!(watch.state(), GenerationStepState::Success);
     assert_eq!(worker.completed.len(), 9);
-    let game = std::env::var_os("MINECRAFT_DIR")
-        .map(std::path::PathBuf::from)
-        .map(Ok)
-        .unwrap_or_else(native_resources::default_minecraft_dir)?;
     let mut resources = ResourceStack::open(&game)?;
     let registry = resources
         .list_data("worldgen/structure")?
@@ -669,6 +1028,69 @@ fn saved_empty_reads_a_real_world_copy_and_uses_its_materialized_chunk() -> Resu
             next: GenerationStage::StructureStarts
         }
     ));
+    loop {
+        match worker.poll_through_structure_starts(&mut task, &mut holders, &session, 64)? {
+            GenerationTaskPoll::Waiting { .. } => {
+                wait_until(&mut worker, &mut holders, &session, |worker| {
+                    worker.pending.is_empty()
+                })?;
+            }
+            GenerationTaskPoll::Yielded => {}
+            GenerationTaskPoll::StageBoundary {
+                next: GenerationStage::StructureReferences,
+            } => break,
+            other => anyhow::bail!("unexpected saved structure stage: {other:?}"),
+        }
+    }
+    let mut notifications = 0;
+    while let Some(event) = holders.peek_executor_event() {
+        let crate::ticking_preparation::TickingExecutorEvent::StructureLoad(id) = event else {
+            anyhow::bail!("unexpected saved structure executor event")
+        };
+        session.dispatch_saved_structure_load(&mut holders, id)?;
+        notifications += 1;
+    }
+    ensure!(
+        notifications > 0,
+        "no saved structure notification was queued"
+    );
+    let mut compared = 0;
+    for (saved_position, chunk) in &area.chunks {
+        let Some(scanned) = scan_saved_starts(&chunk.document, &registry)? else {
+            continue;
+        };
+        if scanned.is_empty() {
+            continue;
+        }
+        let chunk_position = ChunkPos {
+            x: saved_position.x,
+            z: saved_position.z,
+        };
+        let loaded = holders
+            .preparations_mut()
+            .loaded_structures_for_test(session.generation_session_identity(), chunk_position)?
+            .context("saved structure notification did not populate the cache")?;
+        let actual = loaded
+            .iter()
+            .map(|(id, refs)| format!("{}:{}={refs}", id.namespace, id.path))
+            .collect::<Vec<_>>()
+            .join(",");
+        let nbt_path = copy.path().join(format!(
+            "structure-starts-{}-{}.nbt",
+            saved_position.x, saved_position.z
+        ));
+        std::fs::write(&nbt_path, nbt::write(&chunk.document)?)?;
+        let path = nbt_path.to_str().context("test path is not Unicode")?;
+        let java = crate::worldgen::postprocessing_java_results(
+            "StructureCheckOracle",
+            include_str!("../tests/java/StructureCheckOracle.java"),
+            &[path],
+        );
+        assert_eq!(java, [format!("actual|{actual}")]);
+        compared += 1;
+    }
+    ensure!(compared > 0, "fixture has no saved structure starts");
+    println!("compared saved structure cache for {compared} chunks");
     assert_eq!(
         holders
             .request_generation_stage(position, GenerationStage::Empty)?

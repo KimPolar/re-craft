@@ -1,4 +1,4 @@
-//! Read an existing FULL chunk for the EMPTY generation stage.
+//! Read an existing FULL chunk for its saved generation stages.
 //!
 //! The disk result is only published after the same saved source is attached
 //! to the live session. Missing or incomplete chunks and later generation
@@ -24,6 +24,8 @@ use native_persistence::{
 use native_resources::packs::ResourceId;
 use native_world::loaded::ChunkPos;
 
+pub use crate::saved_structure_loader::SavedStructureResources;
+
 use crate::{
     accessible_chunk::GenerationFutureResult,
     generation_task::{
@@ -32,7 +34,9 @@ use crate::{
     },
     loaded::LoadedSession,
     loading_holders::{LoadingHolders, LoadingHoldersOwner, StartedGenerationStage},
+    saved_structure_loader::SavedStructureLoader,
     structure_check::{StructureStorageScan, scan_saved_starts},
+    ticking_preparation::LoadedStructureStarts,
     worldgen::schedule::GenerationStage,
 };
 
@@ -48,6 +52,7 @@ struct ReadRequest {
 struct SavedFullSource {
     fingerprint: [u8; 32],
     document: Arc<nbt::NamedTag>,
+    structures: Option<Arc<LoadedStructureStarts>>,
 }
 
 enum ReadResult {
@@ -65,6 +70,7 @@ enum PendingState {
     Unsent,
     Reading,
     AwaitingAttachment(SavedFullSource),
+    StructureReady { starts: Arc<LoadedStructureStarts> },
     Failed(String),
 }
 
@@ -95,6 +101,7 @@ pub struct SavedGenerationWorker {
     completed_order: VecDeque<ChunkPos>,
     next_id: u64,
     failed: bool,
+    structures_enabled: bool,
 }
 
 impl SavedGenerationWorker {
@@ -106,8 +113,41 @@ impl SavedGenerationWorker {
         session: &LoadedSession,
         holders: &LoadingHolders,
     ) -> Result<Self> {
+        Self::start_inner(world_dir, dimension, guard, session, holders, None)
+    }
+
+    /// Restore supported structure starts on the reader thread from the same
+    /// immutable packs that initialized the live session.
+    pub fn start_with_structures(
+        world_dir: PathBuf,
+        dimension: DimensionId,
+        guard: WorldSessionGuard,
+        session: &LoadedSession,
+        holders: &LoadingHolders,
+        resources: SavedStructureResources,
+    ) -> Result<Self> {
+        session.verify_save_data_packs(&resources.packs, &resources.selection, &guard)?;
+        Self::start_inner(
+            world_dir,
+            dimension,
+            guard,
+            session,
+            holders,
+            Some(resources),
+        )
+    }
+
+    fn start_inner(
+        world_dir: PathBuf,
+        dimension: DimensionId,
+        guard: WorldSessionGuard,
+        session: &LoadedSession,
+        holders: &LoadingHolders,
+        resources: Option<SavedStructureResources>,
+    ) -> Result<Self> {
         let stamp = guard.read_stamp()?;
         session.validate_saved_holder_world(&stamp, &dimension)?;
+        let structures_enabled = resources.is_some();
         let (sender, requests) = mpsc::sync_channel::<ReadRequest>(READER_QUEUE);
         let (reply_sender, replies) = mpsc::channel();
         let stopped = Arc::new(AtomicBool::new(false));
@@ -118,6 +158,9 @@ impl SavedGenerationWorker {
             .name("saved-generation-reader".into())
             .spawn(move || {
                 let mut reader = None;
+                let mut structure_loader = resources.map(|inputs| {
+                    SavedStructureLoader::open(inputs).map_err(|error| format!("{error:#}"))
+                });
                 while let Ok(request) = requests.recv() {
                     if thread_stopped.load(Ordering::Acquire) {
                         break;
@@ -128,6 +171,7 @@ impl SavedGenerationWorker {
                         &thread_dimension,
                         &guard,
                         &thread_stamp,
+                        structure_loader.as_mut(),
                         request.position,
                     );
                     if thread_stopped.load(Ordering::Acquire)
@@ -158,6 +202,7 @@ impl SavedGenerationWorker {
             completed_order: VecDeque::new(),
             next_id: 0,
             failed: false,
+            structures_enabled,
         })
     }
 
@@ -251,9 +296,40 @@ impl SavedGenerationWorker {
             &mut WorkerView {
                 worker: self,
                 session,
+                allow_structures: false,
             },
             budget,
             GenerationStage::Empty,
+        )
+    }
+
+    /// Advance saved FULL chunks through STRUCTURE_STARTS. The successful
+    /// stage enqueues its cache notification on the shared main executor;
+    /// the caller must deliver that event separately in executor order.
+    pub fn poll_through_structure_starts(
+        &mut self,
+        task: &mut GenerationTaskRunner,
+        holders: &mut LoadingHolders,
+        session: &LoadedSession,
+        budget: usize,
+    ) -> Result<GenerationTaskPoll> {
+        self.validate(holders, session)?;
+        ensure!(
+            self.structures_enabled,
+            "saved structure loading is not configured"
+        );
+        let stamp = self.stamp.clone();
+        let _lease = stamp.lock_current()?;
+        let budget = budget.min(MAX_PENDING.saturating_sub(self.pending.len()));
+        task.poll_through(
+            holders,
+            &mut WorkerView {
+                worker: self,
+                session,
+                allow_structures: true,
+            },
+            budget,
+            GenerationStage::StructureStarts,
         )
     }
 
@@ -313,6 +389,24 @@ impl SavedGenerationWorker {
                         }
                         Ok(attached)
                     }),
+                PendingState::StructureReady { starts } => {
+                    // The chunk and its source were validated when this stage
+                    // started. Like Java's task, the retained starts must finish
+                    // even if the live chunk is subsequently unloaded.
+                    if !holders.can_queue_structure_load() {
+                        Ok(false)
+                    } else {
+                        holders
+                            .queue_structure_load(&self.session_identity, Arc::clone(starts))
+                            .and_then(|_| {
+                                holders.finish_generation_stage(
+                                    &pending.started,
+                                    GenerationFutureResult::ImposterProtoChunk,
+                                )
+                            })
+                            .map(|()| true)
+                    }
+                }
                 PendingState::Failed(error) => {
                     let error = anyhow::anyhow!(
                         "saved EMPTY read failed at {:?}: {error}",
@@ -347,22 +441,21 @@ impl SavedGenerationWorker {
             };
             match result {
                 Ok(true) => {
-                    let PendingState::AwaitingAttachment(source) = pending.state else {
-                        unreachable!("completed read has a source")
-                    };
-                    let position = pending.started.position();
-                    if self
-                        .completed
-                        .insert(
-                            position,
-                            CompletedRead {
-                                started: pending.started,
-                                source,
-                            },
-                        )
-                        .is_none()
-                    {
-                        self.completed_order.push_back(position);
+                    if let PendingState::AwaitingAttachment(source) = pending.state {
+                        let position = pending.started.position();
+                        if self
+                            .completed
+                            .insert(
+                                position,
+                                CompletedRead {
+                                    started: pending.started,
+                                    source,
+                                },
+                            )
+                            .is_none()
+                        {
+                            self.completed_order.push_back(position);
+                        }
                     }
                     finished += 1;
                 }
@@ -408,6 +501,7 @@ impl Drop for SavedGenerationWorker {
 struct WorkerView<'a> {
     worker: &'a mut SavedGenerationWorker,
     session: &'a LoadedSession,
+    allow_structures: bool,
 }
 
 impl GenerationTaskWorker for WorkerView<'_> {
@@ -450,30 +544,41 @@ impl GenerationTaskWorker for WorkerView<'_> {
         started: StartedGenerationStage,
         mode: GenerationStepMode,
     ) -> std::result::Result<GenerationDispatch, GenerationDispatchError> {
-        let error =
-            if started.stage() != GenerationStage::Empty || mode != GenerationStepMode::Loading {
-                Some(anyhow::anyhow!("only saved EMPTY loads are supported"))
-            } else if self.worker.pending.len() >= MAX_PENDING {
-                Some(anyhow::anyhow!("saved generation queue is full"))
-            } else if self.worker.next_id == u64::MAX {
-                Some(anyhow::anyhow!(
-                    "saved generation request identity exhausted"
-                ))
-            } else {
-                None
-            };
-        if let Some(error) = error {
-            return Err(GenerationDispatchError { started, error });
-        }
+        let state = if mode != GenerationStepMode::Loading {
+            Err(anyhow::anyhow!("saved stage requires generation"))
+        } else if self.worker.pending.len() >= MAX_PENDING {
+            Err(anyhow::anyhow!("saved generation queue is full"))
+        } else if self.worker.next_id == u64::MAX {
+            Err(anyhow::anyhow!(
+                "saved generation request identity exhausted"
+            ))
+        } else {
+            match started.stage() {
+                GenerationStage::Empty => Ok(PendingState::Unsent),
+                GenerationStage::StructureStarts if self.allow_structures => self
+                    .worker
+                    .completed
+                    .get(&started.position())
+                    .and_then(|entry| {
+                        entry.source.structures.as_ref().map(|starts| {
+                            PendingState::StructureReady {
+                                starts: Arc::clone(starts),
+                            }
+                        })
+                    })
+                    .context("saved structure starts are not restored"),
+                _ => Err(anyhow::anyhow!("saved stage is not supported")),
+            }
+        };
+        let state = match state {
+            Ok(state) => state,
+            Err(error) => return Err(GenerationDispatchError { started, error }),
+        };
         let id = self.worker.next_id;
         self.worker.next_id += 1;
-        self.worker.pending.insert(
-            id,
-            PendingRead {
-                started,
-                state: PendingState::Unsent,
-            },
-        );
+        self.worker
+            .pending
+            .insert(id, PendingRead { started, state });
         self.worker.pending_order.push_back(id);
         Ok(GenerationDispatch::Pending)
     }
@@ -485,6 +590,7 @@ fn read_full_source(
     dimension: &DimensionId,
     guard: &WorldSessionGuard,
     stamp: &WorldReadStamp,
+    structure_loader: Option<&mut std::result::Result<SavedStructureLoader, String>>,
     position: ChunkPos,
 ) -> ReadResult {
     let mut read = || -> Result<SavedFullSource> {
@@ -511,10 +617,16 @@ fn read_full_source(
         );
         ensure!(chunk.is_full(), "incomplete chunk requires generation");
         let source = nbt::fingerprint(&chunk.document)?;
+        let structures = match structure_loader {
+            Some(Ok(loader)) => Some(loader.load(position, &chunk.document)?),
+            Some(Err(error)) => anyhow::bail!("cannot restore structure resources: {error}"),
+            None => None,
+        };
         ensure!(stamp.is_current(), "saved generation world changed");
         Ok(SavedFullSource {
             fingerprint: source,
             document: Arc::clone(&chunk.document),
+            structures,
         })
     };
     match read() {

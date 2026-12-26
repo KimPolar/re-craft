@@ -45,6 +45,26 @@ pub struct StructureCheck {
 }
 
 impl StructureCheck {
+    #[cfg(test)]
+    pub(crate) fn loaded_reference_for_test(
+        &self,
+        position: ChunkPos,
+        structure: &ResourceId,
+    ) -> Option<i32> {
+        self.loaded_chunks
+            .get(&pack(position))?
+            .get(structure)
+            .copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loaded_snapshot_for_test(
+        &self,
+        position: ChunkPos,
+    ) -> Option<BTreeMap<ResourceId, i32>> {
+        self.loaded_chunks.get(&pack(position)).cloned()
+    }
+
     /// Run the same cache, storage, placement and generation checks as Java.
     /// Callbacks must inspect the same world seed, registry and chunk source.
     pub fn check_start(

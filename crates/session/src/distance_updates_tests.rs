@@ -246,6 +246,9 @@ impl CoordinatedDriver {
         let mut entities = 0;
         while let Some(event) = self.queue.next_executor_event() {
             match event {
+                TickingExecutorEvent::StructureLoad(_) => {
+                    anyhow::bail!("unexpected structure callback")
+                }
                 TickingExecutorEvent::AccessibleStatus(_) => {
                     anyhow::bail!("unexpected accessible callback")
                 }

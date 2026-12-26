@@ -95,6 +95,7 @@ mod sunrise_render;
 mod surface_particles;
 mod survival_hud;
 mod text_component;
+mod third_person;
 mod toggle_key;
 mod tooltip;
 mod video_ui;
@@ -2634,6 +2635,7 @@ struct App {
     session: LocalSession,
     demo_time: Option<Arc<clock_motion::DemoTime>>,
     visual_look: visual_look::VisualLook,
+    third_person: third_person::ThirdPersonCamera,
     input: InputState,
     held_keys: toggle_key::HeldMovementKeys,
     mouse_bindings: toggle_key::MouseBindings,
@@ -2711,6 +2713,7 @@ impl App {
             session,
             demo_time: content.demo_time,
             visual_look: visual_look::VisualLook::default(),
+            third_person: third_person::ThirdPersonCamera::default(),
             input: InputState::default(),
             held_keys: toggle_key::HeldMovementKeys::default(),
             mouse_bindings: toggle_key::MouseBindings::default(),
@@ -2971,6 +2974,10 @@ impl App {
             update_chat_ime_area(&self.window, &self.ui);
             return;
         }
+        if code == KeyCode::F5 && pressed && !repeat && self.ui.is_some() {
+            self.third_person.perspective = self.third_person.perspective.next();
+            return;
+        }
         if code == KeyCode::F1 && pressed && !repeat {
             if let Some(ui) = &mut self.ui {
                 ui.toggle_hud();
@@ -3032,6 +3039,17 @@ impl App {
         #[cfg(debug_assertions)]
         let now = Instant::now();
         let snapshot = self.session.snapshot();
+        let (player_yaw, player_pitch) = self.visual_look.angles(&snapshot);
+        let camera = self.third_person.view(
+            &snapshot,
+            self.session.partial_tick(),
+            player_yaw,
+            player_pitch,
+        );
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_detached_camera(self.third_person.perspective.detached());
+            renderer.set_view_yaw(camera.yaw);
+        }
         deliver_menu_screenshots(
             self.ui.as_mut(),
             self.menu_screenshots.as_deref(),
@@ -3100,13 +3118,23 @@ impl App {
                 self.fail(event_loop, error);
                 return;
             }
-        }
-        let direction = self.visual_look.direction(&snapshot);
-        if let Some(renderer) = &mut self.renderer {
-            renderer.set_view_yaw(self.visual_look.angles(&snapshot).0);
+            renderer.update_local_player(
+                ui.player_skin(),
+                &snapshot,
+                snapshot.origin,
+                self.session.partial_tick(),
+                player_yaw,
+                player_pitch,
+                false,
+            );
         }
         if let Some(renderer) = &mut self.renderer
-            && let Err(error) = renderer.render(&snapshot, self.session.partial_tick(), direction)
+            && let Err(error) = renderer.render(
+                &snapshot,
+                self.session.partial_tick(),
+                camera.eye.as_vec3(),
+                camera.direction,
+            )
         {
             self.fail(event_loop, error);
             #[cfg(debug_assertions)]
@@ -3698,8 +3726,12 @@ impl ApplicationHandler for App {
                 ui.update_consume_particles(&snapshot, particles);
             }
             if let Some(audio) = &self.audio {
-                let eye = snapshot.camera.eye(self.session.partial_tick());
-                let (yaw, _) = self.visual_look.angles(&snapshot);
+                let (yaw, pitch) = self.visual_look.angles(&snapshot);
+                let camera =
+                    self.third_person
+                        .view(&snapshot, self.session.partial_tick(), yaw, pitch);
+                let eye = camera.eye + snapshot.origin.as_dvec3();
+                let yaw = camera.yaw;
                 if self.audio_listener != Some((eye, yaw)) {
                     audio.set_listener(eye, yaw);
                     self.audio_listener = Some((eye, yaw));

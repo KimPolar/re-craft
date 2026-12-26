@@ -469,6 +469,10 @@ impl GameUi {
         self.last_draw = None;
     }
 
+    pub fn player_skin(&self) -> Arc<crate::player_skin::PlayerSkin> {
+        Arc::clone(&self.skin)
+    }
+
     pub fn update_consume_particles(
         &mut self,
         snapshot: &native_session::WorldSnapshot,

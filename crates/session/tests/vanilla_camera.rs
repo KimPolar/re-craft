@@ -442,3 +442,55 @@ fn hurt_and_death_camera_matrices_match_vanilla() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
+fn player_limb_animation_matches_vanilla_across_frame_rates() {
+    let game = std::env::var_os("MINECRAFT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("APPDATA").unwrap()).join(".minecraft"));
+    let _verified = native_resources::packs::ResourceStack::open(&game).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("LimbAnimationOracle.java");
+    std::fs::write(&source, include_str!("java/LimbAnimationOracle.java")).unwrap();
+    let cp = classpath(&game, temp.path());
+    run(Command::new(java_bin().join("javac"))
+        .arg("-cp")
+        .arg(&cp)
+        .arg(&source));
+    let mut camera = CameraMotion::new(DVec3::ZERO, 1.62);
+    let mut input = Vec::new();
+    let mut expected = Vec::new();
+    for tick in 0..200 {
+        let displacement = match tick % 7 {
+            0 | 1 => DVec3::ZERO,
+            2 => DVec3::new(0.00001, 0.0, -0.00002),
+            3 => DVec3::new(0.02, 0.0, -0.04),
+            4 => DVec3::new(-0.16, 0.0, 0.07),
+            5 => DVec3::new(0.3, 0.0, -0.4),
+            _ => DVec3::new(-1.0, 0.0, 2.0),
+        };
+        let partials = [0.0_f32, 0.125, 0.5, 0.875, 1.0];
+        input.push(json!({"movement":[displacement.x,displacement.z], "partials":partials}));
+        camera.finish_bob_tick(displacement);
+        expected.extend(partials.map(|partial| camera.limb_animation(partial)));
+    }
+    let input_path = temp.path().join("limb-input.json");
+    let output_path = temp.path().join("limb-output.json");
+    std::fs::write(&input_path, serde_json::to_vec(&input).unwrap()).unwrap();
+    run(Command::new(java_bin().join("java"))
+        .arg("-cp")
+        .arg(&cp)
+        .arg("LimbAnimationOracle")
+        .arg(&input_path)
+        .arg(&output_path));
+    let actual: Vec<[f32; 2]> =
+        serde_json::from_slice(&std::fs::read(output_path).unwrap()).unwrap();
+    assert_eq!(actual.len(), expected.len());
+    for (index, (java, rust)) in actual.into_iter().zip(expected).enumerate() {
+        assert!(
+            (java[0] - rust.0).abs() < 1.0e-5 && (java[1] - rust.1).abs() < 1.0e-6,
+            "sample {index}: Java {java:?}, Rust {rust:?}"
+        );
+    }
+}

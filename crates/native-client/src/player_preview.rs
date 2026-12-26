@@ -364,6 +364,97 @@ pub(crate) fn first_person_arm(slim: bool, left: bool) -> Vec<crate::mesh::Verte
     result
 }
 
+/// Build the local player's world-space skin mesh. The outer skin is returned
+/// after the base layer so it can be rendered separately with alpha blending.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn world_player(
+    slim: bool,
+    position: Vec3,
+    yaw: f32,
+    pitch: f32,
+    limb_position: f32,
+    limb_speed: f32,
+    age: f32,
+    crouching: bool,
+    nether_cardinal: bool,
+    light: u32,
+) -> (Vec<crate::mesh::Vertex>, u32) {
+    let mut vertices = Vec::with_capacity(72 * 6);
+    let body_rotation = Quat::from_rotation_y(-yaw);
+    let walk = limb_position * 0.6662;
+    let cos = |angle: f32| native_session::physics::java_sin(f64::from(angle), true);
+    let right_arm = cos(walk + std::f32::consts::PI) * limb_speed;
+    let left_arm = cos(walk) * limb_speed;
+    let right_leg = cos(walk) * 1.4 * limb_speed;
+    let left_leg = cos(walk + std::f32::consts::PI) * 1.4 * limb_speed;
+    let idle_z = cos(age * 0.09) * 0.05 + 0.05;
+    let idle_x = native_session::physics::java_sin(f64::from(age * 0.067), false) * 0.05;
+    let light0 = Vec3::new(0.2, 1.0, -0.7).normalize();
+    let light1 = Vec3::new(-0.2, if nether_cardinal { -1.0 } else { 1.0 }, 0.7).normalize();
+    let mut base_count = 0;
+    for outer in [false, true] {
+        for quad in model(slim).iter().filter(|quad| quad.outer == outer) {
+            let crouch_arm = if crouching { 0.4 } else { 0.0 };
+            let (rotation, offset) = match quad.part {
+                Part::Head => (
+                    Quat::from_rotation_x(-pitch),
+                    Vec3::Y * if crouching { 4.2 } else { 0.0 },
+                ),
+                Part::Body => (
+                    Quat::from_rotation_x(if crouching { 0.5 } else { 0.0 }),
+                    Vec3::Y * if crouching { 3.2 } else { 0.0 },
+                ),
+                Part::RightArm => (
+                    Quat::from_rotation_z(idle_z)
+                        * Quat::from_rotation_x(right_arm + idle_x + crouch_arm),
+                    Vec3::Y * if crouching { 3.2 } else { 0.0 },
+                ),
+                Part::LeftArm => (
+                    Quat::from_rotation_z(-idle_z)
+                        * Quat::from_rotation_x(left_arm - idle_x + crouch_arm),
+                    Vec3::Y * if crouching { 3.2 } else { 0.0 },
+                ),
+                Part::RightLeg => (
+                    Quat::from_rotation_z(0.005)
+                        * Quat::from_rotation_y(0.005)
+                        * Quat::from_rotation_x(right_leg),
+                    Vec3::Z * if crouching { 4.0 } else { 0.0 },
+                ),
+                Part::LeftLeg => (
+                    Quat::from_rotation_z(-0.005)
+                        * Quat::from_rotation_y(-0.005)
+                        * Quat::from_rotation_x(left_leg),
+                    Vec3::Z * if crouching { 4.0 } else { 0.0 },
+                ),
+            };
+            let local_normal = rotation * quad.normal;
+            let normal =
+                body_rotation * Vec3::new(-local_normal.x, -local_normal.y, local_normal.z);
+            let shade =
+                (0.4 + 0.6 * (normal.dot(light0).max(0.0) + normal.dot(light1).max(0.0))).min(1.0);
+            for index in [0, 1, 2, 0, 2, 3] {
+                let vertex = quad.vertices[index];
+                let point = quad.pivot + offset + rotation * vertex.position;
+                // LivingEntityRenderer flips X/Y, applies the avatar scale,
+                // then translates the model by -1.501 in model space.
+                let point =
+                    Vec3::new(-point.x / 16.0, 1.501 - point.y / 16.0, point.z / 16.0) * 0.9375;
+                vertices.push(crate::mesh::Vertex {
+                    position: (position + body_rotation * point).to_array(),
+                    uv: vertex.uv.to_array(),
+                    shade,
+                    tint: [1.0; 3],
+                    light,
+                });
+            }
+        }
+        if !outer {
+            base_count = vertices.len() as u32;
+        }
+    }
+    (vertices, base_count)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Projected {
     pub screen: Vec2,
@@ -700,6 +791,36 @@ pub(crate) fn raster_with_fragment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn world_player_mesh_rotates_and_uses_two_skin_layers() {
+        let position = Vec3::new(10.0, 5.0, -3.0);
+        let build = |yaw, pitch, crouch| {
+            world_player(
+                false, position, yaw, pitch, 0.0, 0.0, 0.0, crouch, false, 127,
+            )
+        };
+        let (straight, base) = build(0.0, 0.0, false);
+        let (turned, _) = build(std::f32::consts::FRAC_PI_2, 0.0, false);
+        let (crouched, _) = build(0.0, 0.0, true);
+        assert_eq!((base, straight.len()), (216, 432));
+        for (a, b) in straight.iter().zip(&turned) {
+            let expected = position
+                + Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2)
+                    * (Vec3::from_array(a.position) - position);
+            assert!((Vec3::from_array(b.position) - expected).length() < 1.0e-5);
+            assert_eq!(a.uv, b.uv);
+            assert_eq!(a.light, 127);
+        }
+        let head_top = straight[..36]
+            .iter()
+            .map(|v| v.position[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!((head_top - (position.y + 1.875_937_5)).abs() < 1.0e-5);
+        assert!(crouched[..36].iter().all(|v| v.position[1] < head_top));
+        let (looking_up, _) = build(0.0, 0.5, false);
+        assert_ne!(straight[0].position, looking_up[0].position);
+    }
 
     #[test]
     fn geometry_contains_both_skin_layers_and_respects_arm_width() {

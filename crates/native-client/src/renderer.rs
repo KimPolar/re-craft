@@ -41,6 +41,37 @@ struct CameraUniform {
     padding: [f32; 2],
 }
 
+struct LocalPlayerGpu {
+    skin: Arc<crate::player_skin::PlayerSkin>,
+    binding: wgpu::BindGroup,
+    vertices: wgpu::Buffer,
+    base_count: u32,
+    vertex_count: u32,
+}
+
+impl LocalPlayerGpu {
+    fn draw<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        terrain: &'a wgpu::RenderPipeline,
+        translucent: &'a wgpu::RenderPipeline,
+        lightmap: &'a wgpu::BindGroup,
+        fog: &'a wgpu::BindGroup,
+    ) {
+        if self.vertex_count == 0 {
+            return;
+        }
+        pass.set_pipeline(terrain);
+        pass.set_bind_group(0, &self.binding, &[]);
+        pass.set_bind_group(1, lightmap, &[]);
+        pass.set_bind_group(2, fog, &[]);
+        pass.set_vertex_buffer(0, self.vertices.slice(..));
+        pass.draw(0..self.base_count, 0..1);
+        pass.set_pipeline(translucent);
+        pass.draw(self.base_count..self.vertex_count, 0..1);
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
 struct FogUniform {
@@ -250,6 +281,8 @@ pub struct Renderer {
     consume_origin: glam::IVec3,
     consume_partial: f32,
     first_person: FirstPersonRenderer,
+    detached_camera: bool,
+    local_player: Option<LocalPlayerGpu>,
     crosshair_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
     inverted_overlay_pipeline: wgpu::RenderPipeline,
@@ -1086,52 +1119,10 @@ impl Renderer {
             label: Some("terrain shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
         });
-        let make_terrain_pipeline = |translucent: bool| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(if translucent {
-                    "translucent terrain pipeline"
-                } else {
-                    "terrain pipeline"
-                }),
-                layout: Some(&terrain_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("terrain_vertex"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<Vertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &VERTEX_ATTRIBUTES,
-                    })],
-                },
-                primitive: wgpu::PrimitiveState {
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(!translucent),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("terrain_fragment"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: config.format,
-                        blend: translucent.then_some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let terrain_pipeline = make_terrain_pipeline(false);
-        let translucent_pipeline = make_terrain_pipeline(true);
+        let terrain_pipeline =
+            make_terrain_pipeline(&device, &terrain_layout, &shader, config.format, false);
+        let translucent_pipeline =
+            make_terrain_pipeline(&device, &terrain_layout, &shader, config.format, true);
         let weather_pipeline =
             crate::weather_gpu::pipeline(&device, &terrain_layout, config.format, DEPTH_FORMAT);
         let breaking_renderer = breaking_textures
@@ -1503,6 +1494,8 @@ impl Renderer {
             consume_origin: glam::IVec3::ZERO,
             consume_partial: 0.0,
             first_person,
+            detached_camera: false,
+            local_player: None,
             crosshair_pipeline,
             overlay_pipeline,
             inverted_overlay_pipeline,
@@ -1589,7 +1582,132 @@ impl Renderer {
     }
 
     pub fn update_first_person(&mut self, input: FirstPersonInput) {
-        self.first_person.update(&self.device, &self.queue, input);
+        if !self.detached_camera {
+            self.first_person.update(&self.device, &self.queue, input);
+        }
+    }
+
+    pub fn set_detached_camera(&mut self, detached: bool) {
+        self.detached_camera = detached;
+    }
+
+    pub fn update_local_player(
+        &mut self,
+        skin: Arc<crate::player_skin::PlayerSkin>,
+        snapshot: &WorldSnapshot,
+        render_origin: glam::IVec3,
+        partial: f32,
+        yaw: f32,
+        pitch: f32,
+        nether_cardinal: bool,
+    ) {
+        if !self.detached_camera || snapshot.game_mode == native_session::GameMode::Spectator {
+            if let Some(player) = &mut self.local_player {
+                player.vertex_count = 0;
+            }
+            return;
+        }
+        if self
+            .local_player
+            .as_ref()
+            .is_none_or(|player| !Arc::ptr_eq(&player.skin, &skin))
+        {
+            let image = &skin.image;
+            let size = wgpu::Extent3d {
+                width: image.width(),
+                height: image.height(),
+                depth_or_array_layers: 1,
+            };
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("local player skin"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                image.as_raw(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(image.width() * 4),
+                    rows_per_image: Some(image.height()),
+                },
+                size,
+            );
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let binding = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("local player skin binding"),
+                layout: &self.atlas_bind_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.camera_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.atlas_sampler),
+                    },
+                ],
+            });
+            let vertices = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("local player vertices"),
+                size: (72 * 6 * std::mem::size_of::<Vertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.local_player = Some(LocalPlayerGpu {
+                skin,
+                binding,
+                vertices,
+                base_count: 0,
+                vertex_count: 0,
+            });
+        }
+        let position = snapshot.camera.position(partial);
+        let probe = (position
+            + snapshot.origin.as_dvec3()
+            + glam::DVec3::Y * f64::from(snapshot.player.pose.eye_height()))
+        .floor()
+        .as_ivec3();
+        let light = snapshot.world.loaded().map_or(u32::MAX, |world| {
+            u32::from(world.light(probe.x, probe.y, probe.z, false).unwrap_or(0))
+                + 16 * u32::from(world.light(probe.x, probe.y, probe.z, true).unwrap_or(0))
+        });
+        let local = (position + snapshot.origin.as_dvec3() - render_origin.as_dvec3()).as_vec3();
+        let (limb_position, limb_speed) = snapshot.camera.limb_animation(partial);
+        let player = self
+            .local_player
+            .as_mut()
+            .expect("player skin was initialized");
+        let (vertices, base_count) = crate::player_preview::world_player(
+            player.skin.slim,
+            local,
+            yaw,
+            pitch,
+            limb_position,
+            limb_speed,
+            snapshot.tick as f32 + partial,
+            snapshot.player.pose == native_session::PlayerPose::Crouching,
+            nether_cardinal,
+            light,
+        );
+        self.queue
+            .write_buffer(&player.vertices, 0, bytemuck::cast_slice(&vertices));
+        player.base_count = base_count;
+        player.vertex_count = vertices.len() as u32;
     }
 
     pub(crate) fn set_consume_particles(
@@ -1896,7 +2014,7 @@ impl Renderer {
         let overlay_active = self.overlay_has_glint
             || (self.screen_blur_radius > 0 && self.pre_blur_overlay.has_glint);
         let hand_active = self.overlay_glint_available
-            && (self.first_person.has_glint()
+            && ((!self.detached_camera && !self.hud_hidden && self.first_person.has_glint())
                 || self
                     .ground_items
                     .as_ref()
@@ -1926,6 +2044,7 @@ impl Renderer {
         &mut self,
         snapshot: &WorldSnapshot,
         partial_tick: f32,
+        eye: Vec3,
         direction: Vec3,
     ) -> Result<()> {
         self.set_fov_modifier(snapshot.camera.fov_modifier(partial_tick));
@@ -1951,7 +2070,7 @@ impl Renderer {
             direction,
             partial_tick,
         )?;
-        self.render_frame(snapshot.camera.eye(partial_tick).as_vec3(), direction)
+        self.render_frame(eye, direction)
     }
 
     pub fn update_experience_orbs(
@@ -2578,6 +2697,17 @@ impl Renderer {
             if let Some(items) = &self.ground_items {
                 items.draw(&mut pass);
             }
+            if self.detached_camera
+                && let Some(player) = &self.local_player
+            {
+                player.draw(
+                    &mut pass,
+                    &self.terrain_pipeline,
+                    &self.translucent_pipeline,
+                    &self.lightmap_bind_group,
+                    &self.fog_bind_group,
+                );
+            }
             if let Some(breaking) = &self.breaking_renderer {
                 breaking.draw(&mut pass);
             }
@@ -2617,7 +2747,7 @@ impl Renderer {
                 );
             }
         }
-        if !self.hud_hidden {
+        if !self.hud_hidden && !self.detached_camera {
             self.first_person.draw(
                 &self.queue,
                 &mut encoder,
@@ -2626,13 +2756,17 @@ impl Renderer {
                 hand_projection * camera_transform,
             );
         }
-        if let Some(overlay) = &mut self.water_overlay {
+        if !self.detached_camera
+            && let Some(overlay) = &mut self.water_overlay
+        {
             overlay.draw(&self.queue, &mut encoder, view);
         }
-        if let Some(overlay) = &mut self.fire_overlay {
+        if !self.detached_camera
+            && let Some(overlay) = &mut self.fire_overlay
+        {
             overlay.draw(&self.queue, &mut encoder, view, hand_projection);
         }
-        if !self.hide_crosshair && !self.hud_hidden {
+        if !self.hide_crosshair && !self.hud_hidden && !self.detached_camera {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("crosshair pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2655,6 +2789,7 @@ impl Renderer {
         }
         if !self.hide_crosshair
             && !self.hud_hidden
+            && !self.detached_camera
             && self.attack_indicator_visible
             && let Some((x, y, w, h)) = crate::attack_hud::scissor(
                 self.attack_viewport,
@@ -2800,6 +2935,57 @@ fn perspective(fov: f32, aspect: f32) -> Mat4 {
     Mat4::perspective_rh(fov.to_radians(), aspect, 0.05, 1024.0)
 }
 
+fn make_terrain_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    translucent: bool,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(if translucent {
+            "translucent terrain pipeline"
+        } else {
+            "terrain pipeline"
+        }),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("terrain_vertex"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &VERTEX_ATTRIBUTES,
+            })],
+        },
+        primitive: wgpu::PrimitiveState {
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(!translucent),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("terrain_fragment"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: translucent.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 fn strictly_far_to_near(centers: &[Vec3], eye: Vec3) -> bool {
     centers.windows(2).all(|pair| {
         pair[0]
@@ -2827,6 +3013,10 @@ fn depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureVi
         })
         .create_view(&wgpu::TextureViewDescriptor::default())
 }
+
+#[cfg(test)]
+#[path = "renderer_player_gpu_test.rs"]
+mod player_gpu_test;
 
 #[cfg(test)]
 mod tests {
@@ -3062,7 +3252,14 @@ mod tests {
                 }
                 assert_eq!(renderer.hand_glint_last.active, 1.0);
                 assert_eq!(renderer.overlay_glint_last.active, 0.0);
-                renderer.render(&snapshot, 0.25, glam::Vec3::NEG_Z).unwrap();
+                renderer
+                    .render(
+                        &snapshot,
+                        0.25,
+                        snapshot.camera.eye(0.25).as_vec3(),
+                        glam::Vec3::NEG_Z,
+                    )
+                    .unwrap();
                 snapshot.dropped_items = Arc::from([]);
                 snapshot.falling_blocks = Arc::from([]);
                 ui.draw(

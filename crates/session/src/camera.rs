@@ -13,6 +13,9 @@ pub struct CameraMotion {
     walk_distance: f32,
     previous_bob: f32,
     bob: f32,
+    previous_limb_speed: f32,
+    limb_speed: f32,
+    limb_position: f32,
     hurt_time: i32,
     hurt_direction: f32,
     synchronized_health: Option<f32>,
@@ -31,6 +34,9 @@ impl CameraMotion {
             walk_distance: 0.0,
             previous_bob: 0.0,
             bob: 0.0,
+            previous_limb_speed: 0.0,
+            limb_speed: 0.0,
+            limb_position: 0.0,
             hurt_time: 0,
             hurt_direction: 0.0,
             synchronized_health: None,
@@ -113,6 +119,34 @@ impl CameraMotion {
         let x = displacement.x as f32;
         let z = displacement.z as f32;
         self.walk_distance += f64::from(x * x + z * z).sqrt() as f32 * 0.6;
+        // LivingEntity.calculateEntityAnimation uses double displacement,
+        // then WalkAnimationState updates the f32 speed once per tick.
+        let distance =
+            (displacement.x * displacement.x + displacement.z * displacement.z).sqrt() as f32;
+        let target = (distance * 4.0).min(1.0);
+        self.previous_limb_speed = self.limb_speed;
+        self.limb_speed += (target - self.limb_speed) * 0.4;
+        self.limb_position += self.limb_speed;
+    }
+
+    pub fn limb_animation(&self, partial_tick: f32) -> (f32, f32) {
+        let partial = partial_tick.clamp(0.0, 1.0);
+        let speed = (self.previous_limb_speed
+            + partial * (self.limb_speed - self.previous_limb_speed))
+            .min(1.0);
+        let position = self.limb_position - self.limb_speed * (1.0 - partial);
+        (position, speed)
+    }
+
+    pub(crate) fn stop_limb_animation(&mut self) {
+        self.previous_limb_speed = 0.0;
+        self.limb_speed = 0.0;
+        self.limb_position = 0.0;
+    }
+
+    pub fn position(&self, partial_tick: f32) -> DVec3 {
+        let fraction = f64::from(partial_tick.clamp(0.0, 1.0));
+        self.previous_position + (self.position - self.previous_position) * fraction
     }
 
     /// Advance the client-side animation separately from the saved server timer.
@@ -180,8 +214,7 @@ impl CameraMotion {
 
     /// Match the Java camera's double-precision position and float eye lerps.
     pub fn eye(&self, partial_tick: f32) -> DVec3 {
-        let fraction = f64::from(partial_tick.clamp(0.0, 1.0));
-        let position = self.previous_position + (self.position - self.previous_position) * fraction;
+        let position = self.position(partial_tick);
         let eye_height = self.previous_eye_height
             + partial_tick.clamp(0.0, 1.0) * (self.eye_height - self.previous_eye_height);
         position + DVec3::Y * f64::from(eye_height)

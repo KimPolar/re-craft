@@ -447,7 +447,9 @@ fn run_inner(
     let mut app = Viewer {
         scene,
         camera,
+        camera_local: None,
         visual_look: crate::visual_look::VisualLook::default(),
+        third_person: crate::third_person::ThirdPersonCamera::default(),
         play,
         pending_save: None,
         ui,
@@ -585,7 +587,10 @@ struct PendingSave {
 struct Viewer {
     scene: PreviewScene,
     camera: Camera,
+    /// Double-precision camera position relative to the active snapshot origin.
+    camera_local: Option<glam::DVec3>,
     visual_look: crate::visual_look::VisualLook,
+    third_person: crate::third_person::ThirdPersonCamera,
     play: Option<PlayState>,
     pending_save: Option<PendingSave>,
     ui: Option<GameUi>,
@@ -1019,10 +1024,15 @@ impl Viewer {
             } else {
                 Vec::new()
             };
-            self.camera.eye =
-                eye_for_scene(&snapshot, self.scene.origin, play.session.partial_tick());
-            (self.camera.yaw, self.camera.pitch) = self.visual_look.angles(&snapshot);
-            let eye = snapshot.camera.eye(play.session.partial_tick()) + snapshot.origin.as_dvec3();
+            let (yaw, pitch) = self.visual_look.angles(&snapshot);
+            let view = self
+                .third_person
+                .view(&snapshot, play.session.partial_tick(), yaw, pitch);
+            let eye = view.eye + snapshot.origin.as_dvec3();
+            self.camera_local = Some(view.eye);
+            self.camera.eye = (eye - self.scene.origin.as_dvec3()).as_vec3();
+            self.camera.yaw = view.yaw;
+            self.camera.pitch = view.pitch;
             if let Some(audio) = &self.audio
                 && self.audio_listener != Some((eye, self.camera.yaw))
             {
@@ -1287,6 +1297,23 @@ impl Viewer {
             self.fail(event_loop, error);
             return;
         }
+        if let Some(play) = &self.play {
+            let snapshot = play.session.snapshot();
+            let (yaw, pitch) = self.visual_look.angles(&snapshot);
+            let view = self
+                .third_person
+                .view(&snapshot, play.session.partial_tick(), yaw, pitch);
+            self.camera_local = Some(view.eye);
+            self.camera.eye =
+                (view.eye + snapshot.origin.as_dvec3() - self.scene.origin.as_dvec3()).as_vec3();
+            self.camera.yaw = view.yaw;
+            self.camera.pitch = view.pitch;
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_detached_camera(
+                self.play.is_some() && self.third_person.perspective.detached(),
+            );
+        }
         if let (Some(play), Some(renderer)) = (&mut self.play, &mut self.renderer)
             && let Some(background) = &play.sky_background
         {
@@ -1297,7 +1324,10 @@ impl Viewer {
                 .map_or(0.0, |last| milliseconds.saturating_sub(last) as f32 / 50.0);
             play.rain_fog_millis = Some(milliseconds);
             let partial = play.session.partial_tick().clamp(0.0, 1.0);
-            let camera = self.scene.origin.as_dvec3() + self.camera.eye.as_dvec3();
+            let camera = snapshot.origin.as_dvec3()
+                + self
+                    .camera_local
+                    .unwrap_or_else(|| snapshot.camera.eye(partial));
             if let Some((rain, light, precipitation)) =
                 crate::rain_fog::inputs(&snapshot, camera, partial)
             {
@@ -1319,7 +1349,11 @@ impl Viewer {
                     },
                     snapshot.weather,
                 );
-                let position = snapshot.origin.as_dvec3() + snapshot.camera.eye(1.0);
+                let position = if self.third_person.perspective.detached() {
+                    camera
+                } else {
+                    snapshot.origin.as_dvec3() + snapshot.camera.eye(1.0)
+                };
                 let value = snapshot.world.loaded().and_then(|world| {
                     background.sample(world, position, |id| {
                         let clock = native_persistence::world::DimensionId {
@@ -1526,7 +1560,10 @@ impl Viewer {
                         play.streamer.radius().max(2),
                     ));
                 }
-                let camera_y = f64::from(snapshot.origin.y) + snapshot.camera.eye(partial).y;
+                let camera_local = self
+                    .camera_local
+                    .unwrap_or_else(|| snapshot.camera.eye(partial));
+                let camera_y = f64::from(snapshot.origin.y) + camera_local.y;
                 let size = self
                     .window
                     .as_ref()
@@ -1539,9 +1576,7 @@ impl Viewer {
                     size.width,
                     size.height,
                 );
-                let medium = play
-                    .session
-                    .camera_medium(snapshot.camera.eye(partial), offsets);
+                let medium = play.session.camera_medium(camera_local, offsets);
                 let underwater = medium == native_session::loaded::CameraMedium::Water;
                 renderer.set_dark_sky_disc(
                     background.dark_disc_visible(camera_y, snapshot.under_water),
@@ -1789,6 +1824,16 @@ impl Viewer {
                 self.fail(event_loop, error);
                 return;
             }
+            let (yaw, pitch) = self.visual_look.angles(&snapshot);
+            renderer.update_local_player(
+                ui.player_skin(),
+                &snapshot,
+                self.scene.origin,
+                play.session.partial_tick(),
+                yaw,
+                pitch,
+                self.scene.nether_cardinal,
+            );
         }
         if let (Some(ui), Some(renderer), Some(window), Some(pending)) = (
             &mut self.ui,
@@ -1837,8 +1882,11 @@ impl Viewer {
         if let (Some(renderer), Some(play), Some(snapshot)) =
             (&mut self.renderer, &mut self.play, &render_snapshot)
         {
-            let camera = self.scene.origin.as_dvec3() + self.camera.eye.as_dvec3();
             let partial = play.session.partial_tick();
+            let camera = snapshot.origin.as_dvec3()
+                + self
+                    .camera_local
+                    .unwrap_or_else(|| snapshot.camera.eye(partial));
             let key = (
                 snapshot.tick,
                 snapshot.world_revision,
@@ -2485,6 +2533,15 @@ impl ApplicationHandler for Viewer {
                         }
                         return;
                     }
+                    if code == KeyCode::F5
+                        && pressed
+                        && !event.repeat
+                        && self.play.is_some()
+                        && self.ui.is_some()
+                    {
+                        self.third_person.perspective = self.third_person.perspective.next();
+                        return;
+                    }
                     if code == KeyCode::Escape && pressed && !event.repeat {
                         if let Some(ui) = &mut self.ui {
                             let paused = ui.toggle_pause();
@@ -2764,7 +2821,6 @@ impl ApplicationHandler for Viewer {
                 let (yaw, pitch) = crate::mouse_look::look_delta(delta, self.video);
                 let snapshot = play.session.snapshot();
                 self.visual_look.turn(&snapshot, yaw, pitch);
-                (self.camera.yaw, self.camera.pitch) = self.visual_look.angles(&snapshot);
                 play.session
                     .submit_command(PlayerCommand::Look { yaw, pitch });
             } else {
@@ -3225,6 +3281,7 @@ mod tests {
                                 material_generation: self.scene.material_generation,
                                 lightmap: Arc::clone(&original_lightmap),
                                 base_lightmap: Arc::clone(&self.scene.base_lightmap),
+                                nether_cardinal: self.scene.nether_cardinal,
                                 biome_colors: Arc::clone(&self.scene.biome_colors),
                             };
                             let old_path = renderer

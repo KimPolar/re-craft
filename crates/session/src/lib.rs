@@ -1579,6 +1579,7 @@ impl LocalSession {
             self.mining.release();
             self.item_use.cancel();
             self.camera.begin_bob_tick(DVec3::ZERO, false);
+            self.camera.stop_limb_animation();
             self.camera.tick_with_speed(
                 self.motion.position,
                 self.player.pose.eye_height(),

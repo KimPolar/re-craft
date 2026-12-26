@@ -1,3 +1,4 @@
+#[cfg(test)]
 use glam::Vec3;
 use native_session::WorldSnapshot;
 
@@ -33,6 +34,7 @@ impl VisualLook {
         (self.yaw, self.pitch)
     }
 
+    #[cfg(test)]
     pub fn direction(&mut self, snapshot: &WorldSnapshot) -> Vec3 {
         let (yaw, pitch) = self.angles(snapshot);
         let horizontal = pitch.cos();

@@ -46,6 +46,7 @@ pub struct PreviewScene {
     pub material_generation: Option<u64>,
     pub lightmap: Arc<[[[f32; 3]; 16]; 16]>,
     pub base_lightmap: Arc<native_world::lighting::LightmapSettings>,
+    pub nether_cardinal: bool,
     pub biome_colors: Arc<BTreeMap<String, BiomeColors>>,
 }
 
@@ -865,6 +866,7 @@ impl PreviewScene {
             material_generation: None,
             lightmap: Arc::clone(&materials.lightmap),
             base_lightmap: Arc::clone(&materials.base_lightmap),
+            nether_cardinal: materials.lighting.nether_cardinal,
             biome_colors: Arc::clone(&materials.biome_colors),
         })
     }
@@ -1322,6 +1324,7 @@ impl IncrementalPreview {
             material_generation: Some(self.generation),
             lightmap: Arc::clone(&materials.lightmap),
             base_lightmap: Arc::clone(&materials.base_lightmap),
+            nether_cardinal: materials.lighting.nether_cardinal,
             biome_colors: Arc::clone(&materials.biome_colors),
         })
     }

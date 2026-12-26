@@ -2463,6 +2463,31 @@ pub fn spawn_collision_shape(state: &BlockState) -> Option<Vec<Aabb>> {
     }
 }
 
+/// Shape used by Java's third-person camera (`ClipContext.Block.VISUAL`).
+/// Unknown states stay unknown so callers can avoid clipping through them.
+pub fn block_visual_shape(state: &BlockState) -> Option<Vec<Aabb>> {
+    if state.name.strip_prefix("minecraft:").is_some_and(|id| {
+        matches!(id, "glass" | "tinted_glass" | "powder_snow")
+            || id.strip_suffix("_stained_glass").is_some_and(dye_color)
+    }) {
+        return state.properties.is_empty().then(|| EMPTY.to_vec());
+    }
+    if pane_waterlogged(state).is_some() {
+        return Some(EMPTY.to_vec());
+    }
+    if matches!(state.name.as_str(), "minecraft:mud" | "minecraft:soul_sand") {
+        return state.properties.is_empty().then(|| FULL.to_vec());
+    }
+    if state.name == "minecraft:snow" {
+        return snow_outline(state);
+    }
+    if state.name.ends_with("_fence") {
+        fence_waterlogged(state)?;
+        return block_outline(state);
+    }
+    block_shape(state)
+}
+
 fn aquatic_plant_outline(state: &BlockState) -> Option<Aabb> {
     match state.name.as_str() {
         "minecraft:seagrass" if state.properties.is_empty() => {
@@ -3179,6 +3204,62 @@ pub fn unknown_barrier() -> &'static [Aabb] {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn camera_visual_shapes_differ_from_physical_collision() {
+        let state = |name: &str, properties: &[(&str, &str)]| BlockState {
+            name: format!("minecraft:{name}"),
+            properties: properties
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect(),
+        };
+        for name in ["glass", "red_stained_glass", "tinted_glass", "powder_snow"] {
+            assert_eq!(
+                block_visual_shape(&state(name, &[])),
+                Some(vec![]),
+                "{name}"
+            );
+            assert_eq!(
+                block_visual_shape(&state(name, &[("invalid", "true")])),
+                None,
+                "{name}"
+            );
+        }
+        for name in ["mud", "soul_sand"] {
+            assert_eq!(block_visual_shape(&state(name, &[])), Some(FULL.to_vec()));
+        }
+        for layers in 1..=8 {
+            let value = layers.to_string();
+            let snow = state("snow", &[("layers", &value)]);
+            assert_eq!(block_visual_shape(&snow), snow_outline(&snow));
+            assert_ne!(block_visual_shape(&snow), block_shape(&snow));
+        }
+        let fence = state(
+            "oak_fence",
+            &[
+                ("north", "true"),
+                ("east", "false"),
+                ("south", "false"),
+                ("west", "false"),
+                ("waterlogged", "false"),
+            ],
+        );
+        assert_eq!(block_visual_shape(&fence), block_outline(&fence));
+        assert_ne!(block_visual_shape(&fence), block_shape(&fence));
+        let pane = state(
+            "iron_bars",
+            &[
+                ("north", "true"),
+                ("east", "false"),
+                ("south", "false"),
+                ("west", "false"),
+                ("waterlogged", "false"),
+            ],
+        );
+        assert_eq!(block_visual_shape(&pane), Some(vec![]));
+        assert_eq!(block_visual_shape(&state("unknown", &[])), None);
+    }
 
     #[test]
     fn raw_ore_blocks_have_full_shapes_and_validate_properties() {

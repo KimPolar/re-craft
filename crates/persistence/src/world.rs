@@ -344,6 +344,13 @@ pub struct ChunkBundleRead {
     pub sidecars: ChunkSidecarReads,
 }
 
+/// Terrain and its POI prefetch from the same region-reader gate. Entity data
+/// is deliberately not loaded at the chunk-generation EMPTY stage.
+pub struct ChunkWithPoiRead {
+    pub terrain: LoadedChunk,
+    pub poi: Result<Option<SavedPoiChunk>>,
+}
+
 /// The original disk entries observed at one generation input position.
 pub struct GenerationChunkSource {
     pub terrain: Option<LoadedChunk>,
@@ -3023,6 +3030,22 @@ impl WorldReader {
         cache.read_terrain(&directory, x, z)
     }
 
+    /// Read terrain and POI together without loading the entity sidecar.
+    /// Missing terrain returns None; a POI failure is retained separately so
+    /// callers cannot confuse unreadable storage with an absent entry. A later
+    /// session attachment still requires validation under its world read lease.
+    pub fn read_chunk_with_poi(&mut self, x: i32, z: i32) -> Result<Option<ChunkWithPoiRead>> {
+        let mut cache = self.region_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = &self.session_guard {
+            session.ensure_reader_available()?;
+        }
+        let Some(terrain) = cache.read_terrain(&self.dimension.region_dir(&self.root), x, z)? else {
+            return Ok(None);
+        };
+        let poi = cache.read_poi(&self.dimension.poi_region_dir(&self.root), x, z);
+        Ok(Some(ChunkWithPoiRead { terrain, poi }))
+    }
+
     /// With a session lock, read terrain and both sidecars without allowing a
     /// coordinated writer between the reads. Unlocked readers require caller
     /// coordination. Missing terrain returns None; sidecar errors stay separate.
@@ -4807,6 +4830,10 @@ mod tests {
         let retried = reader.read_chunk_sidecars(0, 0).unwrap();
         assert!(retried.entities.is_err());
         assert!(retried.poi.unwrap().is_some());
+        let terrain_and_poi = reader.read_chunk_with_poi(0, 0).unwrap().unwrap();
+        assert!(terrain_and_poi.terrain.is_full());
+        assert!(terrain_and_poi.poi.unwrap().is_some());
+        assert!(reader.read_chunk_with_poi(1, 0).unwrap().is_none());
         assert!(reader.read_chunk_bundle(1, 0).unwrap().is_none());
     }
 

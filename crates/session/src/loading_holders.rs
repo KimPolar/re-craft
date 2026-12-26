@@ -380,6 +380,16 @@ impl LoadingHolders {
         })
     }
 
+    /// A started operation can outlive its parent task, but must still belong
+    /// to the original holder and remain unfinished while its inputs are read.
+    pub(crate) fn owns_running_generation_stage(&self, started: &StartedGenerationStage) -> bool {
+        started.signal.load(Ordering::Acquire) == STEP_PENDING
+            && self.holders.get(&started.position).is_some_and(|holder| {
+                holder.generation.owns(&started.owner)
+                    && holder.started_stages & stage_bit(started.stage) != 0
+            })
+    }
+
     pub(crate) fn generation_stage_succeeded(
         &self,
         position: ChunkPos,

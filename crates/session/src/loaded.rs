@@ -82,6 +82,9 @@ pub use saved_tick_activation::{
 #[path = "loaded_player_loading.rs"]
 mod player_loading;
 
+#[path = "loaded_holder_source.rs"]
+mod holder_source;
+
 #[path = "loaded_sugar_cane.rs"]
 mod sugar_cane;
 

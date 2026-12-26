@@ -227,9 +227,24 @@ fn saved_empty_waits_for_the_same_live_chunk_before_publishing() -> Result<()> {
         worker
             .pending
             .values()
-            .any(|pending| matches!(pending.state, PendingState::AwaitingAttachment(_)))
+            .any(|pending| matches!(pending.state, PendingState::ReadComplete(_)))
     })?;
     assert_eq!(watch.state(), GenerationStepState::Pending);
+    assert_eq!(fixture.session.snapshot().tick, 0);
+    assert_eq!(
+        worker
+            .with_ready_saved_chunk(&holders, &fixture.session, CENTER, |chunk, poi| {
+                (
+                    chunk.position.x,
+                    chunk.position.z,
+                    chunk.is_full(),
+                    nbt::fingerprint(&chunk.document),
+                    matches!(poi, SavedPoiData::Missing),
+                )
+            })?
+            .map(|(x, z, full, fingerprint, missing)| (x, z, full, fingerprint.unwrap(), missing)),
+        Some((CENTER.x, CENTER.z, true, fixture.source.unwrap(), true))
+    );
     assert_eq!(
         holders
             .request_generation_stage(CENTER, GenerationStage::Empty)?
@@ -252,6 +267,11 @@ fn saved_empty_waits_for_the_same_live_chunk_before_publishing() -> Result<()> {
         worker.pending.is_empty()
     })?;
     assert_eq!(watch.state(), GenerationStepState::Success);
+    assert!(
+        worker
+            .with_ready_saved_chunk(&holders, &fixture.session, CENTER, |_, _| ())?
+            .is_none()
+    );
     assert_eq!(
         worker
             .with_completed_saved_source(&holders, &fixture.session, CENTER, nbt::fingerprint)?
@@ -285,6 +305,151 @@ fn saved_empty_waits_for_the_same_live_chunk_before_publishing() -> Result<()> {
             .with_completed_saved_source(&holders, &fixture.session, CENTER, |_| ())
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn ready_saved_chunk_checks_queued_and_stale_stream_sources() -> Result<()> {
+    for case in ["matching", "conflicting", "unverified", "stale"] {
+        let mut fixture = fixture(Some("minecraft:full"), false)?;
+        let old_stamp = fixture.guard.read_stamp()?;
+        let fingerprint = if case == "conflicting" || case == "stale" {
+            Some([7; 32])
+        } else {
+            fixture.source
+        };
+        fixture.session.queue_streamed_chunk(
+            CENTER,
+            Some(chunk_world(fingerprint)),
+            None,
+            None,
+            None,
+            (case != "unverified").then_some(old_stamp),
+        );
+        if case == "stale" {
+            drop(fixture.guard.acquire_write()?);
+        }
+        let (mut holders, mut task) = prepare()?;
+        let mut worker = start(&fixture, &holders)?;
+        let GenerationTaskPoll::Waiting { watch, .. } =
+            worker.poll_through_empty(&mut task, &mut holders, &fixture.session, 8)?
+        else {
+            anyhow::bail!("EMPTY did not start")
+        };
+        wait_until(&mut worker, &mut holders, &fixture.session, |worker| {
+            worker
+                .pending
+                .values()
+                .any(|pending| matches!(pending.state, PendingState::ReadComplete(_)))
+        })?;
+        let ready = worker.with_ready_saved_chunk(&holders, &fixture.session, CENTER, |_, _| ());
+        match case {
+            "matching" | "stale" => assert!(ready?.is_some(), "{case}"),
+            "conflicting" => assert!(ready.is_err()),
+            "unverified" => assert!(ready?.is_none()),
+            _ => unreachable!(),
+        }
+        assert_eq!(watch.state(), GenerationStepState::Pending);
+        assert_eq!(fixture.session.snapshot().tick, 0);
+
+        fixture.session.update(Duration::from_millis(50));
+        if case == "conflicting" {
+            assert!(worker.service(&mut holders, &fixture.session, 16).is_err());
+            assert_eq!(watch.state(), GenerationStepState::Exceptional);
+            continue;
+        }
+        if case == "stale" {
+            assert!(
+                fixture
+                    .session
+                    .take_stale_streamed_chunks()
+                    .contains(&CENTER)
+            );
+            fixture.session.queue_streamed_chunk(
+                CENTER,
+                Some(chunk_world(fixture.source)),
+                None,
+                None,
+                None,
+                Some(fixture.guard.read_stamp()?),
+            );
+            fixture.session.update(Duration::from_millis(50));
+        }
+        wait_until(&mut worker, &mut holders, &fixture.session, |worker| {
+            worker.pending.is_empty()
+        })?;
+        assert_eq!(watch.state(), GenerationStepState::Success, "{case}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ready_saved_chunk_distinguishes_missing_present_and_unreadable_poi() -> Result<()> {
+    for case in ["missing", "present", "unreadable"] {
+        let mut fixture = fixture(Some("minecraft:full"), false)?;
+        if case != "missing" {
+            let _writer = fixture.guard.acquire_write()?;
+            let poi_dir = fixture
+                .directory
+                .path()
+                .join("dimensions/minecraft/overworld/poi");
+            std::fs::create_dir_all(&poi_dir)?;
+            let bytes = if case == "unreadable" {
+                vec![1_u8, 2, 3]
+            } else {
+                let document = NamedTag {
+                    name: "".into(),
+                    value: Tag::Compound(vec![
+                        ("DataVersion".into(), Tag::Int(TARGET_DATA_VERSION)),
+                        ("Sections".into(), Tag::Compound(Vec::new())),
+                    ]),
+                };
+                let payload = nbt::write(&document)?;
+                let mut region = vec![0_u8; 3 * 4096];
+                region[..4].copy_from_slice(&((2_u32 << 8) | 1).to_be_bytes());
+                region[8192..8196].copy_from_slice(&((payload.len() + 1) as u32).to_be_bytes());
+                region[8196] = 3;
+                region[8197..8197 + payload.len()].copy_from_slice(&payload);
+                region
+            };
+            std::fs::write(poi_dir.join("r.0.0.mca"), bytes)?;
+        }
+        let (mut holders, mut task) = prepare()?;
+        let mut worker = start(&fixture, &holders)?;
+        let GenerationTaskPoll::Waiting { watch, .. } =
+            worker.poll_through_empty(&mut task, &mut holders, &fixture.session, 8)?
+        else {
+            anyhow::bail!("EMPTY did not start")
+        };
+        wait_until(&mut worker, &mut holders, &fixture.session, |worker| {
+            worker
+                .pending
+                .values()
+                .any(|pending| matches!(pending.state, PendingState::ReadComplete(_)))
+        })?;
+        let kind = worker
+            .with_ready_saved_chunk(&holders, &fixture.session, CENTER, |_, poi| match poi {
+                SavedPoiData::Missing => "missing",
+                SavedPoiData::Present(_) => "present",
+                SavedPoiData::Unavailable => "unreadable",
+            })?
+            .context("decoded chunk not ready")?;
+        assert_eq!(kind, case);
+        assert_eq!(watch.state(), GenerationStepState::Pending);
+        fixture.session.queue_streamed_chunk(
+            CENTER,
+            Some(chunk_world(fixture.source)),
+            None,
+            None,
+            None,
+            Some(fixture.guard.read_stamp()?),
+        );
+        fixture.session.update(Duration::from_millis(50));
+        wait_until(&mut worker, &mut holders, &fixture.session, |worker| {
+            worker.pending.is_empty()
+        })?;
+        assert_eq!(watch.state(), GenerationStepState::Success);
+    }
     Ok(())
 }
 
@@ -1136,7 +1301,7 @@ fn saved_empty_reads_a_real_world_copy_and_uses_its_materialized_chunk() -> Resu
     );
     let packs = reader.capture_world_data_packs()?;
     let world = area.materialize(&dimension)?;
-    let mut session = make_session(world, &guard)?;
+    let mut session = make_session(World::new("minecraft:overworld"), &guard)?;
     session.bind_world_data_packs(packs.clone())?;
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(std::path::PathBuf::from)
@@ -1149,8 +1314,8 @@ fn saved_empty_reads_a_real_world_copy_and_uses_its_materialized_chunk() -> Resu
     let (mut holders, mut task) = prepare_target(position, GenerationStage::Full)?;
     let mut worker = SavedGenerationWorker::start_with_structures(
         copy.path().to_path_buf(),
-        dimension,
-        guard,
+        dimension.clone(),
+        guard.clone(),
         &session,
         &holders,
         SavedStructureResources {
@@ -1164,6 +1329,45 @@ fn saved_empty_reads_a_real_world_copy_and_uses_its_materialized_chunk() -> Resu
     else {
         anyhow::bail!("EMPTY did not wait for the real region read")
     };
+    wait_until(&mut worker, &mut holders, &session, |worker| {
+        worker.pending.len() == area.chunks.len()
+            && worker
+                .pending
+                .values()
+                .all(|pending| matches!(pending.state, PendingState::ReadComplete(_)))
+    })?;
+    assert_eq!(watch.state(), GenerationStepState::Pending);
+    assert_eq!(session.snapshot().tick, 0);
+    for (saved_position, expected) in &area.chunks {
+        let position = ChunkPos {
+            x: saved_position.x,
+            z: saved_position.z,
+        };
+        let matches =
+            worker.with_ready_saved_chunk(&holders, &session, position, |chunk, poi| {
+                chunk.position == expected.position
+                    && chunk.sections == expected.sections
+                    && *chunk.document == *expected.document
+                    && matches!(poi, SavedPoiData::Missing)
+            })?;
+        assert_eq!(matches, Some(true), "decoded source at {position:?}");
+    }
+    let stamp = guard.read_stamp()?;
+    for saved_position in area.chunks.keys() {
+        let position = ChunkPos {
+            x: saved_position.x,
+            z: saved_position.z,
+        };
+        session.queue_streamed_chunk(
+            position,
+            Some(world.clone()),
+            None,
+            None,
+            None,
+            Some(stamp.clone()),
+        );
+    }
+    session.update(Duration::from_millis(50));
     wait_until(&mut worker, &mut holders, &session, |worker| {
         worker.pending.is_empty()
     })?;

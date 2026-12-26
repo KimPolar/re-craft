@@ -1,8 +1,8 @@
 //! Read an existing FULL chunk for its saved generation stages.
 //!
-//! The disk result is only published after the same saved source is attached
-//! to the live session. Missing or incomplete chunks and later generation
-//! stages still require their own real workers.
+//! The decoded result can be inspected before it is attached to the live
+//! session. EMPTY still waits for attachment; actual light-task submission and
+//! POI reconciliation must be connected before changing that boundary.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -19,7 +19,7 @@ use anyhow::{Context, Result, ensure};
 use native_persistence::{
     nbt,
     save::{WorldIoBusy, WorldReadStamp, WorldSessionGuard},
-    world::{DimensionId, TARGET_DATA_VERSION, WorldReader},
+    world::{DimensionId, LoadedChunk, TARGET_DATA_VERSION, WorldReader},
 };
 use native_resources::packs::ResourceId;
 use native_world::loaded::ChunkPos;
@@ -32,7 +32,7 @@ use crate::{
         GenerationDispatch, GenerationDispatchError, GenerationStepMode, GenerationTaskPoll,
         GenerationTaskRunner, GenerationTaskWorker, GenerationTaskWorkerIdentity,
     },
-    loaded::LoadedSession,
+    loaded::{LoadedSession, SavedPoiData},
     loading_holders::{LoadingHolders, LoadingHoldersOwner, StartedGenerationStage},
     saved_structure_loader::SavedStructureLoader,
     structure_check::{StructureStorageScan, scan_saved_starts},
@@ -55,8 +55,15 @@ struct SavedFullSource {
     structures: Option<Arc<LoadedStructureStarts>>,
 }
 
+struct PreparedFullSource {
+    fingerprint: [u8; 32],
+    chunk: Arc<LoadedChunk>,
+    poi: SavedPoiData,
+    structures: Option<Arc<LoadedStructureStarts>>,
+}
+
 enum ReadResult {
-    Full(SavedFullSource),
+    Full(PreparedFullSource),
     Busy,
     Failed(String),
 }
@@ -69,7 +76,7 @@ struct ReadReply {
 enum PendingState {
     Unsent,
     Reading,
-    AwaitingAttachment(SavedFullSource),
+    ReadComplete(PreparedFullSource),
     StructureReady { starts: Arc<LoadedStructureStarts> },
     Failed(String),
 }
@@ -226,6 +233,50 @@ impl SavedGenerationWorker {
         session.validate_saved_holder_world(&self.stamp, &self.dimension)
     }
 
+    /// Inspect a parsed disk result before it is attached to the session.
+    /// POI `Unavailable` is distinct from a genuinely absent POI entry. The
+    /// result does not complete EMPTY or establish that POI/light work ran.
+    /// Cloned inputs must be revalidated with a current lease before use.
+    /// Keep the callback short because it holds the world attachment lease.
+    pub fn with_ready_saved_chunk<R>(
+        &self,
+        holders: &LoadingHolders,
+        session: &LoadedSession,
+        position: ChunkPos,
+        inspect: impl FnOnce(&Arc<LoadedChunk>, &SavedPoiData) -> R,
+    ) -> Result<Option<R>> {
+        self.validate(holders, session)?;
+        let stamp = self.stamp.clone();
+        let _lease = stamp.lock_current()?;
+        let mut sources = self.pending.values().filter_map(|pending| {
+            if pending.started.position() != position
+                || !holders.owns_running_generation_stage(&pending.started)
+            {
+                return None;
+            }
+            match &pending.state {
+                PendingState::ReadComplete(source) => Some(source),
+                _ => None,
+            }
+        });
+        let Some(source) = sources.next() else {
+            return Ok(None);
+        };
+        ensure!(
+            sources.next().is_none(),
+            "multiple ready reads for one holder"
+        );
+        if !session.saved_holder_source_compatible(
+            &self.stamp,
+            &self.dimension,
+            position,
+            source.fingerprint,
+        )? {
+            return Ok(None);
+        }
+        Ok(Some(inspect(&source.chunk, &source.poi)))
+    }
+
     /// Inspect the original saved document only while its holder, session and
     /// world revision still match. It is not a snapshot of later live edits.
     /// Keep the callback short; long parsing should capture its own inputs and
@@ -350,7 +401,7 @@ impl SavedGenerationWorker {
     }
 
     /// Progress bounded disk replies and requests without waiting for I/O.
-    /// The caller must also stream the requested chunk into the live session.
+    /// Session attachment and FULL/ticking publication remain separate.
     pub fn service(
         &mut self,
         holders: &mut LoadingHolders,
@@ -375,7 +426,7 @@ impl SavedGenerationWorker {
                 "saved generation read completed twice"
             );
             pending.state = match reply.result {
-                ReadResult::Full(source) => PendingState::AwaitingAttachment(source),
+                ReadResult::Full(source) => PendingState::ReadComplete(source),
                 ReadResult::Busy => PendingState::Unsent,
                 ReadResult::Failed(error) => PendingState::Failed(error),
             };
@@ -389,7 +440,7 @@ impl SavedGenerationWorker {
             let id = self.pending_order.pop_front().expect("pending id exists");
             let mut pending = self.pending.remove(&id).expect("pending read exists");
             let result = match &pending.state {
-                PendingState::AwaitingAttachment(source) => session
+                PendingState::ReadComplete(source) => session
                     .saved_full_chunk_attached(
                         &self.stamp,
                         &self.dimension,
@@ -457,7 +508,7 @@ impl SavedGenerationWorker {
             };
             match result {
                 Ok(true) => {
-                    if let PendingState::AwaitingAttachment(source) = pending.state {
+                    if let PendingState::ReadComplete(source) = pending.state {
                         let position = pending.started.position();
                         if self
                             .completed
@@ -465,7 +516,11 @@ impl SavedGenerationWorker {
                                 position,
                                 CompletedRead {
                                     started: pending.started,
-                                    source,
+                                    source: SavedFullSource {
+                                        fingerprint: source.fingerprint,
+                                        document: Arc::clone(&source.chunk.document),
+                                        structures: source.structures,
+                                    },
                                 },
                             )
                             .is_none()
@@ -638,7 +693,7 @@ fn read_full_source(
     structure_loader: Option<&mut std::result::Result<SavedStructureLoader, String>>,
     position: ChunkPos,
 ) -> ReadResult {
-    let mut read = || -> Result<SavedFullSource> {
+    let mut read = || -> Result<PreparedFullSource> {
         ensure!(stamp.is_current(), "saved generation world changed");
         if reader.is_none() {
             *reader = Some(WorldReader::open_with_session(
@@ -647,11 +702,18 @@ fn read_full_source(
                 guard.clone(),
             )?);
         }
-        let chunk = reader
+        let read = reader
             .as_mut()
             .expect("reader was opened")
-            .read_chunk(position.x, position.z)?
+            .read_chunk_with_poi(position.x, position.z)?
             .context("missing chunk requires generation")?;
+        let chunk = Arc::new(read.terrain);
+        let poi = match read.poi {
+            Ok(Some(poi)) => SavedPoiData::Present(Arc::new(poi)),
+            Ok(None) => SavedPoiData::Missing,
+            Err(error) if error.is::<WorldIoBusy>() => return Err(error),
+            Err(_) => SavedPoiData::Unavailable,
+        };
         ensure!(
             chunk.position.x == position.x && chunk.position.z == position.z,
             "saved chunk position differs"
@@ -668,9 +730,10 @@ fn read_full_source(
             None => None,
         };
         ensure!(stamp.is_current(), "saved generation world changed");
-        Ok(SavedFullSource {
+        Ok(PreparedFullSource {
             fingerprint: source,
-            document: Arc::clone(&chunk.document),
+            chunk,
+            poi,
             structures,
         })
     };

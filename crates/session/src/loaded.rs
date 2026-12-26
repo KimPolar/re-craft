@@ -85,6 +85,9 @@ mod player_loading;
 #[path = "loaded_holder_source.rs"]
 mod holder_source;
 
+#[path = "loaded_poi.rs"]
+mod poi_lookup;
+
 #[path = "loaded_sugar_cane.rs"]
 mod sugar_cane;
 
@@ -18960,36 +18963,9 @@ impl LoadedSession {
                 .iter()
                 .find(|record| record.position == position.to_array())
         });
-        let record_is_lodestone = |record: &native_persistence::world::SavedPoiRecord| {
-            let id = String::from_utf16(&record.type_id.0).ok()?;
-            match id.as_str() {
-                "minecraft:lodestone" => Some(true),
-                "minecraft:armorer"
-                | "minecraft:butcher"
-                | "minecraft:cartographer"
-                | "minecraft:cleric"
-                | "minecraft:farmer"
-                | "minecraft:fisherman"
-                | "minecraft:fletcher"
-                | "minecraft:leatherworker"
-                | "minecraft:librarian"
-                | "minecraft:mason"
-                | "minecraft:shepherd"
-                | "minecraft:toolsmith"
-                | "minecraft:weaponsmith"
-                | "minecraft:home"
-                | "minecraft:meeting"
-                | "minecraft:beehive"
-                | "minecraft:bee_nest"
-                | "minecraft:nether_portal"
-                | "minecraft:test_instance"
-                | "minecraft:lightning_rod" => Some(false),
-                _ => None,
-            }
-        };
         let present = if section.is_some_and(|section| section.valid) {
             match record {
-                Some(record) => record_is_lodestone(record),
+                Some(record) => poi_lookup::record_is_lodestone(record),
                 None => Some(false),
             }
         } else if matches!(
@@ -19015,24 +18991,13 @@ impl LoadedSession {
                     None => self.world.block_id(position.x, position.y, position.z)?,
                 };
                 let state = self.world.state(id)?;
-                if !state.properties.is_empty() {
-                    return None;
-                }
-                match state.name.as_str() {
-                    "minecraft:lodestone" => Some(true),
-                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                    | "minecraft:stone" | "minecraft:dirt" => Some(false),
-                    _ => None,
-                }
+                poi_lookup::refreshed_lodestone(
+                    state,
+                    record,
+                    self.vanilla_block_ids.as_deref(),
+                )
             })();
-            match original {
-                Some(false) => Some(false),
-                Some(true) => match record {
-                    Some(record) => record_is_lodestone(record),
-                    None => Some(true),
-                },
-                None => None,
-            }
+            original
         } else {
             None
         };

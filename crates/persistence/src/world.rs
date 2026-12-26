@@ -819,6 +819,29 @@ impl LoadedChunk {
             .is_some_and(|status| status.matches("minecraft:full"))
     }
 
+    fn source_light_sections_match(&self) -> bool {
+        let saved = match self.document.value.get("sections") {
+            None => &[][..],
+            Some(Tag::List { values, .. }) if values.is_empty() => values.as_slice(),
+            Some(Tag::List {
+                element_type: nbt::TagType::Compound,
+                values,
+            }) => values.as_slice(),
+            _ => return false,
+        };
+        let matches_light = |entry: &Tag, name, decoded: &Option<Vec<u8>>| match entry.get(name) {
+            None => decoded.is_none(),
+            Some(Tag::ByteArray(saved)) => decoded.as_ref() == Some(saved),
+            _ => false,
+        };
+        saved.len() == self.sections.len()
+            && saved.iter().zip(&self.sections).all(|(entry, section)| {
+                matches!(entry.get("Y"), Some(Tag::Byte(y)) if *y == section.y)
+                    && matches_light(entry, "BlockLight", &section.block_light)
+                    && matches_light(entry, "SkyLight", &section.sky_light)
+            })
+    }
+
     /// Java writes isLightOn when the saved chunk's light is complete. Treat
     /// malformed or duplicate markers as unknown rather than assuming darkness.
     pub fn block_light_correct(&self) -> bool {
@@ -1007,7 +1030,7 @@ impl ChunkArea {
                         })
                         .transpose()
                 };
-                sections.insert(
+                let previous = sections.insert(
                     section.y,
                     Arc::new(loaded::Section {
                         blocks,
@@ -1015,6 +1038,11 @@ impl ChunkArea {
                         block_light: light(&section.block_light)?,
                         sky_light: light(&section.sky_light)?,
                     }),
+                );
+                ensure!(
+                    previous.is_none(),
+                    "duplicate materialized section Y {}",
+                    section.y
                 );
             }
             let status = chunk
@@ -1040,6 +1068,15 @@ impl ChunkArea {
                     fingerprint,
                     saved_chunk_activation_payload(&chunk.document.value),
                 );
+                if chunk.source_light_sections_match() {
+                    ensure!(
+                        world.remember_saved_section_order(
+                            position,
+                            chunk.sections.iter().map(|section| section.y).collect(),
+                        ),
+                        "saved chunk section order is inconsistent"
+                    );
+                }
             }
             let ticks = saved_fluid_ticks(&chunk.document.value, position);
             if !ticks.is_empty() {

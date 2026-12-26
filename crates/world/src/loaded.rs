@@ -224,6 +224,7 @@ pub enum SavedChunkActivation {
 struct SavedChunkSource {
     fingerprint: [u8; 32],
     activation: Option<SavedChunkActivation>,
+    section_order: Option<Arc<[i8]>>,
 }
 
 #[derive(Clone, Debug)]
@@ -281,6 +282,7 @@ impl World {
             SavedChunkSource {
                 fingerprint,
                 activation: None,
+                section_order: None,
             },
         );
     }
@@ -297,6 +299,7 @@ impl World {
             SavedChunkSource {
                 fingerprint,
                 activation: Some(activation),
+                section_order: None,
             },
         );
     }
@@ -309,6 +312,38 @@ impl World {
 
     pub fn saved_chunk_activation(&self, pos: ChunkPos) -> Option<&SavedChunkActivation> {
         self.saved_chunk_sources.get(&pos)?.activation.as_ref()
+    }
+
+    /// Preserve the original serialized section order for saved-light tasks.
+    /// The caller supplies an order captured from the fingerprinted document.
+    /// Reject duplicates or any mismatch with the materialized chunk.
+    pub fn remember_saved_section_order(&mut self, pos: ChunkPos, order: Arc<[i8]>) -> bool {
+        let Some(chunk) = self.chunks.get(&pos) else {
+            return false;
+        };
+        if chunk.position != pos
+            || order.len() != chunk.sections.len()
+            || !self.saved_chunk_sources.contains_key(&pos)
+        {
+            return false;
+        }
+        let mut seen = [false; 256];
+        for &y in order.iter() {
+            let index = (i16::from(y) - i16::from(i8::MIN)) as usize;
+            if std::mem::replace(&mut seen[index], true) || !chunk.sections.contains_key(&y) {
+                return false;
+            }
+        }
+        Arc::make_mut(&mut self.saved_chunk_sources)
+            .get_mut(&pos)
+            .expect("saved source was checked")
+            .section_order = Some(order);
+        true
+    }
+
+    /// Original saved order, shared with snapshots and chunk imports.
+    pub fn saved_section_order(&self, pos: ChunkPos) -> Option<&Arc<[i8]>> {
+        self.saved_chunk_sources.get(&pos)?.section_order.as_ref()
     }
 
     /// Forget clean, evicted chunks; dirty parked chunks retain their source.

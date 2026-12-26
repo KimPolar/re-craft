@@ -291,13 +291,46 @@ impl QueuedSectionLightTracker {
     }
 
     /// Produce the `SerializableChunkData` retain and queue calls for one
-    /// loaded chunk. The caller decides when these calls and later section
-    /// initialization actually drain, and preserves their real order.
+    /// loaded chunk. Recorded saved sections use their original NBT order.
+    /// A fingerprinted source without an order is rejected. For a synthetic
+    /// chunk without a saved source, the caller must establish that section-Y
+    /// order is correct. Drain boundaries still belong to the caller.
     pub fn saved_chunk_events(
         world: &World,
         position: ChunkPos,
         bounds: LightBounds,
         has_sky: bool,
+    ) -> Option<Vec<QueuedLightEvent>> {
+        let chunk = world.chunks.get(&position)?;
+        if let Some(order) = world.saved_section_order(position) {
+            Self::saved_chunk_events_in_order(
+                world,
+                position,
+                bounds,
+                has_sky,
+                order.iter().copied(),
+            )
+        } else if world.saved_chunk_source(position).is_none() {
+            Self::saved_chunk_events_in_order(
+                world,
+                position,
+                bounds,
+                has_sky,
+                chunk.sections.keys().copied(),
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Use an explicitly captured order. It must contain every section once;
+    /// unknown, missing or duplicated sections reject the whole operation.
+    pub fn saved_chunk_events_in_order(
+        world: &World,
+        position: ChunkPos,
+        bounds: LightBounds,
+        has_sky: bool,
+        order: impl IntoIterator<Item = i8>,
     ) -> Option<Vec<QueuedLightEvent>> {
         let chunk = world.chunks.get(&position)?;
         if chunk.position != position {
@@ -307,7 +340,15 @@ impl QueuedSectionLightTracker {
         let light_sections = light.start.div_euclid(16)..light.end.div_euclid(16);
         let mut events = Vec::new();
         let mut retained = false;
-        for (&y, section) in &chunk.sections {
+        let mut seen = [false; 256];
+        let mut count = 0;
+        for y in order {
+            let index = (i16::from(y) - i16::from(i8::MIN)) as usize;
+            if std::mem::replace(&mut seen[index], true) {
+                return None;
+            }
+            let section = chunk.sections.get(&y)?;
+            count += 1;
             let y = i32::from(y);
             for (channel, data) in [
                 (LightChannel::Block, &section.block_light),
@@ -335,7 +376,7 @@ impl QueuedSectionLightTracker {
                 });
             }
         }
-        Some(events)
+        (count == chunk.sections.len()).then_some(events)
     }
 
     /// Produce the nonempty-section callbacks for `initializeLight`'s
@@ -1416,6 +1457,13 @@ mod tests {
             }),
         );
         let bounds = LightBounds::new(0, 32).unwrap();
+        world.remember_saved_chunk_source(center(), [7; 32]);
+        assert!(
+            QueuedSectionLightTracker::saved_chunk_events(&world, center(), bounds, true).is_none()
+        );
+        assert!(!world.remember_saved_section_order(center(), Arc::from([1, 0, 0])));
+        assert!(!world.remember_saved_section_order(center(), Arc::from([1, 0])));
+        assert!(world.remember_saved_section_order(center(), Arc::from([1, 0, -1])));
         let saved =
             QueuedSectionLightTracker::saved_chunk_events(&world, center(), bounds, true).unwrap();
         assert_eq!(saved.len(), 3);
@@ -1423,6 +1471,50 @@ mod tests {
             saved[0],
             QueuedLightEvent::Retain { retain: true, .. }
         ));
+        assert!(matches!(
+            saved[1],
+            QueuedLightEvent::Queue {
+                channel: LightChannel::Sky,
+                section_y: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            saved[2],
+            QueuedLightEvent::Queue {
+                channel: LightChannel::Block,
+                section_y: -1,
+                ..
+            }
+        ));
+        assert!(
+            QueuedSectionLightTracker::saved_chunk_events_in_order(
+                &world,
+                center(),
+                bounds,
+                true,
+                [1, 0, 0]
+            )
+            .is_none()
+        );
+        assert!(
+            QueuedSectionLightTracker::saved_chunk_events_in_order(
+                &world,
+                center(),
+                bounds,
+                true,
+                [1, 0]
+            )
+            .is_none()
+        );
+        let mut imported = world.clone();
+        imported.chunks.clear();
+        imported.forget_saved_chunk_source(center());
+        assert!(imported.import_chunk(&world, center()).unwrap());
+        assert_eq!(
+            imported.saved_section_order(center()).unwrap().as_ref(),
+            &[1, 0, -1]
+        );
         let initialize =
             QueuedSectionLightTracker::initialization_events(&world, center(), bounds, |state| {
                 match state.name.as_str() {

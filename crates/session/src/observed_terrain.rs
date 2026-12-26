@@ -50,6 +50,8 @@ pub enum TerrainChange {
     Loaded {
         position: ChunkPos,
         chunk: Arc<Chunk>,
+        /// Fingerprint and, when available, section order from the saved source.
+        saved_source: Option<([u8; 32], Option<Arc<[i8]>>)>,
     },
     Unloaded {
         position: ChunkPos,
@@ -116,6 +118,22 @@ pub struct TerrainEventBatch {
 }
 
 impl TerrainEventBatch {
+    #[cfg(test)]
+    pub(crate) fn omit_saved_section_order_for_test(&mut self, position: ChunkPos) -> bool {
+        for event in &mut self.events {
+            if let TerrainChange::Loaded {
+                position: loaded,
+                saved_source: Some((_, order)),
+                ..
+            } = &mut event.change
+                && *loaded == position
+            {
+                return order.take().is_some();
+            }
+        }
+        false
+    }
+
     #[cfg(test)]
     pub(crate) fn omit_light_chunk_for_test(&mut self, position: ChunkPos) -> bool {
         for event in &mut self.events {
@@ -386,6 +404,7 @@ mod tests {
                 TerrainChange::Loaded {
                     position,
                     chunk: Arc::clone(&chunk),
+                    saved_source: None,
                 },
             );
         }

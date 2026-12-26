@@ -148,7 +148,12 @@ fn saved_light_batch_replays_arrivals_and_rolls_back_invalid_work() {
     };
 
     for has_sky in [false, true] {
-        let (empty, full, positions) = saved_batch_fixture(has_sky);
+        let (empty, mut full, positions) = saved_batch_fixture(has_sky);
+        for position in positions {
+            let world = Arc::make_mut(&mut full);
+            world.remember_saved_chunk_source(position, [position.x as u8; 32]);
+            assert!(world.remember_saved_section_order(position, Arc::from([4, 2, 0, 3, 1])));
+        }
         let mut engine = saved_batch_engine(Arc::clone(&empty), has_sky);
         let before = engine.clone();
         assert!(engine.load_saved_world_batch(&full, &[], is_air).is_err());
@@ -260,6 +265,33 @@ fn saved_light_batch_replays_arrivals_and_rolls_back_invalid_work() {
         }
         let batch = session.take_terrain_events(&mut observation).unwrap();
         assert_eq!(batch.events().len(), 2);
+        for (event, position) in batch.events().iter().zip(positions) {
+            let crate::observed_terrain::TerrainChange::Loaded {
+                saved_source: Some((fingerprint, Some(order))),
+                ..
+            } = &event.change
+            else {
+                panic!("saved section order was not recorded");
+            };
+            assert_eq!(*fingerprint, [position.x as u8; 32]);
+            assert!(Arc::ptr_eq(
+                order,
+                full.saved_section_order(position).unwrap()
+            ));
+        }
+        let mut missing_order = batch.clone();
+        assert!(missing_order.omit_saved_section_order_for_test(positions[0]));
+        assert!(
+            replay
+                .apply_batch(
+                    &observation,
+                    &missing_order,
+                    &[SessionLightStep::LoadSavedBatch { chunks: 2 }],
+                    is_air,
+                )
+                .is_err()
+        );
+        assert_eq!(replay.sequence(), 0);
         assert!(
             replay
                 .apply_batch(
@@ -295,6 +327,12 @@ fn saved_light_batch_replays_arrivals_and_rolls_back_invalid_work() {
         session
             .verify_terrain_light_replay(&observation, &replay)
             .unwrap();
+        for position in positions {
+            assert!(Arc::ptr_eq(
+                replay.world().saved_section_order(position).unwrap(),
+                full.saved_section_order(position).unwrap(),
+            ));
+        }
         engine
             .load_saved_world_batch(&full, &positions, is_air)
             .unwrap();

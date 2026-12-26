@@ -12811,6 +12811,9 @@ impl LoadedSession {
                 crate::observed_terrain::TerrainChange::Loaded {
                     position: pos,
                     chunk: Arc::clone(self.world.chunks.get(&pos).expect("imported chunk exists")),
+                    saved_source: self.world.saved_chunk_source(pos).map(|fingerprint| {
+                        (fingerprint, self.world.saved_section_order(pos).cloned())
+                    }),
                 },
             );
         }
@@ -17675,6 +17678,14 @@ impl LoadedSession {
                                                 .chunks
                                                 .get(&pos)
                                                 .expect("imported chunk exists"),
+                                        ),
+                                        saved_source: self.world.saved_chunk_source(pos).map(
+                                            |fingerprint| {
+                                                (
+                                                    fingerprint,
+                                                    self.world.saved_section_order(pos).cloned(),
+                                                )
+                                            },
                                         ),
                                     },
                                 );
@@ -40243,7 +40254,7 @@ pub(crate) mod tests {
             matches!(batch.events()[1].change, TerrainChange::Block { position, before: Some(old), after } if position == absolute && old == stone && after == air)
         );
         assert!(
-            matches!(&batch.events()[2].change, TerrainChange::Loaded { position, chunk } if *position == east && chunk.position == east)
+            matches!(&batch.events()[2].change, TerrainChange::Loaded { position, chunk, .. } if *position == east && chunk.position == east)
         );
         assert!(
             matches!(batch.events()[3].change, TerrainChange::Block { before: Some(old), after, .. } if old == air && after == stone)

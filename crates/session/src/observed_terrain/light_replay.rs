@@ -8,13 +8,39 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use native_world::{
     generation_light::{LightChannel, VisibleLightSnapshot},
-    loaded::{BlockState, ChunkPos, LIGHT_BYTES, World},
+    loaded::{BlockState, Chunk, ChunkPos, LIGHT_BYTES, World},
 };
 
 use super::{
     PublishedLightChunk, TerrainChange, TerrainEventBatch, TerrainObservation, TerrainReplayCursor,
 };
 use crate::worldgen::{QueuedGenerationLightEngine, SavedLightLoadOrder};
+
+fn insert_saved_arrival(
+    world: &mut World,
+    position: ChunkPos,
+    chunk: &Arc<Chunk>,
+    saved_source: &Option<([u8; 32], Option<Arc<[i8]>>)>,
+) -> Result<()> {
+    ensure!(
+        chunk.position == position && !world.chunks.contains_key(&position),
+        "saved light chunk arrival differs"
+    );
+    world.chunks.insert(position, Arc::clone(chunk));
+    world.missing_chunks.remove(&position);
+    if let Some((fingerprint, order)) = saved_source {
+        world.remember_saved_chunk_source(position, *fingerprint);
+        if let Some(order) = order {
+            ensure!(
+                world.remember_saved_section_order(position, Arc::clone(order)),
+                "saved light section order differs"
+            );
+        }
+    } else {
+        world.forget_saved_chunk_source(position);
+    }
+    Ok(())
+}
 
 /// One explicitly observed engine operation. Block drains and saved batches
 /// consume the indicated number of consecutive terrain events; other steps
@@ -285,17 +311,16 @@ impl SessionLightReplay {
             check()?;
             match *step {
                 SessionLightStep::LoadSaved { order } => {
-                    let TerrainChange::Loaded { position, chunk } = &batch.events()[offset].change
+                    let TerrainChange::Loaded {
+                        position,
+                        chunk,
+                        saved_source,
+                    } = &batch.events()[offset].change
                     else {
                         unreachable!("event type was checked")
                     };
                     let current = Arc::make_mut(&mut world);
-                    ensure!(
-                        chunk.position == *position && !current.chunks.contains_key(position),
-                        "saved light chunk arrival differs"
-                    );
-                    current.chunks.insert(*position, Arc::clone(chunk));
-                    current.missing_chunks.remove(position);
+                    insert_saved_arrival(current, *position, chunk, saved_source)?;
                     engine.load_saved_world_chunk(&world, *position, order, &mut is_air)?;
                     offset += 1;
                 }
@@ -303,16 +328,16 @@ impl SessionLightReplay {
                     let end = offset + chunks;
                     let mut positions = Vec::with_capacity(chunks);
                     for event in &batch.events()[offset..end] {
-                        let TerrainChange::Loaded { position, chunk } = &event.change else {
+                        let TerrainChange::Loaded {
+                            position,
+                            chunk,
+                            saved_source,
+                        } = &event.change
+                        else {
                             unreachable!("event type was checked")
                         };
                         let current = Arc::make_mut(&mut world);
-                        ensure!(
-                            chunk.position == *position && !current.chunks.contains_key(position),
-                            "saved light chunk arrival differs"
-                        );
-                        current.chunks.insert(*position, Arc::clone(chunk));
-                        current.missing_chunks.remove(position);
+                        insert_saved_arrival(current, *position, chunk, saved_source)?;
                         positions.push(*position);
                     }
                     engine.load_saved_world_batch(&world, &positions, &mut is_air)?;

@@ -1303,6 +1303,7 @@ fn saved_empty_reads_a_real_world_copy_and_uses_its_materialized_chunk() -> Resu
     let world = area.materialize(&dimension)?;
     let mut session = make_session(World::new("minecraft:overworld"), &guard)?;
     session.bind_world_data_packs(packs.clone())?;
+    let (mut observation, _) = session.begin_terrain_observation()?;
     let game = std::env::var_os("MINECRAFT_DIR")
         .map(std::path::PathBuf::from)
         .map(Ok)
@@ -1351,6 +1352,14 @@ fn saved_empty_reads_a_real_world_copy_and_uses_its_materialized_chunk() -> Resu
                     && matches!(poi, SavedPoiData::Missing)
             })?;
         assert_eq!(matches, Some(true), "decoded source at {position:?}");
+        let expected_order: Vec<_> = expected.sections.iter().map(|section| section.y).collect();
+        assert_eq!(
+            world
+                .saved_section_order(position)
+                .map(|order| order.as_ref()),
+            Some(expected_order.as_slice()),
+            "materialized order at {position:?}"
+        );
     }
     let stamp = guard.read_stamp()?;
     for saved_position in area.chunks.keys() {
@@ -1368,6 +1377,35 @@ fn saved_empty_reads_a_real_world_copy_and_uses_its_materialized_chunk() -> Resu
         );
     }
     session.update(Duration::from_millis(50));
+    let batch = session.take_terrain_events(&mut observation)?;
+    let observed: BTreeMap<_, _> = batch
+        .events()
+        .iter()
+        .filter_map(|event| match &event.change {
+            crate::observed_terrain::TerrainChange::Loaded {
+                position,
+                saved_source: Some((fingerprint, Some(order))),
+                ..
+            } => Some((*position, (*fingerprint, Arc::clone(order)))),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(observed.len(), area.chunks.len());
+    for (saved_position, chunk) in &area.chunks {
+        let position = ChunkPos {
+            x: saved_position.x,
+            z: saved_position.z,
+        };
+        let (fingerprint, order) = observed
+            .get(&position)
+            .context("saved load event missing")?;
+        assert_eq!(*fingerprint, nbt::fingerprint(&chunk.document)?);
+        assert_eq!(
+            order.as_ref(),
+            world.saved_section_order(position).unwrap().as_ref()
+        );
+    }
+    session.end_terrain_observation(&observation)?;
     wait_until(&mut worker, &mut holders, &session, |worker| {
         worker.pending.is_empty()
     })?;

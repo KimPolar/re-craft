@@ -65,6 +65,7 @@ pub mod mineshaft;
 pub mod mining_tags;
 pub mod mob_spawn_placement;
 pub mod mob_spawns;
+pub mod natural_spawn_environment;
 pub mod models;
 pub mod monster_room;
 pub mod moon_phase;

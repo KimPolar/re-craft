@@ -1262,6 +1262,7 @@ fn prepare_world_with_session(
                 None
             }
         });
+        let natural_spawn_dimension = world.dimension_type.clone();
         // LoadedSession registers resident saved chunks in the world's map order.
         let tick_registration: Vec<_> = world.chunks.keys().copied().collect();
         let mut session =
@@ -1280,6 +1281,31 @@ fn prepare_world_with_session(
         }
         if let Some(world_packs) = world_packs {
             session.bind_world_data_packs(world_packs)?;
+        }
+        if holder_mode {
+            let natural_spawns = (|| -> Result<_> {
+                let categories = Arc::new(resources.vanilla_entity_category_registry()?);
+                if let Some(definition) = &inline_dimension {
+                    native_resources::natural_spawn_environment::NaturalSpawnEnvironmentRegistry::from_definition(
+                        &mut resources,
+                        definition,
+                        categories,
+                    )
+                } else {
+                    let dimension = natural_spawn_dimension
+                        .as_deref()
+                        .context("natural spawn dimension type is unavailable")?;
+                    native_resources::natural_spawn_environment::NaturalSpawnEnvironmentRegistry::load(
+                        &mut resources,
+                        dimension,
+                        categories,
+                    )
+                }
+            })();
+            match natural_spawns {
+                Ok(environment) => session.set_natural_spawn_environment(Arc::new(environment))?,
+                Err(error) => eprintln!("Natural spawn environment is unavailable: {error:#}"),
+            }
         }
         let mut new_player_uuid = None;
         if let Some(seed) = world_seed {
@@ -4039,28 +4065,30 @@ mod world_open_tests {
                     ("DataVersion".into(), Tag::Int(5023)),
                     (
                         "data".into(),
-                        Tag::Compound(vec![(
-                            "dimensions".into(),
-                            Tag::Compound(vec![(
-                                name.into(),
-                                Tag::Compound(vec![
-                                    (
-                                        "type".into(),
-                                        if index == 8 {
-                                            Tag::Compound(vec![
-                                                ("min_y".into(), Tag::Int(0)),
-                                                ("height".into(), Tag::Int(256)),
-                                                ("has_skylight".into(), Tag::Byte(0)),
-                                                ("has_ceiling".into(), Tag::Byte(1)),
-                                                ("ambient_light".into(), Tag::Float(0.1)),
-                                                (
-                                                    "cardinal_light".into(),
-                                                    Tag::String("nether".into()),
-                                                ),
-                                                ("skybox".into(), Tag::String("none".into())),
-                                                (
-                                                    "attributes".into(),
-                                                    Tag::Compound(vec![
+                        Tag::Compound(vec![
+                            ("seed".into(), Tag::Long(42)),
+                            (
+                                "dimensions".into(),
+                                Tag::Compound(vec![(
+                                    name.into(),
+                                    Tag::Compound(vec![
+                                        (
+                                            "type".into(),
+                                            if index == 8 {
+                                                Tag::Compound(vec![
+                                                    ("min_y".into(), Tag::Int(0)),
+                                                    ("height".into(), Tag::Int(256)),
+                                                    ("has_skylight".into(), Tag::Byte(0)),
+                                                    ("has_ceiling".into(), Tag::Byte(1)),
+                                                    ("ambient_light".into(), Tag::Float(0.1)),
+                                                    (
+                                                        "cardinal_light".into(),
+                                                        Tag::String("nether".into()),
+                                                    ),
+                                                    ("skybox".into(), Tag::String("none".into())),
+                                                    (
+                                                        "attributes".into(),
+                                                        Tag::Compound(vec![
                                                         (
                                                             "minecraft:gameplay/fast_lava".into(),
                                                             Tag::Byte(1),
@@ -4071,16 +4099,17 @@ mod world_open_tests {
                                                             Tag::Byte(1),
                                                         ),
                                                     ]),
-                                                ),
-                                            ])
-                                        } else {
-                                            Tag::String(expected_type.into())
-                                        },
-                                    ),
-                                    ("generator".into(), Tag::Compound(vec![])),
-                                ]),
-                            )]),
-                        )]),
+                                                    ),
+                                                ])
+                                            } else {
+                                                Tag::String(expected_type.into())
+                                            },
+                                        ),
+                                        ("generator".into(), Tag::Compound(vec![])),
+                                    ]),
+                                )]),
+                            ),
+                        ]),
                     ),
                 ]),
             };
@@ -4105,6 +4134,16 @@ mod world_open_tests {
                                         Tag::List {
                                             element_type: TagType::String,
                                             values: vec![Tag::String("minecraft:stone".into())],
+                                        },
+                                    )]),
+                                ),
+                                (
+                                    "biomes".into(),
+                                    Tag::Compound(vec![(
+                                        "palette".into(),
+                                        Tag::List {
+                                            element_type: TagType::String,
+                                            values: vec![Tag::String("minecraft:plains".into())],
                                         },
                                     )]),
                                 ),
@@ -4229,6 +4268,17 @@ mod world_open_tests {
             let snapshot = prepared.session.snapshot();
             let loaded = snapshot.world.loaded().unwrap();
             assert_eq!(loaded.dimension, name);
+            if index == 0 {
+                let settings = prepared
+                    .session
+                    .natural_spawn_settings_at(IVec3::new(8, 4, 8))
+                    .expect("prepared session must resolve natural spawn attributes");
+                assert!(
+                    settings
+                        .category(native_resources::entity_category::EntityCategory::Creature)
+                        .is_some_and(|spawns| !spawns.is_empty())
+                );
+            }
             if index == 8 {
                 assert!(loaded.dimension_type.is_none());
                 let definition: serde_json::Value =

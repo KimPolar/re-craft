@@ -61,6 +61,16 @@ pub struct EntityCategoryRegistry {
 }
 
 impl EntityCategoryRegistry {
+    #[cfg(test)]
+    pub(crate) fn test_registry(entries: &[(&str, EntityCategory)]) -> Self {
+        Self {
+            categories: entries
+                .iter()
+                .map(|(name, category)| ((*name).to_owned(), *category))
+                .collect(),
+        }
+    }
+
     pub fn load(mut read_class: impl FnMut(&str) -> Result<Option<Vec<u8>>>) -> Result<Self> {
         let bytes = read_class(&format!("{TYPES}.class"))?
             .context("entity type registration class is missing")?;

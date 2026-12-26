@@ -4,10 +4,11 @@ use native_core::random::LegacyRandom;
 use native_resources::{
     entity_category::EntityCategory,
     mob_spawns::resolve_natural_mob_spawns,
+    natural_spawn_environment::NaturalSpawnEnvironmentRegistry,
     packs::{ResourceId, ResourceProvider, ResourceStack},
 };
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::Command};
+use std::{path::PathBuf, process::Command, sync::Arc, time::Instant};
 
 fn run(command: &mut Command) {
     let output = command.output().expect("cannot run Java 25");
@@ -35,7 +36,15 @@ fn every_spawn_category_and_cost_matches_java_layers() {
         })
         .join("bin");
     let mut resources = ResourceStack::open(&game).unwrap();
-    let registry = resources.vanilla_entity_category_registry().unwrap();
+    let started = Instant::now();
+    let registry = Arc::new(resources.vanilla_entity_category_registry().unwrap());
+    let environment = NaturalSpawnEnvironmentRegistry::from_definition(
+        &mut resources,
+        &json!({}),
+        Arc::clone(&registry),
+    )
+    .unwrap();
+    eprintln!("Prepared natural spawn registry in {:?}", started.elapsed());
     let attribute = |value| json!({"minecraft:gameplay/natural_mob_spawns":value});
     let base = attribute(json!({
         "spawns_by_category": {
@@ -110,7 +119,8 @@ fn every_spawn_category_and_cost_matches_java_layers() {
             );
         }
         cases.push(json!({
-            "layers":[layer],"seed":42,"cost_entities":cost_entities,"biome":path
+            "layers":[layer],"seed":42,"cost_entities":cost_entities,"biome":path,
+            "biome_id":format!("{}:{}", biome.namespace, biome.path)
         }));
     }
     let temp = tempfile::tempdir().unwrap();
@@ -169,9 +179,12 @@ fn every_spawn_category_and_cost_matches_java_layers() {
         let dimension = layers.first().unwrap_or(&empty);
         let biome = layers.get(1).unwrap_or(&empty);
         let later = layers.get(2..).unwrap_or(&[]);
-        let settings =
+        let settings = if let Some(biome_id) = case.get("biome_id").and_then(Value::as_str) {
+            environment.for_biome_at(biome_id, |_| None)
+        } else {
             resolve_natural_mob_spawns(dimension, biome, later, |id| registry.is_misc(id))
-                .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+        }
+        .unwrap_or_else(|error| panic!("{case}: {error:#}"));
         let mut actual_categories = serde_json::Map::new();
         for category in categories {
             let list = settings.category(category);

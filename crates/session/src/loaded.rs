@@ -103,6 +103,9 @@ mod precipitation;
 #[path = "loaded_spawn_phase.rs"]
 mod spawn_phase;
 
+#[path = "loaded_natural_spawn_environment.rs"]
+mod natural_spawn_environment;
+
 #[path = "loaded_generation_entity_ids.rs"]
 mod generation_entity_ids;
 pub use generation_entity_ids::{
@@ -2425,6 +2428,8 @@ pub struct LoadedSession {
     bounce_suppression_tag: Option<Arc<BTreeSet<String>>>,
     world_clocks:
         BTreeMap<native_persistence::world::DimensionId, native_persistence::world::SavedClock>,
+    natural_spawn_environment:
+        Option<Arc<native_resources::natural_spawn_environment::NaturalSpawnEnvironmentRegistry>>,
     generation_clocks_initialized: bool,
     generation_difficulty_initialized: bool,
     generation_world_settings: Option<LiveGenerationWorldSettings>,
@@ -11897,6 +11902,7 @@ impl LoadedSession {
             wall_tags: None,
             bounce_suppression_tag: None,
             world_clocks: BTreeMap::new(),
+            natural_spawn_environment: None,
             generation_clocks_initialized: false,
             generation_difficulty_initialized: false,
             generation_world_settings: None,

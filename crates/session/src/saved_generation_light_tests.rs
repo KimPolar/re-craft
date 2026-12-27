@@ -746,6 +746,1075 @@ fn saved_initialization_completes_only_in_the_light_post_update() -> Result<()> 
     Ok(())
 }
 
+fn completed_initialization_for_chunk_light(
+    has_sky: bool,
+    is_lighted: bool,
+) -> Result<LightFixture> {
+    let mut test = prepare_light_initialization(has_sky, is_lighted)?;
+    let watch = begin_initialization(&mut test)?;
+    deliver_initialization_tasks(&mut test)?;
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected external light callback")
+    };
+    test.worker.run_saved_light_update(
+        &mut test.holders,
+        &test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    assert_eq!(watch.state(), GenerationStepState::Success);
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        16,
+    )?;
+    assert!(matches!(
+        test.worker.poll_through_saved_light(
+            &mut test.task,
+            &mut test.holders,
+            &test.fixture.session,
+            16,
+        )?,
+        GenerationTaskPoll::Finished { cancelled: false }
+    ));
+    Ok(test)
+}
+
+fn begin_saved_chunk_light_for_test(
+    test: &mut LightFixture,
+) -> Result<crate::loading_holders::GenerationStepWatch> {
+    let started = test
+        .holders
+        .begin_stage_for_test(CENTER, GenerationStage::Light)?;
+    let watch = started.watch();
+    let stamp = test.fixture.guard.read_stamp()?;
+    let _lease = stamp.lock_current()?;
+    let view = test
+        .executor
+        .view()
+        .context("saved light engine unavailable")?;
+    let result = MutableWorkerView {
+        worker: &mut test.worker,
+        session: &mut test.fixture.session,
+        visible: view.snapshot(),
+    }
+    .start(started, GenerationStepMode::Loading);
+    match result {
+        Ok(GenerationDispatch::Pending) => {}
+        Ok(_) => anyhow::bail!("chunk light unexpectedly completed at start"),
+        Err(error) => return Err(error.error),
+    }
+    Ok(watch)
+}
+
+#[test]
+fn saved_chunk_light_publishes_arrays_and_completes_at_the_actual_post() -> Result<()> {
+    for (has_sky, initially_lighted) in [(false, false), (false, true), (true, true)] {
+        for post_first in [false, true] {
+            let mut test = completed_initialization_for_chunk_light(has_sky, initially_lighted)?;
+            let old = test.fixture.session.snapshot();
+            let watch = begin_saved_chunk_light_for_test(&mut test)?;
+            let original_world = match &old.world {
+                crate::SessionWorld::Loaded(world) => world,
+                _ => anyhow::bail!("saved snapshot is not loaded"),
+            };
+            assert_eq!(
+                original_world.chunks[&CENTER].block_light_correct,
+                initially_lighted
+            );
+            assert!(
+                !test.fixture.session.world_for_postprocessing_test().chunks[&CENTER]
+                    .block_light_correct
+            );
+            let started_world = test.fixture.session.world_for_postprocessing_test();
+            let initial_view = test.executor.view().context("light engine unavailable")?;
+            for y in [-16, 0, 16, 32] {
+                let p = [8, y, 8];
+                assert_eq!(
+                    started_world.light(p[0], y, p[2], false),
+                    initial_view.snapshot().block_light(p)
+                );
+                assert_eq!(
+                    started_world.light(p[0], y, p[2], true),
+                    initial_view.snapshot().sky_light(p)
+                );
+            }
+            assert!(
+                test.fixture
+                    .session
+                    .validate_holder_light_for_save()
+                    .is_err()
+            );
+            assert_eq!(watch.state(), GenerationStepState::Pending);
+            test.worker.service_with_light(
+                &mut test.holders,
+                &test.fixture.session,
+                &mut test.dispatchers,
+                &mut test.executor,
+                16,
+            )?;
+            let mut pre = None;
+            let mut post = None;
+            while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+                if let ChunkDispatchStep::Dispatched {
+                    tasks, schedule, ..
+                } = step
+                {
+                    for task in tasks {
+                        match &task.task {
+                            LightQueueTask::PreLightChunk { .. } => {
+                                assert!(pre.replace(task).is_none())
+                            }
+                            LightQueueTask::PostLightChunk { .. } => {
+                                assert!(post.replace(task).is_none())
+                            }
+                            _ => anyhow::bail!("unexpected chunk light task"),
+                        }
+                    }
+                    test.dispatchers.finish_light_scheduling(schedule)?;
+                }
+            }
+            let pre = pre.context("chunk pre task missing")?;
+            let post = post.context("chunk post task missing")?;
+            let mut complete =
+                |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+                    anyhow::bail!("unexpected external light callback")
+                };
+            let (first, second) = if post_first { (post, pre) } else { (pre, post) };
+            test.worker.run_saved_light_task_mut(
+                &mut test.holders,
+                &mut test.fixture.session,
+                &mut test.dispatchers,
+                &mut test.executor,
+                first,
+                &mut complete,
+            )?;
+            test.worker.run_saved_light_update_mut(
+                &mut test.holders,
+                &mut test.fixture.session,
+                &test.dispatchers,
+                &mut test.executor,
+                &mut complete,
+            )?;
+            assert_eq!(
+                watch.state(),
+                if post_first {
+                    GenerationStepState::Success
+                } else {
+                    GenerationStepState::Pending
+                }
+            );
+            assert_eq!(
+                test.fixture.session.world_for_postprocessing_test().chunks[&CENTER]
+                    .block_light_correct,
+                post_first
+            );
+            test.worker.run_saved_light_task_mut(
+                &mut test.holders,
+                &mut test.fixture.session,
+                &mut test.dispatchers,
+                &mut test.executor,
+                second,
+                &mut complete,
+            )?;
+            test.worker.run_saved_light_update_mut(
+                &mut test.holders,
+                &mut test.fixture.session,
+                &test.dispatchers,
+                &mut test.executor,
+                &mut complete,
+            )?;
+            assert_eq!(watch.state(), GenerationStepState::Success);
+            let world = test.fixture.session.world_for_postprocessing_test();
+            assert!(world.chunks[&CENTER].block_light_correct);
+            assert!(
+                test.fixture
+                    .session
+                    .validate_holder_light_for_save()
+                    .is_err()
+            );
+            let view = test.executor.view().context("light engine unavailable")?;
+            for y in [-16, -1, 0, 15, 16, 31, 32, 47] {
+                for (x, z) in [(0, 0), (8, 8), (15, 15)] {
+                    assert_eq!(
+                        world.light(x, y, z, false),
+                        view.snapshot().block_light([x, y, z])
+                    );
+                    assert_eq!(
+                        world.light(x, y, z, true),
+                        view.snapshot().sky_light([x, y, z])
+                    );
+                }
+            }
+            assert_eq!(
+                original_world.chunks[&CENTER].block_light_correct,
+                initially_lighted
+            );
+            assert_eq!(
+                test.worker.with_completed_saved_light(
+                    &test.holders,
+                    &test.fixture.session,
+                    CENTER,
+                    |lighted, _| lighted,
+                )?,
+                Some(initially_lighted)
+            );
+            let unchanged = Arc::clone(&world.chunks[&CENTER]);
+            test.worker.run_saved_light_update_mut(
+                &mut test.holders,
+                &mut test.fixture.session,
+                &test.dispatchers,
+                &mut test.executor,
+                &mut complete,
+            )?;
+            assert!(Arc::ptr_eq(
+                &unchanged,
+                &test.fixture.session.world_for_postprocessing_test().chunks[&CENTER],
+            ));
+            test.worker.service_with_light(
+                &mut test.holders,
+                &test.fixture.session,
+                &mut test.dispatchers,
+                &mut test.executor,
+                16,
+            )?;
+            assert!(
+                !test
+                    .worker
+                    .pending
+                    .values()
+                    .any(|entry| matches!(&entry.state, PendingState::Light(_)))
+            );
+        }
+    }
+    Ok(())
+}
+
+fn saved_chunk_light_trace(
+    has_sky: bool,
+    initially_lighted: bool,
+    post_first: bool,
+) -> Result<String> {
+    let mut test = completed_initialization_for_chunk_light(has_sky, initially_lighted)?;
+    let watch = begin_saved_chunk_light_for_test(&mut test)?;
+    let captured = test
+        .worker
+        .pending
+        .values()
+        .find_map(|entry| match &entry.state {
+            PendingState::Light(light) => Some(light.initially_lighted),
+            _ => None,
+        })
+        .context("chunk light decision missing")?;
+    let start_correct =
+        test.fixture.session.world_for_postprocessing_test().chunks[&CENTER].block_light_correct;
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        16,
+    )?;
+    let mut pre = None;
+    let mut post = None;
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            tasks, schedule, ..
+        } = step
+        {
+            for task in tasks {
+                match &task.task {
+                    LightQueueTask::PreLightChunk { .. } => assert!(pre.replace(task).is_none()),
+                    LightQueueTask::PostLightChunk { .. } => assert!(post.replace(task).is_none()),
+                    _ => anyhow::bail!("unexpected chunk light task"),
+                }
+            }
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    let pre = pre.context("chunk pre task missing")?;
+    let post = post.context("chunk post task missing")?;
+    let (first, second) = if post_first { (post, pre) } else { (pre, post) };
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected external light callback")
+    };
+    test.worker.run_saved_light_task_mut(
+        &mut test.holders,
+        &mut test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        first,
+        &mut complete,
+    )?;
+    test.worker.run_saved_light_update_mut(
+        &mut test.holders,
+        &mut test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    let first_correct =
+        test.fixture.session.world_for_postprocessing_test().chunks[&CENTER].block_light_correct;
+    let first_done = watch.state() == GenerationStepState::Success;
+    test.worker.run_saved_light_task_mut(
+        &mut test.holders,
+        &mut test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        second,
+        &mut complete,
+    )?;
+    test.worker.run_saved_light_update_mut(
+        &mut test.holders,
+        &mut test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    let world = test.fixture.session.world_for_postprocessing_test();
+    ensure!(
+        watch.state() == GenerationStepState::Success,
+        "chunk light did not complete"
+    );
+    let sky = |y| world.light(8, y, 8, true).map(i32::from).unwrap_or(-1);
+    Ok(format!(
+        "{has_sky}|{initially_lighted}|{post_first}|{captured}|{start_correct}|{first_correct}|{first_done}|{}|{}|{}|{}|{}",
+        world.chunks[&CENTER].block_light_correct,
+        world.light(8, 0, 8, false).map(i32::from).unwrap_or(-1),
+        world.light(8, 16, 8, false).map(i32::from).unwrap_or(-1),
+        sky(0),
+        sky(16),
+    ))
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn saved_chunk_light_stage_matches_java_saved_chunk() -> Result<()> {
+    for post_first in [false, true] {
+        let expected = [(false, false), (false, true), (true, true)]
+            .into_iter()
+            .map(|(has_sky, lighted)| saved_chunk_light_trace(has_sky, lighted, post_first))
+            .collect::<Result<Vec<_>>>()?;
+        let args: &[&str] = if post_first {
+            &["--light-stage", "post-first"]
+        } else {
+            &["--light-stage"]
+        };
+        let actual = crate::worldgen::postprocessing_java_results(
+            "DeferredSavedLightOracle",
+            include_str!("../tests/java/DeferredSavedLightOracle.java"),
+            args,
+        );
+        assert_eq!(actual, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn saved_chunk_light_finishes_during_the_automatic_update() -> Result<()> {
+    let mut test = completed_initialization_for_chunk_light(false, false)?;
+    let watch = begin_saved_chunk_light_for_test(&mut test)?;
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        16,
+    )?;
+    for _ in 0..THREADED_LIGHT_BATCH_SIZE - 2 {
+        test.dispatchers.submit_light_fixed(
+            &test.holders,
+            CENTER,
+            0,
+            LightQueueTask::PreUpdate(Vec::new()),
+        )?;
+    }
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected external light callback")
+    };
+    let mut delivered = 0;
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            tasks, schedule, ..
+        } = step
+        {
+            for task in tasks {
+                assert_eq!(watch.state(), GenerationStepState::Pending);
+                test.worker.run_saved_light_task_mut(
+                    &mut test.holders,
+                    &mut test.fixture.session,
+                    &mut test.dispatchers,
+                    &mut test.executor,
+                    task,
+                    &mut complete,
+                )?;
+                delivered += 1;
+            }
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    assert_eq!(delivered, THREADED_LIGHT_BATCH_SIZE);
+    assert_eq!(watch.state(), GenerationStepState::Success);
+    assert!(
+        test.fixture.session.world_for_postprocessing_test().chunks[&CENTER].block_light_correct
+    );
+    assert!(
+        test.fixture
+            .session
+            .validate_holder_light_for_save()
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn saved_chunk_light_rejects_a_changed_source_and_missing_sky_neighbors() -> Result<()> {
+    let mut test = completed_initialization_for_chunk_light(false, true)?;
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected external light callback")
+    };
+    test.worker.run_saved_light_update_mut(
+        &mut test.holders,
+        &mut test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    assert!(test.worker.light.as_ref().unwrap().published.is_some());
+    let watch = begin_saved_chunk_light_for_test(&mut test)?;
+    test.fixture.session.queue_streamed_chunk(
+        CENTER,
+        Some(chunk_world(test.fixture.source)),
+        None,
+        Some(SavedPoiData::Missing),
+        None,
+        Some(test.fixture.guard.read_stamp()?),
+    );
+    assert!(
+        test.worker
+            .service_with_light(
+                &mut test.holders,
+                &test.fixture.session,
+                &mut test.dispatchers,
+                &mut test.executor,
+                16,
+            )
+            .is_err()
+    );
+    assert_eq!(watch.state(), GenerationStepState::Exceptional);
+    assert!(test.executor.view().is_none());
+    assert!(test.worker.light.as_ref().unwrap().published.is_none());
+    assert!(
+        test.fixture
+            .session
+            .validate_holder_light_for_save()
+            .is_err()
+    );
+
+    let mut test = completed_initialization_for_chunk_light(true, false)?;
+    let watch = begin_saved_chunk_light_for_test(&mut test)?;
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        16,
+    )?;
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected external light callback")
+    };
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            tasks, schedule, ..
+        } = step
+        {
+            for task in tasks {
+                test.worker.run_saved_light_task_mut(
+                    &mut test.holders,
+                    &mut test.fixture.session,
+                    &mut test.dispatchers,
+                    &mut test.executor,
+                    task,
+                    &mut complete,
+                )?;
+            }
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    assert!(
+        test.worker
+            .run_saved_light_update_mut(
+                &mut test.holders,
+                &mut test.fixture.session,
+                &test.dispatchers,
+                &mut test.executor,
+                &mut complete,
+            )
+            .is_err()
+    );
+    assert_eq!(watch.state(), GenerationStepState::Exceptional);
+    assert!(test.executor.view().is_none());
+    assert!(
+        !test.fixture.session.world_for_postprocessing_test().chunks[&CENTER].block_light_correct
+    );
+    assert!(
+        test.fixture
+            .session
+            .validate_holder_light_for_save()
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn saved_chunk_light_rejects_a_source_from_another_holder_before_mutating() -> Result<()> {
+    let mut test = completed_initialization_for_chunk_light(false, true)?;
+    let mut other = completed_initialization_for_chunk_light(false, true)?;
+    std::mem::swap(
+        &mut test.worker.completed.get_mut(&CENTER).unwrap().started,
+        &mut other.worker.completed.get_mut(&CENTER).unwrap().started,
+    );
+    assert!(begin_saved_chunk_light_for_test(&mut test).is_err());
+    assert!(
+        test.fixture.session.world_for_postprocessing_test().chunks[&CENTER].block_light_correct
+    );
+    assert!(
+        test.fixture
+            .session
+            .validate_holder_light_for_save()
+            .is_ok()
+    );
+    Ok(())
+}
+
+#[test]
+fn saved_chunk_light_blocks_the_public_save_until_nbt_is_verified() -> Result<()> {
+    for completed in [false, true] {
+        let mut test = completed_initialization_for_chunk_light(false, true)?;
+        let region = test
+            .fixture
+            .directory
+            .path()
+            .join("dimensions/minecraft/overworld/region/r.0.0.mca");
+        let original = std::fs::read(&region)?;
+        let watch = begin_saved_chunk_light_for_test(&mut test)?;
+        if completed {
+            test.worker.service_with_light(
+                &mut test.holders,
+                &test.fixture.session,
+                &mut test.dispatchers,
+                &mut test.executor,
+                16,
+            )?;
+            let mut complete =
+                |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+                    anyhow::bail!("unexpected external light callback")
+                };
+            while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+                if let ChunkDispatchStep::Dispatched {
+                    tasks, schedule, ..
+                } = step
+                {
+                    for task in tasks {
+                        test.worker.run_saved_light_task_mut(
+                            &mut test.holders,
+                            &mut test.fixture.session,
+                            &mut test.dispatchers,
+                            &mut test.executor,
+                            task,
+                            &mut complete,
+                        )?;
+                    }
+                    test.dispatchers.finish_light_scheduling(schedule)?;
+                }
+            }
+            test.worker.run_saved_light_update_mut(
+                &mut test.holders,
+                &mut test.fixture.session,
+                &test.dispatchers,
+                &mut test.executor,
+                &mut complete,
+            )?;
+            assert_eq!(watch.state(), GenerationStepState::Success);
+        }
+        let replacement = make_session(World::new("minecraft:overworld"), &test.fixture.guard)?;
+        let session = std::mem::replace(&mut test.fixture.session, replacement);
+        let (session, error) = session
+            .freeze_partial_save()
+            .err()
+            .context("unverified holder light unexpectedly allowed a save")?
+            .into_parts();
+        assert!(
+            error
+                .to_string()
+                .contains("holder light changes have not been verified")
+        );
+        assert_eq!(
+            session.world_for_postprocessing_test().chunks[&CENTER].block_light_correct,
+            completed
+        );
+        assert_eq!(std::fs::read(region)?, original);
+    }
+    Ok(())
+}
+
+#[test]
+fn saved_chunk_light_rebases_initialization_when_its_pre_arrives_late() -> Result<()> {
+    let mut test = prepare_light_initialization(false, true)?;
+    let initialized = begin_initialization(&mut test)?;
+    let mut initialization_pre = None;
+    let mut initialization_post = None;
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected external light callback")
+    };
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            tasks, schedule, ..
+        } = step
+        {
+            for task in tasks {
+                match &task.task {
+                    LightQueueTask::PreInitialize { .. } => initialization_pre = Some(task),
+                    LightQueueTask::PostInitializeDeferred { .. } => {
+                        initialization_post = Some(task)
+                    }
+                    LightQueueTask::PreEvent(_) => test.worker.run_saved_light_task(
+                        &mut test.holders,
+                        &test.fixture.session,
+                        &mut test.dispatchers,
+                        &mut test.executor,
+                        task,
+                        &mut complete,
+                    )?,
+                    _ => anyhow::bail!("unexpected initialization task"),
+                }
+            }
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    test.worker.run_saved_light_task(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        initialization_post.context("initialization post missing")?,
+        &mut complete,
+    )?;
+    test.worker.run_saved_light_update(
+        &mut test.holders,
+        &test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    assert_eq!(initialized.state(), GenerationStepState::Success);
+    assert!(matches!(
+        test.worker.poll_through_saved_light(
+            &mut test.task,
+            &mut test.holders,
+            &test.fixture.session,
+            16,
+        )?,
+        GenerationTaskPoll::Finished { cancelled: false }
+    ));
+    let light = begin_saved_chunk_light_for_test(&mut test)?;
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        16,
+    )?;
+    test.worker.run_saved_light_task_mut(
+        &mut test.holders,
+        &mut test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        initialization_pre.context("initialization pre missing")?,
+        &mut complete,
+    )?;
+    test.worker.run_saved_light_update_mut(
+        &mut test.holders,
+        &mut test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    assert_eq!(light.state(), GenerationStepState::Pending);
+    let mut light_pre = None;
+    let mut light_post = None;
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            tasks, schedule, ..
+        } = step
+        {
+            for task in tasks {
+                match &task.task {
+                    LightQueueTask::PreLightChunk { .. } => light_pre = Some(task),
+                    LightQueueTask::PostLightChunk { .. } => light_post = Some(task),
+                    _ => anyhow::bail!("unexpected chunk light task"),
+                }
+            }
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    for task in [
+        light_post.context("chunk post missing")?,
+        light_pre.context("chunk pre missing")?,
+    ] {
+        test.worker.run_saved_light_task_mut(
+            &mut test.holders,
+            &mut test.fixture.session,
+            &mut test.dispatchers,
+            &mut test.executor,
+            task,
+            &mut complete,
+        )?;
+        test.worker.run_saved_light_update_mut(
+            &mut test.holders,
+            &mut test.fixture.session,
+            &test.dispatchers,
+            &mut test.executor,
+            &mut complete,
+        )?;
+    }
+    assert_eq!(light.state(), GenerationStepState::Success);
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        16,
+    )?;
+    assert_eq!(
+        test.worker.with_completed_saved_light(
+            &test.holders,
+            &test.fixture.session,
+            CENTER,
+            |was_lighted, _| was_lighted,
+        )?,
+        Some(true),
+    );
+    assert!(
+        test.fixture.session.world_for_postprocessing_test().chunks[&CENTER].block_light_correct
+    );
+    Ok(())
+}
+
+/// Prepare complete synthetic neighboring FULL holders and their observed
+/// saved-light operations, so the real loading pyramid can run LIGHT.
+fn attach_initialized_light_neighbors(test: &mut LightFixture, has_sky: bool) -> Result<()> {
+    let template = test.fixture.session.world_for_postprocessing_test();
+    let center = Arc::clone(&template.chunks[&CENTER]);
+    let document = Arc::clone(&test.worker.completed[&CENTER].source.document);
+    let stamp = test.fixture.guard.read_stamp()?;
+    let mut sources = Vec::new();
+    for x in -1..=1 {
+        for z in -1..=1 {
+            let position = ChunkPos { x, z };
+            if position == CENTER {
+                continue;
+            }
+            let mut chunk = (*center).clone();
+            chunk.position = position;
+            chunk.block_light_correct = true;
+            let mut world = template.selected_chunk_view(&BTreeSet::new());
+            world.chunks.insert(position, Arc::new(chunk));
+            let mut neighbor_document = (*document).clone();
+            let Tag::Compound(fields) = &mut neighbor_document.value else {
+                anyhow::bail!("neighbor document is not a compound")
+            };
+            for (name, value) in fields {
+                if name.matches("xPos") {
+                    *value = Tag::Int(x);
+                } else if name.matches("zPos") {
+                    *value = Tag::Int(z);
+                } else if name.matches("isLightOn") {
+                    *value = Tag::Byte(1);
+                }
+            }
+            let source = nbt::fingerprint(&neighbor_document)?;
+            world.remember_saved_chunk_source(position, source);
+            test.fixture.session.queue_streamed_chunk(
+                position,
+                Some(world),
+                None,
+                Some(SavedPoiData::Missing),
+                None,
+                Some(stamp.clone()),
+            );
+            sources.push((position, source, Arc::new(neighbor_document)));
+        }
+    }
+    test.fixture.session.update(Duration::from_millis(50));
+    let world = test.fixture.session.world_for_postprocessing_test();
+    let bounds = LightBounds::new(0, 32).context("light bounds")?;
+    let _lease = stamp.lock_current()?;
+    for (position, source, document) in sources {
+        ensure!(
+            world.chunks.contains_key(&position),
+            "neighbor was not attached"
+        );
+        let input = Arc::new(test.fixture.session.capture_saved_holder_light_input(
+            &stamp,
+            &test.fixture.dimension,
+            position,
+            source,
+        )?);
+        let heights = input.sky_sources()?;
+        let mut empty = None;
+        let mut initialized = None;
+        for stage in GenerationStage::ALL {
+            let started = test.holders.begin_stage_for_test(position, stage)?;
+            test.holders
+                .finish_generation_stage(&started, GenerationFutureResult::ImposterProtoChunk)?;
+            if stage == GenerationStage::Empty {
+                empty = Some(started);
+            } else if stage == GenerationStage::InitializeLight {
+                initialized = Some(started);
+                break;
+            }
+        }
+        let events = QueuedSectionLightTracker::saved_chunk_events_in_order(
+            &world,
+            position,
+            bounds,
+            has_sky,
+            [0, 1],
+        )
+        .context("saved neighbor light events")?;
+        test.executor
+            .cover_chunk_halo(&test.holders, &test.dispatchers, position)?;
+        for event in events.into_iter().chain(input.initialization_events()?) {
+            test.dispatchers.submit_light_fixed(
+                &test.holders,
+                position,
+                0,
+                LightQueueTask::PreEvent(event),
+            )?;
+        }
+        test.dispatchers.submit_light_fixed(
+            &test.holders,
+            position,
+            0,
+            LightQueueTask::PostInitialize {
+                position,
+                is_lighted: true,
+                highest_source_y: heights.as_ref().map(|values| *values.iter().max().unwrap()),
+                completion: 1,
+            },
+        )?;
+        test.worker
+            .light
+            .as_mut()
+            .context("light binding")?
+            .submitted
+            .insert(position);
+        test.worker.completed.insert(
+            position,
+            CompletedRead {
+                started: empty.context("neighbor EMPTY missing")?,
+                source: SavedFullSource {
+                    fingerprint: source,
+                    document,
+                    structures: Some(Arc::new(LoadedStructureStarts::new(
+                        position,
+                        BTreeMap::new(),
+                    ))),
+                    light_initialization: Some(CompletedSavedLight {
+                        started: initialized.context("neighbor initialization missing")?,
+                        input,
+                        sky_sources: heights,
+                    }),
+                },
+            },
+        );
+        test.worker.completed_order.push_back(position);
+    }
+    drop(_lease);
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| Ok(());
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            tasks, schedule, ..
+        } = step
+        {
+            for task in tasks {
+                test.executor.run_task(
+                    &mut test.holders,
+                    &mut test.dispatchers,
+                    task,
+                    &mut complete,
+                )?;
+            }
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    test.executor
+        .run_update(&mut test.holders, &test.dispatchers, &mut complete)?;
+    test.executor
+        .run_update(&mut test.holders, &test.dispatchers, &mut complete)?;
+    Ok(())
+}
+
+#[test]
+fn saved_loading_pyramid_runs_unlit_sky_chunk_light_with_initialized_neighbors() -> Result<()> {
+    let mut test = completed_initialization_for_chunk_light(true, false)?;
+    attach_initialized_light_neighbors(&mut test, true)?;
+    let radius = GenerationStage::Light.accumulated().len().saturating_sub(1) as i32;
+    {
+        let mut notify = |_, _| Ok(());
+        let mut driver = test
+            .holders
+            .status_driver_with_priorities(&mut notify, &mut test.dispatchers)?;
+        for x in -radius..=radius {
+            for z in -radius..=radius {
+                if x.abs().max(z.abs()) != radius {
+                    continue;
+                }
+                let identity = driver
+                    .schedule(LoadingLevelChange {
+                        position: ChunkPos { x, z },
+                        previous: unloaded_level(),
+                        level: 33,
+                    })?
+                    .context("LIGHT neighborhood holder missing")?;
+                driver.update_highest_allowed_status(identity)?;
+            }
+        }
+    }
+    test.holders.promote_visible();
+    test.holders
+        .request_generation_stage(CENTER, GenerationStage::Light)?;
+    ensure!(
+        test.dispatchers.submit_next_generation(&mut test.holders)?,
+        "LIGHT request missing"
+    );
+    let request = loop {
+        match test.dispatchers.step_generation(&test.holders)? {
+            Some(ChunkDispatchStep::Dispatched {
+                mut tasks,
+                schedule,
+                ..
+            }) => {
+                ensure!(tasks.len() == 1, "unexpected generation task count");
+                let task = tasks.pop().unwrap();
+                test.dispatchers.finish_generation_scheduling(schedule)?;
+                test.dispatchers.complete_generation(task.receipt)?;
+                let GenerationRequest::Stage(request) = task.task else {
+                    anyhow::bail!("expected a stage request")
+                };
+                break request;
+            }
+            Some(_) => {}
+            None => anyhow::bail!("LIGHT request did not dispatch"),
+        }
+    };
+    let mut task = GenerationTaskRunner::new(request);
+    let watch = loop {
+        match test.worker.poll_through_saved_chunk_light(
+            &mut task,
+            &mut test.holders,
+            &mut test.fixture.session,
+            &test.dispatchers,
+            &mut test.executor,
+            128,
+        )? {
+            GenerationTaskPoll::Waiting {
+                stage: GenerationStage::Light,
+                watch,
+                ..
+            } => break watch,
+            GenerationTaskPoll::Yielded => {}
+            other => anyhow::bail!("unexpected LIGHT task result: {other:?}"),
+        }
+    };
+    assert!(
+        !test.fixture.session.world_for_postprocessing_test().chunks[&CENTER].block_light_correct
+    );
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        128,
+    )?;
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected external light callback")
+    };
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            tasks, schedule, ..
+        } = step
+        {
+            for runnable in tasks {
+                test.worker.run_saved_light_task_mut(
+                    &mut test.holders,
+                    &mut test.fixture.session,
+                    &mut test.dispatchers,
+                    &mut test.executor,
+                    runnable,
+                    &mut complete,
+                )?;
+            }
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    assert_eq!(watch.state(), GenerationStepState::Pending);
+    test.worker.run_saved_light_update_mut(
+        &mut test.holders,
+        &mut test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    assert_eq!(watch.state(), GenerationStepState::Success);
+    let world = test.fixture.session.world_for_postprocessing_test();
+    assert!(world.chunks[&CENTER].block_light_correct);
+    let view = test.executor.view().context("light view missing")?;
+    for position in [CENTER, ChunkPos { x: -1, z: 0 }, ChunkPos { x: 1, z: 0 }] {
+        for y in [0, 15, 16, 31] {
+            let p = [position.x * 16 + 8, y, position.z * 16 + 8];
+            assert_eq!(
+                world.light(p[0], p[1], p[2], false),
+                view.snapshot().block_light(p)
+            );
+            assert_eq!(
+                world.light(p[0], p[1], p[2], true),
+                view.snapshot().sky_light(p)
+            );
+        }
+    }
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        128,
+    )?;
+    assert!(matches!(
+        test.worker.poll_through_saved_chunk_light(
+            &mut task,
+            &mut test.holders,
+            &mut test.fixture.session,
+            &test.dispatchers,
+            &mut test.executor,
+            128,
+        )?,
+        GenerationTaskPoll::Finished { cancelled: false }
+    ));
+    assert!(
+        test.fixture
+            .session
+            .validate_holder_light_for_save()
+            .is_err()
+    );
+    Ok(())
+}
+
 #[test]
 #[cfg(windows)]
 #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]

@@ -296,6 +296,10 @@ impl StartedGenerationStage {
         self.stage
     }
 
+    pub(crate) fn same_holder(&self, other: &Self) -> bool {
+        self.position == other.position && self.owner.same_holder(&other.owner)
+    }
+
     pub(crate) fn watch(&self) -> GenerationStepWatch {
         GenerationStepWatch(GenerationWatchValue::Pending(Arc::clone(&self.signal)))
     }
@@ -1287,6 +1291,18 @@ impl LoadingHolders {
             })?;
         self.required_full_dirty = true;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_stage_for_test(
+        &mut self,
+        position: ChunkPos,
+        stage: GenerationStage,
+    ) -> Result<StartedGenerationStage> {
+        match self.begin_generation_stage(position, stage)? {
+            Some(GenerationStep::Started(started)) => Ok(started),
+            _ => anyhow::bail!("test stage was not started"),
+        }
     }
 
     /// Acquire a stage on this exact holder. Only a real worker may finish a

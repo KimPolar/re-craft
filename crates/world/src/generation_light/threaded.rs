@@ -95,6 +95,12 @@ pub enum LightQueueTask {
 /// Supplies live inputs only at the phase where Java reads them. Callbacks
 /// must not reenter the queue. A failed callback poisons the whole executor.
 pub trait LightQueueHooks {
+    /// Observe the arrays published by the shared update before any post task
+    /// completes a chunk. A failure poisons the executor like other hooks.
+    fn published(&mut self, _view: LightQueueView<'_>) -> Option<()> {
+        Some(())
+    }
+
     fn initialize_sections(&mut self, _request: &DeferredLightId) -> Option<Vec<QueuedLightEvent>> {
         None
     }
@@ -472,6 +478,9 @@ impl ThreadedSectionLightQueue {
                 )?;
             }
         }
+        hooks.published(LightQueueView {
+            tracker: &self.tracker,
+        })?;
         self.post_changes.clear();
         for _ in 0..count {
             match self.tasks.pop_front()? {
@@ -578,6 +587,56 @@ mod tests {
         )
         .unwrap();
         ThreadedSectionLightQueue::new(tracker)
+    }
+
+    #[test]
+    fn publication_runs_after_the_update_and_before_post_callbacks() {
+        struct Hooks {
+            calls: Vec<&'static str>,
+            reject: bool,
+        }
+        impl LightQueueHooks for Hooks {
+            fn published(&mut self, view: LightQueueView<'_>) -> Option<()> {
+                self.calls.push("published");
+                view.visible_layer(LightChannel::Block, ChunkPos { x: 0, z: 0 }, 0)??;
+                (!self.reject).then_some(())
+            }
+
+            fn completed(&mut self, _: u64, _: LightQueueView<'_>) -> Option<()> {
+                self.calls.push("post");
+                Some(())
+            }
+        }
+        for reject in [false, true] {
+            let mut queue = fresh();
+            let mut hooks = Hooks {
+                calls: Vec::new(),
+                reject,
+            };
+            queue
+                .submit_with_hooks(
+                    LightQueueTask::PreEvent(QueuedLightEvent::SectionStatus {
+                        position: ChunkPos { x: 0, z: 0 },
+                        section_y: 0,
+                        nonempty: true,
+                    }),
+                    &mut hooks,
+                )
+                .unwrap();
+            queue
+                .submit_with_hooks(LightQueueTask::PostNotify { completion: 1 }, &mut hooks)
+                .unwrap();
+            let result = queue.run_update_with_hooks(&mut hooks);
+            if reject {
+                assert_eq!(result, None);
+                assert_eq!(hooks.calls, ["published"]);
+                assert!(queue.view().is_none());
+            } else {
+                assert_eq!(result, Some(2));
+                assert_eq!(hooks.calls, ["published", "post"]);
+                assert!(queue.view().is_some());
+            }
+        }
     }
 
     fn patch_world() -> (World, ChunkPos, LightBounds) {

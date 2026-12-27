@@ -51,6 +51,12 @@ impl FullFutureIds {
 #[derive(Clone)]
 pub struct FullGenerationOwner(Arc<()>);
 
+impl FullGenerationOwner {
+    pub(crate) fn same_holder(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// One source completion delivered in the order the Java holder completes it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GenerationFutureCompletion {

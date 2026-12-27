@@ -84,7 +84,7 @@ mod player_loading;
 
 #[path = "loaded_holder_source.rs"]
 mod holder_source;
-pub(crate) use holder_source::SavedHolderLightInput;
+pub(crate) use holder_source::{SavedHolderLightChange, SavedHolderLightInput};
 
 #[path = "loaded_poi.rs"]
 mod poi_lookup;
@@ -2270,6 +2270,9 @@ pub struct LoadedSession {
     revision: u64,
     pending_light: BTreeMap<BlockPosition, PendingLight>,
     save_lighting_failed: bool,
+    // Holder light output is not writable until its original NBT and complete
+    // engine history have been reconciled with the saved representation.
+    unverified_holder_light: BTreeSet<ChunkPos>,
     light_generation: u64,
     sky_lighting: crate::sky_lighting::SkyLighting,
     original_light_chunks: BTreeMap<ChunkPos, Arc<native_world::loaded::Chunk>>,
@@ -6377,6 +6380,7 @@ impl LoadedSession {
     /// must reach a tick before freezing.
     pub fn freeze_partial_save(mut self) -> Result<FrozenPartialSave, FreezePartialSaveError> {
         let validate = || -> anyhow::Result<()> {
+            self.validate_holder_light_for_save()?;
             self.validate_precipitation_for_save()?;
             self.validate_spawn_phase_for_save()?;
             anyhow::ensure!(
@@ -7079,6 +7083,7 @@ impl LoadedSession {
         original: &native_persistence::nbt::NamedTag,
     ) -> anyhow::Result<native_persistence::edit::ChunkDraft> {
         use anyhow::Context;
+        self.validate_holder_chunk_light_for_save(position)?;
         anyhow::ensure!(
             !self.unresolved_crop_shape,
             "a crop neighbor update could not be resolved for saving"
@@ -7667,6 +7672,7 @@ impl LoadedSession {
         original: &native_persistence::nbt::NamedTag,
     ) -> anyhow::Result<native_persistence::edit::ChunkDraft> {
         use anyhow::{Context, ensure};
+        self.validate_holder_chunk_light_for_save(position)?;
         ensure!(
             self.commands.is_empty(),
             "pending player commands have not reached a tick"
@@ -8560,6 +8566,7 @@ impl LoadedSession {
             !self.save_lighting_failed,
             "save lighting worker failed; reopen the world before saving"
         );
+        self.validate_holder_light_for_save()?;
         anyhow::ensure!(
             !self.uncommitted_generated_sidecars,
             "generated entity and POI sidecars have not been committed"
@@ -11798,6 +11805,7 @@ impl LoadedSession {
             revision: 0,
             pending_light: BTreeMap::new(),
             save_lighting_failed: false,
+            unverified_holder_light: BTreeSet::new(),
             light_generation: 0,
             sky_lighting: crate::sky_lighting::SkyLighting::default(),
             original_light_chunks: BTreeMap::new(),

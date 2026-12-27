@@ -56,8 +56,8 @@ pub enum TerrainChange {
     Unloaded {
         position: ChunkPos,
     },
-    /// A generated transfer replaces these chunks in one atomic operation.
-    /// The event does not contain the generation light-engine history.
+    /// A transfer replaces these chunks in one atomic operation. The event
+    /// does not contain the light-engine history needed to replay it.
     Installed {
         chunks: Vec<InstalledTerrainChunk>,
     },

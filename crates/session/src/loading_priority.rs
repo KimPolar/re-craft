@@ -275,6 +275,15 @@ struct LightUpdateGuard<'a> {
 /// 1,000-task updates. The caller must provide the complete observed task and
 /// world history for this executor; an unavailable input fails the executor.
 pub trait HolderLightHooks {
+    /// Observe the newly published engine arrays before post-update futures.
+    fn published(
+        &mut self,
+        _holders: &mut LoadingHolders,
+        _view: LightQueueView<'_>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn initialize_sections(
         &mut self,
         _holders: &mut LoadingHolders,
@@ -380,6 +389,10 @@ impl<H: HolderLightHooks> HolderQueueHooks<'_, H> {
 }
 
 impl<H: HolderLightHooks> LightQueueHooks for HolderQueueHooks<'_, H> {
+    fn published(&mut self, view: LightQueueView<'_>) -> Option<()> {
+        self.call(|hooks, holders| hooks.published(holders, view))
+    }
+
     fn initialize_sections(&mut self, request: &DeferredLightId) -> Option<Vec<QueuedLightEvent>> {
         self.call(|hooks, holders| hooks.initialize_sections(holders, request))
     }

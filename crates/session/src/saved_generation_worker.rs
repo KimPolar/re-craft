@@ -26,10 +26,11 @@ use native_resources::packs::ResourceId;
 use native_world::{
     block_light::LightBounds,
     generation_light::{
-        DeferredLightId, DeferredLightInitialization, DispatchedLightTask, LightQueueTask,
-        LightQueueView, QueuedLightEvent, QueuedSectionLightTracker,
+        DeferredLightId, DeferredLightInitialization, DispatchedLightTask, LightCheckInputs,
+        LightQueueTask, LightQueueView, QueuedLightEvent, QueuedSectionLightTracker,
+        VisibleLightSnapshot,
     },
-    loaded::ChunkPos,
+    loaded::{ChunkPos, World},
 };
 
 pub use crate::saved_structure_loader::SavedStructureResources;
@@ -40,7 +41,7 @@ use crate::{
         GenerationDispatch, GenerationDispatchError, GenerationStepMode, GenerationTaskPoll,
         GenerationTaskRunner, GenerationTaskWorker, GenerationTaskWorkerIdentity,
     },
-    loaded::{LoadedSession, SavedHolderLightInput, SavedPoiData},
+    loaded::{LoadedSession, SavedHolderLightChange, SavedHolderLightInput, SavedPoiData},
     loading_holders::{
         HolderLightExecutor, HolderLightHooks, HolderTaskDispatchers, LoadingHolders,
         LoadingHoldersOwner, StartedGenerationStage,
@@ -73,6 +74,13 @@ struct SavedLightBinding {
     identity: Arc<()>,
     configuration: SavedLightConfiguration,
     submitted: BTreeSet<ChunkPos>,
+    published: Option<SavedPublishedLight>,
+}
+
+struct SavedPublishedLight {
+    world: World,
+    light: VisibleLightSnapshot,
+    bounds: LightBounds,
 }
 
 struct SavedFullSource {
@@ -96,6 +104,19 @@ struct PendingSavedLight {
     pre_done: bool,
     post_done: bool,
     sky_sources: Option<Option<Arc<[i32; 256]>>>,
+}
+
+struct PendingSavedChunkLight {
+    input: Arc<SavedHolderLightInput>,
+    initially_lighted: bool,
+    submitted: bool,
+    pre_done: bool,
+    post_done: bool,
+}
+
+struct SavedLightRebases {
+    pending: Vec<(u64, Arc<SavedHolderLightInput>)>,
+    completed: Vec<(ChunkPos, Arc<SavedHolderLightInput>)>,
 }
 
 struct PrepareLightRequest {
@@ -138,6 +159,7 @@ enum PendingState {
     ReadComplete(PreparedFullSource),
     StructureReady { starts: Arc<LoadedStructureStarts> },
     InitializeLight(PendingSavedLight),
+    Light(PendingSavedChunkLight),
     Failed(String),
 }
 
@@ -349,6 +371,7 @@ impl SavedGenerationWorker {
             identity,
             configuration: SavedLightConfiguration { bounds, has_sky },
             submitted: BTreeSet::new(),
+            published: None,
         });
         Ok(())
     }
@@ -544,6 +567,53 @@ impl SavedGenerationWorker {
         )
     }
 
+    /// Start the saved FULL chunk's actual LIGHT stage. Java clears the
+    /// chunk's light-correct flag synchronously when this stage starts; its
+    /// future is completed only by the later post-update callback. The owner
+    /// must run this stage using the mutable saved-light execution methods.
+    pub fn poll_through_saved_chunk_light<T>(
+        &mut self,
+        task: &mut GenerationTaskRunner,
+        holders: &mut LoadingHolders,
+        session: &mut LoadedSession,
+        dispatchers: &HolderTaskDispatchers<T>,
+        executor: &mut HolderLightExecutor,
+        budget: usize,
+    ) -> Result<GenerationTaskPoll> {
+        self.validate_saved_light_execution(holders, session, dispatchers, executor)?;
+        ensure!(
+            self.structures_enabled,
+            "saved structure loading is not configured"
+        );
+        let stamp = self.stamp.clone();
+        let _lease = match stamp.lock_current() {
+            Ok(lease) => lease,
+            Err(error) => {
+                self.invalidate_light(holders, executor);
+                return Err(error);
+            }
+        };
+        let budget = budget.min(MAX_PENDING.saturating_sub(self.pending.len()));
+        let result = match executor.view() {
+            Some(view) => task.poll_through(
+                holders,
+                &mut MutableWorkerView {
+                    worker: self,
+                    session,
+                    visible: view.snapshot(),
+                },
+                budget,
+                GenerationStage::Light,
+            ),
+            None => Err(anyhow::anyhow!("saved light engine is unavailable")),
+        };
+        if !stamp.is_current() {
+            self.invalidate_light(holders, executor);
+            anyhow::bail!("saved light world changed");
+        }
+        result
+    }
+
     fn poll_through_saved(
         &mut self,
         task: &mut GenerationTaskRunner,
@@ -599,24 +669,20 @@ impl SavedGenerationWorker {
         executor: &mut HolderLightExecutor,
         budget: usize,
     ) -> Result<usize> {
-        let binding = self
-            .light
-            .as_ref()
-            .context("saved light reader is not bound")?;
-        if let Err(error) = executor.validate_saved_reader(holders, dispatchers, &binding.identity)
-        {
-            if !self.stamp.is_current() {
-                self.invalidate_light(holders, executor);
-            }
-            return Err(error);
-        }
+        self.validate_saved_light_execution(holders, session, dispatchers, executor)?;
         let result = self.service_inner(
             holders,
             session,
             Some((dispatchers, &mut *executor)),
             budget,
         );
-        if result.is_err() && !self.stamp.is_current() {
+        if result.is_err()
+            && (!self.stamp.is_current()
+                || self.light.as_ref().is_some_and(|light| {
+                    executor.belongs_to_saved_reader(&light.identity)
+                        && executor.pending_tasks().is_none()
+                }))
+        {
             self.invalidate_light(holders, executor);
         }
         result
@@ -641,8 +707,10 @@ impl SavedGenerationWorker {
         let result = {
             let mut hooks = SavedLightHooks {
                 worker: self,
-                session,
+                session: SavedLightSession::Shared(session),
                 complete,
+                source_positions: Vec::new(),
+                propagation: None,
             };
             executor.run_task_with_hooks(holders, dispatchers, task, &mut hooks)
         };
@@ -669,8 +737,71 @@ impl SavedGenerationWorker {
         let result = {
             let mut hooks = SavedLightHooks {
                 worker: self,
-                session,
+                session: SavedLightSession::Shared(session),
                 complete,
+                source_positions: Vec::new(),
+                propagation: None,
+            };
+            executor.run_update_with_hooks(holders, dispatchers, &mut hooks)
+        };
+        if result.is_err() && (executor.pending_tasks().is_none() || !self.stamp.is_current()) {
+            self.invalidate_light(holders, executor);
+        }
+        result
+    }
+
+    /// Deliver a runnable while publishing the engine's completed arrays to
+    /// the bound session before the runnable's post-update callbacks.
+    pub fn run_saved_light_task_mut<T, F>(
+        &mut self,
+        holders: &mut LoadingHolders,
+        session: &mut LoadedSession,
+        dispatchers: &mut HolderTaskDispatchers<T>,
+        executor: &mut HolderLightExecutor,
+        task: DispatchedLightTask,
+        complete: &mut F,
+    ) -> Result<()>
+    where
+        F: for<'a> FnMut(&mut LoadingHolders, u64, LightQueueView<'a>) -> Result<()>,
+    {
+        self.validate_saved_light_execution(holders, session, dispatchers, executor)?;
+        let result = {
+            let mut hooks = SavedLightHooks {
+                worker: self,
+                session: SavedLightSession::Exclusive(session),
+                complete,
+                source_positions: Vec::new(),
+                propagation: None,
+            };
+            executor.run_task_with_hooks(holders, dispatchers, task, &mut hooks)
+        };
+        if result.is_err() && (executor.pending_tasks().is_none() || !self.stamp.is_current()) {
+            self.invalidate_light(holders, executor);
+        }
+        result
+    }
+
+    /// Run one observed update boundary with the same publication and holder
+    /// completion order as an automatic 1,000-task update.
+    pub fn run_saved_light_update_mut<T, F>(
+        &mut self,
+        holders: &mut LoadingHolders,
+        session: &mut LoadedSession,
+        dispatchers: &HolderTaskDispatchers<T>,
+        executor: &mut HolderLightExecutor,
+        complete: &mut F,
+    ) -> Result<usize>
+    where
+        F: for<'a> FnMut(&mut LoadingHolders, u64, LightQueueView<'a>) -> Result<()>,
+    {
+        self.validate_saved_light_execution(holders, session, dispatchers, executor)?;
+        let result = {
+            let mut hooks = SavedLightHooks {
+                worker: self,
+                session: SavedLightSession::Exclusive(session),
+                complete,
+                source_positions: Vec::new(),
+                propagation: None,
             };
             executor.run_update_with_hooks(holders, dispatchers, &mut hooks)
         };
@@ -694,7 +825,13 @@ impl SavedGenerationWorker {
                 .context("saved light reader is not bound")?;
             executor.validate_saved_reader(holders, dispatchers, &light.identity)
         });
-        if result.is_err() && !self.stamp.is_current() {
+        if result.is_err()
+            && (!self.stamp.is_current()
+                || self.light.as_ref().is_some_and(|light| {
+                    executor.belongs_to_saved_reader(&light.identity)
+                        && executor.pending_tasks().is_none()
+                }))
+        {
             self.invalidate_light(holders, executor);
         }
         result
@@ -785,6 +922,7 @@ impl SavedGenerationWorker {
             .expect("light was validated")
             .submitted
             .remove(&position);
+        self.light.as_mut().expect("light was validated").published = None;
         Ok(())
     }
 
@@ -806,7 +944,65 @@ impl SavedGenerationWorker {
         {
             executor.invalidate();
         }
+        if let Some(light) = &mut self.light {
+            light.published = None;
+        }
         self.failed = true;
+    }
+
+    /// Validate every retained input affected by a session-owned light change
+    /// before the session or the worker changes any of their references.
+    fn prepare_light_rebases(
+        &self,
+        changes: &[SavedHolderLightChange],
+    ) -> Result<SavedLightRebases> {
+        let changes: BTreeMap<_, _> = changes
+            .iter()
+            .map(|change| (change.position(), change))
+            .collect();
+        let mut pending = Vec::new();
+        for (&id, entry) in &self.pending {
+            let input = match &entry.state {
+                PendingState::InitializeLight(light) => &light.input,
+                PendingState::Light(light) => &light.input,
+                _ => continue,
+            };
+            if let Some(change) = changes.get(&input.position()) {
+                pending.push((id, Arc::new(input.rebase(change)?)));
+            }
+        }
+        let mut completed = Vec::new();
+        for (&position, entry) in &self.completed {
+            let Some(light) = &entry.source.light_initialization else {
+                continue;
+            };
+            if let Some(change) = changes.get(&position) {
+                completed.push((position, Arc::new(light.input.rebase(change)?)));
+            }
+        }
+        Ok(SavedLightRebases { pending, completed })
+    }
+
+    fn apply_light_rebases(&mut self, rebases: SavedLightRebases) {
+        for (id, input) in rebases.pending {
+            match &mut self
+                .pending
+                .get_mut(&id)
+                .expect("light input was validated")
+                .state
+            {
+                PendingState::InitializeLight(light) => light.input = input,
+                PendingState::Light(light) => light.input = input,
+                _ => unreachable!("light input was validated"),
+            }
+        }
+        for (position, input) in rebases.completed {
+            self.completed
+                .get_mut(&position)
+                .and_then(|entry| entry.source.light_initialization.as_mut())
+                .expect("completed light input was validated")
+                .input = input;
+        }
     }
 
     fn submit_ready_light<T>(
@@ -904,6 +1100,31 @@ impl SavedGenerationWorker {
                         )?;
                         ensure!(self.stamp.is_current(), "saved light world changed");
                         initialization.submitted = true;
+                    }
+                    PendingState::Light(light) => {
+                        ensure!(!light.submitted, "saved chunk light was submitted twice");
+                        session.verify_saved_holder_light_input(
+                            &self.stamp,
+                            &self.dimension,
+                            &light.input,
+                        )?;
+                        let owner =
+                            Arc::clone(&self.light.as_ref().expect("light is bound").identity);
+                        let request = DeferredLightId::new(owner, id);
+                        dispatchers.submit_light(
+                            holders,
+                            position,
+                            LightQueueTask::PreLightChunk {
+                                request: request.clone(),
+                            },
+                        )?;
+                        dispatchers.submit_light(
+                            holders,
+                            position,
+                            LightQueueTask::PostLightChunk { request },
+                        )?;
+                        ensure!(self.stamp.is_current(), "saved light world changed");
+                        light.submitted = true;
                     }
                     _ => anyhow::bail!("saved light input is not ready"),
                 }
@@ -1087,6 +1308,7 @@ impl SavedGenerationWorker {
                         Ok(true)
                     })()
                 }
+                PendingState::Light(light) if light.pre_done && light.post_done => Ok(true),
                 PendingState::Failed(error) => {
                     let error = anyhow::anyhow!(
                         "saved generation operation failed at {:?}: {error}",
@@ -1236,13 +1458,140 @@ impl SavedGenerationWorker {
     }
 }
 
+enum SavedLightSession<'a> {
+    Shared(&'a LoadedSession),
+    Exclusive(&'a mut LoadedSession),
+}
+
+impl SavedLightSession<'_> {
+    fn get(&self) -> &LoadedSession {
+        match self {
+            Self::Shared(session) => session,
+            Self::Exclusive(session) => session,
+        }
+    }
+
+    fn get_mut(&mut self) -> Result<&mut LoadedSession> {
+        match self {
+            Self::Shared(_) => anyhow::bail!("saved LIGHT requires a mutable session"),
+            Self::Exclusive(session) => Ok(session),
+        }
+    }
+}
+
+struct SavedLightPropagation {
+    world: World,
+    bounds: LightBounds,
+    sky_sources: BTreeMap<ChunkPos, Arc<[i32; 256]>>,
+}
+
 struct SavedLightHooks<'a, F> {
     worker: &'a mut SavedGenerationWorker,
-    session: &'a LoadedSession,
+    session: SavedLightSession<'a>,
     complete: &'a mut F,
+    source_positions: Vec<ChunkPos>,
+    propagation: Option<SavedLightPropagation>,
 }
 
 impl<F> SavedLightHooks<'_, F> {
+    /// Every live column receiving this engine's output must have entered
+    /// through this saved reader, and retained initialization inputs must
+    /// still be attached to their original holders and chunks.
+    fn validate_publication_sources(
+        &self,
+        holders: &LoadingHolders,
+        stamp: &WorldReadStamp,
+        world: &World,
+    ) -> Result<()> {
+        let binding = self
+            .worker
+            .light
+            .as_ref()
+            .context("saved light reader is not bound")?;
+        let mut pending_reads = BTreeMap::new();
+        for entry in self.worker.pending.values() {
+            let PendingState::ReadComplete(source) = &entry.state else {
+                continue;
+            };
+            if holders.owns_running_generation_stage(&entry.started) {
+                let old = pending_reads.insert(entry.started.position(), source.fingerprint);
+                ensure!(
+                    old.is_none_or(|previous| previous == source.fingerprint),
+                    "conflicting saved light sources"
+                );
+            }
+        }
+        for &position in world.chunks.keys() {
+            ensure!(
+                binding.submitted.contains(&position),
+                "live chunk light was not observed"
+            );
+            let completed = self
+                .worker
+                .completed
+                .get(&position)
+                .filter(|entry| holders.owns_completed_generation_stage(&entry.started))
+                .map(|entry| entry.source.fingerprint);
+            let pending = pending_reads.get(&position).copied();
+            ensure!(
+                completed.zip(pending).is_none_or(|(old, new)| old == new),
+                "saved light source changed during attachment"
+            );
+            let source = completed
+                .or(pending)
+                .context("saved light source holder is missing")?;
+            ensure!(
+                self.session.get().saved_full_chunk_attached(
+                    stamp,
+                    &self.worker.dimension,
+                    position,
+                    source,
+                )?,
+                "saved light source chunk changed"
+            );
+        }
+        for entry in self.worker.pending.values() {
+            let (input, post_done) = match &entry.state {
+                PendingState::InitializeLight(light) => (&light.input, light.post_done),
+                PendingState::Light(light) => (&light.input, light.post_done),
+                _ => continue,
+            };
+            if !world.chunks.contains_key(&input.position()) {
+                continue;
+            }
+            ensure!(
+                if post_done {
+                    holders.owns_completed_generation_stage(&entry.started)
+                } else {
+                    holders.owns_running_generation_stage(&entry.started)
+                },
+                "saved light input holder changed"
+            );
+            self.session.get().verify_saved_holder_light_input(
+                stamp,
+                &self.worker.dimension,
+                input,
+            )?;
+        }
+        for (&position, entry) in &self.worker.completed {
+            if !world.chunks.contains_key(&position) {
+                continue;
+            }
+            if let Some(light) = &entry.source.light_initialization {
+                ensure!(
+                    holders.owns_completed_generation_stage(&light.started),
+                    "saved light initialization holder changed"
+                );
+                self.session.get().verify_saved_holder_light_input(
+                    stamp,
+                    &self.worker.dimension,
+                    &light.input,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn pending<'a>(
         &'a mut self,
         holders: &LoadingHolders,
@@ -1276,10 +1625,51 @@ impl<F> SavedLightHooks<'_, F> {
                 },
             "saved light initialization lost its holder"
         );
-        self.session.verify_saved_holder_light_input(
+        self.session.get().verify_saved_holder_light_input(
             stamp,
             &self.worker.dimension,
             &initialization.input,
+        )?;
+        Ok(pending)
+    }
+
+    fn pending_chunk<'a>(
+        &'a mut self,
+        holders: &LoadingHolders,
+        request: &DeferredLightId,
+        stamp: &WorldReadStamp,
+    ) -> Result<&'a mut PendingRead> {
+        let binding = self
+            .worker
+            .light
+            .as_ref()
+            .context("saved light reader is not bound")?;
+        ensure!(
+            request.belongs_to(&binding.identity),
+            "saved chunk light belongs to another reader"
+        );
+        let pending = self
+            .worker
+            .pending
+            .get_mut(&request.sequence())
+            .context("saved chunk light is missing")?;
+        let PendingState::Light(light) = &pending.state else {
+            anyhow::bail!("deferred light input is not a LIGHT stage")
+        };
+        ensure!(
+            light.submitted
+                && light.input.position() == pending.started.position()
+                && if light.post_done {
+                    holders.owns_completed_generation_stage(&pending.started)
+                } else {
+                    holders.owns_running_generation_stage(&pending.started)
+                },
+            "saved chunk light lost its holder"
+        );
+        self.session.get().verify_saved_holder_light_input(
+            stamp,
+            &self.worker.dimension,
+            &light.input,
         )?;
         Ok(pending)
     }
@@ -1289,6 +1679,45 @@ impl<F> HolderLightHooks for SavedLightHooks<'_, F>
 where
     F: for<'a> FnMut(&mut LoadingHolders, u64, LightQueueView<'a>) -> Result<()>,
 {
+    fn published(&mut self, holders: &mut LoadingHolders, view: LightQueueView<'_>) -> Result<()> {
+        if matches!(self.session, SavedLightSession::Shared(_)) {
+            return Ok(());
+        }
+        let stamp = self.worker.stamp.clone();
+        let _lease = stamp.lock_current()?;
+        let previous = self
+            .worker
+            .light
+            .as_ref()
+            .and_then(|binding| binding.published.as_ref())
+            .map(|published| (&published.world, &published.light, published.bounds));
+        let (publication, world) = self.session.get().prepare_saved_holder_light_publication(
+            &stamp,
+            &self.worker.dimension,
+            view.snapshot(),
+            previous,
+            None,
+        )?;
+        self.validate_publication_sources(holders, &stamp, &world)?;
+        let rebases = self.worker.prepare_light_rebases(publication.changes())?;
+        self.session
+            .get_mut()?
+            .apply_saved_holder_light_publication(&stamp, &self.worker.dimension, publication)?;
+        self.worker.apply_light_rebases(rebases);
+        ensure!(stamp.is_current(), "saved light world changed");
+        let bounds = self.session.get().saved_holder_light_configuration()?.0;
+        self.worker
+            .light
+            .as_mut()
+            .context("saved light reader is not bound")?
+            .published = Some(SavedPublishedLight {
+            world,
+            light: view.snapshot().clone(),
+            bounds,
+        });
+        Ok(())
+    }
+
     fn initialize_sections(
         &mut self,
         holders: &mut LoadingHolders,
@@ -1365,6 +1794,160 @@ where
         };
         initialization.post_done = true;
         Ok(())
+    }
+
+    fn light_chunk(
+        &mut self,
+        holders: &mut LoadingHolders,
+        request: &DeferredLightId,
+    ) -> Result<Option<ChunkPos>> {
+        ensure!(
+            matches!(self.session, SavedLightSession::Exclusive(_)),
+            "saved LIGHT requires a mutable session"
+        );
+        let stamp = self.worker.stamp.clone();
+        let _lease = stamp.lock_current()?;
+        let pending = self.pending_chunk(holders, request, &stamp)?;
+        let PendingState::Light(light) = &mut pending.state else {
+            unreachable!()
+        };
+        ensure!(!light.pre_done, "saved chunk light pre-update ran twice");
+        let position = (!light.initially_lighted).then_some(light.input.position());
+        light.pre_done = true;
+        if let Some(position) = position {
+            self.source_positions.push(position);
+        }
+        ensure!(stamp.is_current(), "saved light world changed");
+        Ok(position)
+    }
+
+    fn light_chunk_completed(
+        &mut self,
+        holders: &mut LoadingHolders,
+        request: &DeferredLightId,
+        _view: LightQueueView<'_>,
+    ) -> Result<()> {
+        let stamp = self.worker.stamp.clone();
+        let _lease = stamp.lock_current()?;
+        let input = {
+            let pending = self.pending_chunk(holders, request, &stamp)?;
+            let PendingState::Light(light) = &pending.state else {
+                unreachable!()
+            };
+            ensure!(!light.post_done, "saved chunk light post-update ran twice");
+            Arc::clone(&light.input)
+        };
+        let publication = self.session.get().prepare_saved_holder_light_correct(
+            &stamp,
+            &self.worker.dimension,
+            &input,
+            true,
+        )?;
+        let rebases = self.worker.prepare_light_rebases(publication.changes())?;
+        self.session
+            .get_mut()?
+            .apply_saved_holder_light_publication(&stamp, &self.worker.dimension, publication)?;
+        self.worker.apply_light_rebases(rebases);
+        let pending = self.pending_chunk(holders, request, &stamp)?;
+        holders.finish_generation_stage(
+            &pending.started,
+            GenerationFutureResult::ImposterProtoChunk,
+        )?;
+        let PendingState::Light(light) = &mut pending.state else {
+            unreachable!()
+        };
+        light.post_done = true;
+        ensure!(stamp.is_current(), "saved light world changed");
+        Ok(())
+    }
+
+    fn source_propagations(
+        &mut self,
+        holders: &mut LoadingHolders,
+        chunks: &[ChunkPos],
+        checks: &[[i32; 3]],
+    ) -> Result<LightCheckInputs<'_>> {
+        ensure!(
+            checks.is_empty() && chunks == self.source_positions,
+            "saved light has unobserved source or block tasks"
+        );
+        let stamp = self.worker.stamp.clone();
+        let _lease = stamp.lock_current()?;
+        let (bounds, has_sky) = self.session.get().saved_holder_light_configuration()?;
+        let mut positions = BTreeSet::new();
+        let mut required_sky = BTreeSet::new();
+        for chunk in chunks {
+            for dx in -1i32..=1 {
+                for dz in -1i32..=1 {
+                    let position = ChunkPos {
+                        x: chunk.x.checked_add(dx).context("light source x overflow")?,
+                        z: chunk.z.checked_add(dz).context("light source z overflow")?,
+                    };
+                    positions.insert(position);
+                    if dx == 0 || dz == 0 {
+                        required_sky.insert(position);
+                    }
+                }
+            }
+        }
+        let world = self.session.get().capture_saved_holder_light_world(
+            &stamp,
+            &self.worker.dimension,
+            &positions,
+        )?;
+        let mut sky_sources = BTreeMap::new();
+        if has_sky {
+            for position in required_sky {
+                let retained = self
+                    .worker
+                    .completed
+                    .get(&position)
+                    .and_then(|entry| entry.source.light_initialization.as_ref())
+                    .map(|light| (&light.started, &light.input, light.sky_sources.as_ref()));
+                let pending = self.worker.pending.values().find_map(|entry| {
+                    if entry.started.position() != position {
+                        return None;
+                    }
+                    let PendingState::InitializeLight(light) = &entry.state else {
+                        return None;
+                    };
+                    light.post_done.then(|| {
+                        (
+                            &entry.started,
+                            &light.input,
+                            light.sky_sources.as_ref().and_then(Option::as_ref),
+                        )
+                    })
+                });
+                let (started, input, sources) = retained
+                    .or(pending)
+                    .context("saved sky source initialization is missing")?;
+                ensure!(
+                    holders.owns_completed_generation_stage(started),
+                    "saved sky source holder changed"
+                );
+                self.session.get().verify_saved_holder_light_input(
+                    &stamp,
+                    &self.worker.dimension,
+                    input,
+                )?;
+                sky_sources.insert(
+                    position,
+                    Arc::clone(sources.context("saved sky sources are missing")?),
+                );
+            }
+        }
+        self.propagation = Some(SavedLightPropagation {
+            world,
+            bounds,
+            sky_sources,
+        });
+        let propagation = self.propagation.as_ref().expect("propagation was prepared");
+        Ok(LightCheckInputs {
+            world: &propagation.world,
+            bounds: propagation.bounds,
+            sky_sources: &propagation.sky_sources,
+        })
     }
 
     fn completed(
@@ -1461,6 +2044,160 @@ struct WorkerView<'a> {
     worker: &'a mut SavedGenerationWorker,
     session: &'a LoadedSession,
     limit: GenerationStage,
+}
+
+struct MutableWorkerView<'a> {
+    worker: &'a mut SavedGenerationWorker,
+    session: &'a mut LoadedSession,
+    visible: &'a VisibleLightSnapshot,
+}
+
+impl GenerationTaskWorker for MutableWorkerView<'_> {
+    fn identity(&self) -> &GenerationTaskWorkerIdentity {
+        &self.worker.identity
+    }
+
+    fn validate(&self, holders: &LoadingHolders) -> Result<()> {
+        self.worker.validate(holders, self.session)
+    }
+
+    fn persisted_status(
+        &mut self,
+        holders: &LoadingHolders,
+        position: ChunkPos,
+    ) -> Result<Option<GenerationStage>> {
+        WorkerView {
+            worker: self.worker,
+            session: self.session,
+            limit: GenerationStage::Light,
+        }
+        .persisted_status(holders, position)
+    }
+
+    fn start(
+        &mut self,
+        started: StartedGenerationStage,
+        mode: GenerationStepMode,
+    ) -> std::result::Result<GenerationDispatch, GenerationDispatchError> {
+        if started.stage() != GenerationStage::Light {
+            return WorkerView {
+                worker: self.worker,
+                session: self.session,
+                limit: GenerationStage::Light,
+            }
+            .start(started, mode);
+        }
+        let result = (|| -> Result<PendingSavedChunkLight> {
+            ensure!(
+                mode == GenerationStepMode::Loading,
+                "saved LIGHT requires loading"
+            );
+            ensure!(
+                self.worker.pending.len() < MAX_PENDING,
+                "saved generation queue is full"
+            );
+            ensure!(
+                self.worker.next_id != u64::MAX,
+                "saved generation request identity exhausted"
+            );
+            let position = started.position();
+            let binding = self
+                .worker
+                .light
+                .as_ref()
+                .context("saved light reader is not bound")?;
+            ensure!(
+                binding.submitted.contains(&position),
+                "saved light was not loaded"
+            );
+            let source = self
+                .worker
+                .completed
+                .get(&position)
+                .context("saved source is missing")?;
+            ensure!(
+                source.started.same_holder(&started) && source.source.structures.is_some(),
+                "saved structures or holder do not match"
+            );
+            let initialized = source
+                .source
+                .light_initialization
+                .as_ref()
+                .filter(|light| light.started.same_holder(&started))
+                .map(|light| &light.input)
+                .or_else(|| {
+                    self.worker.pending.values().find_map(|pending| {
+                        if !pending.started.same_holder(&started) {
+                            return None;
+                        }
+                        let PendingState::InitializeLight(light) = &pending.state else {
+                            return None;
+                        };
+                        light.post_done.then_some(&light.input)
+                    })
+                })
+                .context("saved light initialization has not completed")?;
+            self.session.verify_saved_holder_light_input(
+                &self.worker.stamp,
+                &self.worker.dimension,
+                initialized,
+            )?;
+            let input = self.session.capture_saved_holder_light_input(
+                &self.worker.stamp,
+                &self.worker.dimension,
+                position,
+                source.source.fingerprint,
+            )?;
+            let initially_lighted = input.current_lighted();
+            let mut visible = VisibleLightSnapshot::new(
+                self.visible.has_block_channel(),
+                self.visible.has_sky_channel(),
+            );
+            visible.insert_complete_column(
+                position,
+                self.visible
+                    .complete_column(position)
+                    .context("saved LIGHT column is not observed")?,
+            );
+            let (publication, _) = self.session.prepare_saved_holder_light_publication(
+                &self.worker.stamp,
+                &self.worker.dimension,
+                &visible,
+                None,
+                Some((position, false)),
+            )?;
+            let rebases = self.worker.prepare_light_rebases(publication.changes())?;
+            let input = match publication.changes().first() {
+                Some(change) => input.rebase(change)?,
+                None => input,
+            };
+            self.session.apply_saved_holder_light_publication(
+                &self.worker.stamp,
+                &self.worker.dimension,
+                publication,
+            )?;
+            self.worker.apply_light_rebases(rebases);
+            Ok(PendingSavedChunkLight {
+                input: Arc::new(input),
+                initially_lighted,
+                submitted: false,
+                pre_done: false,
+                post_done: false,
+            })
+        })();
+        let state = match result {
+            Ok(light) => PendingState::Light(light),
+            Err(error) => return Err(GenerationDispatchError { started, error }),
+        };
+        let id = self.worker.next_id;
+        self.worker.next_id += 1;
+        self.worker
+            .pending
+            .insert(id, PendingRead { started, state });
+        self.worker.pending_order.push_back(id);
+        self.worker.ready_light_order.push_back(id);
+        Ok(GenerationDispatch::Pending)
+    }
 }
 
 impl GenerationTaskWorker for WorkerView<'_> {

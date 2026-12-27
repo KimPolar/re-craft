@@ -87,7 +87,9 @@ public class DeferredSavedLightOracle implements LightChunkGetter, BlockGetter {
         var factory = new PalettedContainerFactory(blocks, Blocks.AIR.defaultBlockState(),
             PalettedContainer.codecRW(BlockState.CODEC, blocks, Blocks.AIR.defaultBlockState()),
             biomes, biome, PalettedContainer.codecRO(biomeCodec, biomes, biome));
-        if (args.length != 0) {
+        boolean lightStage = args.length != 0 && args[0].equals("--light-stage");
+        boolean postFirst = lightStage && args.length > 1 && args[1].equals("post-first");
+        if (args.length != 0 && !lightStage) {
             var height = LevelHeightAccessor.create(-64, 384);
             var parsed = SerializableChunkData.parse(height, factory, NbtIo.read(Path.of(args[0])));
             if (parsed == null) throw new AssertionError("saved chunk did not parse");
@@ -120,9 +122,12 @@ public class DeferredSavedLightOracle implements LightChunkGetter, BlockGetter {
         var initializePre = method(ThreadedLevelLightEngine.class, "lambda$initializeLight$0", ChunkAccess.class, ChunkPos.class);
         var initializePost = method(ThreadedLevelLightEngine.class, "lambda$initializeLight$2", ChunkPos.class, boolean.class, ChunkAccess.class);
         var isLighted = method(ChunkStatusTasks.class, "isLighted", ChunkAccess.class);
+        var lightPre = method(ThreadedLevelLightEngine.class, "lambda$lightChunk$0", boolean.class, ChunkPos.class);
+        var lightPost = method(ThreadedLevelLightEngine.class, "lambda$lightChunk$2", ChunkAccess.class);
         System.out.println("BEGIN_RESULT");
         for (boolean hasSky : new boolean[]{false, true}) {
             for (boolean lightCorrect : new boolean[]{false, true}) {
+                if (lightStage && hasSky && !lightCorrect) continue;
                 var world = new DeferredSavedLightOracle();
                 var position = new ChunkPos(0, 0);
                 world.chunk = new ProtoChunk(position, UpgradeData.EMPTY,
@@ -154,6 +159,35 @@ public class DeferredSavedLightOracle implements LightChunkGetter, BlockGetter {
                 boolean before = future.isDone();
                 call(update, engine);
                 if (future.join() != world.chunk) throw new AssertionError("different chunk");
+                if (lightStage) {
+                    boolean captured = (boolean) call(isLighted, null, world.chunk);
+                    world.chunk.setLightCorrect(false);
+                    var callback = new Runnable[1];
+                    var lightFuture = CompletableFuture.supplyAsync(
+                        () -> (ChunkAccess) call(lightPost, null, world.chunk),
+                        task -> callback[0] = task);
+                    var preTask = (Runnable) () -> call(lightPre, engine, captured, position);
+                    if (postFirst) call(add, engine, post, callback[0]);
+                    else call(add, engine, pre, preTask);
+                    boolean startCorrect = world.chunk.isLightCorrect();
+                    call(update, engine);
+                    boolean firstCorrect = world.chunk.isLightCorrect();
+                    boolean firstDone = lightFuture.isDone();
+                    if (postFirst) call(add, engine, pre, preTask);
+                    else call(add, engine, post, callback[0]);
+                    call(update, engine);
+                    var block = engine.getLayerListener(LightLayer.BLOCK);
+                    var sky = engine.getLayerListener(LightLayer.SKY);
+                    System.out.printf("%b|%b|%b|%b|%b|%b|%b|%b|%d|%d|%d|%d%n",
+                        hasSky, lightCorrect, postFirst, captured, startCorrect, firstCorrect,
+                        firstDone, world.chunk.isLightCorrect(),
+                        block.getLightValue(new BlockPos(8, 0, 8)), block.getLightValue(new BlockPos(8, 16, 8)),
+                        sky.getLightValue(new BlockPos(8, 0, 8)),
+                        sky.getLightValue(new BlockPos(8, 16, 8)));
+                    if (!lightFuture.isDone() || lightFuture.join() != world.chunk)
+                        throw new AssertionError("LIGHT did not complete the expected chunk");
+                    continue;
+                }
                 System.out.printf("%b|%b|%b|%b|%d|%d|%d|%d|%d%n",
                     hasSky, lighted, before, future.isDone(),
                     hasSky ? world.chunk.getSkyLightSources().getHighestLowestSourceY() : 0,

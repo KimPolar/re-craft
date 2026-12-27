@@ -654,6 +654,49 @@ impl HolderLightExecutor {
         Ok(result)
     }
 
+    /// Prepare an in-memory result at an observed idle boundary. Both the
+    /// dispatcher's queued commands and already-dispatched runnables matter;
+    /// the executor can also retain post-update changes after its task queue
+    /// becomes empty. This does not establish the completeness of the event
+    /// history or authorize saving.
+    pub(crate) fn with_settled_saved_chunk_light<T, R>(
+        &self,
+        holders: &LoadingHolders,
+        dispatchers: &HolderTaskDispatchers<T>,
+        reader_identity: &Arc<()>,
+        position: ChunkPos,
+        bounds: LightBounds,
+        prepare: impl FnOnce(&CapturedChunkLight) -> Result<R>,
+    ) -> Result<R> {
+        let reader = self
+            .saved_reader
+            .as_ref()
+            .context("saved light reader is not bound")?;
+        ensure!(
+            Arc::ptr_eq(&reader.identity, reader_identity),
+            "saved light reader belongs to another engine"
+        );
+        let _lease = reader.stamp.lock_current()?;
+        self.validate(holders, dispatchers)?;
+        ensure!(
+            !dispatchers.light.has_work()?
+                && dispatchers.light.pending_batches()? == 0
+                && self.queue.pending_tasks() == 0
+                && !self.queue.has_deferred_changes(),
+            "saved light tasks have not settled"
+        );
+        let capture = self
+            .queue
+            .capture_chunk_light_for_save(position, bounds)
+            .context("saved chunk light is unavailable")?;
+        let result = prepare(&capture)?;
+        ensure!(
+            reader.stamp.is_current(),
+            "saved light world changed during preparation"
+        );
+        Ok(result)
+    }
+
     /// Apply only while the executor, its reader and covered chunks are still
     /// unchanged. A saved-world read lease prevents file replacement during
     /// publication, although a waiting writer may already advance the epoch.

@@ -88,12 +88,19 @@ struct SavedFullSource {
     document: Arc<nbt::NamedTag>,
     structures: Option<Arc<LoadedStructureStarts>>,
     light_initialization: Option<CompletedSavedLight>,
+    chunk_light: Option<CompletedSavedChunkLight>,
 }
 
 struct CompletedSavedLight {
     started: StartedGenerationStage,
     input: Arc<SavedHolderLightInput>,
     sky_sources: Option<Arc<[i32; 256]>>,
+}
+
+struct CompletedSavedChunkLight {
+    started: StartedGenerationStage,
+    input: Arc<SavedHolderLightInput>,
+    initially_lighted: bool,
 }
 
 struct PendingSavedLight {
@@ -117,6 +124,7 @@ struct PendingSavedChunkLight {
 struct SavedLightRebases {
     pending: Vec<(u64, Arc<SavedHolderLightInput>)>,
     completed: Vec<(ChunkPos, Arc<SavedHolderLightInput>)>,
+    completed_chunk_light: Vec<(ChunkPos, Arc<SavedHolderLightInput>)>,
 }
 
 struct PrepareLightRequest {
@@ -481,6 +489,109 @@ impl SavedGenerationWorker {
             light.input.is_lighted(),
             light.sky_sources.as_deref(),
         )))
+    }
+
+    /// Build an in-memory raw-light draft for an actually completed saved
+    /// LIGHT stage. The holder, source, session, dispatcher and executor must
+    /// all still match, and no delivered or deferred light work may remain.
+    /// This draft does not reconcile blocks, neighbors or sidecars and cannot
+    /// itself authorize a world save.
+    pub fn draft_completed_saved_chunk_light<T>(
+        &self,
+        holders: &LoadingHolders,
+        session: &LoadedSession,
+        dispatchers: &HolderTaskDispatchers<T>,
+        executor: &HolderLightExecutor,
+        position: ChunkPos,
+    ) -> Result<Option<native_persistence::edit::ChunkDraft>> {
+        self.validate(holders, session)?;
+        let binding = self
+            .light
+            .as_ref()
+            .context("saved light reader is not bound")?;
+        let Some(source) = self.completed.get(&position) else {
+            return Ok(None);
+        };
+        let Some(light) = &source.source.chunk_light else {
+            return Ok(None);
+        };
+        if !holders.owns_completed_generation_stage(&source.started)
+            || !holders.owns_completed_generation_stage(&light.started)
+        {
+            return Ok(None);
+        }
+        ensure!(
+            self.pending.is_empty() && self.ready_light_order.is_empty(),
+            "saved generation tasks have not settled"
+        );
+        executor.with_settled_saved_chunk_light(
+            holders,
+            dispatchers,
+            &binding.identity,
+            position,
+            binding.configuration.bounds,
+            |capture| {
+                self.validate(holders, session)?;
+                ensure!(
+                    source.started.same_holder(&light.started),
+                    "saved chunk light belongs to another holder"
+                );
+                session.verify_saved_holder_light_input(
+                    &self.stamp,
+                    &self.dimension,
+                    &light.input,
+                )?;
+                ensure!(
+                    light.input.current_lighted(),
+                    "saved chunk light is not complete"
+                );
+                ensure!(
+                    nbt::fingerprint(&source.source.document)? == source.source.fingerprint,
+                    "saved chunk light source changed"
+                );
+                let mut draft = native_persistence::edit::draft_chunk_blocks(
+                    &source.source.document,
+                    native_persistence::world::ChunkPos {
+                        x: position.x,
+                        z: position.z,
+                    },
+                    &[],
+                )?;
+                draft.stage_copied_chunk_light(capture, true)?;
+                Ok(Some(draft))
+            },
+        )
+    }
+
+    /// The decision captured at the beginning of the completed LIGHT stage.
+    /// It can differ from the current light-correct flag after the post task.
+    pub fn with_completed_saved_chunk_light<R>(
+        &self,
+        holders: &LoadingHolders,
+        session: &LoadedSession,
+        position: ChunkPos,
+        inspect: impl FnOnce(bool) -> R,
+    ) -> Result<Option<R>> {
+        self.validate(holders, session)?;
+        let stamp = self.stamp.clone();
+        let _lease = stamp.lock_current()?;
+        let Some(light) = self
+            .completed
+            .get(&position)
+            .and_then(|entry| entry.source.chunk_light.as_ref())
+        else {
+            return Ok(None);
+        };
+        if !holders.owns_completed_generation_stage(&light.started) {
+            return Ok(None);
+        }
+        session.verify_saved_holder_light_input(&stamp, &self.dimension, &light.input)?;
+        let result = inspect(light.initially_lighted);
+        ensure!(
+            stamp.is_current(),
+            "saved light world changed during inspection"
+        );
+        Ok(Some(result))
     }
 
     /// Scan a completed saved chunk with the same registry used by its world.
@@ -972,15 +1083,22 @@ impl SavedGenerationWorker {
             }
         }
         let mut completed = Vec::new();
+        let mut completed_chunk_light = Vec::new();
         for (&position, entry) in &self.completed {
-            let Some(light) = &entry.source.light_initialization else {
-                continue;
-            };
             if let Some(change) = changes.get(&position) {
-                completed.push((position, Arc::new(light.input.rebase(change)?)));
+                if let Some(light) = &entry.source.light_initialization {
+                    completed.push((position, Arc::new(light.input.rebase(change)?)));
+                }
+                if let Some(light) = &entry.source.chunk_light {
+                    completed_chunk_light.push((position, Arc::new(light.input.rebase(change)?)));
+                }
             }
         }
-        Ok(SavedLightRebases { pending, completed })
+        Ok(SavedLightRebases {
+            pending,
+            completed,
+            completed_chunk_light,
+        })
     }
 
     fn apply_light_rebases(&mut self, rebases: SavedLightRebases) {
@@ -1001,6 +1119,13 @@ impl SavedGenerationWorker {
                 .get_mut(&position)
                 .and_then(|entry| entry.source.light_initialization.as_mut())
                 .expect("completed light input was validated")
+                .input = input;
+        }
+        for (position, input) in rebases.completed_chunk_light {
+            self.completed
+                .get_mut(&position)
+                .and_then(|entry| entry.source.chunk_light.as_mut())
+                .expect("completed chunk light input was validated")
                 .input = input;
         }
     }
@@ -1308,7 +1433,21 @@ impl SavedGenerationWorker {
                         Ok(true)
                     })()
                 }
-                PendingState::Light(light) if light.pre_done && light.post_done => Ok(true),
+                PendingState::Light(light) if light.pre_done && light.post_done => {
+                    (|| -> Result<bool> {
+                        if holders.owns_completed_generation_stage(&pending.started) {
+                            let source = self
+                                .completed
+                                .get(&pending.started.position())
+                                .context("saved chunk light lost its source")?;
+                            ensure!(
+                                source.source.chunk_light.is_none(),
+                                "saved chunk light was retained twice"
+                            );
+                        }
+                        Ok(true)
+                    })()
+                }
                 PendingState::Failed(error) => {
                     let error = anyhow::anyhow!(
                         "saved generation operation failed at {:?}: {error}",
@@ -1395,6 +1534,7 @@ impl SavedGenerationWorker {
                                             document: Arc::clone(&source.chunk.document),
                                             structures: source.structures,
                                             light_initialization: None,
+                                            chunk_light: None,
                                         },
                                     },
                                 )
@@ -1415,6 +1555,19 @@ impl SavedGenerationWorker {
                                     sky_sources: initialization
                                         .sky_sources
                                         .expect("saved sky sources were validated"),
+                                });
+                            }
+                        }
+                        PendingState::Light(light) => {
+                            if holders.owns_completed_generation_stage(&pending.started) {
+                                let source = self
+                                    .completed
+                                    .get_mut(&pending.started.position())
+                                    .expect("completed saved source was validated");
+                                source.source.chunk_light = Some(CompletedSavedChunkLight {
+                                    started: pending.started,
+                                    input: light.input,
+                                    initially_lighted: light.initially_lighted,
                                 });
                             }
                         }

@@ -45,11 +45,8 @@ fn initialized_sections() -> Tag {
                 Tag::Compound(vec![(
                     "palette".into(),
                     Tag::List {
-                        element_type: nbt::TagType::Compound,
-                        values: vec![Tag::Compound(vec![(
-                            "Name".into(),
-                            Tag::String(name.into()),
-                        )])],
+                        element_type: nbt::TagType::String,
+                        values: vec![Tag::String(name.into())],
                     },
                 )]),
             ),
@@ -786,9 +783,16 @@ fn completed_initialization_for_chunk_light(
 fn begin_saved_chunk_light_for_test(
     test: &mut LightFixture,
 ) -> Result<crate::loading_holders::GenerationStepWatch> {
+    begin_saved_chunk_light_at(test, CENTER)
+}
+
+fn begin_saved_chunk_light_at(
+    test: &mut LightFixture,
+    position: ChunkPos,
+) -> Result<crate::loading_holders::GenerationStepWatch> {
     let started = test
         .holders
-        .begin_stage_for_test(CENTER, GenerationStage::Light)?;
+        .begin_stage_for_test(position, GenerationStage::Light)?;
     let watch = started.watch();
     let stamp = test.fixture.guard.read_stamp()?;
     let _lease = stamp.lock_current()?;
@@ -817,6 +821,16 @@ fn saved_chunk_light_publishes_arrays_and_completes_at_the_actual_post() -> Resu
             let mut test = completed_initialization_for_chunk_light(has_sky, initially_lighted)?;
             let old = test.fixture.session.snapshot();
             let watch = begin_saved_chunk_light_for_test(&mut test)?;
+            assert!(
+                test.worker
+                    .with_completed_saved_chunk_light(
+                        &test.holders,
+                        &test.fixture.session,
+                        CENTER,
+                        |lighted| lighted,
+                    )?
+                    .is_none()
+            );
             let original_world = match &old.world {
                 crate::SessionWorld::Loaded(world) => world,
                 _ => anyhow::bail!("saved snapshot is not loaded"),
@@ -988,6 +1002,290 @@ fn saved_chunk_light_publishes_arrays_and_completes_at_the_actual_post() -> Resu
                     .values()
                     .any(|entry| matches!(&entry.state, PendingState::Light(_)))
             );
+            while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+                ensure!(
+                    !matches!(step, ChunkDispatchStep::Dispatched { .. }),
+                    "unexpected light work after completion"
+                );
+            }
+            assert_eq!(
+                test.worker.with_completed_saved_chunk_light(
+                    &test.holders,
+                    &test.fixture.session,
+                    CENTER,
+                    |lighted| lighted,
+                )?,
+                Some(initially_lighted)
+            );
+            let draft = test
+                .worker
+                .draft_completed_saved_chunk_light(
+                    &test.holders,
+                    &test.fixture.session,
+                    &test.dispatchers,
+                    &test.executor,
+                    CENTER,
+                )?
+                .context("completed saved light draft is missing")?;
+            assert_eq!(draft.document().value.get("isLightOn"), Some(&Tag::Byte(1)));
+            let capture = test.executor.capture_saved_chunk_light(
+                &test.holders,
+                &test.dispatchers,
+                CENTER,
+                LightBounds::new(0, 32).unwrap(),
+            )?;
+            test.executor.with_saved_chunk_light(
+                &test.holders,
+                &test.dispatchers,
+                &capture,
+                |capture| {
+                    let sections =
+                        native_persistence::palette::decode_sections(&draft.document().value)?;
+                    for expected in capture.sections() {
+                        let actual = sections.iter().find(|section| section.y == expected.y);
+                        assert_eq!(
+                            actual.and_then(|section| section.block_light.as_deref()),
+                            expected.block.as_ref().map(|bytes| bytes.as_slice())
+                        );
+                        assert_eq!(
+                            actual.and_then(|section| section.sky_light.as_deref()),
+                            expected.sky.as_ref().map(|bytes| bytes.as_slice())
+                        );
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn settled_saved_chunk_light_for_test() -> Result<LightFixture> {
+    let mut test = completed_initialization_for_chunk_light(false, true)?;
+    let watch = begin_saved_chunk_light_for_test(&mut test)?;
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        16,
+    )?;
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected external light callback")
+    };
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            tasks, schedule, ..
+        } = step
+        {
+            for task in tasks {
+                test.worker.run_saved_light_task_mut(
+                    &mut test.holders,
+                    &mut test.fixture.session,
+                    &mut test.dispatchers,
+                    &mut test.executor,
+                    task,
+                    &mut complete,
+                )?;
+            }
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    test.worker.run_saved_light_update_mut(
+        &mut test.holders,
+        &mut test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    assert_eq!(watch.state(), GenerationStepState::Success);
+    test.worker.run_saved_light_update_mut(
+        &mut test.holders,
+        &mut test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        16,
+    )?;
+    Ok(test)
+}
+
+#[test]
+fn completed_saved_chunk_light_draft_waits_for_dispatched_and_queued_work() -> Result<()> {
+    let mut test = settled_saved_chunk_light_for_test()?;
+    assert!(
+        test.worker
+            .draft_completed_saved_chunk_light(
+                &test.holders,
+                &test.fixture.session,
+                &test.dispatchers,
+                &test.executor,
+                CENTER,
+            )?
+            .is_some()
+    );
+
+    test.dispatchers.submit_light_fixed(
+        &test.holders,
+        CENTER,
+        0,
+        LightQueueTask::PreUpdate(Vec::new()),
+    )?;
+    assert!(
+        test.worker
+            .draft_completed_saved_chunk_light(
+                &test.holders,
+                &test.fixture.session,
+                &test.dispatchers,
+                &test.executor,
+                CENTER,
+            )
+            .is_err()
+    );
+    let mut delivered = None;
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            mut tasks,
+            schedule,
+            ..
+        } = step
+        {
+            ensure!(
+                tasks.len() == 1 && delivered.is_none(),
+                "unexpected light tasks"
+            );
+            delivered = tasks.pop();
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    assert!(
+        test.worker
+            .draft_completed_saved_chunk_light(
+                &test.holders,
+                &test.fixture.session,
+                &test.dispatchers,
+                &test.executor,
+                CENTER,
+            )
+            .is_err()
+    );
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected external light callback")
+    };
+    test.worker.run_saved_light_task_mut(
+        &mut test.holders,
+        &mut test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        delivered.context("light task missing")?,
+        &mut complete,
+    )?;
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        ensure!(
+            !matches!(step, ChunkDispatchStep::Dispatched { .. }),
+            "unexpected light work after completion"
+        );
+    }
+    assert!(
+        test.worker
+            .draft_completed_saved_chunk_light(
+                &test.holders,
+                &test.fixture.session,
+                &test.dispatchers,
+                &test.executor,
+                CENTER,
+            )
+            .is_err()
+    );
+    test.worker.run_saved_light_update_mut(
+        &mut test.holders,
+        &mut test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    assert!(
+        test.worker
+            .draft_completed_saved_chunk_light(
+                &test.holders,
+                &test.fixture.session,
+                &test.dispatchers,
+                &test.executor,
+                CENTER,
+            )?
+            .is_some()
+    );
+
+    drop(test.fixture.guard.acquire_write()?);
+    assert!(
+        test.worker
+            .draft_completed_saved_chunk_light(
+                &test.holders,
+                &test.fixture.session,
+                &test.dispatchers,
+                &test.executor,
+                CENTER,
+            )
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn completed_saved_chunk_light_rebases_after_later_session_publication() -> Result<()> {
+    let mut test = settled_saved_chunk_light_for_test()?;
+    let stamp = test.fixture.guard.read_stamp()?;
+    for correct in [false, true] {
+        let input = Arc::clone(
+            &test.worker.completed[&CENTER]
+                .source
+                .chunk_light
+                .as_ref()
+                .context("completed light missing")?
+                .input,
+        );
+        {
+            let _lease = stamp.lock_current()?;
+            let publication = test.fixture.session.prepare_saved_holder_light_correct(
+                &stamp,
+                &test.fixture.dimension,
+                &input,
+                correct,
+            )?;
+            let rebases = test.worker.prepare_light_rebases(publication.changes())?;
+            test.fixture.session.apply_saved_holder_light_publication(
+                &stamp,
+                &test.fixture.dimension,
+                publication,
+            )?;
+            test.worker.apply_light_rebases(rebases);
+        }
+        assert_eq!(
+            test.worker.with_completed_saved_chunk_light(
+                &test.holders,
+                &test.fixture.session,
+                CENTER,
+                |was_lighted| was_lighted,
+            )?,
+            Some(true)
+        );
+        let draft = test.worker.draft_completed_saved_chunk_light(
+            &test.holders,
+            &test.fixture.session,
+            &test.dispatchers,
+            &test.executor,
+            CENTER,
+        );
+        if correct {
+            assert!(draft?.is_some());
+        } else {
+            assert!(draft.is_err());
         }
     }
     Ok(())
@@ -1630,6 +1928,7 @@ fn attach_initialized_light_neighbors(test: &mut LightFixture, has_sky: bool) ->
                         input,
                         sky_sources: heights,
                     }),
+                    chunk_light: None,
                 },
             },
         );
@@ -3190,7 +3489,8 @@ fn saved_light_reads_a_real_world_copy() -> Result<()> {
     let region = std::path::Path::new("dimensions/minecraft/overworld/region/r.0.0.mca");
     let destination = directory.path().join(region);
     std::fs::create_dir_all(destination.parent().context("region parent missing")?)?;
-    std::fs::copy(source.join(region), destination)?;
+    std::fs::copy(source.join(region), &destination)?;
+    let original_region = std::fs::read(&destination)?;
 
     let dimension = DimensionId::parse("overworld")?;
     let mut reader = WorldReader::open_for_session(directory.path(), dimension.clone())?;
@@ -3529,5 +3829,146 @@ fn saved_light_reads_a_real_world_copy() -> Result<()> {
         &[input],
     );
     assert_eq!(java, [format!("H|{heights}"), format!("S|{sections}")]);
+
+    assert!(matches!(
+        test.worker.poll_through_saved_light(
+            &mut test.task,
+            &mut test.holders,
+            &test.fixture.session,
+            16,
+        )?,
+        GenerationTaskPoll::Finished { cancelled: false }
+    ));
+    ensure!(
+        test.worker.with_completed_saved_light(
+            &test.holders,
+            &test.fixture.session,
+            position,
+            |lighted, _| lighted,
+        )? == Some(true),
+        "real fixture is not already lighted"
+    );
+    let light = begin_saved_chunk_light_at(&mut test, position)?;
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        16,
+    )?;
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            tasks, schedule, ..
+        } = step
+        {
+            for task in tasks {
+                test.worker.run_saved_light_task_mut(
+                    &mut test.holders,
+                    &mut test.fixture.session,
+                    &mut test.dispatchers,
+                    &mut test.executor,
+                    task,
+                    &mut complete,
+                )?;
+            }
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    test.worker.run_saved_light_update_mut(
+        &mut test.holders,
+        &mut test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    assert_eq!(light.state(), GenerationStepState::Success);
+    test.worker.run_saved_light_update_mut(
+        &mut test.holders,
+        &mut test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        16,
+    )?;
+    let draft = test
+        .worker
+        .draft_completed_saved_chunk_light(
+            &test.holders,
+            &test.fixture.session,
+            &test.dispatchers,
+            &test.executor,
+            position,
+        )?
+        .context("real saved light draft is missing")?;
+    let capture = test.executor.capture_saved_chunk_light(
+        &test.holders,
+        &test.dispatchers,
+        position,
+        bounds,
+    )?;
+    let expected = test.executor.with_saved_chunk_light(
+        &test.holders,
+        &test.dispatchers,
+        &capture,
+        |capture| {
+            use std::fmt::Write as _;
+            let hex = |bytes: Option<&Arc<[u8; 2048]>>| {
+                let Some(bytes) = bytes else {
+                    return "-".to_owned();
+                };
+                let mut output = String::with_capacity(bytes.len() * 2);
+                for byte in bytes.iter() {
+                    write!(&mut output, "{byte:02x}").unwrap();
+                }
+                output
+            };
+            Ok(capture
+                .sections()
+                .iter()
+                .filter(|section| section.block.is_some() || section.sky.is_some())
+                .map(|section| {
+                    format!(
+                        "Y|{}|{}|{}",
+                        section.y,
+                        hex(section.block.as_ref()),
+                        hex(section.sky.as_ref())
+                    )
+                })
+                .collect::<Vec<_>>())
+        },
+    )?;
+    let output = test
+        .fixture
+        .directory
+        .path()
+        .join("completed-saved-light.nbt");
+    std::fs::write(&output, nbt::write(draft.document())?)?;
+    let output = output.to_str().context("draft path is not Unicode")?;
+    let java = crate::worldgen::postprocessing_java_results(
+        "CopiedSavedLightNbtOracle",
+        include_str!("../tests/java/CopiedSavedLightNbtOracle.java"),
+        &[output],
+    );
+    ensure!(
+        java.len() == expected.len(),
+        "Java light section count differs"
+    );
+    for (actual, expected) in java.iter().zip(&expected) {
+        let y = expected
+            .split('|')
+            .nth(1)
+            .context("expected section Y missing")?;
+        ensure!(
+            actual == expected,
+            "Java round-trip light differs in section {y}"
+        );
+    }
+    assert_eq!(std::fs::read(destination)?, original_region);
     Ok(())
 }

@@ -25,7 +25,7 @@ use native_persistence::{
 use native_resources::packs::ResourceId;
 use native_world::{
     block_light::LightBounds,
-    generation_light::{LightQueueTask, QueuedLightEvent},
+    generation_light::{LightQueueTask, QueuedLightEvent, QueuedSectionLightTracker},
     loaded::ChunkPos,
 };
 
@@ -272,9 +272,9 @@ impl SavedGenerationWorker {
     /// Bind before any read or terrain attachment, then use `service_with_light`
     /// for every service call. The owner must route all other light operations
     /// through that same engine; this reader cannot observe unrelated session
-    /// loads. Re-reading a position is rejected until unload tracking is
-    /// connected. POI and later light stages remain separate; this does not
-    /// authorize playable or saved chunks.
+    /// loads. A re-read requires the owner to submit its observed unload with
+    /// `submit_saved_light_unload` first. POI and later light stages remain
+    /// separate; this does not authorize playable or saved chunks.
     pub fn bind_saved_light<T>(
         &mut self,
         holders: &LoadingHolders,
@@ -515,17 +515,113 @@ impl SavedGenerationWorker {
         result
     }
 
+    /// Submit Java's single fixed-priority unload runnable after the live
+    /// session and its holder have actually released this chunk. The owner
+    /// must call this at the observed unload position in the same light task
+    /// stream, including operations from neighboring chunks. A later saved
+    /// re-read may be submitted before this task executes; actual dispatch
+    /// order, including holder reprioritization, remains the dispatcher's job.
+    pub fn submit_saved_light_unload<T>(
+        &mut self,
+        holders: &mut LoadingHolders,
+        session: &LoadedSession,
+        dispatchers: &mut HolderTaskDispatchers<T>,
+        executor: &mut HolderLightExecutor,
+        position: ChunkPos,
+    ) -> Result<()> {
+        let validation = self.validate(holders, session).and_then(|()| {
+            let light = self
+                .light
+                .as_ref()
+                .context("saved light reader is not bound")?;
+            executor.validate_saved_reader(holders, dispatchers, &light.identity)
+        });
+        if let Err(error) = validation {
+            if !self.stamp.is_current() {
+                self.invalidate_light(holders, executor);
+            }
+            return Err(error);
+        }
+
+        let stamp = self.stamp.clone();
+        let lease = stamp.lock_current();
+        let _lease = match lease {
+            Ok(lease) => lease,
+            Err(error) => {
+                self.invalidate_light(holders, executor);
+                return Err(error);
+            }
+        };
+        let prepared = (|| -> Result<Vec<QueuedLightEvent>> {
+            let light = self.light.as_ref().expect("light was validated");
+            ensure!(
+                light.submitted.contains(&position),
+                "saved light was not loaded"
+            );
+            ensure!(
+                !self
+                    .pending
+                    .values()
+                    .any(|pending| pending.started.position() == position),
+                "saved light read is still pending"
+            );
+            ensure!(
+                holders.saved_light_holder_retired(position)?,
+                "saved light holder has not been retired"
+            );
+            ensure!(
+                session.saved_holder_light_unloaded(&stamp, &self.dimension, position)?,
+                "saved light chunk or its pending changes are still present"
+            );
+            QueuedSectionLightTracker::unload_events(position, light.configuration.bounds)
+                .context("saved light unload coordinates are unsupported")
+        })();
+        let events = match prepared {
+            Ok(events) => events,
+            Err(error) => {
+                if !stamp.is_current() {
+                    self.invalidate_light(holders, executor);
+                }
+                return Err(error);
+            }
+        };
+        let result =
+            dispatchers.submit_light_fixed(holders, position, 0, LightQueueTask::PreUpdate(events));
+        if let Err(error) = result {
+            self.invalidate_light(holders, executor);
+            return Err(error);
+        }
+        if !stamp.is_current() {
+            self.invalidate_light(holders, executor);
+            anyhow::bail!("saved light world changed");
+        }
+        self.light
+            .as_mut()
+            .expect("light was validated")
+            .submitted
+            .remove(&position);
+        Ok(())
+    }
+
     fn invalidate_light(
         &mut self,
         holders: &mut LoadingHolders,
         executor: &mut HolderLightExecutor,
     ) {
-        for pending in self.pending.values() {
-            let _ = holders.fail_generation_stage(&pending.started);
+        if holders.belongs_to_owner(&self.owner) {
+            for pending in self.pending.values() {
+                let _ = holders.fail_generation_stage(&pending.started);
+            }
+            holders.fail_status_tracking();
+        }
+        if self
+            .light
+            .as_ref()
+            .is_some_and(|light| executor.belongs_to_saved_reader(&light.identity))
+        {
+            executor.invalidate();
         }
         self.failed = true;
-        executor.invalidate();
-        holders.fail_status_tracking();
     }
 
     fn submit_ready_light<T>(

@@ -35,6 +35,24 @@ impl LoadedSession {
         self.saved_holder_light_configuration()
     }
 
+    /// The owner still supplies the observed unload ordering. These checks
+    /// reject a live or queued chunk and lighting changes this reader cannot
+    /// account for before it allows the same saved data to be read again.
+    pub(crate) fn saved_holder_light_unloaded(
+        &self,
+        stamp: &WorldReadStamp,
+        dimension: &DimensionId,
+        position: ChunkPos,
+    ) -> Result<bool> {
+        self.validate_saved_holder_world(stamp, dimension)?;
+        Ok(!self.has_resident_or_parked_chunk(position)
+            && !self.incoming.iter().any(|entry| entry.pos == position)
+            && !self.block_edits.contains_key(&position)
+            && self.world.block_edits_in_chunk(position).next().is_none()
+            && self.pending_light.is_empty()
+            && self.sky_lighting.settled())
+    }
+
     /// A disk-backed holder can own its decoded source before the session
     /// attaches it. Existing and still-pending current-epoch chunks must not
     /// contradict that source. `false` means a candidate lacks enough proof;

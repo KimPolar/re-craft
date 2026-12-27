@@ -562,6 +562,292 @@ fn saved_reread_rejects_missing_light_unload_history() -> Result<()> {
     Ok(())
 }
 
+fn attach_saved_chunk_and_retire(test: &mut LightFixture) -> Result<()> {
+    let first = begin_read(test)?;
+    let chunk = service_until_ready(test)?;
+    assert!(
+        test.worker
+            .submit_saved_light_unload(
+                &mut test.holders,
+                &test.fixture.session,
+                &mut test.dispatchers,
+                &mut test.executor,
+                CENTER,
+            )
+            .is_err()
+    );
+    let area = ChunkArea {
+        center: chunk.position,
+        radius: 0,
+        chunks: BTreeMap::from([(chunk.position, chunk)]),
+        missing: Vec::new(),
+    };
+    test.fixture.session.queue_streamed_chunk(
+        CENTER,
+        Some(area.materialize(&test.fixture.dimension)?),
+        None,
+        Some(SavedPoiData::Missing),
+        None,
+        Some(test.fixture.guard.read_stamp()?),
+    );
+    test.fixture.session.update(Duration::from_millis(50));
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        8,
+    )?;
+    assert_eq!(first.state(), GenerationStepState::Success);
+    assert!(matches!(
+        test.worker.poll_through_empty(
+            &mut test.task,
+            &mut test.holders,
+            &test.fixture.session,
+            8,
+        )?,
+        GenerationTaskPoll::Finished { cancelled: false }
+    ));
+    assert!(
+        test.worker
+            .submit_saved_light_unload(
+                &mut test.holders,
+                &test.fixture.session,
+                &mut test.dispatchers,
+                &mut test.executor,
+                CENTER,
+            )
+            .is_err()
+    );
+    test.fixture
+        .session
+        .queue_chunk_window(ChunkPos { x: 2, z: 0 }, 0);
+    test.fixture.session.update(Duration::from_millis(50));
+    assert!(!test.fixture.session.has_resident_or_parked_chunk(CENTER));
+    {
+        let mut notify = |_, _| Ok(());
+        let mut driver = test
+            .holders
+            .status_driver_with_priorities(&mut notify, &mut test.dispatchers)?;
+        let identity = driver
+            .schedule(LoadingLevelChange {
+                position: CENTER,
+                previous: unloaded_level() - 1,
+                level: unloaded_level(),
+            })?
+            .context("old holder missing")?;
+        driver.update_highest_allowed_status(identity)?;
+        driver.update_futures(identity)?;
+    }
+    assert!(test.holders.retire_unloaded_holder(CENTER)?);
+    Ok(())
+}
+
+fn dispatch_saved_light(test: &mut LightFixture) -> Result<Vec<&'static str>> {
+    let mut labels = Vec::new();
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected light callback")
+    };
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            tasks, schedule, ..
+        } = step
+        {
+            for task in tasks {
+                labels.push(match &task.task {
+                    LightQueueTask::PreEvent(_) => "saved",
+                    LightQueueTask::PreUpdate(_) => "unload",
+                    _ => anyhow::bail!("unexpected light task"),
+                });
+                test.executor.run_task(
+                    &mut test.holders,
+                    &mut test.dispatchers,
+                    task,
+                    &mut complete,
+                )?;
+            }
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    Ok(labels)
+}
+
+fn drain_saved_light(test: &mut LightFixture) -> Result<usize> {
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected light callback")
+    };
+    test.executor
+        .run_update(&mut test.holders, &test.dispatchers, &mut complete)
+}
+
+#[test]
+fn saved_light_unload_allows_a_later_read_with_observed_drains() -> Result<()> {
+    for has_sky in [false, true] {
+        for separate_drains in [false, true] {
+            let mut test = bound_reader(has_sky, false)?;
+            attach_saved_chunk_and_retire(&mut test)?;
+            let saved_tasks = if has_sky { 5 } else { 3 };
+            if separate_drains {
+                assert_eq!(dispatch_saved_light(&mut test)?, vec!["saved"; saved_tasks]);
+                assert_eq!(drain_saved_light(&mut test)?, saved_tasks);
+                assert_eq!(
+                    test.executor
+                        .view()
+                        .unwrap()
+                        .data_layer(LightChannel::Block, CENTER, 1)
+                        .unwrap()
+                        .unwrap()
+                        .bytes()[0],
+                    0x33
+                );
+            }
+            test.worker.submit_saved_light_unload(
+                &mut test.holders,
+                &test.fixture.session,
+                &mut test.dispatchers,
+                &mut test.executor,
+                CENTER,
+            )?;
+            assert!(
+                test.worker
+                    .submit_saved_light_unload(
+                        &mut test.holders,
+                        &test.fixture.session,
+                        &mut test.dispatchers,
+                        &mut test.executor,
+                        CENTER,
+                    )
+                    .is_err()
+            );
+            if separate_drains {
+                assert_eq!(dispatch_saved_light(&mut test)?, ["unload"]);
+                assert_eq!(drain_saved_light(&mut test)?, 1);
+                assert!(
+                    test.executor
+                        .view()
+                        .unwrap()
+                        .data_layer(LightChannel::Block, CENTER, 1)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            test.task = request_empty(&mut test.holders, &mut test.dispatchers, CENTER)?;
+            let second = begin_read(&mut test)?;
+            let _chunk = service_until_ready(&mut test)?;
+            assert_eq!(second.state(), GenerationStepState::Pending);
+            let mut expected = Vec::new();
+            if !separate_drains {
+                expected.extend(vec!["saved"; saved_tasks]);
+                expected.push("unload");
+            }
+            expected.extend(vec!["saved"; saved_tasks]);
+            assert_eq!(dispatch_saved_light(&mut test)?, expected);
+            assert_eq!(drain_saved_light(&mut test)?, expected.len());
+            let view = test.executor.view().context("light view missing")?;
+            assert_eq!(
+                view.data_layer(LightChannel::Block, CENTER, 1)
+                    .unwrap()
+                    .unwrap()
+                    .bytes()[0],
+                0x33
+            );
+            if has_sky {
+                assert_eq!(
+                    view.data_layer(LightChannel::Sky, CENTER, -1)
+                        .unwrap()
+                        .unwrap()
+                        .bytes()[0],
+                    0x11
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn saved_light_unload_rejects_a_pending_session_copy() -> Result<()> {
+    let mut test = bound_reader(true, false)?;
+    attach_saved_chunk_and_retire(&mut test)?;
+    test.fixture.session.queue_streamed_chunk(
+        CENTER,
+        Some(chunk_world(test.fixture.source)),
+        None,
+        None,
+        None,
+        Some(test.fixture.guard.read_stamp()?),
+    );
+    assert!(
+        test.worker
+            .submit_saved_light_unload(
+                &mut test.holders,
+                &test.fixture.session,
+                &mut test.dispatchers,
+                &mut test.executor,
+                CENTER,
+            )
+            .is_err()
+    );
+    assert!(test.executor.view().is_some());
+    Ok(())
+}
+
+#[test]
+fn saved_light_unload_invalidates_a_stale_world() -> Result<()> {
+    let mut test = bound_reader(true, false)?;
+    attach_saved_chunk_and_retire(&mut test)?;
+    drop(test.fixture.guard.acquire_write()?);
+    assert!(
+        test.worker
+            .submit_saved_light_unload(
+                &mut test.holders,
+                &test.fixture.session,
+                &mut test.dispatchers,
+                &mut test.executor,
+                CENTER,
+            )
+            .is_err()
+    );
+    assert!(test.executor.view().is_none());
+    assert!(test.dispatchers.step_light(&test.holders).is_err());
+    Ok(())
+}
+
+#[test]
+fn stale_reader_does_not_invalidate_an_unrelated_light_engine() -> Result<()> {
+    let mut test = bound_reader(true, false)?;
+    let watch = begin_read(&mut test)?;
+    let mut other = bound_reader(true, false)?;
+    drop(test.fixture.guard.acquire_write()?);
+    assert!(
+        test.worker
+            .submit_saved_light_unload(
+                &mut other.holders,
+                &test.fixture.session,
+                &mut other.dispatchers,
+                &mut other.executor,
+                CENTER,
+            )
+            .is_err()
+    );
+    assert!(other.executor.view().is_some());
+    assert!(other.dispatchers.step_light(&other.holders).is_ok());
+    assert!(
+        test.worker
+            .service_with_light(
+                &mut test.holders,
+                &test.fixture.session,
+                &mut test.dispatchers,
+                &mut test.executor,
+                8,
+            )
+            .is_err()
+    );
+    assert_eq!(watch.state(), GenerationStepState::Exceptional);
+    assert!(test.executor.view().is_none());
+    Ok(())
+}
+
 #[test]
 fn unsupported_saved_light_fails_before_publishing_the_read() -> Result<()> {
     let mut test = bound_reader(true, true)?;
@@ -931,5 +1217,77 @@ fn saved_light_reads_a_real_world_copy() -> Result<()> {
         8,
     )?;
     assert_eq!(watch.state(), GenerationStepState::Success);
+    assert!(matches!(
+        test.worker.poll_through_empty(
+            &mut test.task,
+            &mut test.holders,
+            &test.fixture.session,
+            8,
+        )?,
+        GenerationTaskPoll::Finished { cancelled: false }
+    ));
+    test.fixture.session.queue_chunk_window(
+        ChunkPos {
+            x: position.x + 2,
+            z: position.z,
+        },
+        0,
+    );
+    test.fixture.session.update(Duration::from_millis(50));
+    assert!(!test.fixture.session.has_resident_or_parked_chunk(position));
+    {
+        let mut notify = |_, _| Ok(());
+        let mut driver = test
+            .holders
+            .status_driver_with_priorities(&mut notify, &mut test.dispatchers)?;
+        let identity = driver
+            .schedule(LoadingLevelChange {
+                position,
+                previous: unloaded_level() - 1,
+                level: unloaded_level(),
+            })?
+            .context("old holder missing")?;
+        driver.update_highest_allowed_status(identity)?;
+        driver.update_futures(identity)?;
+    }
+    assert!(test.holders.retire_unloaded_holder(position)?);
+    test.worker.submit_saved_light_unload(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        position,
+    )?;
+    assert_eq!(dispatch_saved_light(&mut test)?, ["unload"]);
+    assert_eq!(drain_saved_light(&mut test)?, 1);
+
+    test.task = request_empty(&mut test.holders, &mut test.dispatchers, position)?;
+    let second = begin_read(&mut test)?;
+    let chunk = service_until_ready_at(&mut test, position)?;
+    assert_eq!(nbt::fingerprint(&chunk.document)?, fingerprint);
+    assert_eq!(second.state(), GenerationStepState::Pending);
+    assert_eq!(
+        dispatch_saved_light(&mut test)?,
+        vec!["saved"; expected.len()]
+    );
+    assert_eq!(drain_saved_light(&mut test)?, expected.len());
+    let stamp = test.fixture.guard.read_stamp()?;
+    let _lease = stamp.lock_current()?;
+    let view = test.executor.view().context("saved light view missing")?;
+    for event in &expected {
+        if let QueuedLightEvent::Queue {
+            channel,
+            position,
+            section_y,
+            bytes: Some(bytes),
+        } = event
+        {
+            let layer = view
+                .data_layer(*channel, *position, *section_y)
+                .context("light column missing")?
+                .context("saved light layer missing after re-read")?;
+            assert_eq!(layer.bytes().as_ref(), bytes.as_ref());
+        }
+    }
     Ok(())
 }

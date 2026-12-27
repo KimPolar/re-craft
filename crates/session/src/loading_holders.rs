@@ -1005,6 +1005,13 @@ impl LoadingHolders {
         Ok(true)
     }
 
+    /// A saved-light unload can follow only after the holder and its callbacks
+    /// have been retired through `retire_unloaded_holder`.
+    pub(crate) fn saved_light_holder_retired(&self, position: ChunkPos) -> Result<bool> {
+        self.check_status_tracking()?;
+        Ok(!self.holders.contains_key(&position))
+    }
+
     fn position(&self, identity: HolderIdentity) -> Result<ChunkPos> {
         let position = *self
             .positions

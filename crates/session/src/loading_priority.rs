@@ -291,12 +291,16 @@ impl HolderLightExecutor {
     ) -> Result<()> {
         self.validate(holders, dispatchers)?;
         ensure!(
-            self.saved_reader
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(&current.identity, identity)),
+            self.belongs_to_saved_reader(identity),
             "saved light reader belongs to another engine"
         );
         Ok(())
+    }
+
+    pub(crate) fn belongs_to_saved_reader(&self, identity: &Arc<()>) -> bool {
+        self.saved_reader
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(&current.identity, identity))
     }
 
     fn validate<T>(

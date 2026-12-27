@@ -847,6 +847,7 @@ pub(crate) struct ItemEntities {
     entity_seeder: Option<native_core::random::XoroshiroRandom>,
     entity_seed_checked: bool,
     next_id: u32,
+    shared_entity_ids: Option<crate::entity_ids::EntityIds>,
     next_section_sequence: u64,
     player_uuid: Option<[i32; 4]>,
     active_chunks: Option<BTreeSet<native_world::loaded::ChunkPos>>,
@@ -879,6 +880,7 @@ impl Default for ItemEntities {
             entity_seeder: None,
             entity_seed_checked: false,
             next_id: 0,
+            shared_entity_ids: None,
             next_section_sequence: 0,
             player_uuid: None,
             active_chunks: None,
@@ -933,6 +935,21 @@ pub(crate) fn prepare_generated_block_drops(
 }
 
 impl ItemEntities {
+    pub(crate) fn with_entity_ids(ids: crate::entity_ids::EntityIds) -> Self {
+        Self {
+            shared_entity_ids: Some(ids),
+            ..Self::default()
+        }
+    }
+
+    fn allocate_id(&mut self) -> u32 {
+        let local = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.shared_entity_ids
+            .as_ref()
+            .map_or(local, |ids| ids.allocate() as u32)
+    }
+
     #[cfg(test)]
     pub(crate) fn debug_saved_item_random(&self, uuid: [i32; 4]) -> Option<i32> {
         self.entities.iter().find_map(|item| {
@@ -975,9 +992,8 @@ impl ItemEntities {
     }
 
     pub(crate) fn install_generated_saved_item(&mut self, mut item: GeneratedItem) {
-        item.entity.id = self.next_id;
+        item.entity.id = self.allocate_id();
         item.entity.section_sequence = self.next_section_sequence;
-        self.next_id = self.next_id.wrapping_add(1);
         self.next_section_sequence = self.next_section_sequence.wrapping_add(1);
         self.entities.push(item.entity);
     }
@@ -1782,8 +1798,7 @@ impl ItemEntities {
                 // A reloaded Java entity runs the base ItemEntity constructor,
                 // then restores its saved fields without rerolling velocity.
                 let (_, bob_offset, _, random) = self.item_visuals();
-                let new_id = self.next_id;
-                self.next_id = self.next_id.wrapping_add(1);
+                let new_id = self.allocate_id();
                 let entity = &mut self.entities[index];
                 // Java creates a fresh entity from NBT on chunk reload. Its
                 // lifetime is saved, but Entity.tickCount is not.
@@ -1828,6 +1843,7 @@ impl ItemEntities {
         let saved_fall_distance = crate::saved_entity::fall_distance(&saved.source).ok();
         let saved_path_verified = saved_fall_distance.is_some();
         let (_, bob_offset, _, entity_random) = self.item_visuals();
+        let id = self.allocate_id();
         self.entities.push(ItemEntity {
             item: DroppedItem {
                 entity_id: 0,
@@ -1849,7 +1865,7 @@ impl ItemEntities {
             saved_fall_distance,
             saved_path_verified,
             created: None,
-            id: self.next_id,
+            id,
             section_sequence: self.next_section_sequence,
             random: entity_random,
             last_bubble_movement: None,
@@ -1861,7 +1877,6 @@ impl ItemEntities {
                 invulnerable_time: saved.invulnerable_time,
             },
         });
-        self.next_id = self.next_id.wrapping_add(1);
         self.next_section_sequence = self.next_section_sequence.wrapping_add(1);
     }
 
@@ -1880,6 +1895,7 @@ impl ItemEntities {
             0.2,
             entity_random.next_double() * 0.2 - 0.1,
         );
+        let id = self.allocate_id();
         self.entities.push(ItemEntity {
             item: DroppedItem {
                 entity_id: 0,
@@ -1906,14 +1922,13 @@ impl ItemEntities {
                 yaw,
                 uuid,
             )),
-            id: self.next_id,
+            id,
             section_sequence: self.next_section_sequence,
             random: entity_random,
             last_bubble_movement: None,
             water_entry: crate::water_entry::WaterEntry::default(),
             _damage_state: ItemDamageState::default(),
         });
-        self.next_id = self.next_id.wrapping_add(1);
         self.next_section_sequence = self.next_section_sequence.wrapping_add(1);
     }
 
@@ -1980,6 +1995,7 @@ impl ItemEntities {
                 // Containers replaces it with the scatter velocity above.
                 entity_random.next_double();
                 entity_random.next_double();
+                let id = self.allocate_id();
                 self.entities.push(ItemEntity {
                     item: DroppedItem {
                         entity_id: 0,
@@ -2006,14 +2022,13 @@ impl ItemEntities {
                         yaw,
                         uuid,
                     )),
-                    id: self.next_id,
+                    id,
                     section_sequence: self.next_section_sequence,
                     random: entity_random,
                     last_bubble_movement: None,
                     water_entry: crate::water_entry::WaterEntry::default(),
                     _damage_state: ItemDamageState::default(),
                 });
-                self.next_id = self.next_id.wrapping_add(1);
                 self.next_section_sequence = self.next_section_sequence.wrapping_add(1);
             }
         }
@@ -2038,6 +2053,7 @@ impl ItemEntities {
             + feet
             + DVec3::Y * (f64::from(player.pose.eye_height()) - f64::from(0.3_f32));
         let (uuid, bob_offset, yaw, entity_random) = self.item_visuals();
+        let id = self.allocate_id();
         self.entities.push(ItemEntity {
             item: DroppedItem {
                 entity_id: 0,
@@ -2064,14 +2080,13 @@ impl ItemEntities {
                 yaw,
                 uuid,
             )),
-            id: self.next_id,
+            id,
             section_sequence: self.next_section_sequence,
             random: entity_random,
             last_bubble_movement: None,
             water_entry: crate::water_entry::WaterEntry::default(),
             _damage_state: ItemDamageState::default(),
         });
-        self.next_id = self.next_id.wrapping_add(1);
         self.next_section_sequence = self.next_section_sequence.wrapping_add(1);
     }
 
@@ -2107,6 +2122,7 @@ impl ItemEntities {
                 0.0,
             );
         let (uuid, bob_offset, yaw, entity_random) = self.item_visuals();
+        let id = self.allocate_id();
         self.entities.push(ItemEntity {
             item: DroppedItem {
                 entity_id: 0,
@@ -2140,14 +2156,13 @@ impl ItemEntities {
                 yaw,
                 uuid,
             )),
-            id: self.next_id,
+            id,
             section_sequence: self.next_section_sequence,
             random: entity_random,
             last_bubble_movement: None,
             water_entry: crate::water_entry::WaterEntry::default(),
             _damage_state: ItemDamageState::default(),
         });
-        self.next_id = self.next_id.wrapping_add(1);
         self.next_section_sequence = self.next_section_sequence.wrapping_add(1);
     }
 
@@ -2421,6 +2436,7 @@ impl ItemEntities {
                         entity_random.next_double() * 0.2 - 0.1,
                     )
                 });
+                let id = self.allocate_id();
                 self.entities.push(ItemEntity {
                     item: DroppedItem {
                         entity_id: 0,
@@ -2447,14 +2463,13 @@ impl ItemEntities {
                         yaw,
                         uuid,
                     )),
-                    id: self.next_id,
+                    id,
                     section_sequence: self.next_section_sequence,
                     random: entity_random,
                     last_bubble_movement: None,
                     water_entry: crate::water_entry::WaterEntry::default(),
                     _damage_state: ItemDamageState::default(),
                 });
-                self.next_id = self.next_id.wrapping_add(1);
                 self.next_section_sequence = self.next_section_sequence.wrapping_add(1);
             }
         }
@@ -2557,6 +2572,7 @@ impl ItemEntities {
                     }
                 };
                 let (uuid, bob_offset, yaw, entity_random) = self.item_visuals();
+                let id = self.allocate_id();
                 self.entities.push(ItemEntity {
                     item: DroppedItem {
                         entity_id: 0,
@@ -2583,14 +2599,13 @@ impl ItemEntities {
                         yaw,
                         uuid,
                     )),
-                    id: self.next_id,
+                    id,
                     section_sequence: self.next_section_sequence,
                     random: entity_random,
                     last_bubble_movement: None,
                     water_entry: crate::water_entry::WaterEntry::default(),
                     _damage_state: ItemDamageState::default(),
                 });
-                self.next_id = self.next_id.wrapping_add(1);
                 self.next_section_sequence = self.next_section_sequence.wrapping_add(1);
             }
         }

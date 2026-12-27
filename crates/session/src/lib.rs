@@ -44,6 +44,7 @@ mod honey;
 pub use equipment_attributes::ArmorValues;
 pub mod crop;
 pub mod equippable;
+mod entity_ids;
 pub mod entity_lookup;
 pub mod entity_sections;
 pub mod experience;
@@ -784,6 +785,7 @@ pub struct LocalSession {
     enchantments: Option<Arc<native_resources::enchantments::OxygenEnchantments>>,
     tool_transforms: [Option<Arc<BlockTransformers>>; 3],
     soil_ticks: VecDeque<(u64, IVec3, SoilKind)>,
+    entity_ids: entity_ids::EntityIds,
     dropped_items: items::ItemEntities,
     experience_orbs: orbs::Orbs,
     pickup_sounds: VecDeque<PickupSound>,
@@ -1163,6 +1165,9 @@ impl LocalSession {
             origin: IVec3::ZERO,
             world_revision: world.revision(),
         });
+        let entity_ids = entity_ids::EntityIds::default();
+        // The demo has one server-side player before its item and orb drops.
+        entity_ids.allocate();
         Self {
             world,
             player,
@@ -1181,8 +1186,9 @@ impl LocalSession {
             enchantments: None,
             tool_transforms: [None, None, None],
             soil_ticks: VecDeque::new(),
-            dropped_items: items::ItemEntities::default(),
-            experience_orbs: orbs::Orbs::default(),
+            entity_ids: entity_ids.clone(),
+            dropped_items: items::ItemEntities::with_entity_ids(entity_ids.clone()),
+            experience_orbs: orbs::Orbs::with_entity_ids(entity_ids),
             pickup_sounds: VecDeque::new(),
             extinguish_sounds: VecDeque::new(),
             consume_sounds: VecDeque::new(),
@@ -2511,6 +2517,8 @@ impl LocalSession {
     }
 
     fn respawn(&mut self) {
+        // Java constructs a replacement player before restoring the old ID.
+        self.entity_ids.allocate();
         self.player = self.spawn;
         self.motion = physics::MotionState {
             position: self.spawn.position.as_dvec3(),

@@ -192,6 +192,7 @@ pub(crate) struct Orbs {
     unresolved_landing_effect: bool,
     pending_landing_effects: usize,
     next_entity_id: i32,
+    shared_entity_ids: Option<crate::entity_ids::EntityIds>,
     next_section_sequence: u64,
     active_chunks: Option<BTreeSet<native_world::loaded::ChunkPos>>,
     ticking_chunks: Option<Arc<BTreeSet<native_world::loaded::ChunkPos>>>,
@@ -221,6 +222,7 @@ impl Default for Orbs {
             unresolved_landing_effect: false,
             pending_landing_effects: 0,
             next_entity_id: 1,
+            shared_entity_ids: None,
             next_section_sequence: 0,
             active_chunks: None,
             ticking_chunks: None,
@@ -238,6 +240,26 @@ impl Default for Orbs {
 }
 
 impl Orbs {
+    pub(crate) fn with_entity_ids(ids: crate::entity_ids::EntityIds) -> Self {
+        Self {
+            shared_entity_ids: Some(ids),
+            ..Self::default()
+        }
+    }
+
+    fn allocate_entity_id(&mut self) -> i32 {
+        let local = self.next_entity_id;
+        self.next_entity_id = self.next_entity_id.wrapping_add(1);
+        self.shared_entity_ids
+            .as_ref()
+            .map_or(local, |ids| ids.allocate())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_entity_ids(&self) -> Vec<i32> {
+        self.entities.iter().map(|orb| orb.id).collect()
+    }
+
     fn ensure_landing_resolved(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.unresolved_landing_effect && self.pending_landing_effects == 0,
@@ -414,12 +436,12 @@ impl Orbs {
                 .collect();
             restored.sort_unstable();
             for (_, index) in restored {
+                let id = self.allocate_entity_id();
                 let entity = &mut self.entities[index];
                 entity.visual.age = 0;
                 entity.visual.previous_position = entity.visual.position;
                 entity.ground_without_support = false;
-                entity.id = self.next_entity_id;
-                self.next_entity_id = self.next_entity_id.wrapping_add(1);
+                entity.id = id;
                 entity.section_sequence = self.next_section_sequence;
                 self.next_section_sequence = self.next_section_sequence.wrapping_add(1);
             }
@@ -437,8 +459,7 @@ impl Orbs {
     }
 
     pub fn spawn_saved(&mut self, saved: crate::saved_orb::SavedOrb) {
-        let id = self.next_entity_id;
-        self.next_entity_id = self.next_entity_id.wrapping_add(1);
+        let id = self.allocate_entity_id();
         let section_sequence = self.next_section_sequence;
         self.next_section_sequence = self.next_section_sequence.wrapping_add(1);
         let saved_fall_distance = crate::saved_entity::fall_distance(&saved.source).ok();
@@ -810,8 +831,7 @@ impl Orbs {
                 self.random.next_double() * 0.2 * 2.0,
                 (self.random.next_double() * 0.2 - 0.1) * 2.0,
             );
-            let id = self.next_entity_id;
-            self.next_entity_id = self.next_entity_id.wrapping_add(1);
+            let id = self.allocate_entity_id();
             let section_sequence = self.next_section_sequence;
             self.next_section_sequence = self.next_section_sequence.wrapping_add(1);
             self.entities.push(Orb {

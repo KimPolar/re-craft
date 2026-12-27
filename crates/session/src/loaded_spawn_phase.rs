@@ -86,6 +86,10 @@ impl LoadedSession {
 
     pub(super) fn validate_spawn_phase_for_save(&self) -> Result<()> {
         ensure!(
+            !self.entity_ids.wrapped(),
+            "entity ID counter wrapped before tracked IDs were fully connected"
+        );
+        ensure!(
             self.unresolved_spawn_phase.is_none(),
             "spawning or lightning effects could not be preserved for saving: {}",
             self.unresolved_spawn_phase
@@ -146,6 +150,28 @@ mod tests {
             false,
         );
         Ok(session)
+    }
+
+    #[test]
+    fn save_is_blocked_after_entity_ids_wrap_without_tracking() -> Result<()> {
+        let mut session = session(false)?;
+        let ids = crate::entity_ids::EntityIds::with_last(-1);
+        session.entity_ids = ids.clone();
+        session.dropped_items = crate::items::ItemEntities::with_entity_ids(ids.clone());
+        session.experience_orbs = crate::orbs::Orbs::with_entity_ids(ids);
+        assert!(session.validate_spawn_phase_for_save().is_ok());
+        let stack = crate::inventory::ItemStack::new(
+            "minecraft:stone".into(),
+            1,
+            64,
+            native_persistence::nbt::Tag::Compound(vec![]),
+        )
+        .unwrap();
+        session
+            .dropped_items
+            .spawn_from_entity(glam::DVec3::ZERO, stack);
+        assert!(session.validate_spawn_phase_for_save().is_err());
+        Ok(())
     }
 
     #[test]

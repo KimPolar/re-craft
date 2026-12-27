@@ -2088,6 +2088,7 @@ pub struct LoadedSession {
     landing_terrain_cache: BTreeMap<ChunkPos, Arc<native_world::loaded::Chunk>>,
     movement_climbable: Option<Arc<BTreeSet<String>>>,
     movement_events: crate::movement_events::MovementEvents,
+    entity_ids: crate::entity_ids::EntityIds,
     dropped_items: crate::items::ItemEntities,
     experience_orbs: crate::orbs::Orbs,
     pickup_sounds: VecDeque<crate::PickupSound>,
@@ -11511,6 +11512,9 @@ impl LoadedSession {
             world_revision: 0,
         });
         let fast_lava = world.dimension == "minecraft:the_nether";
+        let entity_ids = crate::entity_ids::EntityIds::default();
+        // The session already represents a server-side player entity.
+        entity_ids.allocate();
         let mut session = Self {
             generation_identity: Arc::new(()),
             world,
@@ -11581,8 +11585,9 @@ impl LoadedSession {
             landing_terrain_cache: BTreeMap::new(),
             movement_climbable: None,
             movement_events: crate::movement_events::MovementEvents::default(),
-            dropped_items: crate::items::ItemEntities::default(),
-            experience_orbs: crate::orbs::Orbs::default(),
+            entity_ids: entity_ids.clone(),
+            dropped_items: crate::items::ItemEntities::with_entity_ids(entity_ids.clone()),
+            experience_orbs: crate::orbs::Orbs::with_entity_ids(entity_ids),
             pickup_sounds: VecDeque::new(),
             extinguish_sounds: VecDeque::new(),
             consume_sounds: VecDeque::new(),
@@ -16645,6 +16650,9 @@ impl LoadedSession {
                 "cannot update respawn anchor charge"
             );
         }
+        // PlayerList.respawn constructs a replacement player and then restores
+        // the previous player ID, but the constructor still advances the counter.
+        self.entity_ids.allocate();
         let keep = self.death_rules.keep_inventory || self.game_mode == GameMode::Spectator;
         Arc::make_mut(&mut self.inventory).reset_after_death(keep);
         if !keep {
@@ -18065,6 +18073,7 @@ impl LoadedSession {
                     }
                     self.saved_falling_uuids.insert(uuid, pos);
                 }
+                self.entity_ids.allocate();
                 self.falling_sand.push(FallingSand {
                     motion: crate::falling_block::AirborneMotion {
                         position: saved.position,
@@ -25813,6 +25822,9 @@ impl LoadedSession {
                         // the entity's complete lifecycle can be coordinated.
                         self.unresolved_brushable_lifecycle = true;
                     }
+                    // FallingBlockEntity.fall constructs the entity before it
+                    // updates the block and triggers any neighbor effects.
+                    self.entity_ids.allocate();
                     self.apply_block_set(relative, self.states[0], true, checked);
                     let motion = crate::falling_block::AirborneMotion::from_block(IVec3::new(
                         key.x, key.y, key.z,
@@ -27829,6 +27841,8 @@ impl LoadedSession {
             } else {
                 self.states[0]
             };
+            // Java constructs the falling entity before changing its block.
+            self.entity_ids.allocate();
             if !self.set(position, replacement) {
                 break;
             }
@@ -80029,6 +80043,7 @@ pub(crate) mod tests {
                 });
                 session.death_processed = false;
                 session.process_death();
+                let ids_before_respawn = session.entity_ids.last();
                 session.update(TICK);
                 if saved == "unknown" {
                     assert!(!session.snapshot().death.unwrap().can_respawn);
@@ -80042,6 +80057,10 @@ pub(crate) mod tests {
                 }
                 let snapshot = session.snapshot();
                 assert!(snapshot.death.is_none(), "{saved}, immediate={immediate}");
+                assert_eq!(
+                    session.entity_ids.last(),
+                    ids_before_respawn.wrapping_add(1)
+                );
                 assert_eq!(
                     snapshot.experience,
                     if saved == "destroyed" {
@@ -99309,6 +99328,49 @@ pub(crate) mod tests {
             )
             .unwrap();
         session.activate_saved_falling_sand();
+    }
+
+    #[test]
+    fn saved_session_shares_entity_ids_across_items_falling_blocks_and_orbs() {
+        use native_persistence::nbt::Tag;
+
+        let mut session = session();
+        let stack =
+            ItemStack::new("minecraft:stone".into(), 1, 64, Tag::Compound(vec![])).unwrap();
+        session
+            .dropped_items
+            .spawn_from_entity(DVec3::ZERO, stack.clone());
+        let draft = crate::saved_falling_block::draft_created(
+            [1, 2, 3, 4],
+            "minecraft:sand",
+            crate::saved_falling_block::FallingSaveState {
+                position: session.origin.as_dvec3() + DVec3::new(8.5, 5.0, 8.5),
+                velocity: DVec3::ZERO,
+                fall_distance: 0.0,
+                on_ground: false,
+                no_gravity: false,
+                time: 0,
+                drop_item: true,
+                cancel_drop: false,
+            },
+        )
+        .unwrap();
+        activate_test_falling_entity(&mut session, draft.document().value.clone());
+        assert_eq!(session.falling_sand.len(), 1);
+        session
+            .experience_orbs
+            .award(DVec3::new(20.0, 0.0, 0.0), 1);
+        session
+            .dropped_items
+            .spawn_from_entity(DVec3::new(30.0, 0.0, 0.0), stack);
+        let ids: Vec<_> = session
+            .dropped_items
+            .snapshot()
+            .iter()
+            .map(|item| item.entity_id)
+            .collect();
+        assert_eq!(ids, [2, 5]);
+        assert_eq!(session.experience_orbs.debug_entity_ids(), [4]);
     }
 
     #[test]

@@ -351,6 +351,9 @@ struct ItemEntity {
     _damage_state: ItemDamageState,
 }
 
+/// A saved item whose constructor has run but which is not registered yet.
+pub(crate) struct PreparedSavedItem(ItemEntity);
+
 /// A generated item that has not yet entered the live session. Its runtime
 /// random stream and visual state cannot be reconstructed from entity NBT.
 #[derive(Clone)]
@@ -1838,13 +1841,16 @@ impl ItemEntities {
             })
     }
 
-    pub fn spawn_saved(&mut self, saved: crate::saved_item::SavedItemState) {
+    pub(crate) fn prepare_saved(
+        &mut self,
+        saved: crate::saved_item::SavedItemState,
+    ) -> PreparedSavedItem {
         let position = saved.position;
         let saved_fall_distance = crate::saved_entity::fall_distance(&saved.source).ok();
         let saved_path_verified = saved_fall_distance.is_some();
         let (_, bob_offset, _, entity_random) = self.item_visuals();
         let id = self.allocate_id();
-        self.entities.push(ItemEntity {
+        PreparedSavedItem(ItemEntity {
             item: DroppedItem {
                 entity_id: 0,
                 item_age: 0,
@@ -1866,7 +1872,7 @@ impl ItemEntities {
             saved_path_verified,
             created: None,
             id,
-            section_sequence: self.next_section_sequence,
+            section_sequence: 0,
             random: entity_random,
             last_bubble_movement: None,
             water_entry: crate::water_entry::WaterEntry::default(),
@@ -1876,8 +1882,18 @@ impl ItemEntities {
                 invulnerable: saved.invulnerable,
                 invulnerable_time: saved.invulnerable_time,
             },
-        });
+        })
+    }
+
+    pub(crate) fn publish_saved(&mut self, mut saved: PreparedSavedItem) {
+        saved.0.section_sequence = self.next_section_sequence;
         self.next_section_sequence = self.next_section_sequence.wrapping_add(1);
+        self.entities.push(saved.0);
+    }
+
+    pub fn spawn_saved(&mut self, saved: crate::saved_item::SavedItemState) {
+        let saved = self.prepare_saved(saved);
+        self.publish_saved(saved);
     }
 
     /// ItemEntity created by Entity.spawnAtLocation. The random stream is

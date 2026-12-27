@@ -2304,6 +2304,7 @@ pub struct LoadedSession {
     entity_chunks: BTreeMap<ChunkPos, SavedEntityData>,
     pending_entity_activation: VecDeque<ChunkPos>,
     pending_entity_activation_set: BTreeSet<ChunkPos>,
+    prepared_saved_entities: VecDeque<entity_activation::PreparedSavedEntity>,
     poi_chunks: BTreeMap<ChunkPos, SavedPoiData>,
     item_chunks_seen: BTreeSet<ChunkPos>,
     saved_item_uuids: BTreeMap<[i32; 4], ChunkPos>,
@@ -11786,6 +11787,7 @@ impl LoadedSession {
             entity_chunks: BTreeMap::new(),
             pending_entity_activation: VecDeque::new(),
             pending_entity_activation_set: BTreeSet::new(),
+            prepared_saved_entities: VecDeque::new(),
             poi_chunks: BTreeMap::new(),
             item_chunks_seen: BTreeSet::new(),
             saved_item_uuids: BTreeMap::new(),
@@ -14690,6 +14692,7 @@ impl LoadedSession {
         &self,
         uuid: [i32; 4],
     ) -> anyhow::Result<Option<crate::saved_item::ItemDraft>> {
+        self.reject_pending_saved_entities()?;
         anyhow::ensure!(
             self.commands.is_empty(),
             "pending player commands have not reached a tick"
@@ -14702,6 +14705,7 @@ impl LoadedSession {
         &self,
         pos: ChunkPos,
     ) -> anyhow::Result<Vec<crate::saved_item::CreatedItemDraft>> {
+        self.reject_pending_saved_entities()?;
         anyhow::ensure!(
             self.commands.is_empty(),
             "pending player commands have not reached a tick"
@@ -14734,6 +14738,7 @@ impl LoadedSession {
         uuid: [i32; 4],
     ) -> anyhow::Result<Option<crate::saved_falling_block::FallingBlockDraft>> {
         use anyhow::ensure;
+        self.reject_pending_saved_entities()?;
         ensure!(
             self.commands.is_empty(),
             "pending player commands have not reached a tick"
@@ -14776,6 +14781,7 @@ impl LoadedSession {
         &self,
         uuid: [i32; 4],
     ) -> anyhow::Result<Option<crate::saved_orb::OrbDraft>> {
+        self.reject_pending_saved_entities()?;
         anyhow::ensure!(
             self.commands.is_empty(),
             "pending player commands have not reached a tick"
@@ -14789,6 +14795,7 @@ impl LoadedSession {
         &self,
         pos: ChunkPos,
     ) -> anyhow::Result<crate::saved_falling_block::FallingEntityChunkDraft> {
+        self.reject_pending_saved_entities()?;
         self.reject_created_falling_in_chunk(pos)?;
         let Some(SavedEntityData::Present(chunk)) = self.entity_chunks.get(&pos) else {
             anyhow::bail!("saved entity chunk is unavailable");
@@ -14881,6 +14888,7 @@ impl LoadedSession {
     ) -> anyhow::Result<crate::saved_falling_block::FallingEntityChunkDraft> {
         use crate::saved_falling_block::EntityReplacement;
         use anyhow::Context;
+        self.reject_pending_saved_entities()?;
         self.reject_created_falling_in_chunk(pos)?;
         let Some(SavedEntityData::Present(chunk)) = self.entity_chunks.get(&pos) else {
             anyhow::bail!("saved entity chunk is unavailable");
@@ -14976,6 +14984,7 @@ impl LoadedSession {
     }
 
     fn tracked_entity_chunk_positions(&self) -> anyhow::Result<BTreeSet<ChunkPos>> {
+        self.reject_pending_saved_entities()?;
         anyhow::ensure!(
             self.commands.is_empty(),
             "pending player commands have not reached a tick"
@@ -15027,6 +15036,7 @@ impl LoadedSession {
         use crate::saved_falling_block::EntityReplacement;
         use anyhow::{Context, ensure};
 
+        self.reject_pending_saved_entities()?;
         ensure!(
             self.commands.is_empty(),
             "pending player commands have not reached a tick"
@@ -29659,6 +29669,9 @@ impl LoadedSession {
         // Server block entities run after entity ticks, so an item event cannot
         // replace a vibration that is still in flight during this tick.
         self.advance_saved_sculk_listeners();
+        // PersistentEntitySectionManager processes completed chunk loads after
+        // block entities and the current tick's entity simulation.
+        self.publish_pending_saved_entities();
         self.repark_ticking_terrain(exposed);
     }
 
@@ -75134,6 +75147,7 @@ pub(crate) mod tests {
                 .is_err(),
             "an entity that has not loaded must not be treated as removed"
         );
+        session.update(TICK); // Registration follows the first tick.
         session.update(TICK);
         assert_eq!(session.snapshot().experience_orbs.len(), 1);
         assert_eq!(session.snapshot().experience_orbs[0].position, absolute);
@@ -75415,6 +75429,7 @@ pub(crate) mod tests {
                 })),
             )
             .unwrap();
+        session.update(TICK); // Register the saved orbs before simulating them.
         session.update(TICK);
         assert_eq!(session.snapshot().experience_orbs.len(), 40);
         let drafts = session.draft_tracked_entity_chunks().unwrap();
@@ -75496,6 +75511,7 @@ pub(crate) mod tests {
                 })),
             )
             .unwrap();
+        session.update(TICK); // Register the saved orbs before simulating them.
         session.update(TICK);
         session.experience_orbs.award(base, 7);
         session.update(TICK);
@@ -75725,6 +75741,7 @@ pub(crate) mod tests {
                 .draft_existing_entity_chunks(&BTreeSet::from([home]))
                 .is_err()
         );
+        session.update(TICK); // Register the saved item before its first tick.
         session.update(TICK);
         assert_eq!(session.snapshot().dropped_items.len(), 1);
         let initial = session.snapshot().dropped_items[0].clone();
@@ -77106,6 +77123,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         let tags = test_heightmap_tags();
+        session.update(TICK); // Registration does not pick up the orb yet.
         session.update(TICK);
         let make_draft = || {
             session
@@ -78416,6 +78434,7 @@ pub(crate) mod tests {
                 })),
             )
             .unwrap();
+        session.update(TICK); // Register both items before their 40 simulation ticks.
         for _ in 0..40 {
             session.update(TICK);
         }
@@ -78606,6 +78625,7 @@ pub(crate) mod tests {
             .set_initial_entity_chunk(home, SavedEntityData::Present(chunk))
             .unwrap();
         session.dirty_chunks.insert(home);
+        session.update(TICK); // Register the saved block before its first tick.
         session.update(TICK);
         assert_eq!(session.falling_sand.len(), 1);
         assert_eq!(session.falling_sand[0].motion.age, 21);

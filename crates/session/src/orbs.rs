@@ -55,6 +55,9 @@ struct Orb {
     damage: OrbDamageState,
 }
 
+/// A saved orb whose constructor has run but which is not registered yet.
+pub(crate) struct PreparedSavedOrb(Orb);
+
 #[derive(Clone)]
 struct CreatedOrb {
     uuid: Option<[i32; 4]>,
@@ -458,15 +461,13 @@ impl Orbs {
         self.ticking_chunks = Some(chunks);
     }
 
-    pub fn spawn_saved(&mut self, saved: crate::saved_orb::SavedOrb) {
+    pub(crate) fn prepare_saved(&mut self, saved: crate::saved_orb::SavedOrb) -> PreparedSavedOrb {
         let id = self.allocate_entity_id();
-        let section_sequence = self.next_section_sequence;
-        self.next_section_sequence = self.next_section_sequence.wrapping_add(1);
         let saved_fall_distance = crate::saved_entity::fall_distance(&saved.source).ok();
         let saved_path_verified = saved_fall_distance.is_some();
-        self.entities.push(Orb {
+        PreparedSavedOrb(Orb {
             id,
-            section_sequence,
+            section_sequence: 0,
             visual: ExperienceOrb {
                 position: saved.position,
                 previous_position: saved.position,
@@ -491,8 +492,24 @@ impl Orbs {
                 invulnerable: saved.invulnerable,
                 invulnerable_time: saved.invulnerable_time,
             },
-        });
+        })
+    }
+
+    pub(crate) fn publish_saved(&mut self, mut saved: PreparedSavedOrb) {
+        saved.0.section_sequence = self.next_section_sequence;
+        self.next_section_sequence = self.next_section_sequence.wrapping_add(1);
+        self.entities.push(saved.0);
+    }
+
+    pub(crate) fn finish_publishing_saved(&mut self) {
         self.update_snapshot();
+    }
+
+    #[cfg(test)]
+    pub fn spawn_saved(&mut self, saved: crate::saved_orb::SavedOrb) {
+        let saved = self.prepare_saved(saved);
+        self.publish_saved(saved);
+        self.finish_publishing_saved();
     }
 
     pub fn has_in_chunk(&self, pos: native_world::loaded::ChunkPos) -> bool {

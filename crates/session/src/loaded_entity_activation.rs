@@ -3,6 +3,12 @@
 use super::*;
 use native_persistence::nbt::Tag;
 
+pub(super) enum PreparedSavedEntity {
+    Item(crate::items::PreparedSavedItem),
+    Orb(crate::orbs::PreparedSavedOrb),
+    Falling(FallingSand),
+}
+
 impl LoadedSession {
     pub(super) fn collect_saved_items<T>(
         &self,
@@ -47,9 +53,10 @@ impl LoadedSession {
         }
     }
 
-    /// Load the represented kinds in input-chunk and entity-list order. The
-    /// actual asynchronous entity deserializer and holder events are still
-    /// separate; unrepresented kinds and passengers do not consume IDs here.
+    /// Construct represented kinds in input-chunk and entity-list order.
+    /// Registration occurs at the end of the active server tick. The actual
+    /// asynchronous deserializer and holder events are still separate;
+    /// unrepresented kinds and passengers do not consume IDs here.
     pub(super) fn activate_saved_entities(&mut self) {
         let mut queued = std::mem::take(&mut self.pending_entity_activation);
         self.pending_entity_activation_set.clear();
@@ -74,6 +81,34 @@ impl LoadedSession {
         for pos in pending {
             self.activate_saved_entity_chunk(pos);
         }
+        if !self.advancing_tick {
+            self.publish_pending_saved_entities();
+        }
+    }
+
+    pub(super) fn publish_pending_saved_entities(&mut self) {
+        let mut orbs_changed = false;
+        while let Some(entity) = self.prepared_saved_entities.pop_front() {
+            match entity {
+                PreparedSavedEntity::Item(item) => self.dropped_items.publish_saved(item),
+                PreparedSavedEntity::Orb(orb) => {
+                    self.experience_orbs.publish_saved(orb);
+                    orbs_changed = true;
+                }
+                PreparedSavedEntity::Falling(falling) => self.falling_sand.push(falling),
+            }
+        }
+        if orbs_changed {
+            self.experience_orbs.finish_publishing_saved();
+        }
+    }
+
+    pub(super) fn reject_pending_saved_entities(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.prepared_saved_entities.is_empty(),
+            "saved entities are awaiting registration at the end of the tick"
+        );
+        Ok(())
     }
 
     fn activate_saved_entity_chunk(&mut self, pos: ChunkPos) {
@@ -120,7 +155,9 @@ impl LoadedSession {
                 if let Some(uuid) = item.uuid {
                     self.saved_item_uuids.insert(uuid, pos);
                 }
-                self.dropped_items.spawn_saved(item);
+                let item = self.dropped_items.prepare_saved(item);
+                self.prepared_saved_entities
+                    .push_back(PreparedSavedEntity::Item(item));
             }
             if orbs {
                 self.activate_saved_orb(pos, entity);
@@ -161,7 +198,9 @@ impl LoadedSession {
             }
             self.saved_orb_uuids.insert(uuid, pos);
         }
-        self.experience_orbs.spawn_saved(saved);
+        let orb = self.experience_orbs.prepare_saved(saved);
+        self.prepared_saved_entities
+            .push_back(PreparedSavedEntity::Orb(orb));
     }
 
     fn activate_saved_falling_block(&mut self, pos: ChunkPos, entity: &Tag) {
@@ -251,24 +290,25 @@ impl LoadedSession {
             self.saved_falling_uuids.insert(uuid, pos);
         }
         self.entity_ids.allocate();
-        self.falling_sand.push(FallingSand {
-            motion: crate::falling_block::AirborneMotion {
-                position: saved.position,
-                velocity: saved.velocity,
-                age: saved.time,
-                no_gravity: saved.no_gravity,
-            },
-            previous: saved.position,
-            fall_distance: saved.fall_distance,
-            fall_distance_verified: true,
-            impact_distance_verified: true,
-            stalactite,
-            kind,
-            drop_item: saved.drop_item,
-            cancel_drop: saved.cancel_drop,
-            on_ground: saved.on_ground,
-            source: Some(saved.source),
-            created: None,
-        });
+        self.prepared_saved_entities
+            .push_back(PreparedSavedEntity::Falling(FallingSand {
+                motion: crate::falling_block::AirborneMotion {
+                    position: saved.position,
+                    velocity: saved.velocity,
+                    age: saved.time,
+                    no_gravity: saved.no_gravity,
+                },
+                previous: saved.position,
+                fall_distance: saved.fall_distance,
+                fall_distance_verified: true,
+                impact_distance_verified: true,
+                stalactite,
+                kind,
+                drop_item: saved.drop_item,
+                cancel_drop: saved.cancel_drop,
+                on_ground: saved.on_ground,
+                source: Some(saved.source),
+                created: None,
+            }));
     }
 }

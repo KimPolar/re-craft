@@ -45,6 +45,7 @@ pub use equipment_attributes::ArmorValues;
 pub mod crop;
 pub mod equippable;
 pub mod entity_lookup;
+pub mod entity_sections;
 pub mod experience;
 pub mod fall;
 pub mod falling_block;

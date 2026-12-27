@@ -9,7 +9,8 @@ use native_resources::{
 use native_world::loaded::ChunkPos;
 
 use crate::{
-    entity_lookup::EntityLookup, local_spawn_caps::LocalSpawnCaps, spawn_potential::SpawnPotential,
+    entity_lookup::EntityLookup, entity_sections::EntitySections, local_spawn_caps::LocalSpawnCaps,
+    spawn_potential::SpawnPotential,
 };
 
 /// The iteration order used by NaturalSpawner, excluding MISC.
@@ -186,6 +187,21 @@ impl NaturalSpawnState {
         Ok(state)
     }
 
+    /// Collect current entity states after the owner has delivered all real
+    /// section and visibility events for this spawn pass.
+    pub fn from_entity_sections<'world, T>(
+        spawnable_chunks: i32,
+        sections: &'world EntitySections<T>,
+        mut observe: impl FnMut(&'world T) -> Result<ExistingSpawnEntity<'world>>,
+    ) -> Result<Self> {
+        Self::from_entity_lookup(spawnable_chunks, sections.visible(), |uuid| {
+            let entity = sections
+                .entity(*uuid)
+                .context("tracked entity is missing")?;
+            observe(entity)
+        })
+    }
+
     fn add_count(&mut self, category: EntityCategory) {
         if let Some(index) = index(category) {
             self.global.counts[index] = self.global.counts[index].wrapping_add(1);
@@ -350,6 +366,57 @@ mod tests {
         let second = collect(&lookup)?;
         assert_eq!(second.count(EntityCategory::Creature), 3);
         assert_eq!(second.potential.energy_change(IVec3::ZERO, 1.0), 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn spawn_counts_follow_section_visibility_and_movement() -> Result<()> {
+        use crate::{
+            chunk_visibility::EntityVisibility,
+            entity_sections::{EntityOrigin, EntitySections, NewEntity},
+        };
+        use native_world::loaded::BlockPosition;
+
+        let pig = ResourceId::parse("minecraft:pig")?;
+        let settings = NaturalMobSpawns::default();
+        let mut sections = EntitySections::default();
+        let uuid = [1, 2, 3, 4];
+        assert!(sections.add(
+            NewEntity {
+                id: 8,
+                uuid,
+                block_position: BlockPosition { x: 0, y: 64, z: 0 },
+                always_ticking: false,
+                origin: EntityOrigin::Loaded,
+                value: pig,
+            },
+            |_| {},
+        ));
+        let collect = |sections: &EntitySections<ResourceId>| {
+            NaturalSpawnState::from_entity_sections(289, sections, |entity| {
+                Ok(ExistingSpawnEntity {
+                    position: IVec3::new(0, 64, 0),
+                    entity,
+                    category: EntityCategory::Creature,
+                    kind: ExistingSpawnEntityKind::Mob {
+                        persistence_required: false,
+                        custom_persistence: false,
+                    },
+                    full_chunk_available: true,
+                    player_near_chunk: true,
+                    settings: Some(&settings),
+                })
+            })
+        };
+        assert_eq!(collect(&sections)?.count(EntityCategory::Creature), 0);
+        sections.set_chunk_visibility(
+            ChunkPos { x: 0, z: 0 },
+            EntityVisibility::Tracked,
+            |_| {},
+        )?;
+        assert_eq!(collect(&sections)?.count(EntityCategory::Creature), 1);
+        sections.move_entity(uuid, BlockPosition { x: 16, y: 64, z: 0 }, |_| {})?;
+        assert_eq!(collect(&sections)?.count(EntityCategory::Creature), 0);
         Ok(())
     }
 

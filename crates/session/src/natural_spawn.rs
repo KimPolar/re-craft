@@ -8,7 +8,9 @@ use native_resources::{
 };
 use native_world::loaded::ChunkPos;
 
-use crate::{local_spawn_caps::LocalSpawnCaps, spawn_potential::SpawnPotential};
+use crate::{
+    entity_lookup::EntityLookup, local_spawn_caps::LocalSpawnCaps, spawn_potential::SpawnPotential,
+};
 
 /// The iteration order used by NaturalSpawner, excluding MISC.
 pub const CATEGORIES: [EntityCategory; 7] = [
@@ -169,6 +171,21 @@ impl NaturalSpawnState {
         }
     }
 
+    /// Collect an observed live lookup in Java's tracking order. The caller
+    /// must establish that every entity and its current state are represented;
+    /// a lookup built from saved records alone does not establish that fact.
+    pub fn from_entity_lookup<'world, T>(
+        spawnable_chunks: i32,
+        lookup: &'world EntityLookup<T>,
+        mut observe: impl FnMut(&'world T) -> Result<ExistingSpawnEntity<'world>>,
+    ) -> Result<Self> {
+        let mut state = Self::new(spawnable_chunks);
+        for tracked in lookup.iter() {
+            state.add_existing(observe(tracked.value())?)?;
+        }
+        Ok(state)
+    }
+
     fn add_count(&mut self, category: EntityCategory) {
         if let Some(index) = index(category) {
             self.global.counts[index] = self.global.counts[index].wrapping_add(1);
@@ -278,6 +295,63 @@ pub fn sample_position(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracked_entities_are_collected_in_registration_order() -> Result<()> {
+        use native_resources::mob_spawns::NaturalMobSpawnLayer;
+        use serde_json::json;
+
+        let mut settings = NaturalMobSpawns::default();
+        settings.apply(
+            NaturalMobSpawnLayer::from_attributes(
+                &json!({"gameplay/natural_mob_spawns": {
+                    "spawns_by_category": {},
+                    "spawn_costs": {
+                        "minecraft:pig": {"energy_budget": 1.0, "charge": 1.0e16},
+                        "minecraft:cow": {"energy_budget": 1.0, "charge": 1.0},
+                        "minecraft:sheep": {"energy_budget": 1.0, "charge": -1.0e16}
+                    }
+                }}),
+                |_| Some(false),
+            )?
+            .expect("natural spawning attributes"),
+        );
+        let entities = [
+            ResourceId::parse("minecraft:pig")?,
+            ResourceId::parse("minecraft:cow")?,
+            ResourceId::parse("minecraft:sheep")?,
+        ];
+        let mut lookup = EntityLookup::default();
+        for (index, entity) in entities.iter().enumerate() {
+            assert!(lookup.add(index as i32, [0, 0, 0, index as i32], entity));
+        }
+        let collect = |lookup: &EntityLookup<&ResourceId>| {
+            NaturalSpawnState::from_entity_lookup(289, lookup, |entity| {
+                Ok(ExistingSpawnEntity {
+                    position: IVec3::X,
+                    entity,
+                    category: EntityCategory::Creature,
+                    kind: ExistingSpawnEntityKind::Mob {
+                        persistence_required: false,
+                        custom_persistence: false,
+                    },
+                    full_chunk_available: true,
+                    player_near_chunk: true,
+                    settings: Some(&settings),
+                })
+            })
+        };
+        let first = collect(&lookup)?;
+        assert_eq!(first.count(EntityCategory::Creature), 3);
+        assert_eq!(first.potential.energy_change(IVec3::ZERO, 1.0), 0.0);
+
+        lookup.remove(1, [0, 0, 0, 1]);
+        assert!(lookup.add(1, [0, 0, 0, 1], &entities[1]));
+        let second = collect(&lookup)?;
+        assert_eq!(second.count(EntityCategory::Creature), 3);
+        assert_eq!(second.potential.energy_change(IVec3::ZERO, 1.0), 1.0);
+        Ok(())
+    }
 
     #[test]
     fn global_limits_distinguish_hostile_and_persistent_categories() {

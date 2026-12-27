@@ -44,6 +44,7 @@ mod honey;
 pub use equipment_attributes::ArmorValues;
 pub mod crop;
 pub mod equippable;
+pub mod entity_lookup;
 pub mod experience;
 pub mod fall;
 pub mod falling_block;

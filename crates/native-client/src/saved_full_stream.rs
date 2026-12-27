@@ -436,24 +436,24 @@ impl SavedFullStream {
                 self.pending.push_front(pending);
                 return Err(error);
             }
-            let ready = if let PendingState::Full(source) = pending.state {
+            let ready_source = if let PendingState::Full(source) = pending.state {
                 match session.register_saved_holder_ticks(
                     &self.stamp,
                     &self.dimension,
                     pending.request.position(),
                     source,
                 ) {
-                    Ok(ready) => ready,
+                    Ok(ready) => ready.then_some(source),
                     Err(error) => {
                         self.pending.push_front(pending);
                         return Err(error);
                     }
                 }
             } else {
-                false
+                None
             };
-            if ready {
-                if holders.complete_full_generation(pending.request)? {
+            if let Some(source) = ready_source {
+                if holders.complete_saved_full_generation(pending.request, &self.stamp, source)? {
                     completed += 1;
                 }
             } else {

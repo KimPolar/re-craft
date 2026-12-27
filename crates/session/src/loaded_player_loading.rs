@@ -7,6 +7,8 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
+use native_persistence::{save::WorldReadStamp, world::DimensionId};
+use native_world::loaded::{ChunkPos, SavedChunkStructureSource};
 
 use super::LoadedSession;
 use crate::{
@@ -17,6 +19,43 @@ use crate::{
 };
 
 impl LoadedSession {
+    /// Inspect the original saved structures only while the matching live
+    /// holder is FULL and its independently read source still matches. This
+    /// does not describe later structure mutations or enable mob spawning.
+    /// The callback runs under the world read lease and must not reacquire it.
+    pub fn with_saved_full_structure_source<R>(
+        &self,
+        stamp: &WorldReadStamp,
+        dimension: &DimensionId,
+        holders: &LoadingHolders,
+        position: ChunkPos,
+        inspect: impl FnOnce(&SavedChunkStructureSource) -> R,
+    ) -> Result<Option<R>> {
+        let _lease = stamp.lock_current()?;
+        self.validate_saved_holder_world(stamp, dimension)?;
+        let owner = self
+            .holder_ticking_owner
+            .as_ref()
+            .context("player loading has not bound a holder coordinator")?;
+        ensure!(
+            holders.belongs_to_owner(owner),
+            "holder ticking state belongs to another coordinator"
+        );
+        if !self.holder_dependencies.contains(&position) {
+            return Ok(None);
+        }
+        let Some(source) = holders.saved_full_source(position, stamp) else {
+            return Ok(None);
+        };
+        if !self.saved_full_chunk_attached(stamp, dimension, position, source)? {
+            return Ok(None);
+        }
+        Ok(self
+            .world
+            .saved_chunk_structure_source(position)
+            .map(inspect))
+    }
+
     fn loading_player_mut(&mut self) -> Result<&mut PlayerSimulation> {
         let player = &mut self
             .player_simulation
@@ -384,6 +423,112 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .contains(&center)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn saved_structure_source_requires_current_holder_source_and_world_revision() -> Result<()> {
+        let (_dir, reader, mut session) = player_loading_session_with_holders(true)?;
+        let guard = reader.session_guard().context("session guard missing")?;
+        let stamp = guard.read_stamp()?;
+        let dimension = DimensionId::parse("overworld")?;
+        let center = session.player_chunk().context("player chunk missing")?;
+        let fingerprint = [42; 32];
+        let structures = SavedChunkStructureSource::Encoded(Arc::from([10u8, 0, 0, 0]));
+        let world = Arc::make_mut(&mut session.world);
+        world.remember_saved_chunk_source(center, fingerprint);
+        assert!(world.remember_saved_chunk_structure_source(
+            center,
+            fingerprint,
+            structures.clone()
+        ));
+
+        pump_player(&mut session)?;
+        let mut updates = DistanceUpdates::default();
+        let mut holders = LoadingHolders::new()?;
+        while session.update_player_loading_holders(&mut updates, &mut holders)? {}
+        let required = Arc::clone(holders.required_full_positions());
+        session.set_holder_dependencies(&stamp, &dimension, required)?;
+        let mut requests = BTreeMap::new();
+        while let Some(request) = holders.next_generation_request() {
+            requests.insert(request.position(), request);
+        }
+        let request = requests
+            .remove(&center)
+            .context("center FULL request missing")?;
+        let read = |session: &LoadedSession, holders: &LoadingHolders| {
+            session.with_saved_full_structure_source(
+                &stamp,
+                &dimension,
+                holders,
+                center,
+                Clone::clone,
+            )
+        };
+        assert_eq!(read(&session, &holders)?, None);
+        {
+            let _lease = stamp.lock_current()?;
+            assert!(holders.complete_saved_full_generation(request, &stamp, fingerprint)?);
+        }
+        assert_eq!(read(&session, &holders)?, Some(structures.clone()));
+        let foreign = LoadingHolders::new()?;
+        assert!(read(&session, &foreign).is_err());
+        assert!(
+            session
+                .with_saved_full_structure_source(
+                    &stamp,
+                    &DimensionId::parse("the_nether")?,
+                    &holders,
+                    center,
+                    Clone::clone,
+                )
+                .is_err()
+        );
+        Arc::make_mut(&mut session.world).remember_saved_chunk_source(center, [43; 32]);
+        assert!(read(&session, &holders).is_err());
+        let world = Arc::make_mut(&mut session.world);
+        world.remember_saved_chunk_source(center, fingerprint);
+        assert!(world.remember_saved_chunk_structure_source(
+            center,
+            fingerprint,
+            structures.clone()
+        ));
+        assert_eq!(read(&session, &holders)?, Some(structures.clone()));
+
+        session.motion.position.x += 256.0;
+        session.update_player_simulation();
+        while session.update_player_loading_holders(&mut updates, &mut holders)? {}
+        pump_player(&mut session)?;
+        while session.update_player_loading_holders(&mut updates, &mut holders)? {}
+        let required = Arc::clone(holders.required_full_positions());
+        session.set_holder_dependencies(&stamp, &dimension, required)?;
+        assert_eq!(holders.saved_full_source(center, &stamp), None);
+        assert_eq!(read(&session, &holders)?, None);
+
+        session.motion.position.x -= 256.0;
+        session.update_player_simulation();
+        while session.update_player_loading_holders(&mut updates, &mut holders)? {}
+        pump_player(&mut session)?;
+        while session.update_player_loading_holders(&mut updates, &mut holders)? {}
+        let required = Arc::clone(holders.required_full_positions());
+        session.set_holder_dependencies(&stamp, &dimension, required)?;
+        assert_eq!(holders.saved_full_source(center, &stamp), Some(fingerprint));
+        assert_eq!(read(&session, &holders)?, Some(structures));
+
+        drop(guard.acquire_write()?);
+        let new_stamp = guard.read_stamp()?;
+        assert!(read(&session, &holders).is_err());
+        assert_eq!(holders.saved_full_source(center, &new_stamp), None);
+        assert_eq!(
+            session.with_saved_full_structure_source(
+                &new_stamp,
+                &dimension,
+                &holders,
+                center,
+                Clone::clone,
+            )?,
+            None
         );
         Ok(())
     }

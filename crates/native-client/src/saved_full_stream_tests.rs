@@ -240,6 +240,7 @@ fn late_saved_read_does_not_complete_repromoted_holder() -> Result<()> {
     bridge.service(&mut holders, &mut streamer, &mut session)?;
     assert!(old_read.abandoned());
     assert_ne!(holders.full_result(center), Some(FullFutureResult::Full));
+    assert_eq!(holders.saved_full_source(center, &bridge.stamp), None);
 
     let current = bridge
         .pending
@@ -273,6 +274,10 @@ fn late_saved_read_does_not_complete_repromoted_holder() -> Result<()> {
         ensure!(Instant::now() < deadline, "replacement FULL read timed out");
         std::thread::sleep(Duration::from_millis(5));
     }
+    assert_eq!(
+        holders.saved_full_source(center, &bridge.stamp),
+        Some(source)
+    );
     bridge.return_pending(&mut holders)?;
     Ok(())
 }

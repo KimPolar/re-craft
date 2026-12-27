@@ -14,6 +14,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use native_persistence::save::WorldReadStamp;
 use native_world::loaded::ChunkPos;
 
 use crate::{
@@ -36,6 +37,7 @@ struct Holder {
     identity: HolderIdentity,
     level: u8,
     generation: FullGenerationHolder,
+    saved_full_source: Option<SavedFullSource>,
     block: TickingHolder,
     entity: EntityTickingHolder,
     generation_task: Option<GenerationTask>,
@@ -43,6 +45,11 @@ struct Holder {
     started_stages: u16,
     generation_claim: Option<Arc<()>>,
     running_stage_claim: Option<Arc<GenerationNeighborhood>>,
+}
+
+struct SavedFullSource {
+    stamp: WorldReadStamp,
+    fingerprint: [u8; 32],
 }
 
 fn stage_bit(stage: GenerationStage) -> u16 {
@@ -684,6 +691,33 @@ impl LoadingHolders {
     /// FULL stage; release it and return false instead of publishing it. An
     /// actual late stage result needs a separate verified path.
     pub fn complete_full_generation(&mut self, request: FullGenerationRequest) -> Result<bool> {
+        self.complete_full_generation_with_source(request, None)
+    }
+
+    /// Complete a saved FULL read whose matching chunk has already attached to
+    /// the live session. The caller must hold `stamp`'s current read lease from
+    /// source validation until this method returns.
+    pub fn complete_saved_full_generation(
+        &mut self,
+        request: FullGenerationRequest,
+        stamp: &WorldReadStamp,
+        fingerprint: [u8; 32],
+    ) -> Result<bool> {
+        ensure!(stamp.is_current(), "saved FULL source became stale");
+        self.complete_full_generation_with_source(
+            request,
+            Some(SavedFullSource {
+                stamp: stamp.clone(),
+                fingerprint,
+            }),
+        )
+    }
+
+    fn complete_full_generation_with_source(
+        &mut self,
+        request: FullGenerationRequest,
+        saved_source: Option<SavedFullSource>,
+    ) -> Result<bool> {
         self.ticking_ready_dirty = true;
         let holder = self
             .holders
@@ -716,6 +750,8 @@ impl LoadingHolders {
             .generation
             .complete_full(&request.owner, &mut self.full_ids)?;
         holder.generation_task = None;
+        // A failed notification must not expose an otherwise unverified source.
+        holder.saved_full_source = None;
         if let Some((id, result)) = completion {
             self.preparations.complete_if_registered(id, result)?;
             let result = match result {
@@ -725,6 +761,7 @@ impl LoadingHolders {
             };
             complete_generation_wait(&mut self.generation_waits, id.0, result);
         }
+        holder.saved_full_source = saved_source;
         Ok(true)
     }
 
@@ -739,6 +776,21 @@ impl LoadingHolders {
     /// A waiting future or disallowed FULL status does not count as success.
     pub fn full_result(&self, position: ChunkPos) -> Option<FullFutureResult> {
         self.holders.get(&position)?.generation.full_result()
+    }
+
+    /// The source independently verified when this holder completed FULL.
+    /// Callers must retain a current read lease while using the result.
+    pub fn saved_full_source(
+        &self,
+        position: ChunkPos,
+        stamp: &WorldReadStamp,
+    ) -> Option<[u8; 32]> {
+        let holder = self.holders.get(&position)?;
+        if holder.generation.full_result() != Some(FullFutureResult::Full) {
+            return None;
+        }
+        let source = holder.saved_full_source.as_ref()?;
+        (stamp.is_current() && source.stamp.same_revision(stamp)).then_some(source.fingerprint)
     }
 
     pub fn entity_state(&self, position: ChunkPos) -> Result<TickingFutureState> {
@@ -1282,6 +1334,10 @@ impl LoadingHolders {
             started.stage,
             result,
         )?;
+        if started.stage == GenerationStage::Full {
+            // A stage-produced result has no independently verified disk source.
+            holder.saved_full_source = None;
+        }
         holder.started_stages &= !bit;
         let running_claim = holder.running_stage_claim.take();
         if let Some(completion) = completion {
@@ -1424,6 +1480,7 @@ impl DistanceUpdateDriver for LoadingHolders {
                 identity,
                 level: change.level,
                 generation: FullGenerationHolder::default(),
+                saved_full_source: None,
                 block: TickingHolder::new(change.position, level, &self.preparations),
                 entity: EntityTickingHolder::new(change.position, level, &self.preparations),
                 generation_task: None,

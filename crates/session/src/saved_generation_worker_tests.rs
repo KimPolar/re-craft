@@ -1268,6 +1268,28 @@ fn unsupported_saved_start_fails_without_publishing_a_structure_stage() -> Resul
 #[ignore = "requires Minecraft 26.3, Java 25 and a private world with FULL chunks and structures near 20,20"]
 fn saved_empty_reads_a_real_world_copy_and_uses_its_materialized_chunk() -> Result<()> {
     use native_resources::packs::{ResourceProvider, ResourceStack};
+    use native_world::loaded::SavedChunkStructureSource;
+
+    let assert_structures = |world: &World, position: ChunkPos, document: &Tag| -> Result<()> {
+        match (
+            world.saved_chunk_structure_source(position),
+            document.get("structures"),
+        ) {
+            (Some(SavedChunkStructureSource::Absent), None) => {}
+            (
+                Some(SavedChunkStructureSource::Encoded(bytes)),
+                Some(expected @ Tag::Compound(_)),
+            ) => {
+                assert_eq!(
+                    &nbt::read(bytes)?.value,
+                    expected,
+                    "structures at {position:?}"
+                );
+            }
+            _ => anyhow::bail!("saved structures unavailable or differ at {position:?}"),
+        }
+        Ok(())
+    };
 
     let root = std::fs::canonicalize(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/region-test-temp"),
@@ -1352,6 +1374,7 @@ fn saved_empty_reads_a_real_world_copy_and_uses_its_materialized_chunk() -> Resu
                     && matches!(poi, SavedPoiData::Missing)
             })?;
         assert_eq!(matches, Some(true), "decoded source at {position:?}");
+        assert_structures(&world, position, &expected.document.value)?;
         let expected_order: Vec<_> = expected.sections.iter().map(|section| section.y).collect();
         assert_eq!(
             world
@@ -1377,6 +1400,15 @@ fn saved_empty_reads_a_real_world_copy_and_uses_its_materialized_chunk() -> Resu
         );
     }
     session.update(Duration::from_millis(50));
+    let snapshot = session.snapshot();
+    let attached = snapshot.world.loaded().context("loaded world missing")?;
+    for (saved_position, chunk) in &area.chunks {
+        let position = ChunkPos {
+            x: saved_position.x,
+            z: saved_position.z,
+        };
+        assert_structures(attached, position, &chunk.document.value)?;
+    }
     let batch = session.take_terrain_events(&mut observation)?;
     let observed: BTreeMap<_, _> = batch
         .events()

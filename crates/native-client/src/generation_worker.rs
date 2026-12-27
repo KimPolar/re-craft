@@ -3534,6 +3534,13 @@ where
         .min(border.max_z - f64::from(z));
     let mut previous_search = None;
     let mut checkpoint: Option<PlayerSearchCheckpoint> = None;
+    // Chunk drafts are only consumed after the player and their initial area
+    // are ready. Keep the most recent completed stage so repeated expansions
+    // do not serialize every converted chunk again on each search attempt.
+    let mut pending_drafts: Option<(
+        native_session::worldgen::GeneratedPostprocessing,
+        Vec<ChunkPos>,
+    )> = None;
     loop {
         if cancelled.load(Ordering::Relaxed) {
             return Ok(None);
@@ -3664,6 +3671,14 @@ where
                                 "additional targets require postprocessing"
                             );
                         }
+                        if let Some((mut stage, converted)) = pending_drafts.take() {
+                            let processed = ready
+                                .postprocessed
+                                .as_mut()
+                                .context("postprocessed generation is missing")?;
+                            processed.chunks =
+                                ready.batch.converted_chunk_drafts(&mut stage, converted)?;
+                        }
                         ready.player_spawn = Some(pos);
                         return Ok(Some(ready));
                     }
@@ -3680,6 +3695,9 @@ where
             needed
         };
         drop(session);
+        // A subsequent expansion supersedes this private stage. Its drafts
+        // must never escape as if they described the newly expanded region.
+        drop(pending_drafts.take());
         let postprocessed = if let Some(processed) = ready.postprocessed.take() {
             let checkpoint = ready
                 .batch
@@ -3861,11 +3879,7 @@ where
                 }
             };
             let converted = processed.region.ticks().registration_order().to_vec();
-            let mut draft_stage = stage.clone();
-            let chunks = expanded
-                .batch
-                .converted_chunk_drafts(&mut draft_stage, converted)?;
-            let region = stage.finish()?;
+            let region = stage.clone().finish()?;
             if let (Some(bonus), Some(drops)) =
                 (&mut processed.initial_bonus_chest, region.block_drops())
             {
@@ -3893,13 +3907,14 @@ where
                 expanded.mesh.biome_blend,
                 expanded.mesh.origin,
             )?;
-            processed.chunks = chunks;
+            processed.chunks.clear();
             processed.activated_ticks = region.ticks().activated_snapshot();
             processed.sealed_world = Arc::clone(&region.world);
             processed.sealed_mesh = Some(mesh.clone());
             processed.mesh = Some(mesh);
             processed.region = region;
             expanded.postprocessed = Some(processed);
+            pending_drafts = Some((stage, converted));
         }
         ready = expanded;
     }
@@ -8035,6 +8050,33 @@ mod tests {
             processed.chunks.len(),
             expanded.mesh.targets.as_ref().unwrap().len()
         );
+        // Every saved draft must describe the final postprocessed region,
+        // including the original bonus chest after the search expanded it.
+        let mut final_stage = expanded
+            .batch
+            .resume_generated_postprocessing(&processed.region)?;
+        let expected_drafts = expanded.batch.converted_chunk_drafts(
+            &mut final_stage,
+            processed
+                .region
+                .ticks()
+                .registration_order()
+                .iter()
+                .copied(),
+        )?;
+        assert_eq!(processed.chunks.len(), expected_drafts.len());
+        for (pos, expected) in expected_drafts {
+            let actual = processed.chunks.get(&pos).context("final draft missing")?;
+            assert_eq!(actual.chunk, expected.chunk, "terrain at {pos:?}");
+            assert_eq!(
+                actual.entity_records, expected.entity_records,
+                "entities at {pos:?}"
+            );
+            assert_eq!(
+                actual.entity_chunk, expected.entity_chunk,
+                "entity chunk at {pos:?}"
+            );
+        }
         let processed = expanded.postprocessed.as_mut().unwrap();
         let original_world = Arc::clone(&processed.region.world);
         let changed = Arc::make_mut(&mut processed.region.world);

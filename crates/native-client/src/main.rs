@@ -2074,7 +2074,12 @@ fn prepare_world_with_session(
                 ..Default::default()
             });
             if initial_spawn.is_some() {
-                new_player_uuid = Some(session.initialize_new_player()?);
+                let uuid = session.initialize_new_player()?;
+                new_player_uuid = Some(uuid);
+                match reader.scoreboard() {
+                    Ok(scoreboard) => session.restore_scoreboard(uuid, None, scoreboard)?,
+                    Err(error) => eprintln!("Scoreboard is unavailable: {error:#}"),
+                }
             }
         }
         let recipes =

@@ -72,6 +72,13 @@ pub struct Scoreboard {
     changes: BTreeMap<(String, String), i32>,
 }
 
+/// A statistic's corresponding scoreboard operation in Java's ScoreAccess.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StatisticScoreUpdate {
+    Add(i32),
+    Reset,
+}
+
 impl Scoreboard {
     pub fn read(source: Option<NamedTag>) -> Result<Self> {
         let mut board = Self {
@@ -157,11 +164,33 @@ impl Scoreboard {
         owner: Option<&str>,
         awards: &[(StatisticType, &str, i32)],
     ) -> Result<()> {
+        self.apply_statistics(
+            owner,
+            awards
+                .iter()
+                .map(|&(kind, value, amount)| (kind, value, StatisticScoreUpdate::Add(amount))),
+        )
+    }
+
+    /// Apply additions and resets in order, after validating the entire event.
+    pub fn update_statistics(
+        &mut self,
+        owner: Option<&str>,
+        updates: &[(StatisticType, &str, StatisticScoreUpdate)],
+    ) -> Result<()> {
+        self.apply_statistics(owner, updates.iter().copied())
+    }
+
+    fn apply_statistics<'a>(
+        &mut self,
+        owner: Option<&str>,
+        updates: impl Iterator<Item = (StatisticType, &'a str, StatisticScoreUpdate)>,
+    ) -> Result<()> {
         let mut selected = Vec::new();
-        for &(kind, value, amount) in awards {
+        for (kind, value, update) in updates {
             let id = criterion(kind, value)?;
             if let Some(objectives) = self.objectives.get(&id) {
-                selected.push((objectives, amount));
+                selected.push((objectives, update));
             }
         }
         if selected.is_empty() {
@@ -169,7 +198,7 @@ impl Scoreboard {
         }
         let owner = owner.context("the player's scoreboard name is unavailable")?;
         ensure!(!owner.is_empty(), "the player's scoreboard name is empty");
-        for (objectives, amount) in selected {
+        for (objectives, update) in selected {
             for objective in objectives {
                 let key = (owner.to_owned(), objective.clone());
                 let prior = self
@@ -177,7 +206,10 @@ impl Scoreboard {
                     .get(&key)
                     .or_else(|| self.scores.get(&key))
                     .copied();
-                let next = prior.unwrap_or(0).wrapping_add(amount);
+                let next = match update {
+                    StatisticScoreUpdate::Add(amount) => prior.unwrap_or(0).wrapping_add(amount),
+                    StatisticScoreUpdate::Reset => 0,
+                };
                 if prior.is_none()
                     || prior.is_some_and(|value| value != next)
                     || self.changes.contains_key(&key)
@@ -269,6 +301,57 @@ impl Scoreboard {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn statistic_reset_creates_zero_entries_and_preserves_other_fields() -> Result<()> {
+        use StatisticScoreUpdate::{Add, Reset};
+        let source = fixture();
+        let mut board = Scoreboard::read(Some(source.clone()))?;
+        board.update_statistics(
+            Some("Alex"),
+            &[
+                (StatisticType::Used, "shield", Add(1)),
+                (StatisticType::Used, "shield", Reset),
+                (StatisticType::Broken, "shield", Reset),
+            ],
+        )?;
+        assert_eq!(board.score("Alex", "used"), Some(0));
+        assert_eq!(board.score("Alex", "broken"), Some(0));
+        let draft = board.draft()?.unwrap();
+        let entries = list(
+            draft.value.get("data").unwrap().get("PlayerScores"),
+            "PlayerScores",
+        )?;
+        assert_eq!(entries[0].get("Locked"), Some(&Tag::Byte(0)));
+        assert_eq!(entries[0].get("future_score"), Some(&Tag::Int(7)));
+        assert_eq!(entries[1].get("Locked"), Some(&Tag::Byte(1)));
+        assert_eq!(
+            Scoreboard::read(Some(draft))?.score("Alex", "broken"),
+            Some(0)
+        );
+        assert_eq!(source.value.get("future_root"), Some(&Tag::Long(42)));
+
+        let mut invalid = Scoreboard::read(Some(source))?;
+        assert!(
+            invalid
+                .update_statistics(
+                    Some("Alex"),
+                    &[
+                        (StatisticType::Used, "shield", Add(1)),
+                        (StatisticType::Custom, "bad name", Reset),
+                    ]
+                )
+                .is_err()
+        );
+        assert!(!invalid.is_dirty());
+        assert!(
+            invalid
+                .update_statistics(None, &[(StatisticType::Used, "shield", Reset),])
+                .is_err()
+        );
+        assert!(!invalid.is_dirty());
+        Ok(())
+    }
 
     fn text(value: &str) -> Tag {
         Tag::String(value.into())
@@ -511,10 +594,38 @@ pub(crate) mod tests {
             Some("Steve"),
             &[(StatisticType::Custom, "damage_blocked_by_shield", 0)],
         )?;
+        board.update_statistics(
+            Some("Alex"),
+            &[
+                (
+                    StatisticType::Custom,
+                    "play_time",
+                    StatisticScoreUpdate::Add(1),
+                ),
+                (
+                    StatisticType::Custom,
+                    "deaths",
+                    StatisticScoreUpdate::Add(1),
+                ),
+                (
+                    StatisticType::Custom,
+                    "time_since_rest",
+                    StatisticScoreUpdate::Reset,
+                ),
+            ],
+        )?;
+        board.update_statistics(
+            Some("Steve"),
+            &[(
+                StatisticType::Custom,
+                "time_since_rest",
+                StatisticScoreUpdate::Reset,
+            )],
+        )?;
         let java_after = Scoreboard::read(Some(nbt::read(&std::fs::read(
             temp.path().join("scoreboard-after.nbt"),
         )?)?))?;
-        assert_eq!(board.scores.len() + 2, java_after.scores.len());
+        assert_eq!(board.scores.len() + 4, java_after.scores.len());
         for ((owner, objective), value) in &java_after.scores {
             assert_eq!(
                 board.score(owner, objective),

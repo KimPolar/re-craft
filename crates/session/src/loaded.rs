@@ -2051,6 +2051,9 @@ pub struct LoadedSession {
     new_player_source: Option<([i32; 4], native_persistence::nbt::NamedTag)>,
     player_statistics: Option<crate::player_statistics::SessionStatistics>,
     scoreboard: Option<crate::player_statistics::SessionScoreboard>,
+    unresolved_player_statistics: bool,
+    statistics_without_identity: bool,
+    saved_sleeping_state: bool,
     last_death_dirty: bool,
     recipes: Option<Arc<CraftingRecipes>>,
     item_registry: Option<Arc<native_resources::item_registry::ItemRegistry>>,
@@ -3907,7 +3910,7 @@ impl LoadedSession {
                 respawn_pending: false,
                 can_respawn: false,
             });
-            self.record_last_death();
+            self.record_player_death();
         }
         Some(outcome)
     }
@@ -4181,6 +4184,33 @@ impl LoadedSession {
             })
             .unwrap_or(crate::LastDeathLocation::Unknown);
         Arc::make_mut(&mut self.snapshot).last_death = location;
+    }
+
+    fn note_player_statistic_sources(&mut self) {
+        if self.player_uuid.is_none() {
+            self.statistics_without_identity = true;
+        } else if self.player_statistics.is_none() || self.scoreboard.is_none() {
+            self.unresolved_player_statistics = true;
+        }
+    }
+
+    fn record_player_death(&mut self) {
+        self.note_player_statistic_sources();
+        if let Some(statistics) = &mut self.player_statistics
+            && statistics.is_valid()
+            && let Err(error) = statistics.player_death(self.player_uuid)
+        {
+            self.stream_errors
+                .push(format!("death statistics: {error:#}"));
+        }
+        if let Some(scoreboard) = &mut self.scoreboard
+            && scoreboard.is_valid()
+            && let Err(error) = scoreboard.player_death(self.player_uuid)
+        {
+            self.stream_errors
+                .push(format!("death scoreboard: {error:#}"));
+        }
+        self.record_last_death();
     }
 
     /// A newly created player has no last-death location.
@@ -6095,6 +6125,11 @@ impl LoadedSession {
         ) -> anyhow::Result<(bool, bool)>,
         preparation: Option<&DeferredSavedPostprocessingProof>,
     ) -> anyhow::Result<PartialSessionSaveDraft> {
+        anyhow::ensure!(
+            !self.unresolved_player_statistics
+                && (self.player_uuid.is_none() || !self.statistics_without_identity),
+            "player statistics or scoreboard effects were not captured"
+        );
         if let Some((uuid, _)) = &self.new_player_source {
             anyhow::ensure!(
                 self.player_uuid == Some(*uuid),
@@ -11267,6 +11302,7 @@ impl LoadedSession {
     pub fn set_player_inventory(&mut self, mut inventory: PlayerInventory) {
         self.saved_player_inventory_source = None;
         self.new_player_source = None;
+        self.saved_sleeping_state = false;
         self.tick_enchantment_cache = None;
         self.tick_enchantment_failure = None;
         self.mining.release();
@@ -11386,6 +11422,9 @@ impl LoadedSession {
         self.knockback_resistance = Some(initial_knockback_resistance);
         self.knockback_resistance_revision = None;
         self.player_silent = silent;
+        // A saved sleeping position requires bed and wake-up simulation before
+        // the first player tick can be counted accurately.
+        self.saved_sleeping_state = source.value.get("sleeping_pos").is_some();
         Arc::make_mut(&mut self.snapshot).last_death = last_death;
         Arc::make_mut(&mut self.snapshot).tooltip_attack_base =
             crate::player_data::tooltip_attack_base(source);
@@ -11551,6 +11590,9 @@ impl LoadedSession {
             new_player_source: None,
             player_statistics: None,
             scoreboard: None,
+            unresolved_player_statistics: false,
+            statistics_without_identity: false,
+            saved_sleeping_state: false,
             last_death_dirty: false,
             recipes: None,
             item_registry: None,
@@ -29621,11 +29663,63 @@ impl LoadedSession {
         i128::from(self.tick) + i128::from(u8::from(self.advancing_tick))
     }
 
+    fn advance_player_time_statistics(&mut self, was_dead: bool) {
+        self.note_player_statistic_sources();
+        let unknown = if self.game_mode == GameMode::Spectator {
+            // Java skips doTick when a spectator touches an invisible chunk.
+            // Resident terrain alone does not establish holder visibility.
+            Some("spectator chunk visibility")
+        } else if self.saved_sleeping_state {
+            Some("saved sleeping and wake-up state")
+        } else if was_dead && self.death.is_none() {
+            Some("player respawn tick ordering")
+        } else {
+            None
+        };
+        if let Some(reason) = unknown {
+            let mut invalidated = false;
+            if let Some(statistics) = &mut self.player_statistics
+                && statistics.is_valid()
+            {
+                statistics.invalidate();
+                invalidated = true;
+            }
+            if let Some(scoreboard) = &mut self.scoreboard
+                && scoreboard.is_valid()
+            {
+                scoreboard.invalidate();
+                invalidated = true;
+            }
+            if invalidated {
+                self.stream_errors
+                    .push(format!("player time statistics unavailable: {reason}"));
+            }
+            return;
+        }
+        let alive = self.death.is_none();
+        if let Some(statistics) = &mut self.player_statistics
+            && statistics.is_valid()
+            && let Err(error) = statistics.player_tick(self.player_uuid, alive, self.sneak, false)
+        {
+            self.stream_errors
+                .push(format!("player time statistics: {error:#}"));
+        }
+        if let Some(scoreboard) = &mut self.scoreboard
+            && scoreboard.is_valid()
+            && let Err(error) = scoreboard.player_tick(self.player_uuid, alive, self.sneak, false)
+        {
+            self.stream_errors
+                .push(format!("player time scoreboard: {error:#}"));
+        }
+    }
+
     fn advance_tick(&mut self) {
         self.camera.tick_hurt();
+        let was_dead = self.death.is_some();
         self.advancing_tick = true;
         let exposed = self.advance_tick_inner();
         self.advancing_tick = false;
+        self.advance_player_time_statistics(was_dead);
         self.camera.synchronize_health(self.vitals.health);
         self.update_player_simulation();
         self.chest_lids.tick(self.inventory.menu());
@@ -31550,7 +31644,7 @@ impl LoadedSession {
                     respawn_pending: false,
                     can_respawn: false,
                 });
-                self.record_last_death();
+                self.record_player_death();
             }
             if crate::fall::emits_landing(self.fall_distance, true) {
                 // The supporting state is looked up after fallOn, which can
@@ -32026,7 +32120,7 @@ impl LoadedSession {
                     respawn_pending: false,
                     can_respawn: false,
                 });
-                self.record_last_death();
+                self.record_player_death();
             }
         }
         if self.death.is_some() {
@@ -54248,6 +54342,154 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn player_time_statistics_follow_session_ticks_at_different_frame_rates() {
+        use native_persistence::statistics::{PlayerStatistics, StatisticType};
+        let make = || {
+            let mut session = session();
+            let uuid = [1, 2, 3, 4];
+            session.set_player_uuid(Some(uuid));
+            session
+                .restore_player_statistics(uuid, PlayerStatistics::read(None).unwrap())
+                .unwrap();
+            session
+                .restore_scoreboard(
+                    uuid,
+                    None,
+                    native_persistence::scoreboard::Scoreboard::read(None).unwrap(),
+                )
+                .unwrap();
+            session.submit_command(PlayerCommand::Sneak(true));
+            session
+        };
+        let mut fast = make();
+        let mut slow = make();
+        for _ in 0..20 {
+            fast.update(Duration::from_millis(10));
+        }
+        slow.update(Duration::from_millis(200));
+        for name in [
+            "play_time",
+            "total_world_time",
+            "time_since_death",
+            "crouch_time",
+            "time_since_rest",
+        ] {
+            let a = fast
+                .player_statistics
+                .as_ref()
+                .unwrap()
+                .data
+                .value(StatisticType::Custom, name)
+                .unwrap();
+            let b = slow
+                .player_statistics
+                .as_ref()
+                .unwrap()
+                .data
+                .value(StatisticType::Custom, name)
+                .unwrap();
+            assert_eq!((a, b), (4, 4), "{name}");
+        }
+        assert!(!fast.unresolved_player_statistics);
+        assert!(!slow.unresolved_player_statistics);
+    }
+
+    #[test]
+    fn player_death_records_one_death_and_resets_time_before_dead_ticks() {
+        use native_persistence::statistics::{PlayerStatistics, StatisticType};
+        let mut session = session();
+        let uuid = [1, 2, 3, 4];
+        session.set_player_uuid(Some(uuid));
+        session
+            .restore_player_statistics(uuid, PlayerStatistics::read(None).unwrap())
+            .unwrap();
+        session
+            .restore_scoreboard(
+                uuid,
+                None,
+                native_persistence::scoreboard::Scoreboard::read(None).unwrap(),
+            )
+            .unwrap();
+        session.update(TICK);
+        assert!(session.player_damage(100.0, "minecraft:mob_attack", DeathCause::Unknown));
+        assert!(session.death.is_some());
+        session.update(TICK);
+        let stats = &session.player_statistics.as_ref().unwrap().data;
+        for (name, value) in [
+            ("deaths", 1),
+            ("play_time", 2),
+            ("time_since_death", 0),
+            ("time_since_rest", 1),
+        ] {
+            assert_eq!(
+                stats.value(StatisticType::Custom, name).unwrap(),
+                value,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn uncertain_player_tick_and_missing_sources_prevent_statistics_saves() {
+        use native_persistence::statistics::PlayerStatistics;
+        for spectator in [false, true] {
+            let mut session = session();
+            let uuid = [1, 2, 3, 4];
+            session.set_player_uuid(Some(uuid));
+            session
+                .restore_player_statistics(uuid, PlayerStatistics::read(None).unwrap())
+                .unwrap();
+            session
+                .restore_scoreboard(
+                    uuid,
+                    None,
+                    native_persistence::scoreboard::Scoreboard::read(None).unwrap(),
+                )
+                .unwrap();
+            if spectator {
+                session.set_game_mode(GameMode::Spectator);
+            } else {
+                session.saved_sleeping_state = true;
+            }
+            session.update(TICK);
+            assert!(!session.player_statistics.as_ref().unwrap().is_valid());
+            assert!(!session.scoreboard.as_ref().unwrap().is_valid());
+        }
+        let mut missing = session();
+        missing.set_player_uuid(Some([1, 2, 3, 4]));
+        missing.update(TICK);
+        assert!(missing.unresolved_player_statistics);
+        let player = native_persistence::nbt::NamedTag {
+            name: "".into(),
+            value: native_persistence::nbt::Tag::Compound(vec![]),
+        };
+        let error = missing
+            .draft_player_terrain_entities_and_missing_clocks(
+                &player,
+                &BTreeMap::new(),
+                &test_heightmap_tags(),
+                |_| unreachable!(),
+            )
+            .err()
+            .expect("missing statistic sources must reject partial saves");
+        assert!(error.to_string().contains("statistics or scoreboard"));
+
+        let mut late_identity = session();
+        late_identity.update(TICK);
+        late_identity.set_player_uuid(Some([1, 2, 3, 4]));
+        let error = late_identity
+            .draft_player_terrain_entities_and_missing_clocks(
+                &player,
+                &BTreeMap::new(),
+                &test_heightmap_tags(),
+                |_| unreachable!(),
+            )
+            .err()
+            .expect("a late identity must not hide untracked statistic effects");
+        assert!(error.to_string().contains("statistics or scoreboard"));
+    }
+
+    #[test]
     fn held_stair_mining_uses_fixed_ticks_and_tool_progress() {
         use crate::inventory::{ItemStack, PlayerSlot};
         use native_persistence::nbt::Tag;
@@ -75950,6 +76192,13 @@ pub(crate) mod tests {
         let (mut session, source_world, position, home) = saved_chest_fixture();
         session.set_new_player_last_death().unwrap();
         let uuid = session.initialize_new_player().unwrap();
+        session
+            .restore_scoreboard(
+                uuid,
+                None,
+                native_persistence::scoreboard::Scoreboard::read(None).unwrap(),
+            )
+            .unwrap();
         session.set_initial_game_time(41).unwrap();
         session
             .capture_level_time_source(Arc::clone(&level))
@@ -76312,6 +76561,9 @@ pub(crate) mod tests {
             .unwrap();
         session.set_new_player_last_death().unwrap();
         let uuid = session.initialize_new_player().unwrap();
+        session
+            .restore_scoreboard(uuid, None, capture_reader.scoreboard().unwrap())
+            .unwrap();
         session.set_initial_game_time(41).unwrap();
         session
             .capture_level_time_source(Arc::clone(&level))
@@ -76547,6 +76799,13 @@ pub(crate) mod tests {
             WorldReader::open(root.path(), DimensionId::parse("overworld").unwrap()).unwrap();
         assert_eq!(reader.singleplayer_uuid_words().unwrap(), Some(uuid));
         let player = reader.read_player().unwrap().unwrap();
+        let statistics = reader.read_player_statistics().unwrap().unwrap();
+        assert_eq!(
+            statistics
+                .value(native_persistence::statistics::StatisticType::Custom, "play_time")
+                .unwrap(),
+            1
+        );
         assert_eq!(
             crate::player_data::read_saved_position(&player).unwrap(),
             Some(session.motion.position + session.origin.as_dvec3())

@@ -230,6 +230,18 @@ impl PlayerStatistics {
         Ok(next)
     }
 
+    /// Set a statistic while still validating its original representation.
+    /// This retains the source document's spelling and unrelated fields.
+    pub fn set(&mut self, kind: StatisticType, value: &str, next: i32) -> Result<()> {
+        let key = StatKey {
+            kind,
+            value: ResourceId::parse(value)?,
+        };
+        self.value(kind, &canonical(&key.value))?;
+        self.updates.insert(key, next);
+        Ok(())
+    }
+
     /// Return the unchanged original bytes until there are updates. A missing
     /// untouched file remains absent instead of creating an empty stats file.
     pub fn draft(&self) -> Result<Option<Vec<u8>>> {
@@ -294,6 +306,30 @@ impl PlayerStatistics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_preserves_source_fields_and_rejects_ambiguous_values() -> Result<()> {
+        let source = br#"{"DataVersion":5023,"future":{"value":9},"stats":{"custom":{"time_since_rest":24,"other":11}}}"#;
+        let mut stats = PlayerStatistics::read(Some(source))?;
+        stats.set(StatisticType::Custom, "minecraft:time_since_rest", 0)?;
+        let draft = stats.draft()?.unwrap();
+        let output = std::str::from_utf8(&draft)?;
+        assert!(output.contains(r#""future":{"value":9}"#));
+        assert!(output.contains(r#""time_since_rest":0"#));
+        assert!(output.contains(r#""other":11"#));
+        let reopened = PlayerStatistics::read(Some(&draft))?;
+        assert_eq!(reopened.value(StatisticType::Custom, "time_since_rest")?, 0);
+
+        let source = br#"{"DataVersion":5023,"stats":{"custom":{"time_since_rest":2,"minecraft:time_since_rest":3}}}"#;
+        let mut ambiguous = PlayerStatistics::read(Some(source))?;
+        assert!(
+            ambiguous
+                .set(StatisticType::Custom, "time_since_rest", 0)
+                .is_err()
+        );
+        assert!(!ambiguous.is_dirty());
+        Ok(())
+    }
 
     #[test]
     fn increments_preserve_unknown_values_and_default_namespace_aliases() -> Result<()> {

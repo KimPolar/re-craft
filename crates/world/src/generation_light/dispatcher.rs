@@ -374,23 +374,38 @@ impl<T, H> ChunkTaskDispatcher<T, H> {
         Ok(())
     }
 
-    /// Call immediately after a scheduled worker runnable returns normally.
-    pub fn complete(&mut self, receipt: LightTaskReceipt) -> Result<(), LightDispatchError> {
+    /// Verify a worker receipt without completing it. This lets an executor
+    /// reject a receipt from another dispatcher before changing its own state.
+    pub fn validate_task_receipt(
+        &self,
+        receipt: LightTaskReceipt,
+    ) -> Result<(), LightDispatchError> {
         self.check()?;
         if receipt.owner != self.identity {
             return Err(LightDispatchError::InvalidReceipt);
         }
         let batch = self
             .pending
-            .get_mut(&receipt.batch)
+            .get(&receipt.batch)
             .ok_or(LightDispatchError::InvalidReceipt)?;
         let done = batch
             .done
-            .get_mut(receipt.index)
+            .get(receipt.index)
             .ok_or(LightDispatchError::InvalidReceipt)?;
         if *done {
             return Err(LightDispatchError::InvalidReceipt);
         }
+        Ok(())
+    }
+
+    /// Call immediately after a scheduled worker runnable returns normally.
+    pub fn complete(&mut self, receipt: LightTaskReceipt) -> Result<(), LightDispatchError> {
+        self.validate_task_receipt(receipt)?;
+        let batch = self
+            .pending
+            .get_mut(&receipt.batch)
+            .expect("validated batch");
+        let done = &mut batch.done[receipt.index];
         *done = true;
         batch.remaining -= 1;
         if batch.remaining == 0 && batch.scheduled {

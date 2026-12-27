@@ -107,7 +107,7 @@ impl LoadingHolders {
         Ok(())
     }
 
-    fn fail_status_tracking(&mut self) {
+    pub(super) fn fail_status_tracking(&mut self) {
         if let Some(tracking) = &mut self.status_tracking {
             tracking.failed = true;
         }

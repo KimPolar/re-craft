@@ -6,8 +6,9 @@
 
 use super::*;
 use native_world::generation_light::{
-    ChunkDispatchStep, ChunkPriorityLevels, ChunkTaskDispatcher, ChunkTaskPriority, LightQueueTask,
-    LightScheduleReceipt, LightTaskReceipt,
+    ChunkDispatchStep, ChunkPriorityLevels, ChunkTaskDispatcher, ChunkTaskPriority,
+    DispatchedLightTask, LightQueueTask, LightQueueView, LightScheduleReceipt, LightTaskReceipt,
+    QueuedSectionLightTracker, ThreadedSectionLightQueue,
 };
 
 #[derive(Clone)]
@@ -60,6 +61,8 @@ pub struct HolderTaskDispatchers<T> {
     identity: Arc<()>,
     generation: ChunkTaskDispatcher<T, PriorityHandle>,
     light: ChunkTaskDispatcher<LightQueueTask, PriorityHandle>,
+    light_executor: Option<Arc<()>>,
+    light_tasks_submitted: bool,
 }
 
 impl<T> HolderTaskDispatchers<T> {
@@ -82,6 +85,8 @@ impl<T> HolderTaskDispatchers<T> {
             identity,
             generation: ChunkTaskDispatcher::new(count),
             light: ChunkTaskDispatcher::new(count),
+            light_executor: None,
+            light_tasks_submitted: false,
         })
     }
 
@@ -130,6 +135,7 @@ impl<T> HolderTaskDispatchers<T> {
             ChunkTaskPriority::Supplied(PriorityHandle::Visible(position)),
             task,
         )?;
+        self.light_tasks_submitted = true;
         Ok(())
     }
 
@@ -144,6 +150,7 @@ impl<T> HolderTaskDispatchers<T> {
         self.validate(holders)?;
         self.light
             .submit(position, ChunkTaskPriority::Fixed(priority), task)?;
+        self.light_tasks_submitted = true;
         Ok(())
     }
 
@@ -179,8 +186,172 @@ impl<T> HolderTaskDispatchers<T> {
         Ok(self.generation.complete(receipt)?)
     }
 
+    /// Manual completion is only available before an executor is attached.
+    /// Once attached, its runnable must enqueue the task before acknowledging it.
     pub fn complete_light(&mut self, receipt: LightTaskReceipt) -> Result<()> {
+        ensure!(
+            self.light_executor.is_none(),
+            "light tasks must run through the attached executor"
+        );
         Ok(self.light.complete(receipt)?)
+    }
+}
+
+/// One observed section-light executor bound to a holder dispatcher.
+///
+/// The owner must deliver dispatched runnables and choose update boundaries in
+/// their actual execution order. This does not infer source propagation, live
+/// chunk changes, saved-data submission, or the lifetime of a world revision.
+/// A light stage may be completed only by a post-update callback.
+pub struct HolderLightExecutor {
+    identity: Arc<()>,
+    queue: ThreadedSectionLightQueue,
+    failed: bool,
+}
+
+struct LightUpdateGuard<'a> {
+    holders: &'a mut LoadingHolders,
+    succeeded: bool,
+}
+
+impl Drop for LightUpdateGuard<'_> {
+    fn drop(&mut self) {
+        if !self.succeeded {
+            self.holders.fail_status_tracking();
+        }
+    }
+}
+
+impl HolderLightExecutor {
+    /// Attach before any light task is submitted so no earlier task is missed.
+    /// The supplied tracker must reflect all earlier events of this engine.
+    pub fn attach<T>(
+        holders: &LoadingHolders,
+        dispatchers: &mut HolderTaskDispatchers<T>,
+        tracker: QueuedSectionLightTracker,
+    ) -> Result<Self> {
+        dispatchers.validate(holders)?;
+        ensure!(
+            !dispatchers.light_tasks_submitted && dispatchers.light_executor.is_none(),
+            "light executor must attach once before submitting light tasks"
+        );
+        let identity = Arc::new(());
+        dispatchers.light_executor = Some(Arc::clone(&identity));
+        Ok(Self {
+            identity,
+            queue: ThreadedSectionLightQueue::new(tracker),
+            failed: false,
+        })
+    }
+
+    fn validate<T>(
+        &self,
+        holders: &LoadingHolders,
+        dispatchers: &HolderTaskDispatchers<T>,
+    ) -> Result<()> {
+        ensure!(!self.failed, "holder light executor has failed");
+        dispatchers.validate(holders)?;
+        ensure!(
+            dispatchers
+                .light_executor
+                .as_ref()
+                .is_some_and(|identity| Arc::ptr_eq(identity, &self.identity)),
+            "light executor belongs to another dispatcher"
+        );
+        Ok(())
+    }
+
+    /// Expose only the last completed light update, never partial state.
+    pub fn view(&self) -> Option<LightQueueView<'_>> {
+        if self.failed { None } else { self.queue.view() }
+    }
+
+    pub fn pending_tasks(&self) -> Option<usize> {
+        (!self.failed).then(|| self.queue.pending_tasks())
+    }
+
+    /// Include columns affected by a later section-status event. The owner
+    /// must already have observed all earlier events in these columns.
+    pub fn cover_chunk_halo<T>(
+        &mut self,
+        holders: &LoadingHolders,
+        dispatchers: &HolderTaskDispatchers<T>,
+        position: ChunkPos,
+    ) -> Result<()> {
+        self.validate(holders, dispatchers)?;
+        self.queue
+            .cover_chunk_halo(position)
+            .context("cannot extend light engine coverage")
+    }
+
+    /// Run one dispatched worker runnable. Its receipt completes after the
+    /// enqueue and any automatic 1,000-task update finish successfully. The
+    /// caller independently finishes the dispatcher's scheduling receipt.
+    pub fn run_task<T, F>(
+        &mut self,
+        holders: &mut LoadingHolders,
+        dispatchers: &mut HolderTaskDispatchers<T>,
+        task: DispatchedLightTask,
+        complete: &mut F,
+    ) -> Result<()>
+    where
+        F: for<'a> FnMut(&mut LoadingHolders, u64, LightQueueView<'a>) -> Result<()>,
+    {
+        self.validate(holders, dispatchers)?;
+        dispatchers.light.validate_task_receipt(task.receipt)?;
+        self.failed = true;
+        let mut guard = LightUpdateGuard {
+            holders,
+            succeeded: false,
+        };
+        let mut callback_error = None;
+        let mut callback = |id, view: LightQueueView<'_>| match complete(guard.holders, id, view) {
+            Ok(()) => Some(()),
+            Err(error) => {
+                callback_error = Some(error);
+                None
+            }
+        };
+        self.queue.submit(task.task, &mut callback).ok_or_else(|| {
+            callback_error.unwrap_or_else(|| anyhow::anyhow!("section light update failed"))
+        })?;
+        dispatchers.light.complete(task.receipt)?;
+        guard.succeeded = true;
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Drain at a boundary observed by the executor owner, not at an inferred
+    /// chunk or frame boundary. Callbacks run after the single storage update.
+    pub fn run_update<T, F>(
+        &mut self,
+        holders: &mut LoadingHolders,
+        dispatchers: &HolderTaskDispatchers<T>,
+        complete: &mut F,
+    ) -> Result<usize>
+    where
+        F: for<'a> FnMut(&mut LoadingHolders, u64, LightQueueView<'a>) -> Result<()>,
+    {
+        self.validate(holders, dispatchers)?;
+        self.failed = true;
+        let mut guard = LightUpdateGuard {
+            holders,
+            succeeded: false,
+        };
+        let mut callback_error = None;
+        let mut callback = |id, view: LightQueueView<'_>| match complete(guard.holders, id, view) {
+            Ok(()) => Some(()),
+            Err(error) => {
+                callback_error = Some(error);
+                None
+            }
+        };
+        let count = self.queue.run_update(&mut callback).ok_or_else(|| {
+            callback_error.unwrap_or_else(|| anyhow::anyhow!("section light update failed"))
+        })?;
+        guard.succeeded = true;
+        self.failed = false;
+        Ok(count)
     }
 }
 

@@ -107,6 +107,15 @@ impl ThreadedSectionLightQueue {
         !self.post_changes.is_empty()
     }
 
+    /// Extend coverage only for an engine whose earlier events were all
+    /// observed. This does not register sections or invent any saved data.
+    pub fn cover_chunk_halo(&mut self, position: ChunkPos) -> Option<()> {
+        if self.failed {
+            return None;
+        }
+        self.tracker.cover_chunk_halo(position)
+    }
+
     /// Deliver a task to the consecutive executor. The 1,000th task runs an
     /// update immediately, as Java does. A failed update poisons this queue;
     /// neither it nor its tracker may then be published.

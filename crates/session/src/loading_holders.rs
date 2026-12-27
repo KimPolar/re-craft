@@ -39,7 +39,7 @@ mod priority;
 #[path = "loading_status.rs"]
 mod status;
 use priority::HolderPrioritySink;
-pub use priority::HolderTaskDispatchers;
+pub use priority::{HolderLightExecutor, HolderTaskDispatchers};
 pub use status::HolderStatusDriver;
 use status::{HolderStatusTracking, TrackedHolderStatus};
 
@@ -1691,3 +1691,7 @@ mod status_tests;
 #[cfg(test)]
 #[path = "loading_priority_tests.rs"]
 mod priority_tests;
+
+#[cfg(test)]
+#[path = "loading_light_tests.rs"]
+mod light_tests;

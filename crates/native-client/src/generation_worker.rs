@@ -24,6 +24,10 @@ use crate::mesh_worker::MeshJob;
 
 pub(crate) mod initial_extension;
 
+#[cfg(test)]
+#[path = "generation_worker_cancel_tests.rs"]
+pub(crate) mod cancellation_tests;
+
 #[cfg(all(test, target_os = "windows"))]
 #[path = "../tests/java/generated_world_java.rs"]
 mod generated_world_java;
@@ -1325,6 +1329,7 @@ pub struct GenerationWorker {
     cancelled: Arc<AtomicBool>,
     progress: Arc<Mutex<GenerationProgress>>,
     result: Receiver<GenerationResult>,
+    cancelled_ready: Receiver<GenerationReady>,
 }
 
 enum GenerationTargets {
@@ -2876,16 +2881,26 @@ impl GenerationWorker {
         let worker_cancelled = Arc::clone(&cancelled);
         let worker_progress = Arc::clone(&progress);
         let (sender, result) = mpsc::channel();
+        let (cancelled_sender, cancelled_ready) = mpsc::channel();
         crate::generation_staging::spawn_with_payload(
             payload,
             move |payload| {
                 let outcome = match task(payload, &worker_cancelled, &worker_progress) {
-                    Ok(Some(ready)) if !worker_cancelled.load(Ordering::Relaxed) => {
-                        GenerationResult::Ready(ready)
+                    Ok(Some(ready)) if worker_cancelled.load(Ordering::Relaxed) => {
+                        // Preserve a fully completed generation if cancellation
+                        // raced with its final return. Consumers that do not
+                        // retry still observe the original Cancelled result.
+                        let _ = cancelled_sender.send(ready);
+                        GenerationResult::Cancelled
                     }
-                    Ok(_) => GenerationResult::Cancelled,
+                    Ok(Some(ready)) => GenerationResult::Ready(ready),
+                    Ok(None) => GenerationResult::Cancelled,
                     Err(error) => GenerationResult::Failed(error),
                 };
+                // A normally completed worker must close the optional-result
+                // channel before publishing its main result; otherwise a
+                // routine worker drop needs a second cleanup thread.
+                drop(cancelled_sender);
                 let phase = match &outcome {
                     GenerationResult::Ready(_) => GenerationPhase::Ready,
                     GenerationResult::Cancelled => GenerationPhase::Cancelled,
@@ -2906,6 +2921,7 @@ impl GenerationWorker {
             cancelled,
             progress,
             result,
+            cancelled_ready,
         })
     }
 
@@ -2925,6 +2941,12 @@ impl GenerationWorker {
                 anyhow::bail!("world generation worker stopped unexpectedly")
             }
         }
+    }
+
+    /// Take a completed result retained when cancellation reached the worker
+    /// after its task finished. Only available after observing Cancelled.
+    pub(crate) fn take_cancelled_ready(&self) -> Option<GenerationReady> {
+        self.cancelled_ready.try_recv().ok()
     }
 }
 
@@ -4690,6 +4712,7 @@ impl Drop for GenerationWorker {
     fn drop(&mut self) {
         self.cancel();
         crate::generation_staging::discard_receiver(&mut self.result);
+        crate::generation_staging::discard_receiver(&mut self.cancelled_ready);
     }
 }
 
@@ -4804,6 +4827,7 @@ mod tests {
                 player_spawn_search_resumptions: 0,
             })),
             result,
+            cancelled_ready: mpsc::channel().1,
         };
         let (dropped, dropped_rx) = mpsc::sync_channel(1);
         let thread = thread::spawn(move || {

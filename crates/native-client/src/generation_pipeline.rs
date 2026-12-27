@@ -160,7 +160,27 @@ pub struct InitialWorldPipeline {
     options: InitialWorldOptions,
     structures: bool,
     extension: Option<(BTreeSet<ChunkPos>, InitialExtensionResources)>,
+    completed_generation: Option<GenerationProgress>,
     cancelled: bool,
+}
+
+fn combined_generation_progress(
+    previous: Option<GenerationProgress>,
+    mut current: GenerationProgress,
+) -> GenerationProgress {
+    if let Some(previous) = previous {
+        current.completed_steps = previous
+            .completed_steps
+            .saturating_add(current.completed_steps);
+        current.last_step = current.last_step.or(previous.last_step);
+        current.spawn_search_resumptions = previous
+            .spawn_search_resumptions
+            .saturating_add(current.spawn_search_resumptions);
+        current.player_spawn_search_resumptions = previous
+            .player_spawn_search_resumptions
+            .saturating_add(current.player_spawn_search_resumptions);
+    }
+    current
 }
 
 impl InitialWorldPipeline {
@@ -211,6 +231,7 @@ impl InitialWorldPipeline {
             options,
             structures,
             extension,
+            completed_generation: None,
             cancelled: false,
         })
     }
@@ -227,7 +248,9 @@ impl InitialWorldPipeline {
 
     pub fn progress(&self) -> InitialWorldProgress {
         match &self.state {
-            State::Generating(worker) => InitialWorldProgress::Generating(worker.progress()),
+            State::Generating(worker) => InitialWorldProgress::Generating(
+                combined_generation_progress(self.completed_generation, worker.progress()),
+            ),
             State::Staging(worker) => InitialWorldProgress::Staging(worker.progress()),
             State::Finished => InitialWorldProgress::Finished,
         }
@@ -296,6 +319,10 @@ impl InitialWorldPipeline {
             State::Generating(worker) => match worker.try_result() {
                 Ok(None) => None,
                 Ok(Some(GenerationResult::Ready(generation))) if !self.cancelled => {
+                    self.completed_generation = Some(combined_generation_progress(
+                        self.completed_generation,
+                        worker.progress(),
+                    ));
                     match self.start_remaining_work(generation, self.options.staging_parent.clone())
                     {
                         Ok(()) => None,
@@ -309,14 +336,23 @@ impl InitialWorldPipeline {
                     }
                 }
                 Ok(Some(GenerationResult::Ready(generation))) => {
+                    self.completed_generation = Some(combined_generation_progress(
+                        self.completed_generation,
+                        worker.progress(),
+                    ));
                     self.state = State::Finished;
                     Some(InitialWorldResult::Cancelled {
                         generation: Some(generation),
                     })
                 }
                 Ok(Some(GenerationResult::Cancelled)) => {
+                    let generation = worker.take_cancelled_ready();
+                    self.completed_generation = Some(combined_generation_progress(
+                        self.completed_generation,
+                        worker.progress(),
+                    ));
                     self.state = State::Finished;
-                    Some(InitialWorldResult::Cancelled { generation: None })
+                    Some(InitialWorldResult::Cancelled { generation })
                 }
                 Ok(Some(GenerationResult::Failed(error))) | Err(error) => {
                     self.state = State::Finished;
@@ -388,7 +424,18 @@ mod tests {
         let started = Instant::now();
         let deadline = started + Duration::from_secs(900);
         let mut next_report = started + Duration::from_secs(30);
+        let mut previous_steps = 0;
+        let mut previous_spawn_searches = 0;
+        let mut previous_player_searches = 0;
         loop {
+            if let InitialWorldProgress::Generating(progress) = pipeline.progress() {
+                assert!(progress.completed_steps >= previous_steps);
+                assert!(progress.spawn_search_resumptions >= previous_spawn_searches);
+                assert!(progress.player_spawn_search_resumptions >= previous_player_searches);
+                previous_steps = progress.completed_steps;
+                previous_spawn_searches = progress.spawn_search_resumptions;
+                previous_player_searches = progress.player_spawn_search_resumptions;
+            }
             if let Some(result) = pipeline.poll() {
                 return result;
             }
@@ -404,6 +451,105 @@ mod tests {
             assert!(now < deadline, "initial world pipeline timed out");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn generation_progress_accumulates_across_worker_replacements() {
+        use crate::generation_worker::GenerationPhase;
+        use native_session::worldgen::schedule::GenerationStage;
+        let previous = GenerationProgress {
+            phase: GenerationPhase::Ready,
+            completed_steps: 2_979,
+            last_step: Some((ChunkPos { x: 32, z: 27 }, GenerationStage::Light)),
+            spawn_search_resumptions: 2,
+            player_spawn_search_resumptions: 11,
+        };
+        let next = GenerationProgress {
+            phase: GenerationPhase::Generating,
+            completed_steps: 532,
+            last_step: Some((ChunkPos { x: 20, z: 23 }, GenerationStage::Biomes)),
+            spawn_search_resumptions: 1,
+            player_spawn_search_resumptions: 3,
+        };
+        let progress = combined_generation_progress(Some(previous), next);
+        assert_eq!(progress.phase, GenerationPhase::Generating);
+        assert_eq!(progress.completed_steps, 3_511);
+        assert_eq!(progress.last_step, next.last_step);
+        assert_eq!(progress.spawn_search_resumptions, 3);
+        assert_eq!(progress.player_spawn_search_resumptions, 14);
+
+        let planning = GenerationProgress {
+            phase: GenerationPhase::Planning,
+            completed_steps: 0,
+            last_step: None,
+            spawn_search_resumptions: 0,
+            player_spawn_search_resumptions: 0,
+        };
+        let retried = combined_generation_progress(Some(progress), planning);
+        assert_eq!(retried.phase, GenerationPhase::Planning);
+        assert_eq!(retried.completed_steps, 3_511);
+        assert_eq!(retried.last_step, next.last_step);
+        assert_eq!(retried.player_spawn_search_resumptions, 14);
+    }
+
+    #[test]
+    fn late_cancel_returns_completed_generation_to_the_pipeline() -> Result<()> {
+        let (worker, original_world) =
+            crate::generation_worker::cancellation_tests::completed_during_cancellation()?;
+        let parent = tempfile::tempdir()?;
+        let mut pipeline = InitialWorldPipeline {
+            state: State::Generating(worker),
+            options: options(parent.path().to_path_buf()),
+            structures: false,
+            extension: None,
+            completed_generation: None,
+            cancelled: true,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let generation = loop {
+            match pipeline.poll() {
+                Some(InitialWorldResult::Cancelled {
+                    generation: Some(generation),
+                }) => break generation,
+                Some(_) => anyhow::bail!("completed generation was not returned"),
+                None => {}
+            }
+            ensure!(Instant::now() < deadline, "pipeline cancellation timed out");
+            std::thread::yield_now();
+        };
+        assert!(std::sync::Arc::ptr_eq(
+            &generation.mesh.world,
+            &original_world
+        ));
+        assert_eq!(generation.mesh.revision, 7);
+        assert_eq!(pipeline.completed_generation.unwrap().completed_steps, 1);
+        assert!(matches!(
+            pipeline.progress(),
+            InitialWorldProgress::Finished
+        ));
+        assert!(pipeline.poll().is_none());
+
+        pipeline
+            .retry_staging(generation, parent.path().to_path_buf())
+            .map_err(|failure| failure.error)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let retried = loop {
+            match pipeline.poll() {
+                Some(InitialWorldResult::Failed {
+                    generation: Some(generation),
+                    ..
+                }) => break generation,
+                Some(_) => anyhow::bail!("staging did not return its incomplete input"),
+                None => {}
+            }
+            ensure!(Instant::now() < deadline, "staging retry timed out");
+            std::thread::yield_now();
+        };
+        assert!(std::sync::Arc::ptr_eq(
+            &retried.mesh.world,
+            &original_world
+        ));
+        Ok(())
     }
 
     fn copy_staged_tree(source: &std::path::Path, destination: &std::path::Path) -> Result<()> {

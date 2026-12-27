@@ -6388,26 +6388,14 @@ impl LoadedSession {
         dispatchers: &crate::loading_holders::HolderTaskDispatchers<T>,
         executor: &crate::loading_holders::HolderLightExecutor,
     ) -> Result<FrozenPartialSave, FreezePartialSaveError> {
-        let proofs = match worker.capture_unchanged_holder_lights(holders, &self, dispatchers, executor) {
-            Ok(proofs) => proofs,
-            Err(error) => {
-                return Err(FreezePartialSaveError {
-                    session: Box::new(self),
-                    error,
-                });
-            }
-        };
-        if proofs.len() != self.unverified_holder_light.len()
-            || proofs
-                .keys()
-                .any(|position| !self.unverified_holder_light.contains(position))
-        {
+        if let Err(error) = self.prepare_unchanged_saved_holder_light(
+            worker, holders, dispatchers, executor,
+        ) {
             return Err(FreezePartialSaveError {
                 session: Box::new(self),
-                error: anyhow::anyhow!("saved light proof does not cover the session"),
+                error,
             });
         }
-        self.verified_unchanged_holder_light = proofs;
         match self.freeze_partial_save() {
             Ok(frozen) => Ok(frozen),
             Err(mut failure) => {
@@ -6415,6 +6403,32 @@ impl LoadedSession {
                 Err(failure)
             }
         }
+    }
+
+    /// Prepare the expensive light proof while an owner keeps the session and
+    /// every holder-light component exclusively unavailable to live play.
+    pub(crate) fn prepare_unchanged_saved_holder_light<T>(
+        &mut self,
+        worker: &crate::saved_generation_worker::SavedGenerationWorker,
+        holders: &crate::loading_holders::LoadingHolders,
+        dispatchers: &crate::loading_holders::HolderTaskDispatchers<T>,
+        executor: &crate::loading_holders::HolderLightExecutor,
+    ) -> anyhow::Result<()> {
+        self.verified_unchanged_holder_light.clear();
+        let proofs = worker.capture_unchanged_holder_lights(holders, self, dispatchers, executor)?;
+        anyhow::ensure!(
+            proofs.len() == self.unverified_holder_light.len()
+                && proofs
+                    .keys()
+                    .all(|position| self.unverified_holder_light.contains(position)),
+            "saved light proof does not cover the session"
+        );
+        self.verified_unchanged_holder_light = proofs;
+        Ok(())
+    }
+
+    pub(crate) fn clear_prepared_unchanged_holder_light(&mut self) {
+        self.verified_unchanged_holder_light.clear();
     }
 
     /// Freeze a tick-boundary session while collecting partial save inputs.

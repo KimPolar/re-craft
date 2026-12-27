@@ -1389,6 +1389,184 @@ fn unchanged_saved_chunk_light_for_test() -> Result<LightFixture> {
     anyhow::bail!("saved light did not reach an unchanged fixture")
 }
 
+fn holder_light_save_inputs(
+    mut test: LightFixture,
+) -> Result<(
+    Fixture,
+    crate::holder_light_save::HolderLightSaveInputs<GenerationRequest>,
+)> {
+    let replacement = make_session(World::new("minecraft:overworld"), &test.fixture.guard)?;
+    let session = std::mem::replace(&mut test.fixture.session, replacement);
+    Ok((
+        test.fixture,
+        crate::holder_light_save::HolderLightSaveInputs::new(
+            session,
+            test.worker,
+            test.holders,
+            test.dispatchers,
+            test.executor,
+        ),
+    ))
+}
+
+fn wait_holder_light_save(
+    mut worker: crate::holder_light_save::HolderLightSaveWorker<GenerationRequest>,
+) -> Result<crate::holder_light_save::HolderLightSavePoll<GenerationRequest>> {
+    use crate::holder_light_save::HolderLightSavePoll;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match worker.poll() {
+            HolderLightSavePoll::Pending(next) => {
+                ensure!(Instant::now() < deadline, "holder light save timed out");
+                worker = next;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            ready => return Ok(ready),
+        }
+    }
+}
+
+#[test]
+fn holder_light_save_prepares_off_thread_and_freezes_the_same_session() -> Result<()> {
+    use crate::holder_light_save::{HolderLightSavePoll, HolderLightSaveWorker};
+    let test = unchanged_saved_chunk_light_for_test()?;
+    let identity = Arc::clone(test.fixture.session.generation_session_identity());
+    let (_fixture, inputs) = holder_light_save_inputs(test)?;
+    let worker = HolderLightSaveWorker::start(inputs).map_err(|error| error.into_parts().1)?;
+    let prepared = match wait_holder_light_save(worker)? {
+        HolderLightSavePoll::Prepared(prepared) => prepared,
+        HolderLightSavePoll::Failed(error) => return Err(error.into_parts().1),
+        _ => anyhow::bail!("holder light save was not prepared"),
+    };
+    let (frozen, resources) = prepared.freeze().map_err(|error| error.into_parts().1)?;
+    assert!(Arc::ptr_eq(
+        frozen.session().generation_session_identity(),
+        &identity
+    ));
+    frozen.session().validate_holder_light_for_save()?;
+    let session = frozen.resume();
+    assert!(session.validate_holder_light_for_save().is_err());
+    let (worker, holders, dispatchers, executor) = resources.into_parts();
+    worker.validate_saved_light_routing(&holders, &session, &dispatchers, &executor)?;
+    Ok(())
+}
+
+#[test]
+fn holder_light_save_cancel_waits_for_proof_and_restores_inputs() -> Result<()> {
+    use crate::holder_light_save::{HolderLightSavePoll, HolderLightSaveWorker};
+    let test = unchanged_saved_chunk_light_for_test()?;
+    let identity = Arc::clone(test.fixture.session.generation_session_identity());
+    let (_fixture, inputs) = holder_light_save_inputs(test)?;
+    let (entered_send, entered) = std::sync::mpsc::sync_channel(1);
+    let (release, released) = std::sync::mpsc::sync_channel(1);
+    let worker = HolderLightSaveWorker::start_with_test_hook(inputs, move || {
+        entered_send.send(()).unwrap();
+        released.recv().unwrap();
+    })
+    .map_err(|error| error.into_parts().1)?;
+    entered.recv_timeout(Duration::from_secs(20))?;
+    worker.cancel();
+    let (poll_send, polled) = std::sync::mpsc::sync_channel(1);
+    let poll_thread = std::thread::spawn(move || poll_send.send(worker.poll()));
+    let pending = polled.recv_timeout(Duration::from_secs(2));
+    release.send(())?;
+    poll_thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("poll panicked"))?
+        .map_err(|_| anyhow::anyhow!("poll receiver stopped"))?;
+    let worker = match pending.context("poll waited for the proof worker")? {
+        HolderLightSavePoll::Pending(worker) => worker,
+        _ => anyhow::bail!("worker finished before release"),
+    };
+    let inputs = match wait_holder_light_save(worker)? {
+        HolderLightSavePoll::Cancelled(inputs) => inputs,
+        HolderLightSavePoll::Failed(error) => return Err(error.into_parts().1),
+        _ => anyhow::bail!("holder light save was not cancelled"),
+    };
+    let (session, worker, holders, dispatchers, executor) = inputs.into_parts();
+    assert!(Arc::ptr_eq(
+        session.generation_session_identity(),
+        &identity
+    ));
+    assert!(session.validate_holder_light_for_save().is_err());
+    worker.validate_saved_light_routing(&holders, &session, &dispatchers, &executor)?;
+    Ok(())
+}
+
+#[test]
+fn holder_light_save_recovers_after_worker_panic() -> Result<()> {
+    use crate::holder_light_save::{HolderLightSavePoll, HolderLightSaveWorker};
+    let test = unchanged_saved_chunk_light_for_test()?;
+    let identity = Arc::clone(test.fixture.session.generation_session_identity());
+    let (_fixture, inputs) = holder_light_save_inputs(test)?;
+    let worker = HolderLightSaveWorker::start_with_test_hook(inputs, || panic!("test panic"))
+        .map_err(|error| error.into_parts().1)?;
+    let error = match wait_holder_light_save(worker)? {
+        HolderLightSavePoll::Failed(error) => error,
+        _ => anyhow::bail!("worker panic was not reported"),
+    };
+    let (inputs, error) = error.into_parts();
+    assert!(format!("{error:#}").contains("stopped unexpectedly"));
+    let (session, worker, holders, dispatchers, executor) = inputs.into_parts();
+    assert!(Arc::ptr_eq(
+        session.generation_session_identity(),
+        &identity
+    ));
+    assert!(session.validate_holder_light_for_save().is_err());
+    worker.validate_saved_light_routing(&holders, &session, &dispatchers, &executor)?;
+    Ok(())
+}
+
+#[test]
+fn holder_light_save_rejects_world_changes_before_freezing() -> Result<()> {
+    use crate::holder_light_save::{HolderLightSavePoll, HolderLightSaveWorker};
+    let test = unchanged_saved_chunk_light_for_test()?;
+    let identity = Arc::clone(test.fixture.session.generation_session_identity());
+    let (fixture, inputs) = holder_light_save_inputs(test)?;
+    let worker = HolderLightSaveWorker::start(inputs).map_err(|error| error.into_parts().1)?;
+    let prepared = match wait_holder_light_save(worker)? {
+        HolderLightSavePoll::Prepared(prepared) => prepared,
+        HolderLightSavePoll::Failed(error) => return Err(error.into_parts().1),
+        _ => anyhow::bail!("holder light save was not prepared"),
+    };
+    drop(fixture.guard.acquire_write()?);
+    let error = match prepared.freeze() {
+        Ok(_) => anyhow::bail!("stale holder light was frozen"),
+        Err(error) => error,
+    };
+    let (inputs, _) = error.into_parts();
+    let (session, _, _, _, _) = inputs.into_parts();
+    assert!(Arc::ptr_eq(
+        session.generation_session_identity(),
+        &identity
+    ));
+    assert!(session.validate_holder_light_for_save().is_err());
+    Ok(())
+}
+
+#[test]
+fn holder_light_save_returns_inputs_when_the_proof_fails() -> Result<()> {
+    use crate::holder_light_save::{HolderLightSavePoll, HolderLightSaveWorker};
+    let test = unchanged_saved_chunk_light_for_test()?;
+    let identity = Arc::clone(test.fixture.session.generation_session_identity());
+    let (fixture, inputs) = holder_light_save_inputs(test)?;
+    drop(fixture.guard.acquire_write()?);
+    let worker = HolderLightSaveWorker::start(inputs).map_err(|error| error.into_parts().1)?;
+    let failure = match wait_holder_light_save(worker)? {
+        HolderLightSavePoll::Failed(error) => error,
+        _ => anyhow::bail!("stale world unexpectedly passed the proof"),
+    };
+    let (inputs, error) = failure.into_parts();
+    assert!(format!("{error:#}").contains("changed"));
+    let (session, _, _, _, _) = inputs.into_parts();
+    assert!(Arc::ptr_eq(
+        session.generation_session_identity(),
+        &identity
+    ));
+    assert!(session.validate_holder_light_for_save().is_err());
+    Ok(())
+}
+
 #[test]
 fn unchanged_holder_light_can_freeze_and_resume_without_reusing_proof() -> Result<()> {
     let mut test = unchanged_saved_chunk_light_for_test()?;

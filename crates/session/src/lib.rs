@@ -41,6 +41,7 @@ pub mod full_generation;
 mod gameplay_keys;
 pub mod generation_task;
 mod honey;
+pub mod holder_light_save;
 pub use equipment_attributes::ArmorValues;
 pub mod crop;
 pub mod equippable;

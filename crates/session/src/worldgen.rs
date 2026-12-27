@@ -7256,6 +7256,34 @@ mod tests {
         assert_eq!(original.light(8, 8, 8, false), None);
         assert_eq!(before_view.light(8, 8, 8, false), Some(0));
         assert_eq!(before.block_light([8, 8, 8]), Some(0));
+        let expanded_view = batch.lit_snapshot([center, east]).unwrap();
+        assert!(Arc::ptr_eq(
+            &before_view.chunks[&center],
+            &expanded_view.chunks[&center]
+        ));
+        assert!(!Arc::ptr_eq(
+            &original.chunks[&east],
+            &expanded_view.chunks[&east]
+        ));
+        let east_light = batch.light_snapshot([east]).unwrap();
+        assert_eq!(
+            expanded_view.light(24, 8, 8, false),
+            east_light.block_light([24, 8, 8])
+        );
+        assert_eq!(
+            expanded_view.light(24, 8, 8, true),
+            east_light.sky_light([24, 8, 8])
+        );
+        let reduced_view = batch.lit_snapshot([east]).unwrap();
+        assert!(Arc::ptr_eq(
+            &original.chunks[&center],
+            &reduced_view.chunks[&center]
+        ));
+        assert!(Arc::ptr_eq(
+            &expanded_view.chunks[&east],
+            &reduced_view.chunks[&east]
+        ));
+        assert_eq!(before_view.light(8, 8, 8, false), Some(0));
         batch.request_light(center).unwrap();
         assert_eq!(
             batch.step(&mut data, &mut classify, &mut resolve).unwrap(),

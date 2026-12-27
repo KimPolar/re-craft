@@ -17,6 +17,7 @@ use std::{
 mod dispatcher;
 mod queued;
 mod threaded;
+mod world_patch;
 pub use dispatcher::{
     ChunkDispatchStep, ChunkPriorityLevels, ChunkTaskDispatcher, ChunkTaskPriority,
     DispatchedChunkTask, DispatchedLightTask, LightDispatchError, LightDispatchStep, LightPriority,
@@ -27,6 +28,7 @@ pub use threaded::{
     DeferredLightId, DeferredLightInitialization, LightCheckInputs, LightQueueHooks, LightQueueTask,
     LightQueueView, THREADED_LIGHT_BATCH_SIZE, ThreadedSectionLightQueue,
 };
+pub use world_patch::{DisabledLightChannels, WorldLightPatch};
 
 /// Nibble-packed visible layers indexed by absolute section Y.
 pub type VisibleLayers = BTreeMap<i32, Arc<[u8; LIGHT_BYTES]>>;

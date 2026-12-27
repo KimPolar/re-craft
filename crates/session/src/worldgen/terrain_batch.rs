@@ -2825,7 +2825,7 @@ impl FreshTerrainBatch {
         &mut self,
         covered: impl IntoIterator<Item = ChunkPos>,
     ) -> Result<Arc<World>> {
-        use native_world::loaded::Section;
+        use native_world::generation_light::{DisabledLightChannels, WorldLightPatch};
         let covered: BTreeSet<_> = covered.into_iter().collect();
         ensure!(
             !self.failed,
@@ -2842,7 +2842,7 @@ impl FreshTerrainBatch {
             .min_y
             .checked_add(self.generator.height)
             .context("light height overflow")?;
-        native_world::block_light::LightBounds::new(self.generator.min_y, max_y)
+        let bounds = native_world::block_light::LightBounds::new(self.generator.min_y, max_y)
             .context("unsupported light bounds")?;
         let first = self.generator.min_y.div_euclid(16);
         let end = max_y.div_euclid(16);
@@ -2864,32 +2864,37 @@ impl FreshTerrainBatch {
                 ensure!(section.blocks.is_some(), "render block data is missing");
             }
         }
-        let light = self.light_snapshot(covered.iter().copied())?;
+        let added: BTreeSet<_> = self.lit_cache.as_ref().map_or_else(
+            || covered.clone(),
+            |(cached, _)| covered.difference(cached).copied().collect(),
+        );
+        let light = self.light_snapshot(added.iter().copied())?;
+        ensure!(
+            added.iter().all(|position| light.column(*position).is_some())
+                && light.covered_chunks().all(|position| added.contains(&position)),
+            "render light columns differ from the selection"
+        );
         if covered.is_empty() {
             return Ok(terrain.snapshot());
         }
-        let mut world = (*terrain.world).clone();
-        for &pos in &covered {
-            let chunk = Arc::make_mut(world.chunks.get_mut(&pos).expect("chunk was validated"));
-            for sy in first - 1..end + 1 {
-                let key =
-                    i8::try_from(sy).context("render light section outside supported range")?;
-                let (block, sky) = light
-                    .expanded_section(pos, sy)
-                    .context("render light column not captured")?;
-                let section = chunk.sections.entry(key).or_insert_with(|| {
-                    Arc::new(Section {
-                        blocks: None,
-                        biomes: None,
-                        block_light: None,
-                        sky_light: None,
-                    })
-                });
-                let section = Arc::make_mut(section);
-                section.block_light = Some(block);
-                section.sky_light = Some(sky);
+        let mut world = self.lit_cache.as_ref().map_or_else(
+            || (*terrain.world).clone(),
+            |(_, cached)| (**cached).clone(),
+        );
+        if let Some((cached, _)) = &self.lit_cache {
+            for position in cached.difference(&covered) {
+                let original = terrain
+                    .world
+                    .chunks
+                    .get(position)
+                    .context("previous render chunk is missing")?;
+                world.chunks.insert(*position, Arc::clone(original));
             }
         }
+        WorldLightPatch::prepare(&world, None, &light, bounds, DisabledLightChannels::Zero)
+            .context("render light revision is incomplete")?
+            .apply(&mut world)
+            .context("render light source changed")?;
         let world = Arc::new(world);
         self.lit_cache = Some((covered, Arc::clone(&world)));
         Ok(world)

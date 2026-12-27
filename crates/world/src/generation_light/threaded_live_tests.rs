@@ -1,7 +1,7 @@
 use crate::{
     generation_light::{
-        LightCheckInputs, LightQueueHooks, LightQueueTask, LightQueueView,
-        ThreadedSectionLightQueue,
+        DisabledLightChannels, LightCheckInputs, LightQueueHooks, LightQueueTask, LightQueueView,
+        ThreadedSectionLightQueue, WorldLightPatch,
     },
     loaded::{BLOCK_COUNT, BlockStateId, Chunk, Section},
 };
@@ -323,6 +323,38 @@ fn threaded_world(has_sky: bool, light_correct: bool) -> ThreadedWorld {
     }
 }
 
+fn assert_world_patch_matches_visible(
+    world: &World,
+    snapshot: &VisibleLightSnapshot,
+    bounds: LightBounds,
+) {
+    let mut projected = world.clone();
+    WorldLightPatch::prepare(
+        &projected,
+        None,
+        snapshot,
+        bounds,
+        DisabledLightChannels::Zero,
+    )
+    .unwrap()
+    .apply(&mut projected)
+    .unwrap();
+    for x in [-1, 0, 8, 15, 16] {
+        for z in [0, 8, 15] {
+            for y in [-1, 0, 15, 16, 31, 32] {
+                assert_eq!(
+                    projected.light(x, y, z, false),
+                    snapshot.block_light([x, y, z])
+                );
+                assert_eq!(
+                    projected.light(x, y, z, true),
+                    snapshot.sky_light([x, y, z])
+                );
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
 fn deferred_chunk_lighting_matches_installed_java() {
@@ -441,6 +473,11 @@ fn deferred_chunk_lighting_matches_installed_java() {
                     Some(format!("S|post|{}|{}", hooks.correct, hooks.post_done).as_str())
                 );
                 compare_capture(&mut lines, "post", queue.view().unwrap().tracker());
+                assert_world_patch_matches_visible(
+                    &world,
+                    queue.view().unwrap().snapshot(),
+                    bounds,
+                );
                 if post_first {
                     assert!(!hooks.pre_done);
                     queue
@@ -452,6 +489,11 @@ fn deferred_chunk_lighting_matches_installed_java() {
                         Some(format!("S|pre|{}|{}", hooks.correct, hooks.post_done).as_str())
                     );
                     compare_capture(&mut lines, "late-pre", queue.view().unwrap().tracker());
+                    assert_world_patch_matches_visible(
+                        &world,
+                        queue.view().unwrap().snapshot(),
+                        bounds,
+                    );
                 }
                 assert!(hooks.pre_done && hooks.post_done && hooks.correct);
                 assert_eq!(states.len(), if post_first { 3 } else { 2 });

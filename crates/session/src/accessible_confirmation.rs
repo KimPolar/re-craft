@@ -373,6 +373,10 @@ impl AccessibleConfirmationLinks {
     pub fn pending_len(&self) -> usize {
         self.by_listener.len()
     }
+
+    pub(crate) fn contains_listener(&self, listener: AccessibleListenerId) -> bool {
+        self.by_listener.contains_key(&listener)
+    }
 }
 
 /// A FULL, block-ticking, or entity-ticking status callback already removed

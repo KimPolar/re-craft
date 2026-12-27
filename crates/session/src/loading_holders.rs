@@ -34,11 +34,17 @@ use crate::{
     worldgen::schedule::GenerationStage,
 };
 
+#[path = "loading_status.rs"]
+mod status;
+pub use status::HolderStatusDriver;
+use status::{HolderStatusTracking, TrackedHolderStatus};
+
 struct Holder {
     identity: HolderIdentity,
     level: u8,
     // ChunkMap's visible map retains the same holder when its ticket changes.
     visible_level: Arc<AtomicU8>,
+    status: Option<Box<TrackedHolderStatus>>,
     generation: FullGenerationHolder,
     saved_full_source: Option<SavedFullSource>,
     block: TickingHolder,
@@ -329,6 +335,7 @@ pub struct LoadingHolders {
     full_ids: FullFutureIds,
     preparations: TickingPreparations,
     links: EntityLoadingLinks,
+    status_tracking: Option<HolderStatusTracking>,
     requests: VecDeque<GenerationRequest>,
     /// Pending holder futures can be shared by different generation tasks.
     /// Each subscriber retains its task neighborhood until that future ends.
@@ -365,6 +372,7 @@ impl LoadingHolders {
             full_ids: FullFutureIds::default(),
             preparations,
             links,
+            status_tracking: None,
             requests: VecDeque::new(),
             generation_waits: BTreeMap::new(),
             retired_generation_tasks: BTreeSet::new(),
@@ -935,7 +943,8 @@ impl LoadingHolders {
             .retain(|id, _| !matches!(self.preparations.retire(*id), Ok(true) | Ok(false)));
         self.retired_entities
             .retain(|id, _| !matches!(self.preparations.retire_entity(*id), Ok(true) | Ok(false)));
-        if before != self.retired_blocks.len() + self.retired_entities.len() {
+        let status_reaped = self.reap_retired_accessible();
+        if status_reaped || before != self.retired_blocks.len() + self.retired_entities.len() {
             self.preparations.prune_unused_generation_futures();
             self.required_full_dirty = true;
         }
@@ -944,6 +953,7 @@ impl LoadingHolders {
     /// Forget a holder only after the world owner has finished its actual
     /// unload/save and all older callbacks and generation tasks have drained.
     pub fn retire_unloaded_holder(&mut self, position: ChunkPos) -> Result<bool> {
+        self.check_status_tracking()?;
         self.reap_retired();
         let Some(holder) = self.holders.get(&position) else {
             return Ok(false);
@@ -963,8 +973,13 @@ impl LoadingHolders {
                     .is_none()
                 && holder.block.current_request().is_none()
                 && holder.entity.current_request().is_none()
+                && holder
+                    .status
+                    .as_ref()
+                    .is_none_or(|status| status.is_inaccessible())
                 && !self.retired_blocks.values().any(|&pos| pos == position)
                 && !self.retired_entities.values().any(|&pos| pos == position)
+                && !self.has_retired_accessible_at(position)
                 && !self.links.has_pending_at(position),
             "loading holder still has active work"
         );
@@ -1163,10 +1178,13 @@ impl LoadingHolders {
         position: ChunkPos,
         stage: GenerationStage,
     ) -> Result<Option<GenerationFuture>> {
+        self.check_status_tracking()?;
         let Some(holder) = self.holders.get(&position) else {
             return Ok(None);
         };
-        if stage != GenerationStage::Full && holder.generation.allows(stage) {
+        if (stage != GenerationStage::Full || self.status_tracking.is_some())
+            && holder.generation.allows(stage)
+        {
             self.enable_staged_generation(position)?;
         }
         let Some(holder) = self.holders.get_mut(&position) else {
@@ -1188,6 +1206,7 @@ impl LoadingHolders {
     /// Prepare the accessible future from these holders' actual stage slots.
     /// Stage work and holder visibility still need their real session owners.
     pub fn start_accessible(&mut self, id: AccessibleRequestId, center: ChunkPos) -> Result<()> {
+        self.check_status_tracking()?;
         ensure!(
             self.preparations.accessible_state(id).is_none(),
             "accessible request identity is already registered"
@@ -1530,6 +1549,7 @@ impl DistanceUpdateDriver for LoadingHolders {
     }
 
     fn schedule(&mut self, change: LoadingLevelChange) -> Result<Option<HolderIdentity>> {
+        self.check_status_tracking()?;
         self.ticking_ready_dirty = true;
         if let Some(holder) = self.holders.get_mut(&change.position) {
             if holder.level == change.level {
@@ -1557,12 +1577,14 @@ impl DistanceUpdateDriver for LoadingHolders {
             identity_hash: (id ^ (id >> 32)) as u32,
         };
         let level = i32::from(change.level);
+        let status = self.status_tracking.as_ref().map(|_| Box::default());
         self.holders.insert(
             change.position,
             Holder {
                 identity,
                 level: change.level,
                 visible_level: Arc::new(AtomicU8::new(change.level)),
+                status,
                 generation: FullGenerationHolder::default(),
                 saved_full_source: None,
                 block: TickingHolder::new(change.position, level, &self.preparations),
@@ -1580,6 +1602,7 @@ impl DistanceUpdateDriver for LoadingHolders {
     }
 
     fn update_highest_allowed_status(&mut self, identity: HolderIdentity) -> Result<()> {
+        self.check_status_tracking()?;
         let position = self.position(identity)?;
         self.required_full_dirty = true;
         self.ticking_ready_dirty = true;
@@ -1613,67 +1636,19 @@ impl DistanceUpdateDriver for LoadingHolders {
 
     fn update_futures(&mut self, identity: HolderIdentity) -> Result<()> {
         let position = self.position(identity)?;
+        ensure!(
+            self.status_tracking.is_none(),
+            "status-tracked holders require a synchronous status driver"
+        );
         self.required_full_dirty = true;
         self.ticking_ready_dirty = true;
-        let block_needed = self.holders[&position].block.needs_new_ticking_request();
-        let block_futures = if block_needed {
-            self.full_futures(ticking_dependencies(position))?
-        } else {
-            BTreeMap::new()
-        };
-        let block_id = if block_needed {
-            let id = self.next_block;
-            self.next_block = self
-                .next_block
-                .checked_add(1)
-                .context("block request exhausted")?;
-            Some(TickingRequestId(id))
-        } else {
-            None
-        };
-        let block_transition = self
-            .holders
-            .get_mut(&position)
-            .expect("scheduled holder")
-            .block
-            .update(&mut self.preparations, block_id, |neighbor| {
-                block_futures.get(&neighbor).copied()
-            })?;
-        if let TickingHolderTransition::Demoted { previous, .. } = block_transition {
-            self.retired_blocks.insert(previous, position);
-        }
-
-        let entity_needed = self.holders[&position].entity.needs_new_entity_request();
-        let entity_futures = if entity_needed {
-            self.full_futures(entity_ticking_dependencies(position))?
-        } else {
-            BTreeMap::new()
-        };
-        let entity_id = if entity_needed {
-            let id = self.next_entity;
-            self.next_entity = self
-                .next_entity
-                .checked_add(1)
-                .context("entity request exhausted")?;
-            Some(EntityRequestId(id))
-        } else {
-            None
-        };
-        let entity_transition = self
-            .holders
-            .get_mut(&position)
-            .expect("scheduled holder")
-            .entity
-            .update(&mut self.preparations, entity_id, |neighbor| {
-                entity_futures.get(&neighbor).copied()
-            })?;
-        if let EntityTickingTransition::Demoted { previous, .. } = entity_transition {
-            self.retired_entities.insert(previous, position);
-        }
+        self.update_block_future(position)?;
+        self.update_entity_future(position)?;
         Ok(())
     }
 
     fn register_player_loading_release(&mut self, token: PlayerLoadingRelease) -> Result<()> {
+        self.check_status_tracking()?;
         let holder = self
             .holders
             .get(&token.position())
@@ -1694,3 +1669,7 @@ mod stage_tests;
 #[cfg(test)]
 #[path = "visible_holders_tests.rs"]
 mod visible_tests;
+
+#[cfg(test)]
+#[path = "loading_status_tests.rs"]
+mod status_tests;

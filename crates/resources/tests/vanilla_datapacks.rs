@@ -304,6 +304,24 @@ fn pack_selection_and_resources_match_vanilla() {
         let mut stack = ResourceStack::open(&game).unwrap();
         let warnings = stack.configure_world_data(&world, settings).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
+        if index == 0 {
+            let before = stack
+                .selected_data_pack_ids()
+                .unwrap()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert!(
+                stack
+                    .configure_snapshot_data_with_checkpoint(
+                        Arc::clone(&imported),
+                        settings,
+                        || anyhow::bail!("cancelled"),
+                    )
+                    .is_err()
+            );
+            assert_eq!(stack.selected_data_pack_ids().unwrap(), before);
+        }
         let mut captured = ResourceStack::open(&game).unwrap();
         let warnings = captured
             .configure_snapshot_data(Arc::clone(&imported), settings)

@@ -148,6 +148,11 @@ impl DataPackSnapshot {
         self.verify_with(&mut || Ok(()))
     }
 
+    /// Verify a snapshot while allowing a background caller to cancel I/O.
+    pub fn verify_with_checkpoint(&self, mut checkpoint: impl FnMut() -> Result<()>) -> Result<()> {
+        self.verify_with(&mut checkpoint)
+    }
+
     fn verify_with(&self, checkpoint: &mut impl FnMut() -> Result<()>) -> Result<()> {
         checkpoint()?;
         let root = self.directory.path().join("datapacks");
@@ -646,6 +651,28 @@ mod tests {
             fs::read(retry.path().join("datapacks/large.zip")).unwrap(),
             bytes
         );
+    }
+
+    #[test]
+    fn verifying_a_snapshot_can_stop_mid_file_and_be_retried() {
+        let source = tempfile::tempdir().unwrap();
+        fs::create_dir(source.path().join("datapacks")).unwrap();
+        fs::write(
+            source.path().join("datapacks/large.zip"),
+            vec![42; 256 * 1024],
+        )
+        .unwrap();
+        let snapshot = DataPackSnapshot::capture(source.path()).unwrap();
+        let mut checkpoints = 0;
+        let error = snapshot
+            .verify_with_checkpoint(|| {
+                checkpoints += 1;
+                anyhow::ensure!(checkpoints < 4, "cancelled");
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        snapshot.verify().unwrap();
     }
 
     #[cfg(windows)]

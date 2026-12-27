@@ -308,9 +308,21 @@ impl ResourceStack {
         snapshot: Arc<crate::datapack_snapshot::DataPackSnapshot>,
         settings: &crate::datapacks::DataPackSettings,
     ) -> Result<Vec<String>> {
-        snapshot.verify()?;
+        self.configure_snapshot_data_with_checkpoint(snapshot, settings, || Ok(()))
+    }
+
+    /// Resolve a snapshot without making cancellation wait for pack hashing.
+    pub fn configure_snapshot_data_with_checkpoint(
+        &mut self,
+        snapshot: Arc<crate::datapack_snapshot::DataPackSnapshot>,
+        settings: &crate::datapacks::DataPackSettings,
+        mut checkpoint: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<String>> {
+        snapshot.verify_with_checkpoint(&mut checkpoint)?;
+        checkpoint()?;
         let (stack, warnings) =
             crate::datapacks::DataPackStack::open(snapshot.world_path(), settings, &mut self.base)?;
+        checkpoint()?;
         self.world_data = Some(stack);
         self.world_snapshot = Some(snapshot);
         self.world_snapshot_selection = Some(settings.clone());

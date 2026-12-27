@@ -134,6 +134,7 @@ enum ButtonId {
     CreationBonusChest,
     CreationConfirm,
     CreationGameRules,
+    CreationDataPacks,
     GameRuleSearch,
     GameRule(usize),
     GameRuleDone,
@@ -292,6 +293,7 @@ struct State {
     packs: Vec<PathBuf>,
     // The pack screen edits a draft; active assets are reloaded only on close.
     pack_draft: Option<Vec<PathBuf>>,
+    pack_kind: PackKind,
     language: Option<String>,
     available_packs: Vec<PathBuf>,
     pack_icons: Option<crate::pack_icon::PackIcons>,
@@ -312,6 +314,8 @@ struct State {
     creation: crate::world_creation::WorldCreationSettings,
     creation_tab: CreationTab,
     creation_folder: Option<crate::world_creation::FolderProposalWorker>,
+    creation_packs: Option<crate::creation_packs::CreationPacks>,
+    creation_pack_load: Option<PendingCreationPacks>,
     error: Option<String>,
     asset_load: Option<PendingAssetLoad>,
     world_load: Option<PendingWorldLoad>,
@@ -331,6 +335,12 @@ enum CreationTab {
     Game,
     World,
     More,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PackKind {
+    Resource,
+    CreationData,
 }
 
 enum AssetLoadKind {
@@ -392,6 +402,17 @@ fn collect_world_entries(
 struct PendingPackLoad {
     directory: PathBuf,
     result: mpsc::Receiver<Vec<PathBuf>>,
+}
+
+struct PendingCreationPacks {
+    result: BackgroundResult<Result<crate::creation_packs::CreationPacks>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for PendingCreationPacks {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 
 struct WorldEntry {
@@ -520,6 +541,7 @@ impl State {
             assets: None,
             packs,
             pack_draft: None,
+            pack_kind: PackKind::Resource,
             language,
             available_packs: Vec::new(),
             pack_icons: None,
@@ -540,6 +562,8 @@ impl State {
             creation: crate::world_creation::WorldCreationSettings::new("New World".into()),
             creation_tab: CreationTab::Game,
             creation_folder: None,
+            creation_packs: None,
+            creation_pack_load: None,
             error: None,
             asset_load: None,
             world_load: None,
@@ -602,7 +626,7 @@ impl State {
         std::thread::spawn(move || {
             let loaded = load_packs
                 .iter()
-                .try_for_each(|path| validate_pack(path))
+                .try_for_each(|path| crate::pack_metadata::validate(path))
                 .and_then(|()| {
                     MenuAssets::load_with_font(
                         &load_directory,
@@ -912,18 +936,25 @@ impl State {
             .rev()
             .filter_map(|(index, path)| matches_path(path).then_some(Some(index)))
             .collect();
-        let name = self.assets.as_ref().map_or("Default", |assets| {
-            assets.translate("resourcePack.vanilla.name", "Default")
+        let (name_key, description_key, fallback) = match self.pack_kind {
+            PackKind::Resource => (
+                "resourcePack.vanilla.name",
+                "resourcePack.vanilla.description",
+                "The default look and feel of Minecraft",
+            ),
+            PackKind::CreationData => (
+                "dataPack.vanilla.name",
+                "dataPack.vanilla.description",
+                "The default data for Minecraft",
+            ),
+        };
+        let name = self
+            .assets
+            .as_ref()
+            .map_or("Default", |assets| assets.translate(name_key, "Default"));
+        let description = self.assets.as_ref().map_or(fallback, |assets| {
+            assets.translate(description_key, fallback)
         });
-        let description =
-            self.assets
-                .as_ref()
-                .map_or("The default look and feel of Minecraft", |assets| {
-                    assets.translate(
-                        "resourcePack.vanilla.description",
-                        "The default look and feel of Minecraft",
-                    )
-                });
         if query.is_blank() || query.matches(&PackSearchText::new("vanilla", name, description)) {
             selected.push(None);
         }
@@ -1001,6 +1032,7 @@ impl State {
     }
 
     fn begin_pack_selection(&mut self) {
+        self.pack_kind = PackKind::Resource;
         self.clear_pack_icons();
         self.pack_icons = crate::pack_icon::PackIcons::start(self.assets.clone()).ok();
         self.pack_search = crate::chat_input::ChatInput::field("");
@@ -1013,6 +1045,125 @@ impl State {
         self.refresh_packs();
         self.request_pack_icons();
         self.rebuild_pack_rows();
+    }
+
+    fn begin_creation_pack_selection(&mut self) {
+        self.pack_kind = PackKind::CreationData;
+        self.pack_load = None;
+        self.clear_pack_icons();
+        self.pack_icons = crate::pack_icon::PackIcons::start(self.assets.clone()).ok();
+        self.pack_search = crate::chat_input::ChatInput::field("");
+        self.pack_draft = Some(
+            self.creation_packs
+                .as_ref()
+                .map_or_else(Vec::new, |packs| packs.selected.clone()),
+        );
+        self.available_packs = self
+            .creation_packs
+            .as_ref()
+            .map_or_else(Vec::new, |packs| packs.available.clone());
+        self.selected_pack = None;
+        self.available_pack_scroll = 0;
+        self.selected_pack_scroll = 0;
+        self.available_pack_scroll_remainder = 0.0;
+        self.selected_pack_scroll_remainder = 0.0;
+        self.request_pack_icons();
+        self.rebuild_pack_rows();
+    }
+
+    fn clear_creation_packs(&mut self) {
+        self.creation_pack_load = None;
+        if let Some(packs) = self.creation_packs.take() {
+            crate::generation_staging::discard_async(packs);
+        }
+    }
+
+    fn cancel_creation_pack_selection(&mut self) {
+        self.creation_pack_load = None;
+        self.pack_draft = None;
+        self.clear_pack_icons();
+        self.available_packs.clear();
+        self.screen = Screen::CreateWorld;
+    }
+
+    fn begin_creation_pack_load(&mut self) -> Result<()> {
+        let selected = self
+            .pack_draft
+            .clone()
+            .context("data pack selection is missing")?;
+        let available = self.available_packs.clone();
+        let minecraft_dir = self.minecraft_dir.clone();
+        // Paths from a previous selection live in its private snapshot.
+        let previous = self
+            .creation_packs
+            .as_ref()
+            .map(|packs| Arc::clone(&packs.snapshot));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let (sender, receiver) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("creation-data-packs".into())
+            .spawn(move || {
+                let _previous = previous;
+                let result = crate::creation_packs::CreationPacks::prepare(
+                    &minecraft_dir,
+                    &selected,
+                    &available,
+                    &worker_cancelled,
+                );
+                let _ = sender.send(result);
+            })?;
+        self.creation_pack_load = Some(PendingCreationPacks {
+            result: BackgroundResult::new(receiver),
+            cancelled,
+        });
+        Ok(())
+    }
+
+    fn poll_creation_pack_load(&mut self) -> bool {
+        let result = match self
+            .creation_pack_load
+            .as_ref()
+            .map(|load| load.result.try_recv())
+        {
+            None | Some(Err(mpsc::TryRecvError::Empty)) => return false,
+            Some(Ok(result)) => result,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                Err(anyhow::anyhow!("data pack worker stopped unexpectedly"))
+            }
+        };
+        self.creation_pack_load = None;
+        let result = result.and_then(|packs| {
+            if let Err(error) = self
+                .creation
+                .game_rules
+                .validate_features(&packs.selection.enabled_features)
+            {
+                crate::generation_staging::discard_async(packs);
+                return Err(error);
+            }
+            Ok(packs)
+        });
+        match result {
+            Ok(packs) => {
+                self.creation.align_preset_index(&packs.presets);
+                if let Some(previous) = self.creation_packs.replace(packs) {
+                    crate::generation_staging::discard_async(previous);
+                }
+                self.pack_draft = None;
+                self.clear_pack_icons();
+                self.screen = Screen::CreateWorld;
+            }
+            Err(error) => self.error = Some(format!("Data pack validation failed: {error:#}")),
+        }
+        true
+    }
+
+    fn creation_presets(&self) -> Option<&native_resources::world_presets::WorldPresets> {
+        self.creation_packs
+            .as_ref()
+            .map(|packs| &packs.presets)
+            .or_else(|| self.assets.as_ref()?.world_presets.as_ref())
     }
 
     fn finish_pack_selection(&mut self) {
@@ -1036,7 +1187,16 @@ impl State {
             return;
         };
         if packs.contains(&path) {
-            self.error = Some("This resource pack is already selected.".into());
+            self.error = Some("This pack is already selected.".into());
+            return;
+        }
+        if self.pack_kind == PackKind::CreationData
+            && packs
+                .iter()
+                .chain(&self.available_packs)
+                .any(|other| other != &path && other.file_name() == path.file_name())
+        {
+            self.error = Some("Another data pack already has this name.".into());
             return;
         }
         packs.push(path.clone());
@@ -1162,38 +1322,6 @@ pub fn run(options: crate::launch_options::LaunchOptions) -> Result<()> {
             }
         }
     }
-}
-
-fn validate_pack(path: &Path) -> Result<()> {
-    use std::io::Read;
-    const MAX_METADATA: u64 = 1024 * 1024;
-    let mut bytes = Vec::new();
-    if path.is_dir() {
-        std::fs::File::open(path.join("pack.mcmeta"))
-            .context("Resource pack is missing pack.mcmeta")?
-            .take(MAX_METADATA + 1)
-            .read_to_end(&mut bytes)?;
-    } else {
-        let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)
-            .context("Resource pack is not a valid ZIP")?;
-        zip.by_name("pack.mcmeta")
-            .context("Resource pack is missing pack.mcmeta")?
-            .take(MAX_METADATA + 1)
-            .read_to_end(&mut bytes)?;
-    }
-    anyhow::ensure!(
-        bytes.len() as u64 <= MAX_METADATA,
-        "Resource pack metadata is too large"
-    );
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&bytes).context("Invalid resource pack metadata")?;
-    anyhow::ensure!(
-        metadata
-            .get("pack")
-            .is_some_and(serde_json::Value::is_object),
-        "Resource pack metadata has no pack section"
-    );
-    Ok(())
 }
 
 // Opt-in diagnostics for a real window. Excluded from normal release builds.
@@ -1954,7 +2082,11 @@ impl<'a> Menu<'a> {
     }
 
     fn click_pack_row(&mut self, cursor: (i32, i32)) -> bool {
-        if self.state.screen != Screen::Packs || self.state.asset_load.is_some() || cursor.1 < 66 {
+        if self.state.screen != Screen::Packs
+            || self.state.asset_load.is_some()
+            || self.state.creation_pack_load.is_some()
+            || cursor.1 < 66
+        {
             return false;
         }
         let (width, height) = self.logical_size();
@@ -2071,7 +2203,10 @@ impl<'a> Menu<'a> {
     }
 
     fn pack_key(&mut self, code: Option<KeyCode>, shift: bool) -> bool {
-        if self.state.screen != Screen::Packs || self.focused.is_some() {
+        if self.state.screen != Screen::Packs
+            || self.focused.is_some()
+            || self.state.creation_pack_load.is_some()
+        {
             return false;
         }
         let Some(focus) = self.pack_focus.clone() else {
@@ -2196,6 +2331,11 @@ impl<'a> Menu<'a> {
     fn pack_tab(&mut self, shift: bool) -> bool {
         if self.state.screen != Screen::Packs {
             return false;
+        }
+        if self.state.creation_pack_load.is_some() {
+            self.pack_focus = None;
+            self.focused = Some(ButtonId::Done);
+            return true;
         }
         self.state.pack_search.set_preedit(String::new());
         self.state.pack_search.end_drag();
@@ -2588,11 +2728,7 @@ impl<'a> Menu<'a> {
                                 tr("selectWorld.mapType", "World Type"),
                                 tr(&preset_key, &preset_key)
                             ),
-                            self.state
-                                .assets
-                                .as_ref()
-                                .and_then(|assets| assets.world_presets.as_ref())
-                                .is_some(),
+                            self.state.creation_presets().is_some(),
                         );
                         add(
                             ButtonId::Unavailable,
@@ -2645,12 +2781,12 @@ impl<'a> Menu<'a> {
                             true,
                         );
                         add(
-                            ButtonId::Unavailable,
+                            ButtonId::CreationDataPacks,
                             w / 2 - 105,
                             top + 48,
                             210,
                             tr("selectWorld.dataPacks", "Data Packs"),
-                            false,
+                            true,
                         );
                     }
                 }
@@ -3088,6 +3224,14 @@ impl<'a> Menu<'a> {
                 }
             }
         }
+        if self.state.creation_pack_load.is_some() {
+            for button in &mut result {
+                button.active = button.id == ButtonId::Done;
+                if button.id == ButtonId::Done {
+                    button.label = tr("gui.cancel", "Cancel");
+                }
+            }
+        }
         result
     }
 
@@ -3137,6 +3281,7 @@ impl<'a> Menu<'a> {
                 );
             }
             ButtonId::CreateWorld => {
+                self.state.clear_creation_packs();
                 let name = self.state.assets.as_ref().map_or_else(
                     || "New World".to_owned(),
                     |assets| {
@@ -3176,14 +3321,9 @@ impl<'a> Menu<'a> {
             ButtonId::CreationMoreTab => self.state.creation_tab = CreationTab::More,
             ButtonId::CreationName | ButtonId::CreationSeed => self.focused = Some(id),
             ButtonId::CreationPreset => {
-                if let Some(presets) = self
-                    .state
-                    .assets
-                    .as_ref()
-                    .and_then(|assets| assets.world_presets.as_ref())
-                {
+                if let Some(presets) = self.state.creation_presets().cloned() {
                     self.state.creation.cycle_preset(
-                        presets,
+                        &presets,
                         self.modifiers.alt_key(),
                         self.modifiers.shift_key(),
                     );
@@ -3243,6 +3383,12 @@ impl<'a> Menu<'a> {
             }
             ButtonId::CreationConfirm => {}
             ButtonId::CreationGameRules => self.open_game_rules(),
+            ButtonId::CreationDataPacks => {
+                self.state.begin_creation_pack_selection();
+                self.pack_focus = None;
+                self.state.screen = Screen::Packs;
+                self.focused = Some(ButtonId::PackSearch);
+            }
             ButtonId::GameRuleSearch => self.focused = Some(id),
             ButtonId::GameRule(index) => {
                 if let Some(ui) = &mut self.game_rules_ui {
@@ -3447,6 +3593,22 @@ impl<'a> Menu<'a> {
             #[cfg(debug_assertions)]
             ButtonId::WorldSettings => self.state.screen = Screen::WorldSettings,
             ButtonId::Done => {
+                if self.state.screen == Screen::Packs
+                    && self.state.pack_kind == PackKind::CreationData
+                {
+                    if self.state.creation_pack_load.is_some() {
+                        self.state.creation_pack_load = None;
+                    } else if let Err(error) = self.state.begin_creation_pack_load() {
+                        self.state.error = Some(format!("Cannot prepare data packs: {error:#}"));
+                    }
+                    self.pack_focus = None;
+                    self.focused = Some(ButtonId::Done);
+                    if let Some(window) = &self.window {
+                        window.set_ime_allowed(false);
+                    }
+                    self.invalidate();
+                    return;
+                }
                 if self.state.screen == Screen::Packs {
                     self.state.finish_pack_selection();
                     self.pack_focus = None;
@@ -3505,6 +3667,7 @@ impl<'a> Menu<'a> {
                     Screen::Options => Screen::Title,
                     Screen::CreateWorld => {
                         self.state.creation_folder = None;
+                        self.state.clear_creation_packs();
                         Screen::Worlds
                     }
                     Screen::RecoverWorld => {
@@ -3575,6 +3738,7 @@ impl<'a> Menu<'a> {
                 | ButtonId::Packs
                 | ButtonId::PackSearch
                 | ButtonId::CreationGameRules
+                | ButtonId::CreationDataPacks
                 | ButtonId::GameRuleSearch
                 | ButtonId::GameRule(_)
         );
@@ -3588,6 +3752,7 @@ impl<'a> Menu<'a> {
                 | ButtonId::Packs
                 | ButtonId::PackSearch
                 | ButtonId::CreationGameRules
+                | ButtonId::CreationDataPacks
                 | ButtonId::GameRuleSearch
                 | ButtonId::GameRule(_)
         );
@@ -3651,6 +3816,7 @@ impl<'a> Menu<'a> {
         };
         let (sender, receiver) = mpsc::channel();
         self.dialog = Some(receiver);
+        let pack_kind = self.state.pack_kind;
         std::thread::spawn(move || {
             let dialog = rfd::FileDialog::new().set_parent(window.as_ref());
             let path = match id {
@@ -3661,11 +3827,19 @@ impl<'a> Menu<'a> {
                     .set_title("Select a copied Minecraft world folder")
                     .pick_folder(),
                 ButtonId::AddPackFile => dialog
-                    .set_title("Select a resource pack")
-                    .add_filter("Resource pack", &["zip"])
+                    .set_title(if pack_kind == PackKind::CreationData {
+                        "Select a data pack"
+                    } else {
+                        "Select a resource pack"
+                    })
+                    .add_filter("Pack", &["zip"])
                     .pick_file(),
                 ButtonId::AddPackFolder => dialog
-                    .set_title("Select a resource pack folder")
+                    .set_title(if pack_kind == PackKind::CreationData {
+                        "Select a data pack folder"
+                    } else {
+                        "Select a resource pack folder"
+                    })
                     .pick_folder(),
                 _ => None,
             };
@@ -4238,13 +4412,15 @@ impl<'a> Menu<'a> {
                 }
             }
             Screen::Packs => {
+                let (title_key, title) = match self.state.pack_kind {
+                    PackKind::Resource => ("resourcePack.title", "Select Resource Packs"),
+                    PackKind::CreationData => ("dataPack.title", "Select Data Packs"),
+                };
                 canvas.text_centered(
                     assets,
                     lw / 2,
                     4,
-                    assets.map_or("Select Resource Packs", |a| {
-                        a.translate("resourcePack.title", "Select Resource Packs")
-                    }),
+                    assets.map_or(title, |a| a.translate(title_key, title)),
                     [255, 255, 255],
                 );
                 if let Some(assets) = assets {
@@ -4334,17 +4510,22 @@ impl<'a> Menu<'a> {
                 {
                     let rect = pack_row_rect(lw, row, false);
                     let Some(index) = *index else {
-                        let name = assets.map_or("Default", |a| {
-                            a.translate("resourcePack.vanilla.name", "Default")
-                        });
+                        let (name_key, description_key, fallback) = match self.state.pack_kind {
+                            PackKind::Resource => (
+                                "resourcePack.vanilla.name",
+                                "resourcePack.vanilla.description",
+                                "The default look and feel of Minecraft",
+                            ),
+                            PackKind::CreationData => (
+                                "dataPack.vanilla.name",
+                                "dataPack.vanilla.description",
+                                "The default data for Minecraft",
+                            ),
+                        };
+                        let name = assets.map_or("Default", |a| a.translate(name_key, "Default"));
                         let description = [crate::text_component::Span {
                             text: assets
-                                .map_or("The default look and feel of Minecraft", |a| {
-                                    a.translate(
-                                        "resourcePack.vanilla.description",
-                                        "The default look and feel of Minecraft",
-                                    )
-                                })
+                                .map_or(fallback, |a| a.translate(description_key, fallback))
                                 .to_owned(),
                             style: crate::text_component::Style {
                                 color: Some([128, 128, 128]),
@@ -4517,6 +4698,20 @@ impl<'a> Menu<'a> {
         }
         if self.state.asset_load.is_some() && self.state.screen != Screen::Loading {
             canvas.text_centered(assets, lw / 2, 4, "Loading resources...", [255, 255, 255]);
+        }
+        if self.state.creation_pack_load.is_some() {
+            canvas.text_centered(
+                assets,
+                lw / 2,
+                lh - 96,
+                assets.map_or("Validating selected data packs...", |assets| {
+                    assets.translate(
+                        "dataPack.validation.working",
+                        "Validating selected data packs...",
+                    )
+                }),
+                [255, 255, 255],
+            );
         }
         if let Some(error) = &self.state.error {
             let message = clip_text(&canvas, assets, error, lw - 12);
@@ -5059,14 +5254,9 @@ impl ApplicationHandler for Menu<'_> {
                 let amount =
                     crate::mouse_scroll::scaled_delta(crate::scroll_lines(delta), self.state.video);
                 if amount.is_finite() && amount != 0.0 {
-                    if let Some(presets) = self
-                        .state
-                        .assets
-                        .as_ref()
-                        .and_then(|assets| assets.world_presets.as_ref())
-                    {
+                    if let Some(presets) = self.state.creation_presets().cloned() {
                         self.state.creation.cycle_preset(
-                            presets,
+                            &presets,
                             self.modifiers.alt_key(),
                             amount > 0.0,
                         );
@@ -5338,6 +5528,16 @@ impl ApplicationHandler for Menu<'_> {
                     }
                 } else if self.state.screen == Screen::GameRules && code == Some(KeyCode::Escape) {
                     self.cancel_game_rules();
+                } else if self.state.screen == Screen::Packs
+                    && self.state.pack_kind == PackKind::CreationData
+                    && code == Some(KeyCode::Escape)
+                {
+                    self.state.cancel_creation_pack_selection();
+                    self.pack_focus = None;
+                    self.focused = None;
+                    if let Some(window) = &self.window {
+                        window.set_ime_allowed(false);
+                    }
                 } else if code == Some(KeyCode::Escape) {
                     if self.field().is_some() {
                         self.focused = None;
@@ -5846,6 +6046,7 @@ impl ApplicationHandler for Menu<'_> {
         if self.state.poll_asset_load()
             | self.state.poll_world_load()
             | self.state.poll_pack_load()
+            | self.state.poll_creation_pack_load()
             | icons_changed
         {
             if self.state.screen == Screen::Packs {
@@ -5893,6 +6094,7 @@ impl ApplicationHandler for Menu<'_> {
             || self.state.asset_load.is_some()
             || self.state.world_load.is_some()
             || self.state.pack_load.is_some()
+            || self.state.creation_pack_load.is_some()
             || self
                 .state
                 .pack_icons
@@ -6469,6 +6671,11 @@ mod tests {
             menu.buttons()
                 .iter()
                 .any(|b| b.id == ButtonId::CreationGameRules && b.active)
+        );
+        assert!(
+            menu.buttons()
+                .iter()
+                .any(|b| b.id == ButtonId::CreationDataPacks && b.active)
         );
         assert!(
             !menu
@@ -8528,6 +8735,129 @@ public class GuiScaleOracle {
     }
 
     #[test]
+    fn creation_pack_draft_is_separate_from_resource_packs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let resource = tmp.path().join("resource.zip");
+        let first = tmp.path().join("first.zip");
+        let second = tmp.path().join("second.zip");
+        let mut state = State::new(tmp.path().to_path_buf(), vec![resource.clone()]);
+        state.asset_load = None;
+        state.begin_creation_pack_selection();
+        state.screen = Screen::Packs;
+        state.add_pack(first.clone());
+        state.add_pack(second.clone());
+        state.selected_pack = Some(0);
+        state.move_selected_pack(true);
+        assert_eq!(state.selected_packs(), &[second.clone(), first.clone()]);
+        state.remove_selected_pack();
+        assert_eq!(state.selected_packs(), &[second]);
+        assert_eq!(state.available_packs, [first]);
+        assert_eq!(state.packs, [resource]);
+        assert!(state.creation_packs.is_none());
+    }
+
+    #[test]
+    fn failed_or_cancelled_creation_pack_load_preserves_the_draft() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = State::new(tmp.path().to_path_buf(), Vec::new());
+        state.asset_load = None;
+        state.begin_creation_pack_selection();
+        state.screen = Screen::Packs;
+        let pack = tmp.path().join("data.zip");
+        state.add_pack(pack.clone());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = mpsc::channel();
+        state.creation_pack_load = Some(PendingCreationPacks {
+            result: BackgroundResult::new(receiver),
+            cancelled: Arc::clone(&cancelled),
+        });
+        {
+            let mut menu = Menu::new(&mut state);
+            menu.size = (800, 600);
+            assert!(
+                menu.buttons()
+                    .iter()
+                    .all(|button| { button.active == (button.id == ButtonId::Done) })
+            );
+            assert!(!menu.click_pack_row((187, 70)));
+        }
+        sender.send(Err(anyhow::anyhow!("bad metadata"))).unwrap();
+        assert!(state.poll_creation_pack_load());
+        assert_eq!(state.screen, Screen::Packs);
+        assert_eq!(state.selected_packs(), &[pack]);
+        assert!(state.error.as_deref().unwrap().contains("bad metadata"));
+        assert!(cancelled.load(Ordering::Acquire));
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = mpsc::channel();
+        state.creation_pack_load = Some(PendingCreationPacks {
+            result: BackgroundResult::new(receiver),
+            cancelled: Arc::clone(&cancelled),
+        });
+        state.creation_pack_load = None;
+        assert!(cancelled.load(Ordering::Acquire));
+        assert_eq!(state.selected_packs(), &[tmp.path().join("data.zip")]);
+        drop(sender);
+        state.cancel_creation_pack_selection();
+        assert_eq!(state.screen, Screen::CreateWorld);
+        assert!(state.pack_draft.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires the user's Minecraft Java Edition 26.3 installation"]
+    fn creation_pack_screen_keeps_previous_selection_after_a_failed_reload() {
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let pack = tmp.path().join("custom");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            br#"{"pack":{"description":"custom","min_format":121,"max_format":121}}"#,
+        )
+        .unwrap();
+        let mut state = State::new(tmp.path().to_path_buf(), Vec::new());
+        state.asset_load = None;
+        state.minecraft_dir = game;
+        state.begin_creation_pack_selection();
+        state.screen = Screen::Packs;
+        state.add_pack(pack.clone());
+        state.begin_creation_pack_load().unwrap();
+        let wait = |state: &mut State| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while state.creation_pack_load.is_some() && Instant::now() < deadline {
+                state.poll_creation_pack_load();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                state.creation_pack_load.is_none(),
+                "data pack loading timed out"
+            );
+        };
+        wait(&mut state);
+        assert_eq!(state.screen, Screen::CreateWorld);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        let previous = Arc::clone(&state.creation_packs.as_ref().unwrap().snapshot);
+        std::fs::remove_dir_all(pack).unwrap();
+        state.begin_creation_pack_selection();
+        state.screen = Screen::Packs;
+        assert!(state.selected_packs()[0].is_dir());
+        let invalid = tmp.path().join("invalid");
+        std::fs::create_dir(&invalid).unwrap();
+        state.add_pack(invalid);
+        state.begin_creation_pack_load().unwrap();
+        wait(&mut state);
+        assert_eq!(state.screen, Screen::Packs);
+        assert!(state.error.is_some());
+        assert_eq!(state.selected_packs().len(), 2);
+        assert!(Arc::ptr_eq(
+            &previous,
+            &state.creation_packs.as_ref().unwrap().snapshot
+        ));
+    }
+
+    #[test]
     fn unchanged_pack_selection_does_not_reload_resources() {
         let tmp = tempfile::tempdir().unwrap();
         let mut state = State::new(tmp.path().to_path_buf(), Vec::new());
@@ -9849,13 +10179,13 @@ public class PackHitOracle implements SelectableEntry {
     #[test]
     fn pack_selection_requires_valid_metadata() {
         let temp = tempfile::tempdir().unwrap();
-        assert!(validate_pack(temp.path()).is_err());
+        assert!(crate::pack_metadata::validate(temp.path()).is_err());
         std::fs::write(
             temp.path().join("pack.mcmeta"),
             br#"{"pack":{"description":"Test","pack_format":1}}"#,
         )
         .unwrap();
-        assert!(validate_pack(temp.path()).is_ok());
+        assert!(crate::pack_metadata::validate(temp.path()).is_ok());
     }
 
     #[test]

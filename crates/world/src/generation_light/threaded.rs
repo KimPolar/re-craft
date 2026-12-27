@@ -1,7 +1,7 @@
 //! The section-light part of Java's threaded light-task executor.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
 
@@ -11,8 +11,8 @@ use crate::{
 };
 
 use super::{
-    LightChannel, QueuedLightEvent, QueuedSectionLightTracker, StoredLightLayer,
-    VisibleLightSnapshot,
+    DisabledLightChannels, LightChannel, QueuedLightEvent, QueuedSectionLightTracker,
+    StoredLightLayer, VisibleLightSnapshot, WorldLightPatch,
 };
 
 /// `ThreadedLevelLightEngine` runs an update as soon as this many tasks arrive.
@@ -192,11 +192,60 @@ impl LightQueueView<'_> {
     }
 }
 
+/// A published light view captured from one executor revision. Pending tasks
+/// and deferred post-update changes are not included in the visible arrays.
+/// The caller must still establish that the executor observed the whole light
+/// history and that its inputs belong to the same world.
+#[derive(Clone)]
+pub struct CapturedLightRevision {
+    owner: Arc<()>,
+    revision: u64,
+    visible: VisibleLightSnapshot,
+}
+
+/// A world patch bound to the executor revision from which it was prepared.
+/// Applying it still requires the caller to validate world source and epoch.
+pub struct PreparedLightWorldPatch {
+    owner: Arc<()>,
+    revision: u64,
+    patch: WorldLightPatch,
+}
+
+impl CapturedLightRevision {
+    pub fn snapshot(&self) -> &VisibleLightSnapshot {
+        &self.visible
+    }
+
+    /// Prepare away from the engine. The previous view, if supplied, must be
+    /// the exact light/world pair last published together, as required by
+    /// `WorldLightPatch::prepare`.
+    pub fn prepare_world_patch(
+        &self,
+        world: &World,
+        previous: Option<(
+            &World,
+            &VisibleLightSnapshot,
+            LightBounds,
+            DisabledLightChannels,
+        )>,
+        bounds: LightBounds,
+        disabled: DisabledLightChannels,
+    ) -> Option<PreparedLightWorldPatch> {
+        Some(PreparedLightWorldPatch {
+            owner: Arc::clone(&self.owner),
+            revision: self.revision,
+            patch: WorldLightPatch::prepare(world, previous, &self.visible, bounds, disabled)?,
+        })
+    }
+}
+
 /// Replays the section-storage tasks of one consecutive light executor.
 /// The caller supplies the dispatch order and every update boundary; this does
 /// not infer task priority, block edits, source tasks, or live-world history.
 /// Post-initialization source heights must match the actual callback time.
 pub struct ThreadedSectionLightQueue {
+    identity: Arc<()>,
+    revision: u64,
     tracker: QueuedSectionLightTracker,
     tasks: VecDeque<LightQueueTask>,
     post_changes: Vec<QueuedLightEvent>,
@@ -206,6 +255,8 @@ pub struct ThreadedSectionLightQueue {
 impl ThreadedSectionLightQueue {
     pub fn new(tracker: QueuedSectionLightTracker) -> Self {
         Self {
+            identity: Arc::new(()),
+            revision: 0,
             tracker,
             tasks: VecDeque::new(),
             post_changes: Vec::new(),
@@ -218,6 +269,68 @@ impl ThreadedSectionLightQueue {
         (!self.failed).then_some(LightQueueView {
             tracker: &self.tracker,
         })
+    }
+
+    /// Share the currently published arrays with a background preparer.
+    /// Capturing does not assert that pending tasks have already run.
+    pub fn capture(&self) -> Option<CapturedLightRevision> {
+        let view = self.view()?;
+        Some(CapturedLightRevision {
+            owner: Arc::clone(&self.identity),
+            revision: self.revision,
+            visible: view.snapshot().clone(),
+        })
+    }
+
+    /// Capture only requested complete columns; an unknown column rejects the
+    /// capture instead of being treated as empty. Layer bytes remain shared.
+    pub fn capture_columns(
+        &self,
+        positions: impl IntoIterator<Item = ChunkPos>,
+    ) -> Option<CapturedLightRevision> {
+        let view = self.view()?;
+        let snapshot = view.snapshot();
+        let mut visible =
+            VisibleLightSnapshot::new(snapshot.has_block_channel(), snapshot.has_sky_channel());
+        for position in positions {
+            visible.insert_complete_column(position, snapshot.complete_column(position)?);
+        }
+        Some(CapturedLightRevision {
+            owner: Arc::clone(&self.identity),
+            revision: self.revision,
+            visible,
+        })
+    }
+
+    /// Commit only against the same unmodified executor and unchanged covered
+    /// world chunks. The immutable borrow prevents another engine update
+    /// between the revision check and the patch application. Saved-world
+    /// epochs, source identities and complete event history remain the
+    /// caller's responsibility.
+    pub fn apply_world_patch(
+        &self,
+        prepared: PreparedLightWorldPatch,
+        world: &mut World,
+    ) -> Option<BTreeSet<ChunkPos>> {
+        if self.failed
+            || !Arc::ptr_eq(&self.identity, &prepared.owner)
+            || self.revision != prepared.revision
+        {
+            return None;
+        }
+        prepared.patch.apply(world)
+    }
+
+    fn begin_mutation(&mut self) -> Option<()> {
+        if self.failed {
+            return None;
+        }
+        let Some(revision) = self.revision.checked_add(1) else {
+            self.failed = true;
+            return None;
+        };
+        self.revision = revision;
+        Some(())
     }
 
     pub fn pending_tasks(&self) -> usize {
@@ -244,9 +357,7 @@ impl ThreadedSectionLightQueue {
     /// Extend coverage only for an engine whose earlier events were all
     /// observed. This does not register sections or invent any saved data.
     pub fn cover_chunk_halo(&mut self, position: ChunkPos) -> Option<()> {
-        if self.failed {
-            return None;
-        }
+        self.begin_mutation()?;
         self.tracker.cover_chunk_halo(position)
     }
 
@@ -266,9 +377,7 @@ impl ThreadedSectionLightQueue {
         task: LightQueueTask,
         hooks: &mut H,
     ) -> Option<()> {
-        if self.failed {
-            return None;
-        }
+        self.begin_mutation()?;
         self.tasks.push_back(task);
         if self.tasks.len() == THREADED_LIGHT_BATCH_SIZE {
             self.run_update_with_hooks(hooks)?;
@@ -294,9 +403,7 @@ impl ThreadedSectionLightQueue {
         &mut self,
         hooks: &mut H,
     ) -> Option<usize> {
-        if self.failed {
-            return None;
-        }
+        self.begin_mutation()?;
         self.failed = true;
         let count = self.tasks.len().min(THREADED_LIGHT_BATCH_SIZE);
         let mut before = self.post_changes.clone();
@@ -471,6 +578,151 @@ mod tests {
         )
         .unwrap();
         ThreadedSectionLightQueue::new(tracker)
+    }
+
+    fn patch_world() -> (World, ChunkPos, LightBounds) {
+        use crate::loaded::Chunk;
+
+        let position = ChunkPos { x: 0, z: 0 };
+        let mut world = World::new("minecraft:overworld");
+        world.chunks.insert(
+            position,
+            Arc::new(Chunk {
+                position,
+                status: Some("minecraft:full".into()),
+                block_light_correct: false,
+                sections: BTreeMap::new(),
+            }),
+        );
+        (world, position, LightBounds::new(0, 16).unwrap())
+    }
+
+    #[test]
+    fn captured_world_patch_checks_engine_and_world_before_publication() {
+        let queue = fresh();
+        let other = fresh();
+        let (mut world, position, bounds) = patch_world();
+        let capture = queue.capture_columns([position]).unwrap();
+        assert!(queue.capture_columns([ChunkPos { x: 4, z: 4 }]).is_none());
+        assert_eq!(capture.snapshot().covered_chunks().count(), 1);
+        assert_eq!(
+            queue.capture().unwrap().snapshot().covered_chunks().count(),
+            9
+        );
+        let prepare = |world: &World| {
+            capture
+                .prepare_world_patch(world, None, bounds, DisabledLightChannels::Preserve)
+                .unwrap()
+        };
+        let original = Arc::clone(&world.chunks[&position]);
+        assert_eq!(other.apply_world_patch(prepare(&world), &mut world), None);
+        assert!(Arc::ptr_eq(&original, &world.chunks[&position]));
+
+        let pending = prepare(&world);
+        Arc::make_mut(world.chunks.get_mut(&position).unwrap()).status =
+            Some("minecraft:features".into());
+        let edited = Arc::clone(&world.chunks[&position]);
+        assert_eq!(queue.apply_world_patch(pending, &mut world), None);
+        assert!(Arc::ptr_eq(&edited, &world.chunks[&position]));
+
+        let previous = world.clone();
+        assert_eq!(
+            queue.apply_world_patch(prepare(&world), &mut world),
+            Some(BTreeSet::from([position]))
+        );
+        assert!(!Arc::ptr_eq(&edited, &world.chunks[&position]));
+        assert!(Arc::ptr_eq(&edited, &previous.chunks[&position]));
+        assert!(!world.chunks[&position].block_light_correct);
+        assert_eq!(world.light(0, 0, 0, true), Some(15));
+    }
+
+    #[test]
+    fn captured_world_patch_is_invalidated_by_every_queue_mutation() {
+        for operation in 0..4 {
+            let mut queue = fresh();
+            let (mut world, position, bounds) = patch_world();
+            let mut complete = |_, _: LightQueueView<'_>| Some(());
+            if operation == 3 {
+                for _ in 0..THREADED_LIGHT_BATCH_SIZE - 1 {
+                    queue
+                        .submit(LightQueueTask::PreUpdate(Vec::new()), &mut complete)
+                        .unwrap();
+                }
+            }
+            let prepared = queue
+                .capture_columns([position])
+                .unwrap()
+                .prepare_world_patch(&world, None, bounds, DisabledLightChannels::Preserve)
+                .unwrap();
+            match operation {
+                0 => queue
+                    .submit(LightQueueTask::PreUpdate(Vec::new()), &mut complete)
+                    .unwrap(),
+                1 => {
+                    assert_eq!(queue.run_update(&mut complete), Some(0));
+                }
+                2 => queue.cover_chunk_halo(position).unwrap(),
+                _ => {
+                    queue
+                        .submit(LightQueueTask::PreUpdate(Vec::new()), &mut complete)
+                        .unwrap();
+                    assert_eq!(queue.pending_tasks(), 0);
+                }
+            }
+            let original = Arc::clone(&world.chunks[&position]);
+            assert_eq!(queue.apply_world_patch(prepared, &mut world), None);
+            assert!(Arc::ptr_eq(&original, &world.chunks[&position]));
+        }
+    }
+
+    #[test]
+    fn captured_world_patch_rejects_failed_or_exhausted_executor() {
+        let mut queue = fresh();
+        let (mut world, position, bounds) = patch_world();
+        let mut complete = |_, _: LightQueueView<'_>| Some(());
+        queue
+            .submit(LightQueueTask::PostNotify { completion: 1 }, &mut complete)
+            .unwrap();
+        let prepared = queue
+            .capture_columns([position])
+            .unwrap()
+            .prepare_world_patch(&world, None, bounds, DisabledLightChannels::Preserve)
+            .unwrap();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            queue.run_update(&mut |_, _: LightQueueView<'_>| panic!("callback failure"));
+        }));
+        assert!(failed.is_err());
+        assert!(queue.capture().is_none());
+        assert_eq!(queue.apply_world_patch(prepared, &mut world), None);
+
+        let mut queue = fresh();
+        queue.revision = u64::MAX;
+        let prepared = queue
+            .capture_columns([position])
+            .unwrap()
+            .prepare_world_patch(&world, None, bounds, DisabledLightChannels::Preserve)
+            .unwrap();
+        assert!(queue.cover_chunk_halo(position).is_none());
+        assert!(queue.capture().is_none());
+        assert_eq!(queue.apply_world_patch(prepared, &mut world), None);
+    }
+
+    #[test]
+    fn background_light_patch_cannot_commit_after_an_update() {
+        let mut queue = fresh();
+        let (mut world, position, bounds) = patch_world();
+        let capture = queue.capture_columns([position]).unwrap();
+        let source = world.clone();
+        let prepare = std::thread::spawn(move || {
+            capture.prepare_world_patch(&source, None, bounds, DisabledLightChannels::Preserve)
+        });
+        queue
+            .run_update(&mut |_, _: LightQueueView<'_>| Some(()))
+            .unwrap();
+        let patch = prepare.join().unwrap().unwrap();
+        let original = Arc::clone(&world.chunks[&position]);
+        assert_eq!(queue.apply_world_patch(patch, &mut world), None);
+        assert!(Arc::ptr_eq(&original, &world.chunks[&position]));
     }
 
     struct DeferredHooks {

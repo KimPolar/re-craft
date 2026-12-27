@@ -25,8 +25,9 @@ pub use dispatcher::{
 };
 pub use queued::{LightChannel, QueuedLightEvent, QueuedSectionLightTracker, StoredLightLayer};
 pub use threaded::{
-    DeferredLightId, DeferredLightInitialization, LightCheckInputs, LightQueueHooks, LightQueueTask,
-    LightQueueView, THREADED_LIGHT_BATCH_SIZE, ThreadedSectionLightQueue,
+    CapturedLightRevision, DeferredLightId, DeferredLightInitialization, LightCheckInputs,
+    LightQueueHooks, LightQueueTask, LightQueueView, PreparedLightWorldPatch,
+    THREADED_LIGHT_BATCH_SIZE, ThreadedSectionLightQueue,
 };
 pub use world_patch::{DisabledLightChannels, WorldLightPatch};
 

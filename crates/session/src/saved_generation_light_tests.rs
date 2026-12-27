@@ -1,8 +1,8 @@
 use super::*;
 use native_persistence::world::ChunkArea;
 use native_world::generation_light::{
-    ChunkDispatchStep, LightChannel, LightQueueTask, LightQueueView, QueuedLightEvent,
-    QueuedSectionLightTracker, THREADED_LIGHT_BATCH_SIZE,
+    ChunkDispatchStep, DisabledLightChannels, LightChannel, LightQueueTask, LightQueueView,
+    QueuedLightEvent, QueuedSectionLightTracker, THREADED_LIGHT_BATCH_SIZE,
 };
 
 struct LightFixture {
@@ -1857,6 +1857,78 @@ fn saved_world_revision_change_invalidates_light_and_pending_reads() -> Result<(
     );
     assert_eq!(watch.state(), GenerationStepState::Exceptional);
     assert!(test.dispatchers.step_light(&test.holders).is_err());
+    Ok(())
+}
+
+#[test]
+fn saved_light_patch_rejects_a_changed_world_epoch() -> Result<()> {
+    let mut test = bound_reader(true, false)?;
+    test.executor
+        .cover_chunk_halo(&test.holders, &test.dispatchers, CENTER)?;
+    let capture = test
+        .executor
+        .capture_columns(&test.holders, &test.dispatchers, [CENTER])?;
+    let mut world = chunk_world(None);
+    let original = Arc::clone(&world.chunks[&CENTER]);
+    let patch = capture
+        .prepare_world_patch(
+            &world,
+            None,
+            LightBounds::new(0, 16).context("light bounds")?,
+            DisabledLightChannels::Preserve,
+        )
+        .context("prepare saved light patch")?;
+    drop(test.fixture.guard.acquire_write()?);
+    assert!(
+        test.executor
+            .apply_world_patch(&test.holders, &test.dispatchers, patch, &mut world)
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&original, &world.chunks[&CENTER]));
+    assert!(
+        test.executor
+            .capture_columns(&test.holders, &test.dispatchers, [CENTER])
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn light_patch_captured_before_saved_reader_binding_is_rejected() -> Result<()> {
+    let mut fixture = fixture_with_sections(
+        Some("minecraft:full"),
+        false,
+        None,
+        Some(saved_sections(false)),
+    )?;
+    fixture
+        .session
+        .set_has_skylight(true)
+        .map_err(anyhow::Error::msg)?;
+    let mut holders = LoadingHolders::new_with_status_tracking()?;
+    let mut dispatchers = HolderTaskDispatchers::<GenerationRequest>::attach(&mut holders)?;
+    let tracker =
+        QueuedSectionLightTracker::fresh(true, true, [CENTER]).context("fresh light tracker")?;
+    let mut executor = HolderLightExecutor::attach(&holders, &mut dispatchers, tracker)?;
+    let capture = executor.capture_columns(&holders, &dispatchers, [CENTER])?;
+    let mut world = chunk_world(None);
+    let original = Arc::clone(&world.chunks[&CENTER]);
+    let patch = capture
+        .prepare_world_patch(
+            &world,
+            None,
+            LightBounds::new(0, 16).context("light bounds")?,
+            DisabledLightChannels::Preserve,
+        )
+        .context("prepare unbound light patch")?;
+    let mut worker = start(&fixture, &holders)?;
+    worker.bind_saved_light(&holders, &fixture.session, &dispatchers, &mut executor)?;
+    assert!(
+        executor
+            .apply_world_patch(&holders, &dispatchers, patch, &mut world)
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&original, &world.chunks[&CENTER]));
     Ok(())
 }
 

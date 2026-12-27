@@ -2,8 +2,8 @@ use std::cell::{Cell, RefCell};
 
 use super::*;
 use native_world::generation_light::{
-    ChunkDispatchStep, DeferredLightId, DispatchedLightTask, LightChannel, LightCheckInputs,
-    LightQueueTask, LightQueueView, LightScheduleReceipt, QueuedLightEvent,
+    ChunkDispatchStep, DeferredLightId, DisabledLightChannels, DispatchedLightTask, LightChannel,
+    LightCheckInputs, LightQueueTask, LightQueueView, LightScheduleReceipt, QueuedLightEvent,
     QueuedSectionLightTracker, THREADED_LIGHT_BATCH_SIZE,
 };
 use native_world::{
@@ -37,6 +37,57 @@ fn dispatched(
             None => anyhow::bail!("light task was not dispatched"),
         }
     }
+}
+
+#[test]
+fn holder_light_patch_rejects_a_different_coordinator_or_later_update() -> Result<()> {
+    let (mut holders, dispatchers, mut light) = setup()?;
+    let (other_holders, _, _) = setup()?;
+    let position = ChunkPos { x: 0, z: 0 };
+    let bounds = LightBounds::new(0, 16).context("light bounds")?;
+    let mut world = World::new("minecraft:overworld");
+    world.chunks.insert(
+        position,
+        Arc::new(Chunk {
+            position,
+            status: Some("minecraft:full".into()),
+            block_light_correct: false,
+            sections: BTreeMap::new(),
+        }),
+    );
+    light.cover_chunk_halo(&holders, &dispatchers, position)?;
+    let capture = light.capture_columns(&holders, &dispatchers, [position])?;
+    let prepare = |world: &World| {
+        capture
+            .prepare_world_patch(world, None, bounds, DisabledLightChannels::Preserve)
+            .context("prepare light patch")
+    };
+    let original = Arc::clone(&world.chunks[&position]);
+    assert!(
+        light
+            .apply_world_patch(&other_holders, &dispatchers, prepare(&world)?, &mut world)
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&original, &world.chunks[&position]));
+
+    let stale = prepare(&world)?;
+    light.run_update(&mut holders, &dispatchers, &mut |_, _, _| Ok(()))?;
+    assert!(
+        light
+            .apply_world_patch(&holders, &dispatchers, stale, &mut world)
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&original, &world.chunks[&position]));
+    let fresh = light
+        .capture_columns(&holders, &dispatchers, [position])?
+        .prepare_world_patch(&world, None, bounds, DisabledLightChannels::Preserve)
+        .context("prepare current light patch")?;
+    assert_eq!(
+        light.apply_world_patch(&holders, &dispatchers, fresh, &mut world)?,
+        BTreeSet::from([position])
+    );
+    assert!(!Arc::ptr_eq(&original, &world.chunks[&position]));
+    Ok(())
 }
 
 #[test]

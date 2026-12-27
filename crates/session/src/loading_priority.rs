@@ -5,11 +5,16 @@
 //! stepped, including its worker runnables and scheduling receipts.
 
 use super::*;
-use native_world::generation_light::{
-    ChunkDispatchStep, ChunkPriorityLevels, ChunkTaskDispatcher, ChunkTaskPriority,
-    DeferredLightId, DeferredLightInitialization, DispatchedLightTask, LightCheckInputs,
-    LightQueueHooks, LightQueueTask, LightQueueView, LightScheduleReceipt, LightTaskReceipt,
-    QueuedLightEvent, QueuedSectionLightTracker, ThreadedSectionLightQueue,
+use native_world::{
+    block_light::LightBounds,
+    generation_light::{
+        CapturedLightRevision, ChunkDispatchStep, ChunkPriorityLevels, ChunkTaskDispatcher,
+        ChunkTaskPriority, DeferredLightId, DeferredLightInitialization, DisabledLightChannels,
+        DispatchedLightTask, LightCheckInputs, LightQueueHooks, LightQueueTask, LightQueueView,
+        LightScheduleReceipt, LightTaskReceipt, PreparedLightWorldPatch, QueuedLightEvent,
+        QueuedSectionLightTracker, ThreadedSectionLightQueue, VisibleLightSnapshot,
+    },
+    loaded::World,
 };
 
 #[derive(Clone)]
@@ -212,9 +217,53 @@ pub struct HolderLightExecutor {
     saved_reader: Option<BoundSavedLightReader>,
 }
 
+#[derive(Clone)]
 struct BoundSavedLightReader {
     identity: Arc<()>,
     stamp: WorldReadStamp,
+}
+
+/// A selected visible revision tied to its holder executor and saved reader.
+/// This does not prove that the captured columns include every relevant event.
+#[derive(Clone)]
+pub struct HolderLightCapture {
+    engine: CapturedLightRevision,
+    reader: Option<BoundSavedLightReader>,
+}
+
+/// A prepared world patch that can only be committed by its original engine
+/// under a read lease for the captured saved-world revision.
+pub struct PreparedHolderLightWorldPatch {
+    engine: PreparedLightWorldPatch,
+    reader: Option<BoundSavedLightReader>,
+}
+
+impl HolderLightCapture {
+    pub fn snapshot(&self) -> &VisibleLightSnapshot {
+        self.engine.snapshot()
+    }
+
+    /// Preparation may run away from the executor. The previous world and
+    /// light, if supplied, must be a pair previously published together.
+    pub fn prepare_world_patch(
+        &self,
+        world: &World,
+        previous: Option<(
+            &World,
+            &VisibleLightSnapshot,
+            LightBounds,
+            DisabledLightChannels,
+        )>,
+        bounds: LightBounds,
+        disabled: DisabledLightChannels,
+    ) -> Option<PreparedHolderLightWorldPatch> {
+        Some(PreparedHolderLightWorldPatch {
+            engine: self
+                .engine
+                .prepare_world_patch(world, previous, bounds, disabled)?,
+            reader: self.reader.clone(),
+        })
+    }
 }
 
 struct LightUpdateGuard<'a> {
@@ -493,6 +542,60 @@ impl HolderLightExecutor {
         } else {
             self.queue.view()
         }
+    }
+
+    /// Capture known columns under the bound saved-world read lease. Column
+    /// bytes are shared; an unknown position rejects the read. A writer may
+    /// invalidate the captured epoch as soon as validation has succeeded.
+    pub fn capture_columns<T>(
+        &self,
+        holders: &LoadingHolders,
+        dispatchers: &HolderTaskDispatchers<T>,
+        positions: impl IntoIterator<Item = ChunkPos>,
+    ) -> Result<HolderLightCapture> {
+        let _lease = self
+            .saved_reader
+            .as_ref()
+            .map(|reader| reader.stamp.lock_current())
+            .transpose()?;
+        self.validate(holders, dispatchers)?;
+        Ok(HolderLightCapture {
+            engine: self
+                .queue
+                .capture_columns(positions)
+                .context("light columns are unavailable")?,
+            reader: self.saved_reader.clone(),
+        })
+    }
+
+    /// Apply only while the executor, its reader and covered chunks are still
+    /// unchanged. A saved-world read lease prevents file replacement during
+    /// publication, although a waiting writer may already advance the epoch.
+    /// The caller must independently validate session identity, source
+    /// metadata and complete light history; this does not set the chunk's
+    /// light-correct flag or authorize saving.
+    pub fn apply_world_patch<T>(
+        &self,
+        holders: &LoadingHolders,
+        dispatchers: &HolderTaskDispatchers<T>,
+        prepared: PreparedHolderLightWorldPatch,
+        world: &mut World,
+    ) -> Result<BTreeSet<ChunkPos>> {
+        let saved = match (&self.saved_reader, &prepared.reader) {
+            (None, None) => None,
+            (Some(current), Some(captured))
+                if Arc::ptr_eq(&current.identity, &captured.identity)
+                    && current.stamp.same_revision(&captured.stamp) =>
+            {
+                Some(&current.stamp)
+            }
+            _ => anyhow::bail!("saved light reader changed since capture"),
+        };
+        let _lease = saved.map(WorldReadStamp::lock_current).transpose()?;
+        self.validate(holders, dispatchers)?;
+        self.queue
+            .apply_world_patch(prepared.engine, world)
+            .context("light engine or covered world chunks changed since capture")
     }
 
     pub fn pending_tasks(&self) -> Option<usize> {

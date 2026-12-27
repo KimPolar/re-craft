@@ -39,7 +39,10 @@ mod priority;
 #[path = "loading_status.rs"]
 mod status;
 use priority::HolderPrioritySink;
-pub use priority::{HolderLightExecutor, HolderLightHooks, HolderTaskDispatchers};
+pub use priority::{
+    HolderLightCapture, HolderLightExecutor, HolderLightHooks, HolderTaskDispatchers,
+    PreparedHolderLightWorldPatch,
+};
 pub use status::HolderStatusDriver;
 use status::{HolderStatusTracking, TrackedHolderStatus};
 

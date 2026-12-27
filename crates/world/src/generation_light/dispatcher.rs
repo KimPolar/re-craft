@@ -1,4 +1,4 @@
-//! A manually stepped 26.3 chunk dispatcher for section-light tasks.
+//! A manually stepped 26.3 chunk dispatcher, also used by section-light tasks.
 //!
 //! The owner must step the dispatcher and its worker in the order they actually
 //! run. This type does not infer cross-thread ordering or chunk-holder levels.
@@ -29,9 +29,17 @@ fn unpack(key: u64) -> ChunkPos {
 
 /// The supplier is read when a submit command runs, not when it is queued.
 #[derive(Clone, Copy, Debug)]
-pub enum LightPriority {
+pub enum ChunkTaskPriority<H> {
     Fixed(usize),
-    Supplied(u64),
+    Supplied(H),
+}
+
+pub type LightPriority = ChunkTaskPriority<u64>;
+
+/// Resolve a captured holder or a dynamic position when a command runs.
+pub trait ChunkPriorityLevels<H> {
+    fn get(&mut self, handle: &H) -> Option<usize>;
+    fn set(&mut self, handle: &H, level: usize) -> Option<()>;
 }
 
 /// The owner resolves Java's priority supplier and its level-change consumer.
@@ -41,10 +49,20 @@ pub trait LightPriorityLevels {
     fn set(&mut self, handle: u64, level: usize) -> Option<()>;
 }
 
-enum Command {
+impl<T: LightPriorityLevels> ChunkPriorityLevels<u64> for T {
+    fn get(&mut self, handle: &u64) -> Option<usize> {
+        LightPriorityLevels::get(self, *handle)
+    }
+
+    fn set(&mut self, handle: &u64, level: usize) -> Option<()> {
+        LightPriorityLevels::set(self, *handle, level)
+    }
+}
+
+enum Command<T, H> {
     Reprioritize {
         key: u64,
-        handle: u64,
+        handle: H,
         level: usize,
     },
     Release {
@@ -54,8 +72,8 @@ enum Command {
     },
     Submit {
         key: u64,
-        priority: LightPriority,
-        task: LightQueueTask,
+        priority: ChunkTaskPriority<H>,
+        task: T,
     },
     Poll,
 }
@@ -94,12 +112,14 @@ pub struct LightScheduleReceipt {
     batch: u64,
 }
 
-pub struct DispatchedLightTask {
-    pub task: LightQueueTask,
+pub struct DispatchedChunkTask<T> {
+    pub task: T,
     pub receipt: LightTaskReceipt,
 }
 
-pub enum LightDispatchStep {
+pub type DispatchedLightTask = DispatchedChunkTask<LightQueueTask>;
+
+pub enum ChunkDispatchStep<T> {
     Reprioritized,
     Submitted,
     /// Run this release callback immediately, before the next dispatcher step.
@@ -110,11 +130,13 @@ pub enum LightDispatchStep {
     /// `finish_scheduling`, even if some runnables complete during enqueueing.
     Dispatched {
         position: ChunkPos,
-        tasks: Vec<DispatchedLightTask>,
+        tasks: Vec<DispatchedChunkTask<T>>,
         schedule: LightScheduleReceipt,
     },
     Sleeping,
 }
+
+pub type LightDispatchStep = ChunkDispatchStep<LightQueueTask>;
 
 struct Batch {
     remaining: usize,
@@ -125,10 +147,10 @@ struct Batch {
 /// Models dispatcher commands separately from worker execution. A caller must
 /// complete a receipt only after its light runnable returns successfully;
 /// failed Java runnables leave their future pending and do not request a poll.
-pub struct LightTaskDispatcher {
+pub struct ChunkTaskDispatcher<T, H> {
     identity: u64,
-    commands: [VecDeque<Command>; 4],
-    queue: ChunkTaskPriorityQueue<LightQueueTask>,
+    commands: [VecDeque<Command<T, H>>; 4],
+    queue: ChunkTaskPriorityQueue<T>,
     sleeping: bool,
     pending: HashMap<u64, Batch>,
     registering: Option<u64>,
@@ -136,7 +158,9 @@ pub struct LightTaskDispatcher {
     failed: bool,
 }
 
-impl LightTaskDispatcher {
+pub type LightTaskDispatcher = ChunkTaskDispatcher<LightQueueTask, u64>;
+
+impl<T, H> ChunkTaskDispatcher<T, H> {
     pub fn new(priority_levels: usize) -> Self {
         Self {
             identity: NEXT_DISPATCHER_ID
@@ -155,10 +179,24 @@ impl LightTaskDispatcher {
     pub fn submit(
         &mut self,
         position: ChunkPos,
-        priority: LightPriority,
-        task: LightQueueTask,
+        priority: ChunkTaskPriority<H>,
+        task: T,
     ) -> Result<(), LightDispatchError> {
-        self.check()?;
+        self.try_submit(position, priority, task)
+            .map_err(|(error, _)| error)
+    }
+
+    /// Return the task when the dispatcher cannot accept it, so an owner can
+    /// restore a dispatched generation request rather than dropping it.
+    pub fn try_submit(
+        &mut self,
+        position: ChunkPos,
+        priority: ChunkTaskPriority<H>,
+        task: T,
+    ) -> Result<(), (LightDispatchError, T)> {
+        if let Err(error) = self.check() {
+            return Err((error, task));
+        }
         self.commands[2].push_back(Command::Submit {
             key: pack(position),
             priority,
@@ -170,7 +208,7 @@ impl LightTaskDispatcher {
     pub fn reprioritize(
         &mut self,
         position: ChunkPos,
-        handle: u64,
+        handle: H,
         level: usize,
     ) -> Result<(), LightDispatchError> {
         self.check()?;
@@ -213,8 +251,8 @@ impl LightTaskDispatcher {
     /// consumer, or panic poisons this dispatcher and hides its partial state.
     pub fn step(
         &mut self,
-        levels: &mut impl LightPriorityLevels,
-    ) -> Result<Option<LightDispatchStep>, LightDispatchError> {
+        levels: &mut impl ChunkPriorityLevels<H>,
+    ) -> Result<Option<ChunkDispatchStep<T>>, LightDispatchError> {
         self.check()?;
         if self.registering.is_some() {
             return Err(LightDispatchError::SchedulingInProgress);
@@ -226,15 +264,15 @@ impl LightTaskDispatcher {
         let result = match command {
             Command::Reprioritize { key, handle, level } => {
                 let old = levels
-                    .get(handle)
+                    .get(&handle)
                     .ok_or(LightDispatchError::MissingPriority)?;
                 self.queue
                     .resort(key, old, level)
                     .map_err(|_| LightDispatchError::InvalidPriority)?;
                 levels
-                    .set(handle, level)
+                    .set(&handle, level)
                     .ok_or(LightDispatchError::MissingPriority)?;
-                LightDispatchStep::Reprioritized
+                ChunkDispatchStep::Reprioritized
             }
             Command::Submit {
                 key,
@@ -242,16 +280,16 @@ impl LightTaskDispatcher {
                 task,
             } => {
                 let priority = match priority {
-                    LightPriority::Fixed(level) => level,
-                    LightPriority::Supplied(handle) => levels
-                        .get(handle)
+                    ChunkTaskPriority::Fixed(level) => level,
+                    ChunkTaskPriority::Supplied(handle) => levels
+                        .get(&handle)
                         .ok_or(LightDispatchError::MissingPriority)?,
                 };
                 self.queue
                     .submit(key, priority, task)
                     .map_err(|_| LightDispatchError::InvalidPriority)?;
                 self.wake();
-                LightDispatchStep::Submitted
+                ChunkDispatchStep::Submitted
             }
             Command::Release {
                 key,
@@ -260,12 +298,12 @@ impl LightTaskDispatcher {
             } => {
                 self.queue.release(key, clear);
                 self.wake();
-                LightDispatchStep::Released { completion }
+                ChunkDispatchStep::Released { completion }
             }
             Command::Poll => match self.queue.pop() {
                 None => {
                     self.sleeping = true;
-                    LightDispatchStep::Sleeping
+                    ChunkDispatchStep::Sleeping
                 }
                 Some(batch) => {
                     let id = self.next_batch;
@@ -287,7 +325,7 @@ impl LightTaskDispatcher {
                         .tasks
                         .into_iter()
                         .enumerate()
-                        .map(|(index, task)| DispatchedLightTask {
+                        .map(|(index, task)| DispatchedChunkTask {
                             task,
                             receipt: LightTaskReceipt {
                                 owner: self.identity,
@@ -296,7 +334,7 @@ impl LightTaskDispatcher {
                             },
                         })
                         .collect();
-                    LightDispatchStep::Dispatched {
+                    ChunkDispatchStep::Dispatched {
                         position: unpack(batch.key),
                         tasks,
                         schedule: LightScheduleReceipt {
@@ -542,6 +580,24 @@ mod tests {
         assert_eq!(second.pending_batches(), Ok(1));
         first.complete(first_receipt).unwrap();
         second.complete(second_receipt).unwrap();
+    }
+
+    #[test]
+    fn failed_generic_dispatcher_returns_unaccepted_task() {
+        let position = ChunkPos { x: 0, z: 0 };
+        let mut levels = Levels(HashMap::new());
+        let mut dispatcher = ChunkTaskDispatcher::<String, u64>::new(8);
+        dispatcher
+            .submit(position, ChunkTaskPriority::Fixed(8), "invalid".into())
+            .unwrap();
+        assert!(matches!(
+            dispatcher.step(&mut levels),
+            Err(LightDispatchError::InvalidPriority)
+        ));
+        assert_eq!(
+            dispatcher.try_submit(position, ChunkTaskPriority::Fixed(0), "retained".into()),
+            Err((LightDispatchError::Poisoned, "retained".into()))
+        );
     }
 
     #[test]

@@ -12,8 +12,9 @@ use native_world::loaded::{ChunkPos, SavedChunkStructureSource};
 
 use super::LoadedSession;
 use crate::{
+    chunk_visibility::FullChunkStatus,
     distance_updates::DistanceUpdates,
-    loading_holders::LoadingHolders,
+    loading_holders::{HolderTaskDispatchers, LoadingHolders},
     simulation_player::PlayerSimulation,
     ticking_preparation::{EntityListenerId, TickingFutureState},
 };
@@ -77,6 +78,40 @@ impl LoadedSession {
         updates: &mut DistanceUpdates,
         holders: &mut LoadingHolders,
     ) -> Result<bool> {
+        self.update_player_loading_holders_using(updates, holders, |updates, player, holders| {
+            updates.run(player, holders)
+        })
+    }
+
+    /// Run player tickets against stage-aware holders, delivering status
+    /// demotions synchronously and queuing priority changes to both workers.
+    /// The caller still drives generation, light, and status executor events.
+    pub fn update_player_loading_holders_with_priorities<F, T>(
+        &mut self,
+        updates: &mut DistanceUpdates,
+        holders: &mut LoadingHolders,
+        priorities: &mut HolderTaskDispatchers<T>,
+        notify: &mut F,
+    ) -> Result<bool>
+    where
+        F: FnMut(ChunkPos, FullChunkStatus) -> Result<()>,
+    {
+        self.update_player_loading_holders_using(updates, holders, |updates, player, holders| {
+            let mut driver = holders.status_driver_with_priorities(notify, priorities)?;
+            updates.run(player, &mut driver)
+        })
+    }
+
+    fn update_player_loading_holders_using(
+        &mut self,
+        updates: &mut DistanceUpdates,
+        holders: &mut LoadingHolders,
+        run: impl FnOnce(
+            &mut DistanceUpdates,
+            &mut PlayerSimulation,
+            &mut LoadingHolders,
+        ) -> Result<bool>,
+    ) -> Result<bool> {
         if let Some(owner) = &self.holder_ticking_owner {
             ensure!(
                 holders.belongs_to_owner(owner),
@@ -93,7 +128,7 @@ impl LoadedSession {
         if self.holder_managed_saved_ticks {
             self.holder_visible_full = None;
         }
-        let changed = updates.run(self.loading_player_mut()?, holders)?;
+        let changed = run(updates, self.loading_player_mut()?, holders)?;
         holders.promote_visible();
         if self.holder_managed_saved_ticks && self.holder_ticking_owner.is_none() {
             self.holder_ticking_owner = Some(holders.owner());
@@ -249,6 +284,61 @@ mod tests {
             .tickets()
             .filter(|ticket| ticket.kind == TicketKind::PlayerLoading)
             .count()
+    }
+
+    #[test]
+    fn live_player_tickets_enqueue_holder_priorities_and_generation() -> Result<()> {
+        use crate::{loading_chunks::unloaded_level, loading_holders::GenerationRequest};
+        use native_world::generation_light::ChunkDispatchStep;
+
+        let (_dir, _reader, mut session) = player_loading_session()?;
+        let center = session.player_chunk().context("player chunk missing")?;
+        pump_player(&mut session)?;
+        let mut updates = DistanceUpdates::default();
+        let mut holders = LoadingHolders::new_with_status_tracking()?;
+        let mut priorities = HolderTaskDispatchers::<GenerationRequest>::attach(&mut holders)?;
+        let mut notifications = Vec::new();
+        let mut notify = |position, status| {
+            notifications.push((position, status));
+            Ok(())
+        };
+        while session.update_player_loading_holders_with_priorities(
+            &mut updates,
+            &mut holders,
+            &mut priorities,
+            &mut notify,
+        )? {}
+        assert!(notifications.is_empty());
+        assert!(holders.has_visible_full(center));
+        assert_eq!(holders.visible_queue_level(center)?, unloaded_level());
+        while let Some(step) = priorities.step_generation(&holders)? {
+            assert!(matches!(step, ChunkDispatchStep::Reprioritized));
+        }
+        assert!(holders.visible_queue_level(center)? <= 33);
+
+        assert!(priorities.submit_next_generation(&mut holders)?);
+        loop {
+            match priorities.step_generation(&holders)? {
+                Some(ChunkDispatchStep::Dispatched {
+                    mut tasks,
+                    schedule,
+                    ..
+                }) => {
+                    assert_eq!(tasks.len(), 1);
+                    let task = tasks.pop().unwrap();
+                    let GenerationRequest::Stage(request) = task.task else {
+                        anyhow::bail!("status-tracked holder used a legacy FULL request")
+                    };
+                    priorities.complete_generation(task.receipt)?;
+                    priorities.finish_generation_scheduling(schedule)?;
+                    holders.defer_stage_generation(request)?;
+                    break;
+                }
+                Some(_) => {}
+                None => anyhow::bail!("player generation request was not dispatched"),
+            }
+        }
+        Ok(())
     }
 
     #[test]

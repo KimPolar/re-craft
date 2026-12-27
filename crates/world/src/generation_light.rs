@@ -18,8 +18,9 @@ mod dispatcher;
 mod queued;
 mod threaded;
 pub use dispatcher::{
-    DispatchedLightTask, LightDispatchError, LightDispatchStep, LightPriority, LightPriorityLevels,
-    LightScheduleReceipt, LightTaskDispatcher, LightTaskReceipt,
+    ChunkDispatchStep, ChunkPriorityLevels, ChunkTaskDispatcher, ChunkTaskPriority,
+    DispatchedChunkTask, DispatchedLightTask, LightDispatchError, LightDispatchStep, LightPriority,
+    LightPriorityLevels, LightScheduleReceipt, LightTaskDispatcher, LightTaskReceipt,
 };
 pub use queued::{LightChannel, QueuedLightEvent, QueuedSectionLightTracker, StoredLightLayer};
 pub use threaded::{

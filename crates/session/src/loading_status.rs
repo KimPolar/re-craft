@@ -37,6 +37,7 @@ pub(super) struct HolderStatusTracking {
 pub struct HolderStatusDriver<'a, F> {
     holders: &'a mut LoadingHolders,
     notify: &'a mut F,
+    priorities: Option<&'a mut dyn HolderPrioritySink>,
 }
 
 impl LoadingHolders {
@@ -67,9 +68,32 @@ impl LoadingHolders {
             self.status_tracking.is_some(),
             "holder status tracking is not enabled"
         );
+        ensure!(
+            self.priority_tracking.is_none(),
+            "holder priority dispatchers must receive level changes"
+        );
         Ok(HolderStatusDriver {
             holders: self,
             notify,
+            priorities: None,
+        })
+    }
+
+    /// Also enqueue each holder's level change to both task dispatchers after
+    /// its status futures and synchronous demotion have been handled.
+    pub fn status_driver_with_priorities<'a, F, T>(
+        &'a mut self,
+        notify: &'a mut F,
+        priorities: &'a mut HolderTaskDispatchers<T>,
+    ) -> Result<HolderStatusDriver<'a, F>>
+    where
+        F: FnMut(ChunkPos, FullChunkStatus) -> Result<()>,
+    {
+        priorities.validate(self)?;
+        Ok(HolderStatusDriver {
+            holders: self,
+            notify,
+            priorities: Some(priorities),
         })
     }
 
@@ -269,7 +293,17 @@ where
         self.holders.update_highest_allowed_status(identity)
     }
     fn update_futures(&mut self, identity: HolderIdentity) -> Result<()> {
-        self.holders.update_status_futures(identity, self.notify)
+        self.holders.update_status_futures(identity, self.notify)?;
+        let Some(priorities) = &mut self.priorities else {
+            return Ok(());
+        };
+        let position = self.holders.position(identity)?;
+        let holder = &self.holders.holders[&position];
+        let result = priorities.level_change(position, Arc::clone(&holder.levels), holder.level);
+        if result.is_err() {
+            self.holders.fail_status_tracking();
+        }
+        result
     }
     fn register_player_loading_release(&mut self, token: PlayerLoadingRelease) -> Result<()> {
         self.holders.check_status_tracking()?;

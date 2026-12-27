@@ -34,16 +34,25 @@ use crate::{
     worldgen::schedule::GenerationStage,
 };
 
+#[path = "loading_priority.rs"]
+mod priority;
 #[path = "loading_status.rs"]
 mod status;
+use priority::HolderPrioritySink;
+pub use priority::HolderTaskDispatchers;
 pub use status::HolderStatusDriver;
 use status::{HolderStatusTracking, TrackedHolderStatus};
+
+struct HolderLevels {
+    ticket: AtomicU8,
+    queue: AtomicU8,
+}
 
 struct Holder {
     identity: HolderIdentity,
     level: u8,
     // ChunkMap's visible map retains the same holder when its ticket changes.
-    visible_level: Arc<AtomicU8>,
+    levels: Arc<HolderLevels>,
     status: Option<Box<TrackedHolderStatus>>,
     generation: FullGenerationHolder,
     saved_full_source: Option<SavedFullSource>,
@@ -328,7 +337,7 @@ pub struct LoadingHolders {
     owner: Arc<()>,
     holders: BTreeMap<ChunkPos, Holder>,
     positions: BTreeMap<u64, ChunkPos>,
-    visible_holders: BTreeMap<ChunkPos, Arc<AtomicU8>>,
+    visible_holders: BTreeMap<ChunkPos, Arc<HolderLevels>>,
     visible_membership_dirty: bool,
     visible_full: Arc<BTreeSet<ChunkPos>>,
     visible_full_dirty: bool,
@@ -336,6 +345,7 @@ pub struct LoadingHolders {
     preparations: TickingPreparations,
     links: EntityLoadingLinks,
     status_tracking: Option<HolderStatusTracking>,
+    priority_tracking: Option<Arc<()>>,
     requests: VecDeque<GenerationRequest>,
     /// Pending holder futures can be shared by different generation tasks.
     /// Each subscriber retains its task neighborhood until that future ends.
@@ -373,6 +383,7 @@ impl LoadingHolders {
             preparations,
             links,
             status_tracking: None,
+            priority_tracking: None,
             requests: VecDeque::new(),
             generation_waits: BTreeMap::new(),
             retired_generation_tasks: BTreeSet::new(),
@@ -407,7 +418,7 @@ impl LoadingHolders {
         self.visible_holders = self
             .holders
             .iter()
-            .map(|(&position, holder)| (position, Arc::clone(&holder.visible_level)))
+            .map(|(&position, holder)| (position, Arc::clone(&holder.levels)))
             .collect();
         self.visible_membership_dirty = false;
         self.visible_full_dirty = true;
@@ -419,7 +430,7 @@ impl LoadingHolders {
     pub fn has_visible_full(&self, position: ChunkPos) -> bool {
         self.visible_holders
             .get(&position)
-            .is_some_and(|level| level.load(Ordering::Relaxed) <= 33)
+            .is_some_and(|levels| levels.ticket.load(Ordering::Relaxed) <= 33)
     }
 
     /// Share the published hasChunk membership until it actually changes.
@@ -428,8 +439,8 @@ impl LoadingHolders {
             let visible = self
                 .visible_holders
                 .iter()
-                .filter_map(|(&position, level)| {
-                    (level.load(Ordering::Relaxed) <= 33).then_some(position)
+                .filter_map(|(&position, levels)| {
+                    (levels.ticket.load(Ordering::Relaxed) <= 33).then_some(position)
                 })
                 .collect();
             if self.visible_full.as_ref() != &visible {
@@ -1557,7 +1568,7 @@ impl DistanceUpdateDriver for LoadingHolders {
             }
             self.visible_full_dirty |= (holder.level <= 33) != (change.level <= 33);
             holder.level = change.level;
-            holder.visible_level.store(change.level, Ordering::Relaxed);
+            holder.levels.ticket.store(change.level, Ordering::Relaxed);
             holder.block.set_ticket_level(i32::from(change.level));
             holder.entity.set_ticket_level(i32::from(change.level));
             return Ok(Some(holder.identity));
@@ -1583,7 +1594,10 @@ impl DistanceUpdateDriver for LoadingHolders {
             Holder {
                 identity,
                 level: change.level,
-                visible_level: Arc::new(AtomicU8::new(change.level)),
+                levels: Arc::new(HolderLevels {
+                    ticket: AtomicU8::new(change.level),
+                    queue: AtomicU8::new(unloaded_level()),
+                }),
                 status,
                 generation: FullGenerationHolder::default(),
                 saved_full_source: None,
@@ -1673,3 +1687,7 @@ mod visible_tests;
 #[cfg(test)]
 #[path = "loading_status_tests.rs"]
 mod status_tests;
+
+#[cfg(test)]
+#[path = "loading_priority_tests.rs"]
+mod priority_tests;

@@ -2,6 +2,7 @@
 
 use std::{
     cell::Cell,
+    collections::HashMap,
     num::NonZeroU32,
     path::{Path, PathBuf},
     rc::Rc,
@@ -10,7 +11,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 #[cfg(debug_assertions)]
@@ -296,6 +297,8 @@ struct State {
     pack_kind: PackKind,
     language: Option<String>,
     available_packs: Vec<PathBuf>,
+    pack_stamps: HashMap<PathBuf, PackStamp>,
+    pack_contents_changed: bool,
     pack_icons: Option<crate::pack_icon::PackIcons>,
     pack_search: crate::chat_input::ChatInput,
     pack_filter_query: String,
@@ -399,9 +402,95 @@ fn collect_world_entries(
     Some(worlds)
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl FileStamp {
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        Self {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PackStamp {
+    root: FileStamp,
+    metadata: Option<FileStamp>,
+    icon: Option<FileStamp>,
+}
+
+#[derive(Debug, Default)]
+struct PackScan {
+    paths: Vec<PathBuf>,
+    stamps: HashMap<PathBuf, PackStamp>,
+}
+
+fn pack_file_stamp(path: &Path) -> std::io::Result<Option<FileStamp>> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(FileStamp::from_metadata(&metadata))),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn scan_resource_packs(directory: &Path) -> std::io::Result<PackScan> {
+    let entries = match std::fs::read_dir(directory.join("resourcepacks")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PackScan::default());
+        }
+        Err(error) => return Err(error),
+    };
+    let mut scan = PackScan::default();
+    for entry in entries {
+        let path = entry?.path();
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let (pack_metadata, icon) = if metadata.is_dir() {
+            let Some(pack_metadata) = pack_file_stamp(&path.join("pack.mcmeta"))? else {
+                continue;
+            };
+            (
+                Some(pack_metadata),
+                pack_file_stamp(&path.join("pack.png"))?,
+            )
+        } else if metadata.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        {
+            (None, None)
+        } else {
+            continue;
+        };
+        scan.stamps.insert(
+            path.clone(),
+            PackStamp {
+                root: FileStamp::from_metadata(&metadata),
+                metadata: pack_metadata,
+                icon,
+            },
+        );
+        scan.paths.push(path);
+    }
+    scan.paths
+        .sort_by_key(|path| path.file_name().map(|name| name.to_os_string()));
+    Ok(scan)
+}
+
 struct PendingPackLoad {
     directory: PathBuf,
-    result: mpsc::Receiver<Vec<PathBuf>>,
+    selected_at_start: Vec<PathBuf>,
+    result: mpsc::Receiver<std::io::Result<PackScan>>,
 }
 
 struct PendingCreationPacks {
@@ -544,6 +633,8 @@ impl State {
             pack_kind: PackKind::Resource,
             language,
             available_packs: Vec::new(),
+            pack_stamps: HashMap::new(),
+            pack_contents_changed: false,
             pack_icons: None,
             pack_search: crate::chat_input::ChatInput::field(""),
             pack_filter_query: String::new(),
@@ -702,6 +793,7 @@ impl State {
                 }
                 if let AssetLoadKind::ChangePacks(selected) = load.kind {
                     self.pack_draft = None;
+                    self.pack_contents_changed = false;
                     self.clear_pack_icons();
                     self.selected_pack = selected;
                     self.refresh_packs();
@@ -819,55 +911,103 @@ impl State {
     }
 
     fn refresh_packs(&mut self) {
+        if self.pack_load.is_some() {
+            return;
+        }
         let directory = self.minecraft_dir.clone();
         let load_directory = directory.clone();
+        let selected_at_start = self.selected_packs().to_vec();
         let (sender, result) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut available: Vec<_> = std::fs::read_dir(load_directory.join("resourcepacks"))
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    (path.is_dir() && path.join("pack.mcmeta").is_file())
-                        || path
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-                })
-                .collect();
-            available.sort_by_key(|path| path.file_name().map(|name| name.to_os_string()));
-            let _ = sender.send(available);
+            let _ = sender.send(scan_resource_packs(&load_directory));
         });
-        self.available_packs.clear();
-        self.pack_load = Some(PendingPackLoad { directory, result });
+        self.pack_load = Some(PendingPackLoad {
+            directory,
+            selected_at_start,
+            result,
+        });
     }
 
     fn poll_pack_load(&mut self) -> bool {
+        if self
+            .asset_load
+            .as_ref()
+            .is_some_and(|load| matches!(load.kind, AssetLoadKind::ChangePacks(_)))
+        {
+            return false;
+        }
         let result = match self.pack_load.as_ref().map(|load| load.result.try_recv()) {
             None | Some(Err(mpsc::TryRecvError::Empty)) => return false,
-            Some(Ok(result)) => Some(result),
-            Some(Err(mpsc::TryRecvError::Disconnected)) => None,
+            Some(Ok(result)) => result,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => Err(std::io::Error::other(
+                "resource pack worker stopped unexpectedly",
+            )),
         };
         let load = self.pack_load.take().expect("completed pack load");
         if load.directory != self.minecraft_dir {
             return true;
         }
         match result {
-            Some(paths) => {
+            Ok(scan) => {
                 // The scan can finish after the user has moved a pack between
                 // lists. Keep those moves and filter against the current draft.
+                let selection_unchanged = self.selected_packs() == load.selected_at_start;
+                let scanned: std::collections::HashSet<_> = scan.paths.iter().cloned().collect();
+                let local = load.directory.join("resourcepacks");
+                let icons_changed = self.pack_stamps.iter().any(|(path, previous)| {
+                    scan.stamps
+                        .get(path)
+                        .is_none_or(|current| current != previous)
+                });
+                self.pack_contents_changed |= self.selected_packs().iter().any(|path| {
+                    self.pack_stamps
+                        .get(path)
+                        .zip(scan.stamps.get(path))
+                        .is_some_and(|(previous, current)| previous != current)
+                });
+                self.pack_stamps = scan.stamps;
+                let focused = self
+                    .selected_pack
+                    .and_then(|index| self.selected_packs().get(index))
+                    .cloned();
+                if selection_unchanged && let Some(draft) = &mut self.pack_draft {
+                    draft.retain(|path| {
+                        path.parent() != Some(local.as_path()) || scanned.contains(path)
+                    });
+                }
+                self.selected_pack = focused
+                    .as_ref()
+                    .and_then(|path| self.selected_packs().iter().position(|entry| entry == path));
                 let selected: std::collections::HashSet<_> =
                     self.selected_packs().iter().cloned().collect();
-                self.available_packs.retain(|path| !selected.contains(path));
+                let previous = self.available_packs.clone();
+                self.available_packs.retain(|path| {
+                    !selected.contains(path)
+                        && (!selection_unchanged
+                            || path.parent() != Some(local.as_path())
+                            || scanned.contains(path))
+                });
                 let mut existing: std::collections::HashSet<_> =
                     self.available_packs.iter().cloned().collect();
-                for path in paths {
+                for path in scan.paths {
                     if !selected.contains(&path) && existing.insert(path.clone()) {
                         self.available_packs.push(path);
                     }
                 }
+                if icons_changed && self.pack_icons.is_some() {
+                    self.clear_pack_icons();
+                    self.pack_icons = crate::pack_icon::PackIcons::start(self.assets.clone()).ok();
+                }
+                if previous == self.available_packs
+                    && self.selected_packs() == load.selected_at_start
+                    && !icons_changed
+                {
+                    return false;
+                }
             }
-            None => self.error = Some("Could not read the resource pack list.".into()),
+            Err(error) => {
+                self.error = Some(format!("Could not read the resource pack list: {error}"));
+            }
         }
         self.available_pack_scroll = self
             .available_pack_scroll
@@ -1033,6 +1173,10 @@ impl State {
 
     fn begin_pack_selection(&mut self) {
         self.pack_kind = PackKind::Resource;
+        self.pack_load = None;
+        self.available_packs.clear();
+        self.pack_stamps.clear();
+        self.pack_contents_changed = false;
         self.clear_pack_icons();
         self.pack_icons = crate::pack_icon::PackIcons::start(self.assets.clone()).ok();
         self.pack_search = crate::chat_input::ChatInput::field("");
@@ -1197,7 +1341,7 @@ impl State {
         let Some(packs) = self.pack_draft.as_ref() else {
             return;
         };
-        if *packs == self.packs {
+        if *packs == self.packs && !self.pack_contents_changed {
             self.pack_draft = None;
             self.clear_pack_icons();
             return;
@@ -1536,6 +1680,7 @@ struct Menu<'a> {
     error: Option<anyhow::Error>,
     panorama: PanoramaClock,
     next_frame: Instant,
+    next_pack_scan: Instant,
     inactivity: crate::frame_pacer::InactivityTracker,
     #[cfg(any(debug_assertions, test))]
     frame_timings: Option<MenuFrameTimings>,
@@ -1650,6 +1795,7 @@ impl<'a> Menu<'a> {
             error: None,
             panorama,
             next_frame: Instant::now(),
+            next_pack_scan: Instant::now(),
             inactivity: crate::frame_pacer::InactivityTracker::new(Instant::now()),
             #[cfg(any(debug_assertions, test))]
             frame_timings: std::env::var_os("NATIVE_MENU_FRAME_TIMINGS")
@@ -6061,6 +6207,15 @@ impl ApplicationHandler for Menu<'_> {
             }
         }
         self.receive_dialog();
+        let scan_packs = self.state.screen == Screen::Packs
+            && self.state.pack_kind == PackKind::Resource
+            && self.state.asset_load.is_none()
+            && !self.occluded;
+        let now = Instant::now();
+        if scan_packs && now >= self.next_pack_scan && self.state.pack_load.is_none() {
+            self.state.refresh_packs();
+            self.next_pack_scan = now + Duration::from_secs(1);
+        }
         let old_unicode = self.state.video.force_unicode_font;
         let icons_changed = self
             .state
@@ -6140,6 +6295,8 @@ impl ApplicationHandler for Menu<'_> {
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(50),
             ));
+        } else if scan_packs {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_pack_scan));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
@@ -9459,13 +9616,17 @@ public class GuiScaleOracle {
         let (sender, result) = mpsc::channel();
         state.pack_load = Some(PendingPackLoad {
             directory: tmp.path().to_path_buf(),
+            selected_at_start: state.selected_packs().to_vec(),
             result,
         });
         state.selected_pack = Some(0);
         state.remove_selected_pack();
         state.add_pack(added.clone());
         sender
-            .send(vec![selected.clone(), added, other.clone()])
+            .send(Ok(PackScan {
+                paths: vec![selected.clone(), added, other.clone()],
+                ..PackScan::default()
+            }))
             .unwrap();
         assert!(state.poll_pack_load());
         assert_eq!(state.available_packs, vec![selected, other]);
@@ -10424,9 +10585,15 @@ public class PackHitOracle implements SelectableEntry {
         let (sender, result) = mpsc::channel();
         state.pack_load = Some(PendingPackLoad {
             directory: tmp.path().join("old"),
+            selected_at_start: Vec::new(),
             result,
         });
-        sender.send(vec![tmp.path().join("old-pack.zip")]).unwrap();
+        sender
+            .send(Ok(PackScan {
+                paths: vec![tmp.path().join("old-pack.zip")],
+                ..PackScan::default()
+            }))
+            .unwrap();
         assert!(state.poll_pack_load());
         assert!(state.available_packs.is_empty());
     }
@@ -10449,6 +10616,235 @@ public class PackHitOracle implements SelectableEntry {
         }
         assert!(state.pack_load.is_none());
         assert_eq!(state.available_packs, vec![folder.join("folder")]);
+    }
+
+    #[test]
+    fn repeated_pack_scans_add_and_remove_files_without_resetting_the_draft() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("resourcepacks");
+        std::fs::create_dir(&folder).unwrap();
+        let selected = folder.join("selected.zip");
+        let removed = folder.join("removed.zip");
+        let added = folder.join("added.zip");
+        let external = tmp.path().join("external.zip");
+        for path in [&selected, &removed, &external] {
+            std::fs::write(path, b"pack").unwrap();
+        }
+        let mut state = State::new(tmp.path().to_path_buf(), Vec::new());
+        state.pack_draft = Some(vec![selected.clone(), external.clone()]);
+        state.selected_pack = Some(1);
+        let wait = |state: &mut State| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut changed = false;
+            while state.pack_load.is_some() && Instant::now() < deadline {
+                changed |= state.poll_pack_load();
+                std::thread::yield_now();
+            }
+            assert!(state.pack_load.is_none(), "pack scan timed out");
+            changed
+        };
+        state.refresh_packs();
+        assert!(wait(&mut state));
+        assert_eq!(state.available_packs, [removed.clone()]);
+
+        std::fs::remove_file(&removed).unwrap();
+        std::fs::remove_file(&selected).unwrap();
+        std::fs::write(&added, b"new pack").unwrap();
+        state.refresh_packs();
+        assert!(wait(&mut state));
+        assert_eq!(state.available_packs, [added]);
+        assert_eq!(state.selected_packs(), &[external]);
+        assert_eq!(state.selected_pack, Some(0));
+
+        state.refresh_packs();
+        assert!(!wait(&mut state), "unchanged scan must not redraw the menu");
+    }
+
+    #[test]
+    fn pack_scan_detects_selected_archive_and_folder_metadata_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("resourcepacks");
+        std::fs::create_dir(&folder).unwrap();
+        let archive = folder.join("selected.zip");
+        let unpacked = folder.join("unpacked");
+        std::fs::write(&archive, b"one").unwrap();
+        std::fs::create_dir(&unpacked).unwrap();
+        std::fs::write(unpacked.join("pack.mcmeta"), b"one").unwrap();
+        let initial = scan_resource_packs(tmp.path()).unwrap();
+        std::fs::write(unpacked.join("pack.mcmeta"), b"a longer description").unwrap();
+        let modified = scan_resource_packs(tmp.path()).unwrap();
+        assert_ne!(initial.stamps[&unpacked], modified.stamps[&unpacked]);
+
+        let mut state = State::new(tmp.path().to_path_buf(), vec![archive.clone()]);
+        state.asset_load = None;
+        state.pack_draft = Some(vec![archive.clone()]);
+        let wait = |state: &mut State| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut changed = false;
+            while state.pack_load.is_some() && Instant::now() < deadline {
+                changed |= state.poll_pack_load();
+                std::thread::yield_now();
+            }
+            assert!(state.pack_load.is_none(), "pack scan timed out");
+            changed
+        };
+        state.refresh_packs();
+        wait(&mut state);
+        assert!(!state.pack_contents_changed);
+
+        std::fs::write(&archive, b"a different archive").unwrap();
+        state.refresh_packs();
+        assert!(wait(&mut state));
+        assert!(state.pack_contents_changed);
+        state.finish_pack_selection();
+        assert!(state.asset_load.as_ref().is_some_and(|load| {
+            matches!(load.kind, AssetLoadKind::ChangePacks(_)) && load.packs == [archive]
+        }));
+    }
+
+    #[test]
+    fn pack_scan_refreshes_a_changed_description() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pack = tmp.path().join("resourcepacks").join("folder");
+        std::fs::create_dir_all(&pack).unwrap();
+        let metadata = pack.join("pack.mcmeta");
+        std::fs::write(&metadata, br#"{"pack":{"description":"First"}}"#).unwrap();
+        let mut state = State::new(tmp.path().to_path_buf(), Vec::new());
+        state.asset_load = None;
+        state.begin_pack_selection();
+        let wait_scan = |state: &mut State| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while state.pack_load.is_some() && Instant::now() < deadline {
+                state.poll_pack_load();
+                std::thread::yield_now();
+            }
+            assert!(state.pack_load.is_none(), "pack scan timed out");
+        };
+        let wait_description = |state: &mut State, expected: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let icons = state.pack_icons.as_mut().unwrap();
+                icons.poll();
+                if icons
+                    .description(&pack)
+                    .is_some_and(|spans| spans.first().is_some_and(|span| span.text == expected))
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "description did not update");
+                std::thread::yield_now();
+            }
+        };
+        wait_scan(&mut state);
+        wait_description(&mut state, "First");
+        std::fs::write(
+            &metadata,
+            br#"{"pack":{"description":"Second description"}}"#,
+        )
+        .unwrap();
+        state.refresh_packs();
+        wait_scan(&mut state);
+        wait_description(&mut state, "Second description");
+    }
+
+    #[test]
+    fn pack_scan_waits_for_an_active_pack_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = State::new(tmp.path().to_path_buf(), Vec::new());
+        state.pack_draft = Some(Vec::new());
+        state.begin_asset_load(
+            tmp.path().to_path_buf(),
+            Vec::new(),
+            AssetLoadKind::ChangePacks(None),
+        );
+        let (sender, result) = mpsc::channel();
+        state.pack_load = Some(PendingPackLoad {
+            directory: tmp.path().to_path_buf(),
+            selected_at_start: Vec::new(),
+            result,
+        });
+        let available = tmp.path().join("resourcepacks").join("added.zip");
+        sender
+            .send(Ok(PackScan {
+                paths: vec![available.clone()],
+                ..PackScan::default()
+            }))
+            .unwrap();
+        assert!(!state.poll_pack_load());
+        assert!(state.pack_load.is_some());
+        state.asset_load = None;
+        assert!(state.poll_pack_load());
+        assert_eq!(state.available_packs, [available]);
+    }
+
+    #[test]
+    fn pack_scan_reports_directory_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("resourcepacks"), b"not a directory").unwrap();
+        assert!(scan_resource_packs(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn failed_or_stale_pack_scans_do_not_discard_in_progress_choices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("resourcepacks");
+        let selected = local.join("selected.zip");
+        let added = local.join("added.zip");
+        let available = local.join("available.zip");
+        let mut state = State::new(tmp.path().to_path_buf(), Vec::new());
+        state.pack_draft = Some(vec![selected.clone()]);
+        state.available_packs = vec![available.clone()];
+        let (sender, result) = mpsc::channel();
+        state.pack_load = Some(PendingPackLoad {
+            directory: tmp.path().to_path_buf(),
+            selected_at_start: vec![selected.clone()],
+            result,
+        });
+        state.add_pack(added.clone());
+        sender
+            .send(Ok(PackScan {
+                paths: vec![available.clone()],
+                ..PackScan::default()
+            }))
+            .unwrap();
+        assert!(state.poll_pack_load());
+        assert_eq!(state.selected_packs(), &[selected.clone(), added.clone()]);
+        assert_eq!(state.available_packs, [available.clone()]);
+
+        let (sender, result) = mpsc::channel();
+        state.pack_load = Some(PendingPackLoad {
+            directory: tmp.path().to_path_buf(),
+            selected_at_start: vec![selected.clone(), added.clone()],
+            result,
+        });
+        state.selected_pack = Some(1);
+        state.remove_selected_pack();
+        sender
+            .send(Ok(PackScan {
+                paths: vec![available.clone()],
+                ..PackScan::default()
+            }))
+            .unwrap();
+        assert!(state.poll_pack_load());
+        assert_eq!(state.selected_packs(), &[selected.clone()]);
+        assert_eq!(state.available_packs, [added.clone(), available.clone()]);
+
+        let (sender, result) = mpsc::channel();
+        state.pack_load = Some(PendingPackLoad {
+            directory: tmp.path().to_path_buf(),
+            selected_at_start: vec![selected.clone()],
+            result,
+        });
+        sender
+            .send(Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cannot scan",
+            )))
+            .unwrap();
+        assert!(state.poll_pack_load());
+        assert_eq!(state.selected_packs(), &[selected]);
+        assert_eq!(state.available_packs, [added, available]);
+        assert!(state.error.as_deref().unwrap().contains("cannot scan"));
     }
 
     #[test]

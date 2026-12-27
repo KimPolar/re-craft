@@ -8,11 +8,12 @@ use super::*;
 use native_world::{
     block_light::LightBounds,
     generation_light::{
-        CapturedLightRevision, ChunkDispatchStep, ChunkPriorityLevels, ChunkTaskDispatcher,
-        ChunkTaskPriority, DeferredLightId, DeferredLightInitialization, DisabledLightChannels,
-        DispatchedLightTask, LightCheckInputs, LightQueueHooks, LightQueueTask, LightQueueView,
-        LightScheduleReceipt, LightTaskReceipt, PreparedLightWorldPatch, QueuedLightEvent,
-        QueuedSectionLightTracker, ThreadedSectionLightQueue, VisibleLightSnapshot,
+        CapturedChunkLight, CapturedLightRevision, ChunkDispatchStep, ChunkPriorityLevels,
+        ChunkTaskDispatcher, ChunkTaskPriority, DeferredLightId, DeferredLightInitialization,
+        DisabledLightChannels, DispatchedLightTask, LightCheckInputs, LightQueueHooks,
+        LightQueueTask, LightQueueView, LightScheduleReceipt, LightTaskReceipt,
+        PreparedLightWorldPatch, QueuedLightEvent, QueuedSectionLightTracker,
+        ThreadedSectionLightQueue, VisibleLightSnapshot,
     },
     loaded::World,
 };
@@ -229,6 +230,14 @@ struct BoundSavedLightReader {
 pub struct HolderLightCapture {
     engine: CapturedLightRevision,
     reader: Option<BoundSavedLightReader>,
+}
+
+/// Copied raw light layers tied to one saved reader and engine revision.
+/// This alone does not certify that all chunk or light tasks have completed.
+#[derive(Clone)]
+pub struct HolderSavedChunkLight {
+    engine: CapturedChunkLight,
+    reader: BoundSavedLightReader,
 }
 
 /// A prepared world patch that can only be committed by its original engine
@@ -579,6 +588,70 @@ impl HolderLightExecutor {
                 .context("light columns are unavailable")?,
             reader: self.saved_reader.clone(),
         })
+    }
+
+    /// Copy a saved world's raw light layers under its current read lease.
+    /// This captures the present engine state, including any queued layers;
+    /// pending tasks and deferred post-update changes are not run implicitly.
+    pub fn capture_saved_chunk_light<T>(
+        &self,
+        holders: &LoadingHolders,
+        dispatchers: &HolderTaskDispatchers<T>,
+        position: ChunkPos,
+        bounds: LightBounds,
+    ) -> Result<HolderSavedChunkLight> {
+        let reader = self
+            .saved_reader
+            .as_ref()
+            .context("saved light reader is not bound")?;
+        let _lease = reader.stamp.lock_current()?;
+        self.validate(holders, dispatchers)?;
+        let engine = self
+            .queue
+            .capture_chunk_light_for_save(position, bounds)
+            .context("saved chunk light is unavailable")?;
+        ensure!(
+            reader.stamp.is_current(),
+            "saved light world changed during capture"
+        );
+        Ok(HolderSavedChunkLight {
+            engine,
+            reader: reader.clone(),
+        })
+    }
+
+    /// Use a capture only while its original reader and engine are unchanged.
+    /// The callback must produce an in-memory result without changing external
+    /// state; a writer can invalidate the epoch while waiting for this lease.
+    /// Complete light history and chunk state still require separate proof.
+    pub fn with_saved_chunk_light<T, R>(
+        &self,
+        holders: &LoadingHolders,
+        dispatchers: &HolderTaskDispatchers<T>,
+        capture: &HolderSavedChunkLight,
+        prepare: impl FnOnce(&CapturedChunkLight) -> Result<R>,
+    ) -> Result<R> {
+        let reader = self
+            .saved_reader
+            .as_ref()
+            .context("saved light reader is not bound")?;
+        ensure!(
+            Arc::ptr_eq(&reader.identity, &capture.reader.identity)
+                && reader.stamp.same_revision(&capture.reader.stamp),
+            "saved light reader changed since capture"
+        );
+        let _lease = reader.stamp.lock_current()?;
+        self.validate(holders, dispatchers)?;
+        ensure!(
+            self.queue.chunk_light_capture_is_current(&capture.engine),
+            "light engine changed since capture"
+        );
+        let result = prepare(&capture.engine)?;
+        ensure!(
+            reader.stamp.is_current(),
+            "saved light world changed during preparation"
+        );
+        Ok(result)
     }
 
     /// Apply only while the executor, its reader and covered chunks are still

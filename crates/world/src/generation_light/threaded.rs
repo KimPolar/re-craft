@@ -7,7 +7,7 @@ use std::{
 
 use crate::{
     block_light::LightBounds,
-    loaded::{ChunkPos, World},
+    loaded::{ChunkPos, LIGHT_BYTES, World},
 };
 
 use super::{
@@ -217,6 +217,42 @@ pub struct PreparedLightWorldPatch {
     patch: WorldLightPatch,
 }
 
+/// One section's raw saved layers. An omitted layer is distinct from an
+/// explicitly byte-backed, all-zero layer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SavedChunkLightSection {
+    pub y: i8,
+    pub block: Option<Arc<[u8; LIGHT_BYTES]>>,
+    pub sky: Option<Arc<[u8; LIGHT_BYTES]>>,
+}
+
+/// Raw layers copied at one executor revision in Java's light-section order.
+/// This does not assert that the chunk's light stage or task history is
+/// complete, nor does it authorize saving the world.
+#[derive(Clone)]
+pub struct CapturedChunkLight {
+    owner: Arc<()>,
+    revision: u64,
+    position: ChunkPos,
+    bounds: LightBounds,
+    sections: Vec<SavedChunkLightSection>,
+}
+
+impl CapturedChunkLight {
+    pub fn position(&self) -> ChunkPos {
+        self.position
+    }
+
+    pub fn bounds(&self) -> LightBounds {
+        self.bounds
+    }
+
+    /// Includes both padding sections even when neither contains saved light.
+    pub fn sections(&self) -> &[SavedChunkLightSection] {
+        &self.sections
+    }
+}
+
 impl CapturedLightRevision {
     pub fn snapshot(&self) -> &VisibleLightSnapshot {
         &self.visible
@@ -306,6 +342,55 @@ impl ThreadedSectionLightQueue {
             revision: self.revision,
             visible,
         })
+    }
+
+    /// Copy the raw layers `SerializableChunkData.copyOf` would observe. The
+    /// queued layer takes precedence over visible storage. Java checks
+    /// `isEmpty` and copies each selected `DataLayer`; the later `getData`
+    /// materializes that copy, not the engine's original layer. Shared,
+    /// immutable byte arrays give this snapshot the same isolation.
+    ///
+    /// Pending tasks and post-update changes remain unprocessed. The caller
+    /// must separately establish their actual execution order, a matching
+    /// world source, and light-stage completion before using this for saving.
+    pub fn capture_chunk_light_for_save(
+        &self,
+        position: ChunkPos,
+        bounds: LightBounds,
+    ) -> Option<CapturedChunkLight> {
+        let view = self.view()?;
+        let mut sections = Vec::new();
+        for block_y in bounds.light_range().step_by(16) {
+            let section_y = block_y.div_euclid(16);
+            let layer = |channel| {
+                Some(
+                    view.data_layer(channel, position, section_y)?
+                        .filter(|layer| !layer.is_empty())
+                        .map(|layer| Arc::clone(layer.bytes())),
+                )
+            };
+            sections.push(SavedChunkLightSection {
+                y: i8::try_from(section_y).ok()?,
+                block: layer(LightChannel::Block)?,
+                sky: layer(LightChannel::Sky)?,
+            });
+        }
+        Some(CapturedChunkLight {
+            owner: Arc::clone(&self.identity),
+            revision: self.revision,
+            position,
+            bounds,
+            sections,
+        })
+    }
+
+    /// The immutable borrow prevents engine changes while the caller consumes
+    /// the capture. World identity, epoch, and complete history remain the
+    /// caller's responsibility.
+    pub fn chunk_light_capture_is_current(&self, capture: &CapturedChunkLight) -> bool {
+        !self.failed
+            && Arc::ptr_eq(&self.identity, &capture.owner)
+            && self.revision == capture.revision
     }
 
     /// Commit only against the same unmodified executor and unchanged covered
@@ -782,6 +867,136 @@ mod tests {
         let original = Arc::clone(&world.chunks[&position]);
         assert_eq!(queue.apply_world_patch(patch, &mut world), None);
         assert!(Arc::ptr_eq(&original, &world.chunks[&position]));
+    }
+
+    #[test]
+    fn saved_chunk_light_capture_preserves_raw_forms_and_executor_revision() {
+        let position = ChunkPos { x: 0, z: 0 };
+        let bounds = LightBounds::new(0, 80).unwrap();
+        let mut queue = fresh();
+        let mut complete = |_, _: LightQueueView<'_>| Some(());
+        queue
+            .submit(
+                LightQueueTask::PreUpdate(vec![
+                    QueuedLightEvent::Enable {
+                        position,
+                        enabled: true,
+                        highest_source_y: Some(i32::MIN),
+                    },
+                    QueuedLightEvent::SectionStatus {
+                        position,
+                        section_y: 3,
+                        nonempty: true,
+                    },
+                    QueuedLightEvent::Queue {
+                        channel: LightChannel::Block,
+                        position,
+                        section_y: 0,
+                        bytes: Some(Arc::new([0; LIGHT_BYTES])),
+                    },
+                ]),
+                &mut complete,
+            )
+            .unwrap();
+        queue.run_update(&mut complete).unwrap();
+        let original_sky = queue
+            .view()
+            .unwrap()
+            .data_layer(LightChannel::Sky, position, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(original_sky.homogeneous_value(), Some(15));
+        let capture = queue
+            .capture_chunk_light_for_save(position, bounds)
+            .unwrap();
+        assert_eq!(capture.position(), position);
+        assert_eq!(capture.bounds(), bounds);
+        assert_eq!(
+            capture
+                .sections()
+                .iter()
+                .map(|section| section.y)
+                .collect::<Vec<_>>(),
+            (-1..=5).collect::<Vec<_>>()
+        );
+        let at = |y| {
+            capture
+                .sections()
+                .iter()
+                .find(|section| section.y == y)
+                .unwrap()
+        };
+        assert_eq!(at(0).block.as_deref(), Some(&[0; LIGHT_BYTES]));
+        assert!(at(2).block.is_none());
+        assert_eq!(at(2).sky.as_deref(), Some(&[0xff; LIGHT_BYTES]));
+        // Saving materializes a copy, not the original homogeneous layer.
+        assert_eq!(
+            queue
+                .view()
+                .unwrap()
+                .data_layer(LightChannel::Sky, position, 2)
+                .unwrap()
+                .unwrap()
+                .homogeneous_value(),
+            Some(15)
+        );
+        assert!(queue.chunk_light_capture_is_current(&capture));
+        assert!(!fresh().chunk_light_capture_is_current(&capture));
+        assert!(
+            queue
+                .capture_chunk_light_for_save(ChunkPos { x: 4, z: 4 }, bounds)
+                .is_none()
+        );
+
+        queue
+            .submit(
+                LightQueueTask::PreEvent(QueuedLightEvent::Queue {
+                    channel: LightChannel::Block,
+                    position,
+                    section_y: 0,
+                    bytes: Some(Arc::new([0x23; LIGHT_BYTES])),
+                }),
+                &mut complete,
+            )
+            .unwrap();
+        assert!(!queue.chunk_light_capture_is_current(&capture));
+        // A delivered but unexecuted task does not change the copied data.
+        let pending = queue
+            .capture_chunk_light_for_save(position, bounds)
+            .unwrap();
+        assert_eq!(pending.sections(), capture.sections());
+        queue.run_update(&mut complete).unwrap();
+        assert!(!queue.chunk_light_capture_is_current(&pending));
+        let updated = queue
+            .capture_chunk_light_for_save(position, bounds)
+            .unwrap();
+        assert_eq!(
+            updated
+                .sections()
+                .iter()
+                .find(|s| s.y == 0)
+                .unwrap()
+                .block
+                .as_deref(),
+            Some(&[0x23; LIGHT_BYTES])
+        );
+        assert_eq!(at(0).block.as_deref(), Some(&[0; LIGHT_BYTES]));
+    }
+
+    #[test]
+    fn saved_chunk_light_capture_omits_disabled_channels() {
+        let position = ChunkPos { x: 0, z: 0 };
+        let tracker = QueuedSectionLightTracker::fresh(true, false, [position]).unwrap();
+        let queue = ThreadedSectionLightQueue::new(tracker);
+        let capture = queue
+            .capture_chunk_light_for_save(position, LightBounds::new(0, 16).unwrap())
+            .unwrap();
+        assert!(
+            capture
+                .sections()
+                .iter()
+                .all(|section| section.sky.is_none())
+        );
     }
 
     struct DeferredHooks {

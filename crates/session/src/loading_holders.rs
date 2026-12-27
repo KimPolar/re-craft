@@ -40,8 +40,8 @@ mod priority;
 mod status;
 use priority::HolderPrioritySink;
 pub use priority::{
-    HolderLightCapture, HolderLightExecutor, HolderLightHooks, HolderTaskDispatchers,
-    PreparedHolderLightWorldPatch,
+    HolderLightCapture, HolderLightExecutor, HolderLightHooks, HolderSavedChunkLight,
+    HolderTaskDispatchers, PreparedHolderLightWorldPatch,
 };
 pub use status::HolderStatusDriver;
 use status::{HolderStatusTracking, TrackedHolderStatus};

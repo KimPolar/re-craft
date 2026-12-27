@@ -1843,6 +1843,8 @@ Q S 0 4 0 1
 Q B 0 4 0 0
 D
 C pending
+K pending_save_copy
+C pending_after_save_copy
 T 0 4 0 1
 D
 C registered
@@ -1873,6 +1875,8 @@ E 0 0 1
 T 0 3 0 1
 D
 C homogeneous
+K homogeneous_save_copy
+C homogeneous_after_save_copy
 S S 0 2 0
 S B 0 2 0
 T 0 0 0 1
@@ -1910,6 +1914,8 @@ Q B 0 2 0 0
 T 0 2 0 1
 D
 C no_sky
+K no_sky_save_copy
+C no_sky_after_save_copy
 N 1 1
 R 0 0 1
 Q B 0 2 0 1
@@ -2111,6 +2117,54 @@ C initialized_without_retention_no_sky
                 "C" => {
                     assert!(events.is_empty());
                     compare_capture(&mut lines, p[1], &tracker);
+                }
+                "K" => {
+                    assert!(events.is_empty());
+                    let queue =
+                        crate::generation_light::ThreadedSectionLightQueue::new(tracker.clone());
+                    let capture = queue
+                        .capture_chunk_light_for_save(center(), LightBounds::new(0, 80).unwrap())
+                        .unwrap();
+                    assert_eq!(lines.next(), Some(format!("H {}", p[1]).as_str()));
+                    let mut seen = BTreeSet::new();
+                    while lines.peek().is_some_and(|line| line.starts_with("L ")) {
+                        let parts: Vec<_> = lines.next().unwrap().split(' ').collect();
+                        assert_eq!(parts[1], "K");
+                        assert_eq!(parts[3], "0");
+                        assert_eq!(parts[5], "0");
+                        assert_eq!(parts[6], "M");
+                        let y: i8 = parts[4].parse().unwrap();
+                        assert!(seen.insert((parts[2], y)));
+                        let section = capture
+                            .sections()
+                            .iter()
+                            .find(|section| section.y == y)
+                            .unwrap();
+                        let actual = match parts[2] {
+                            "B" => &section.block,
+                            "S" => &section.sky,
+                            _ => panic!("invalid channel"),
+                        }
+                        .as_ref()
+                        .unwrap();
+                        let expected: Vec<_> = parts[7]
+                            .as_bytes()
+                            .chunks_exact(2)
+                            .map(|pair| {
+                                u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()
+                            })
+                            .collect();
+                        assert_eq!(actual.as_slice(), expected, "{} {} {y}", p[1], parts[2]);
+                    }
+                    let expected = capture
+                        .sections()
+                        .iter()
+                        .map(|section| {
+                            usize::from(section.block.is_some())
+                                + usize::from(section.sky.is_some())
+                        })
+                        .sum::<usize>();
+                    assert_eq!(seen.len(), expected, "{}: extra Rust layer", p[1]);
                 }
                 _ => panic!("invalid action: {line}"),
             }

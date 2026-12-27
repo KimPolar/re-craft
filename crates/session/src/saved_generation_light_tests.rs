@@ -2963,6 +2963,134 @@ fn saved_light_patch_rejects_a_changed_world_epoch() -> Result<()> {
 }
 
 #[test]
+fn copied_saved_chunk_light_is_bound_to_the_reader_and_engine() -> Result<()> {
+    let mut test = bound_reader(true, false)?;
+    let _watch = begin_read(&mut test)?;
+    let chunk = service_until_ready(&mut test)?;
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected saved light callback")
+    };
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            tasks, schedule, ..
+        } = step
+        {
+            for task in tasks {
+                test.executor.run_task(
+                    &mut test.holders,
+                    &mut test.dispatchers,
+                    task,
+                    &mut complete,
+                )?;
+            }
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    test.executor
+        .run_update(&mut test.holders, &test.dispatchers, &mut complete)?;
+    let bounds = LightBounds::new(0, 32).context("light bounds")?;
+    let capture = test.executor.capture_saved_chunk_light(
+        &test.holders,
+        &test.dispatchers,
+        CENTER,
+        bounds,
+    )?;
+    let draft = test.executor.with_saved_chunk_light(
+        &test.holders,
+        &test.dispatchers,
+        &capture,
+        |raw| {
+            let mut draft = native_persistence::edit::draft_chunk_blocks(
+                &chunk.document,
+                native_persistence::world::ChunkPos {
+                    x: CENTER.x,
+                    z: CENTER.z,
+                },
+                &[],
+            )?;
+            draft.stage_copied_chunk_light(raw, true)?;
+            Ok(draft)
+        },
+    )?;
+    assert_eq!(draft.document(), chunk.document.as_ref());
+    let mut other = bound_reader(true, false)?;
+    other
+        .executor
+        .cover_chunk_halo(&other.holders, &other.dispatchers, CENTER)?;
+    assert!(
+        other
+            .executor
+            .with_saved_chunk_light(&other.holders, &other.dispatchers, &capture, |_| Ok(()),)
+            .is_err()
+    );
+
+    test.executor
+        .cover_chunk_halo(&test.holders, &test.dispatchers, CENTER)?;
+    let called = std::cell::Cell::new(false);
+    assert!(
+        test.executor
+            .with_saved_chunk_light(&test.holders, &test.dispatchers, &capture, |_| {
+                called.set(true);
+                Ok(())
+            },)
+            .is_err()
+    );
+    assert!(!called.get());
+    let capture = test.executor.capture_saved_chunk_light(
+        &test.holders,
+        &test.dispatchers,
+        CENTER,
+        bounds,
+    )?;
+    drop(test.fixture.guard.acquire_write()?);
+    assert!(
+        test.executor
+            .with_saved_chunk_light(&test.holders, &test.dispatchers, &capture, |_| {
+                called.set(true);
+                Ok(())
+            },)
+            .is_err()
+    );
+    assert!(!called.get());
+    Ok(())
+}
+
+#[test]
+fn copied_saved_chunk_light_detects_a_waiting_writer() -> Result<()> {
+    let mut test = bound_reader(true, false)?;
+    test.executor
+        .cover_chunk_halo(&test.holders, &test.dispatchers, CENTER)?;
+    let capture = test.executor.capture_saved_chunk_light(
+        &test.holders,
+        &test.dispatchers,
+        CENTER,
+        LightBounds::new(0, 32).unwrap(),
+    )?;
+    let stamp = test.fixture.guard.read_stamp()?;
+    let guard = test.fixture.guard.clone();
+    let mut writer = None;
+    let result =
+        test.executor
+            .with_saved_chunk_light(&test.holders, &test.dispatchers, &capture, |_| {
+                writer = Some(std::thread::spawn(move || {
+                    drop(guard.acquire_write().unwrap())
+                }));
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while stamp.is_current() {
+                    ensure!(
+                        Instant::now() < deadline,
+                        "writer did not invalidate the captured epoch"
+                    );
+                    std::thread::yield_now();
+                }
+                Ok(())
+            });
+    writer.unwrap().join().unwrap();
+    assert!(result.is_err());
+    Ok(())
+}
+
+#[test]
 fn light_patch_captured_before_saved_reader_binding_is_rejected() -> Result<()> {
     let mut fixture = fixture_with_sections(
         Some("minecraft:full"),

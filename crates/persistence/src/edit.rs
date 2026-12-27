@@ -70,6 +70,7 @@ pub struct ChunkDraft {
     changed_block_states: Vec<BlockChange>,
     uncoordinated_block_entities: bool,
     uncoordinated_postprocessing: bool,
+    uncoordinated_copied_light: bool,
     postprocessing_seal: Option<PostprocessingSeal>,
     checked_chest_inventories: Vec<CheckedChestInventory>,
     pub changed_blocks: usize,
@@ -171,6 +172,10 @@ impl ChunkDraft {
         ensure!(
             !self.uncoordinated_postprocessing,
             "postprocessing requires coordinated block, tick, light and entity reconciliation"
+        );
+        ensure!(
+            !self.uncoordinated_copied_light,
+            "copied light requires coordinated world and engine history"
         );
         if let Some(seal) = &self.postprocessing_seal {
             ensure!(
@@ -655,6 +660,148 @@ impl ChunkDraft {
         }
         crate::nbt::write(&document).context("cannot encode light draft")?;
         self.document = document;
+        Ok(())
+    }
+
+    /// Stage the raw light copied from an observed engine. Unlike the rendered
+    /// world view, this preserves queued layers and byte-backed zero arrays.
+    /// Unknown chunk and section fields are retained. The caller supplies the
+    /// chunk's light-correct flag at the same observed instant.
+    ///
+    /// This only prepares a draft: it deliberately cannot be written until a
+    /// future coordinated save proves the complete engine and world history.
+    pub fn stage_copied_chunk_light(
+        &mut self,
+        capture: &native_world::generation_light::CapturedChunkLight,
+        light_correct: bool,
+    ) -> Result<()> {
+        fn checked_sections(value: &Tag) -> Result<Vec<palette::ChunkSection>> {
+            if let Some(Tag::List { values, .. }) = unique_field(value, "sections")? {
+                for section in values {
+                    for field in ["Y", "BlockLight", "SkyLight"] {
+                        unique_field(section, field)?;
+                    }
+                }
+            }
+            palette::decode_sections(value)
+        }
+
+        let position = capture.position();
+        ensure!(
+            position.x == self.position.x && position.z == self.position.z,
+            "copied light belongs to another chunk"
+        );
+        let source = crate::nbt::read(&self.source_nbt)?;
+        let source_marker = unique_field(&source.value, "isLightOn")?;
+        ensure!(
+            matches!(source_marker, None | Some(Tag::Byte(0 | 1))),
+            "unsupported source light marker"
+        );
+        ensure!(
+            unique_field(&self.document.value, "isLightOn")? == source_marker,
+            "chunk light marker was already changed"
+        );
+        let original = checked_sections(&source.value)?;
+        let current = checked_sections(&self.document.value)?;
+        let ys: BTreeSet<_> = original
+            .iter()
+            .chain(&current)
+            .map(|section| section.y)
+            .collect();
+        for y in ys {
+            let old = original.iter().find(|section| section.y == y);
+            let now = current.iter().find(|section| section.y == y);
+            let old_block = old.and_then(|section| section.block_light.as_deref());
+            let old_sky = old.and_then(|section| section.sky_light.as_deref());
+            ensure!(
+                old_block == now.and_then(|section| section.block_light.as_deref())
+                    && old_sky == now.and_then(|section| section.sky_light.as_deref()),
+                "chunk light layers were already changed"
+            );
+            ensure!(
+                capture.bounds().contains_light_section(y)
+                    || (old_block.is_none() && old_sky.is_none()),
+                "source contains light outside the captured bounds"
+            );
+        }
+
+        let mut document = self.document.clone();
+        let needs_sections = capture
+            .sections()
+            .iter()
+            .any(|section| section.block.is_some() || section.sky.is_some());
+        if unique_field(&document.value, "sections")?.is_none() && needs_sections {
+            let Tag::Compound(fields) = &mut document.value else {
+                bail!("chunk must be a compound")
+            };
+            fields.push((
+                "sections".into(),
+                Tag::List {
+                    element_type: TagType::Compound,
+                    values: Vec::new(),
+                },
+            ));
+        }
+        if let Some(sections) = unique_field_mut(&mut document.value, "sections")? {
+            let Tag::List {
+                element_type,
+                values,
+            } = sections
+            else {
+                bail!("chunk sections must be a list")
+            };
+            if values.is_empty() {
+                *element_type = TagType::Compound;
+            }
+            ensure!(
+                *element_type == TagType::Compound,
+                "chunk sections must be a compound list"
+            );
+            for section in capture.sections() {
+                let index = values.iter().position(
+                    |value| matches!(value.get("Y"), Some(Tag::Byte(y)) if *y == section.y),
+                );
+                let index = match index {
+                    Some(index) => index,
+                    None if section.block.is_some() || section.sky.is_some() => {
+                        values.push(Tag::Compound(vec![("Y".into(), Tag::Byte(section.y))]));
+                        values.len() - 1
+                    }
+                    None => continue,
+                };
+                let Tag::Compound(fields) = &mut values[index] else {
+                    bail!("section must be a compound")
+                };
+                for (name, replacement) in
+                    [("BlockLight", &section.block), ("SkyLight", &section.sky)]
+                {
+                    if let Some(index) = fields.iter().position(|(key, _)| key.matches(name)) {
+                        if let Some(bytes) = replacement {
+                            fields[index].1 = Tag::ByteArray(bytes.as_slice().to_vec());
+                        } else {
+                            fields.remove(index);
+                        }
+                    } else if let Some(bytes) = replacement {
+                        fields.push((name.into(), Tag::ByteArray(bytes.as_slice().to_vec())));
+                    }
+                }
+            }
+        }
+        let Tag::Compound(fields) = &mut document.value else {
+            bail!("chunk must be a compound")
+        };
+        if let Some(index) = fields.iter().position(|(key, _)| key.matches("isLightOn")) {
+            if light_correct {
+                fields[index].1 = Tag::Byte(1);
+            } else {
+                fields.remove(index);
+            }
+        } else if light_correct {
+            fields.push(("isLightOn".into(), Tag::Byte(1)));
+        }
+        crate::nbt::write(&document).context("cannot encode copied light draft")?;
+        self.document = document;
+        self.uncoordinated_copied_light = true;
         Ok(())
     }
 
@@ -1272,6 +1419,7 @@ pub fn draft_chunk_blocks(
             changed_block_states,
             uncoordinated_block_entities: false,
             uncoordinated_postprocessing: false,
+            uncoordinated_copied_light: false,
             postprocessing_seal: None,
             checked_chest_inventories: Vec::new(),
             changed_blocks,
@@ -1417,6 +1565,7 @@ pub fn draft_chunk_blocks(
         changed_block_states,
         uncoordinated_block_entities: false,
         uncoordinated_postprocessing: false,
+        uncoordinated_copied_light: false,
         postprocessing_seal: None,
         checked_chest_inventories: Vec::new(),
         changed_blocks,
@@ -2040,6 +2189,148 @@ mod tests {
             let mut invalid = draft_chunk_blocks(&source, pos, &[]).unwrap();
             assert!(invalid.replace_section_lights(&changes).is_err());
         }
+    }
+
+    #[test]
+    fn copied_chunk_light_stays_unwritable_and_preserves_source_data() {
+        use native_world::generation_light::{
+            LightChannel, QueuedLightEvent, QueuedSectionLightTracker, ThreadedSectionLightQueue,
+        };
+        use std::sync::Arc;
+
+        let pos = ChunkPos { x: -1, z: 2 };
+        let world_pos = native_world::loaded::ChunkPos { x: -1, z: 2 };
+        let mut tracker = QueuedSectionLightTracker::fresh(true, true, [world_pos]).unwrap();
+        tracker
+            .apply_events(&[
+                QueuedLightEvent::Queue {
+                    channel: LightChannel::Block,
+                    position: world_pos,
+                    section_y: -5,
+                    bytes: Some(Arc::new([0; 2048])),
+                },
+                QueuedLightEvent::Queue {
+                    channel: LightChannel::Sky,
+                    position: world_pos,
+                    section_y: -4,
+                    bytes: Some(Arc::new([0xab; 2048])),
+                },
+            ])
+            .unwrap();
+        let queue = ThreadedSectionLightQueue::new(tracker);
+        let capture = queue
+            .capture_chunk_light_for_save(
+                world_pos,
+                native_world::block_light::LightBounds::new(-64, -32).unwrap(),
+            )
+            .unwrap();
+
+        for marker in [None, Some(0), Some(1)] {
+            for light_correct in [false, true] {
+                let mut original = fixture(1, false);
+                if let Some(marker) = marker {
+                    let Tag::Compound(fields) = &mut original.value else {
+                        unreachable!()
+                    };
+                    fields.push(("isLightOn".into(), Tag::Byte(marker)));
+                }
+                let mut draft = draft_chunk_blocks(&original, pos, &[]).unwrap();
+                draft
+                    .stage_copied_chunk_light(&capture, light_correct)
+                    .unwrap();
+                assert!(draft.matches_source(&original).unwrap());
+                assert_eq!(
+                    draft.document().value.get("unknown_chunk"),
+                    original.value.get("unknown_chunk")
+                );
+                assert_eq!(
+                    section(draft.document()).get("unknown_section"),
+                    section(&original).get("unknown_section")
+                );
+                assert_eq!(
+                    draft.document().value.get("isLightOn"),
+                    light_correct.then_some(&Tag::Byte(1))
+                );
+                let sections = palette::decode_sections(&draft.document().value).unwrap();
+                let at = |y| sections.iter().find(|section| section.y == y).unwrap();
+                assert_eq!(at(-5).block_light.as_deref(), Some(&[0; 2048][..]));
+                assert_eq!(at(-4).sky_light.as_deref(), Some(&[0xab; 2048][..]));
+                assert!(at(-3).sky_light.is_none());
+                assert!(draft.validate_for_plan(true, |_| Ok(())).is_err());
+            }
+        }
+
+        for markers in [
+            vec![Tag::Int(1)],
+            vec![Tag::Byte(2)],
+            vec![Tag::Byte(1), Tag::Byte(1)],
+        ] {
+            let mut original = fixture(1, false);
+            let Tag::Compound(fields) = &mut original.value else {
+                unreachable!()
+            };
+            fields.extend(markers.into_iter().map(|tag| ("isLightOn".into(), tag)));
+            let mut draft = draft_chunk_blocks(&original, pos, &[]).unwrap();
+            assert!(draft.stage_copied_chunk_light(&capture, true).is_err());
+            assert_eq!(draft.document(), &original);
+        }
+
+        let original = fixture(1, false);
+        let mut draft = draft_chunk_blocks(&original, pos, &[]).unwrap();
+        let other = ThreadedSectionLightQueue::new(
+            QueuedSectionLightTracker::fresh(
+                true,
+                true,
+                [native_world::loaded::ChunkPos { x: 0, z: 0 }],
+            )
+            .unwrap(),
+        )
+        .capture_chunk_light_for_save(
+            native_world::loaded::ChunkPos { x: 0, z: 0 },
+            capture.bounds(),
+        )
+        .unwrap();
+        let before = draft.document().clone();
+        assert!(draft.stage_copied_chunk_light(&other, true).is_err());
+        assert_eq!(draft.document(), &before);
+        let out_of_bounds = queue
+            .capture_chunk_light_for_save(
+                world_pos,
+                native_world::block_light::LightBounds::new(0, 16).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            draft
+                .stage_copied_chunk_light(&out_of_bounds, true)
+                .is_err()
+        );
+        assert_eq!(draft.document(), &before);
+        let Tag::List { values, .. } = unique_field_mut(&mut draft.document.value, "sections")
+            .unwrap()
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        *unique_field_mut(&mut values[1], "SkyLight")
+            .unwrap()
+            .unwrap() = Tag::ByteArray(vec![0; 2048]);
+        let stale = draft.document().clone();
+        assert!(draft.stage_copied_chunk_light(&capture, true).is_err());
+        assert_eq!(draft.document(), &stale);
+        let mut draft = draft_chunk_blocks(&original, pos, &[]).unwrap();
+        let Tag::List { values, .. } = unique_field_mut(&mut draft.document.value, "sections")
+            .unwrap()
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let Tag::Compound(fields) = &mut values[1] else {
+            unreachable!()
+        };
+        fields.push(("SkyLight".into(), Tag::ByteArray(vec![0; 2048])));
+        let before = draft.document().clone();
+        assert!(draft.stage_copied_chunk_light(&capture, true).is_err());
+        assert_eq!(draft.document(), &before);
     }
 
     #[test]

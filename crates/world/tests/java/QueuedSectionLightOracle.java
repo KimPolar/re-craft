@@ -112,6 +112,21 @@ public class QueuedSectionLightOracle implements LightChunkGetter, BlockGetter {
                         SectionPos.of(Integer.parseInt(p[2]), Integer.parseInt(p[3]), Integer.parseInt(p[4])));
                     if (layer != null && !layer.isEmpty()) layer.getData();
                 }
+                // SerializableChunkData.copyOf checks isEmpty and copies the
+                // DataLayer. Its later write materializes only the copy.
+                case "K" -> {
+                    OUT.println("H " + p[1]);
+                    for (int y = engine.getMinLightSection(); y < engine.getMaxLightSection(); y++) {
+                        for (var layer : new LightLayer[]{LightLayer.BLOCK, LightLayer.SKY}) {
+                            var data = engine.getLayerListener(layer).getDataLayerData(SectionPos.of(0, y, 0));
+                            if (data != null && !data.isEmpty()) {
+                                var copy = data.copy();
+                                copy.getData();
+                                row("K", layer, 0, y, 0, copy);
+                            }
+                        }
+                    }
+                }
                 case "C" -> capture(engine, block, sky, p[1]);
                 default -> throw new AssertionError(line);
             }

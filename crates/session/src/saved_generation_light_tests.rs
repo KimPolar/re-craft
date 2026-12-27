@@ -2,7 +2,7 @@ use super::*;
 use native_persistence::world::ChunkArea;
 use native_world::generation_light::{
     ChunkDispatchStep, LightChannel, LightQueueTask, LightQueueView, QueuedLightEvent,
-    QueuedSectionLightTracker,
+    QueuedSectionLightTracker, THREADED_LIGHT_BATCH_SIZE,
 };
 
 struct LightFixture {
@@ -33,6 +33,33 @@ fn saved_sections(outside: bool) -> Tag {
                 ("BlockLight".into(), Tag::ByteArray(vec![0x77; 2048])),
             ]),
         ],
+    }
+}
+
+fn initialized_sections() -> Tag {
+    let section = |y, name: &str| {
+        Tag::Compound(vec![
+            ("Y".into(), Tag::Byte(y)),
+            (
+                "block_states".into(),
+                Tag::Compound(vec![(
+                    "palette".into(),
+                    Tag::List {
+                        element_type: nbt::TagType::Compound,
+                        values: vec![Tag::Compound(vec![(
+                            "Name".into(),
+                            Tag::String(name.into()),
+                        )])],
+                    },
+                )]),
+            ),
+            ("BlockLight".into(), Tag::ByteArray(vec![0x33; 2048])),
+            ("SkyLight".into(), Tag::ByteArray(vec![0x55; 2048])),
+        ])
+    };
+    Tag::List {
+        element_type: nbt::TagType::Compound,
+        values: vec![section(0, "minecraft:stone"), section(1, "minecraft:air")],
     }
 }
 
@@ -74,6 +101,223 @@ fn bind_fixture_at(
         task,
         worker,
     })
+}
+
+fn prepare_light_initialization(has_sky: bool, is_lighted: bool) -> Result<LightFixture> {
+    let fixture = fixture_with_sections_and_lighting(
+        Some("minecraft:full"),
+        false,
+        None,
+        Some(initialized_sections()),
+        is_lighted,
+    )?;
+    let mut test = bind_fixture(fixture, has_sky)?;
+    test.fixture
+        .session
+        .set_vanilla_block_ids(Arc::new(BTreeSet::from([
+            "minecraft:air".to_owned(),
+            "minecraft:stone".to_owned(),
+        ])));
+    let watch = begin_read(&mut test)?;
+    let chunk = service_until_ready(&mut test)?;
+    let area = ChunkArea {
+        center: chunk.position,
+        radius: 0,
+        chunks: BTreeMap::from([(chunk.position, chunk)]),
+        missing: Vec::new(),
+    };
+    test.fixture.session.queue_streamed_chunk(
+        CENTER,
+        Some(area.materialize(&test.fixture.dimension)?),
+        None,
+        Some(SavedPoiData::Missing),
+        None,
+        Some(test.fixture.guard.read_stamp()?),
+    );
+    test.fixture.session.update(Duration::from_millis(50));
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        16,
+    )?;
+    assert_eq!(watch.state(), GenerationStepState::Success);
+    assert!(matches!(
+        test.worker.poll_through_empty(
+            &mut test.task,
+            &mut test.holders,
+            &test.fixture.session,
+            16,
+        )?,
+        GenerationTaskPoll::Finished { cancelled: false }
+    ));
+    request_light_target(&mut test, CENTER)?;
+    Ok(test)
+}
+
+fn request_light_target(test: &mut LightFixture, center: ChunkPos) -> Result<()> {
+    test.worker.structures_enabled = true;
+    test.worker
+        .completed
+        .get_mut(&center)
+        .context("saved source missing")?
+        .source
+        .structures = Some(Arc::new(LoadedStructureStarts::new(
+        center,
+        BTreeMap::new(),
+    )));
+    let target = GenerationStage::InitializeLight;
+    let radius = target.accumulated().len().saturating_sub(1) as i32;
+    {
+        let mut notify = |_, _| Ok(());
+        let mut driver = test
+            .holders
+            .status_driver_with_priorities(&mut notify, &mut test.dispatchers)?;
+        for x in -radius..=radius {
+            for z in -radius..=radius {
+                let position = ChunkPos {
+                    x: center.x.checked_add(x).context("holder x overflow")?,
+                    z: center.z.checked_add(z).context("holder z overflow")?,
+                };
+                let previous = if position == center {
+                    unloaded_level() - 1
+                } else {
+                    unloaded_level()
+                };
+                let identity = driver
+                    .schedule(LoadingLevelChange {
+                        position,
+                        previous,
+                        level: 33,
+                    })?
+                    .context("holder missing")?;
+                driver.update_highest_allowed_status(identity)?;
+            }
+        }
+    }
+    test.holders.promote_visible();
+    test.holders.request_generation_stage(center, target)?;
+    assert!(test.dispatchers.submit_next_generation(&mut test.holders)?);
+    let request = loop {
+        match test.dispatchers.step_generation(&test.holders)? {
+            Some(ChunkDispatchStep::Dispatched {
+                mut tasks,
+                schedule,
+                ..
+            }) => {
+                assert_eq!(tasks.len(), 1);
+                let task = tasks.pop().unwrap();
+                test.dispatchers.finish_generation_scheduling(schedule)?;
+                test.dispatchers.complete_generation(task.receipt)?;
+                let GenerationRequest::Stage(request) = task.task else {
+                    anyhow::bail!("expected a stage request")
+                };
+                break request;
+            }
+            Some(_) => {}
+            None => anyhow::bail!("generation request did not dispatch"),
+        }
+    };
+    test.task = GenerationTaskRunner::new(request);
+    Ok(())
+}
+
+fn start_initialization_stage(
+    test: &mut LightFixture,
+) -> Result<crate::loading_holders::GenerationStepWatch> {
+    for _ in 0..100 {
+        let outcome = test.worker.poll_through_saved_light(
+            &mut test.task,
+            &mut test.holders,
+            &test.fixture.session,
+            64,
+        )?;
+        if let GenerationTaskPoll::Waiting {
+            stage: GenerationStage::InitializeLight,
+            watch,
+            ..
+        } = outcome
+        {
+            return Ok(watch);
+        }
+        ensure!(
+            matches!(
+                outcome,
+                GenerationTaskPoll::Waiting { .. } | GenerationTaskPoll::Yielded
+            ),
+            "unexpected initialization task result: {outcome:?}"
+        );
+        test.worker.service_with_light(
+            &mut test.holders,
+            &test.fixture.session,
+            &mut test.dispatchers,
+            &mut test.executor,
+            64,
+        )?;
+    }
+    anyhow::bail!("saved light initialization did not start")
+}
+
+fn begin_initialization(
+    test: &mut LightFixture,
+) -> Result<crate::loading_holders::GenerationStepWatch> {
+    let watch = start_initialization_stage(test)?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        test.worker.service_with_light(
+            &mut test.holders,
+            &test.fixture.session,
+            &mut test.dispatchers,
+            &mut test.executor,
+            64,
+        )?;
+        if test.worker.pending.values().any(|pending| {
+            matches!(
+                &pending.state,
+                PendingState::InitializeLight(initialization) if initialization.submitted
+            )
+        }) {
+            return Ok(watch);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "saved light preparation timed out"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn deliver_initialization_tasks(test: &mut LightFixture) -> Result<Vec<&'static str>> {
+    let mut labels = Vec::new();
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected external light callback")
+    };
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            tasks, schedule, ..
+        } = step
+        {
+            for task in tasks {
+                labels.push(match &task.task {
+                    LightQueueTask::PreEvent(_) => "saved",
+                    LightQueueTask::PreInitialize { .. } => "pre",
+                    LightQueueTask::PostInitializeDeferred { .. } => "post",
+                    _ => anyhow::bail!("unexpected initialization light task"),
+                });
+                test.worker.run_saved_light_task(
+                    &mut test.holders,
+                    &test.fixture.session,
+                    &mut test.dispatchers,
+                    &mut test.executor,
+                    task,
+                    &mut complete,
+                )?;
+            }
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    Ok(labels)
 }
 
 fn request_empty(
@@ -417,6 +661,617 @@ fn saved_read_submits_light_before_exposing_chunk_or_finishing_empty() -> Result
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn saved_initialization_completes_only_in_the_light_post_update() -> Result<()> {
+    for has_sky in [false, true] {
+        for is_lighted in [false, true] {
+            let mut test = prepare_light_initialization(has_sky, is_lighted)?;
+            let watch = begin_initialization(&mut test)?;
+            assert_eq!(watch.state(), GenerationStepState::Pending);
+            assert!(
+                !test
+                    .holders
+                    .generation_stage_succeeded(CENTER, GenerationStage::InitializeLight)
+            );
+            let labels = deliver_initialization_tasks(&mut test)?;
+            let saved_tasks = if has_sky { 5 } else { 3 };
+            let mut expected = vec!["saved"; saved_tasks];
+            expected.extend(["pre", "post"]);
+            assert_eq!(labels, expected);
+            assert_eq!(watch.state(), GenerationStepState::Pending);
+            let mut complete =
+                |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+                    anyhow::bail!("unexpected external light callback")
+                };
+            assert_eq!(
+                test.worker.run_saved_light_update(
+                    &mut test.holders,
+                    &test.fixture.session,
+                    &test.dispatchers,
+                    &mut test.executor,
+                    &mut complete,
+                )?,
+                expected.len()
+            );
+            assert_eq!(watch.state(), GenerationStepState::Success);
+            assert!(
+                test.holders
+                    .generation_stage_succeeded(CENTER, GenerationStage::InitializeLight)
+            );
+            assert!(
+                test.worker
+                    .with_completed_saved_light(
+                        &test.holders,
+                        &test.fixture.session,
+                        CENTER,
+                        |_, _| ()
+                    )?
+                    .is_none()
+            );
+            assert_eq!(
+                test.worker.service_with_light(
+                    &mut test.holders,
+                    &test.fixture.session,
+                    &mut test.dispatchers,
+                    &mut test.executor,
+                    16,
+                )?,
+                1
+            );
+            let (actual_lighted, heights) = test
+                .worker
+                .with_completed_saved_light(
+                    &test.holders,
+                    &test.fixture.session,
+                    CENTER,
+                    |lighted, sources| (lighted, sources.copied()),
+                )?
+                .context("completed saved light missing")?;
+            assert_eq!(actual_lighted, is_lighted);
+            assert_eq!(heights, has_sky.then_some([16; 256]));
+            assert!(matches!(
+                test.worker.poll_through_saved_light(
+                    &mut test.task,
+                    &mut test.holders,
+                    &test.fixture.session,
+                    16,
+                )?,
+                GenerationTaskPoll::Finished { cancelled: false }
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+fn saved_initialization_matches_java_light_tasks() -> Result<()> {
+    let mut rows = Vec::new();
+    for has_sky in [false, true] {
+        for is_lighted in [false, true] {
+            let mut test = prepare_light_initialization(has_sky, is_lighted)?;
+            let watch = begin_initialization(&mut test)?;
+            let _ = deliver_initialization_tasks(&mut test)?;
+            let before = watch.state() == GenerationStepState::Success;
+            let mut complete =
+                |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+                    anyhow::bail!("unexpected external light callback")
+                };
+            test.worker.run_saved_light_update(
+                &mut test.holders,
+                &test.fixture.session,
+                &test.dispatchers,
+                &mut test.executor,
+                &mut complete,
+            )?;
+            let after = watch.state() == GenerationStepState::Success;
+            assert_eq!(
+                test.holders
+                    .request_generation_stage(CENTER, GenerationStage::InitializeLight)?
+                    .context("initialized future missing")?
+                    .result,
+                Some(GenerationFutureResult::ImposterProtoChunk)
+            );
+            test.worker.service_with_light(
+                &mut test.holders,
+                &test.fixture.session,
+                &mut test.dispatchers,
+                &mut test.executor,
+                16,
+            )?;
+            let (lighted, highest) = test
+                .worker
+                .with_completed_saved_light(
+                    &test.holders,
+                    &test.fixture.session,
+                    CENTER,
+                    |lighted, sources| {
+                        (
+                            lighted,
+                            sources.map_or(0, |values| *values.iter().max().unwrap()),
+                        )
+                    },
+                )?
+                .context("completed saved light missing")?;
+            let view = test.executor.view().context("light view missing")?;
+            let byte = |channel, y| -> i32 {
+                view.data_layer(channel, CENTER, y)
+                    .flatten()
+                    .map_or(-1, |layer| i32::from(layer.bytes()[0]))
+            };
+            rows.push(format!(
+                "{has_sky}|{lighted}|{before}|{after}|{highest}|{}|{}|{}|{}",
+                byte(LightChannel::Block, 0),
+                byte(LightChannel::Block, 1),
+                byte(LightChannel::Sky, 0),
+                byte(LightChannel::Sky, 1),
+            ));
+        }
+    }
+    let java = crate::worldgen::postprocessing_java_results(
+        "DeferredSavedLightOracle",
+        include_str!("../tests/java/DeferredSavedLightOracle.java"),
+        &[],
+    );
+    assert_eq!(rows, java);
+    Ok(())
+}
+
+#[test]
+fn saved_initialization_rejects_a_changed_chunk_at_the_actual_drain() -> Result<()> {
+    let mut test = prepare_light_initialization(true, true)?;
+    let watch = begin_initialization(&mut test)?;
+    let _ = deliver_initialization_tasks(&mut test)?;
+    test.fixture.session.queue_streamed_chunk(
+        CENTER,
+        Some(chunk_world(test.fixture.source)),
+        None,
+        None,
+        None,
+        Some(test.fixture.guard.read_stamp()?),
+    );
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected external light callback")
+    };
+    assert!(
+        test.worker
+            .run_saved_light_update(
+                &mut test.holders,
+                &test.fixture.session,
+                &test.dispatchers,
+                &mut test.executor,
+                &mut complete,
+            )
+            .is_err()
+    );
+    assert_eq!(watch.state(), GenerationStepState::Exceptional);
+    assert!(test.executor.view().is_none());
+    Ok(())
+}
+
+#[test]
+fn saved_initialization_rejects_a_live_block_edit_at_the_actual_drain() -> Result<()> {
+    let mut test = prepare_light_initialization(true, true)?;
+    let watch = begin_initialization(&mut test)?;
+    let _ = deliver_initialization_tasks(&mut test)?;
+    assert!(test.fixture.session.set_block_for_postprocessing_test(
+        IVec3::ZERO,
+        native_world::loaded::BlockState {
+            name: "minecraft:air".into(),
+            properties: BTreeMap::new(),
+        },
+    ));
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected external light callback")
+    };
+    let error = test
+        .worker
+        .run_saved_light_update(
+            &mut test.holders,
+            &test.fixture.session,
+            &test.dispatchers,
+            &mut test.executor,
+            &mut complete,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("initialization input changed"));
+    assert_eq!(watch.state(), GenerationStepState::Exceptional);
+    assert!(test.executor.view().is_none());
+    Ok(())
+}
+
+#[test]
+fn saved_initialization_discards_background_work_after_the_chunk_changes() -> Result<()> {
+    let mut test = prepare_light_initialization(true, true)?;
+    let watch = start_initialization_stage(&mut test)?;
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        64,
+    )?;
+    assert!(test.worker.pending.values().any(|pending| matches!(
+        &pending.state,
+        PendingState::InitializeLight(initialization) if initialization.preparing
+    )));
+    test.fixture.session.queue_streamed_chunk(
+        CENTER,
+        Some(chunk_world(test.fixture.source)),
+        None,
+        None,
+        None,
+        Some(test.fixture.guard.read_stamp()?),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if test
+            .worker
+            .service_with_light(
+                &mut test.holders,
+                &test.fixture.session,
+                &mut test.dispatchers,
+                &mut test.executor,
+                64,
+            )
+            .is_err()
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "stale light preparation did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(watch.state(), GenerationStepState::Exceptional);
+    assert!(test.executor.view().is_none());
+    Ok(())
+}
+
+#[test]
+fn saved_initialization_rejects_unknown_blocks_from_the_preparation_worker() -> Result<()> {
+    let mut test = prepare_light_initialization(true, true)?;
+    test.fixture
+        .session
+        .set_vanilla_block_ids(Arc::new(BTreeSet::from(["minecraft:air".to_owned()])));
+    let watch = start_initialization_stage(&mut test)?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let error = loop {
+        match test.worker.service_with_light(
+            &mut test.holders,
+            &test.fixture.session,
+            &mut test.dispatchers,
+            &mut test.executor,
+            64,
+        ) {
+            Ok(_) => {
+                ensure!(
+                    Instant::now() < deadline,
+                    "invalid light preparation did not finish"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => break error,
+        }
+    };
+    assert!(format!("{error:#}").contains("saved light preparation failed"));
+    assert_eq!(watch.state(), GenerationStepState::Exceptional);
+    assert!(test.executor.view().is_none());
+    Ok(())
+}
+
+#[test]
+fn saved_light_fails_pending_stages_if_a_background_worker_stops() -> Result<()> {
+    for preparation_worker in [false, true] {
+        let mut test = bound_reader(true, false)?;
+        let watch = begin_read(&mut test)?;
+        let (lifetime, stopped) = mpsc::channel();
+        drop(lifetime);
+        if preparation_worker {
+            test.worker.light_alive[0] = stopped;
+        } else {
+            test.worker.reader_alive = stopped;
+        }
+        let error = test
+            .worker
+            .service_with_light(
+                &mut test.holders,
+                &test.fixture.session,
+                &mut test.dispatchers,
+                &mut test.executor,
+                8,
+            )
+            .unwrap_err();
+        let expected = if preparation_worker {
+            "saved light preparation worker stopped"
+        } else {
+            "saved generation reader stopped"
+        };
+        assert!(error.to_string().contains(expected));
+        assert_eq!(watch.state(), GenerationStepState::Exceptional);
+        assert!(test.executor.view().is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn saved_initialization_invalidates_when_an_earlier_callback_starts_a_save() -> Result<()> {
+    let mut test = prepare_light_initialization(true, true)?;
+    let watch = begin_initialization(&mut test)?;
+    test.dispatchers.submit_light_fixed(
+        &test.holders,
+        CENTER,
+        0,
+        LightQueueTask::PostNotify { completion: 42 },
+    )?;
+    let guard = test.fixture.guard.clone();
+    let mut complete = |_: &mut LoadingHolders, id, _: LightQueueView<'_>| -> Result<()> {
+        ensure!(id == 42, "unexpected external light callback");
+        drop(guard.acquire_write()?);
+        Ok(())
+    };
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            tasks, schedule, ..
+        } = step
+        {
+            for task in tasks {
+                test.worker.run_saved_light_task(
+                    &mut test.holders,
+                    &test.fixture.session,
+                    &mut test.dispatchers,
+                    &mut test.executor,
+                    task,
+                    &mut complete,
+                )?;
+            }
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    assert!(
+        test.worker
+            .run_saved_light_update(
+                &mut test.holders,
+                &test.fixture.session,
+                &test.dispatchers,
+                &mut test.executor,
+                &mut complete,
+            )
+            .is_err()
+    );
+    assert_eq!(watch.state(), GenerationStepState::Exceptional);
+    assert!(test.executor.view().is_none());
+    Ok(())
+}
+
+#[test]
+fn external_light_callback_id_does_not_complete_a_saved_stage() -> Result<()> {
+    let mut test = prepare_light_initialization(true, true)?;
+    let watch = begin_initialization(&mut test)?;
+    let id = *test
+        .worker
+        .pending
+        .iter()
+        .find_map(|(id, pending)| {
+            matches!(&pending.state, PendingState::InitializeLight(_)).then_some(id)
+        })
+        .context("saved light request missing")?;
+    test.dispatchers.submit_light_fixed(
+        &test.holders,
+        CENTER,
+        0,
+        LightQueueTask::PostNotify { completion: id },
+    )?;
+    let mut callbacks = 0;
+    let mut complete =
+        |holders: &mut LoadingHolders, received, _: LightQueueView<'_>| -> Result<()> {
+            assert_eq!(received, id);
+            assert!(!holders.generation_stage_succeeded(CENTER, GenerationStage::InitializeLight));
+            callbacks += 1;
+            Ok(())
+        };
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            tasks, schedule, ..
+        } = step
+        {
+            for task in tasks {
+                test.worker.run_saved_light_task(
+                    &mut test.holders,
+                    &test.fixture.session,
+                    &mut test.dispatchers,
+                    &mut test.executor,
+                    task,
+                    &mut complete,
+                )?;
+            }
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    test.worker.run_saved_light_update(
+        &mut test.holders,
+        &test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    drop(complete);
+    assert_eq!(callbacks, 1);
+    assert_eq!(watch.state(), GenerationStepState::Success);
+    Ok(())
+}
+
+#[test]
+fn saved_initialization_completes_in_the_automatic_thousand_task_update() -> Result<()> {
+    let mut test = prepare_light_initialization(true, true)?;
+    let watch = begin_initialization(&mut test)?;
+    for _ in 0..THREADED_LIGHT_BATCH_SIZE - 7 {
+        test.dispatchers.submit_light_fixed(
+            &test.holders,
+            CENTER,
+            0,
+            LightQueueTask::PreUpdate(Vec::new()),
+        )?;
+    }
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected external light callback")
+    };
+    let mut delivered = 0;
+    let mut saw_post = false;
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            tasks, schedule, ..
+        } = step
+        {
+            for task in tasks {
+                let post = matches!(&task.task, LightQueueTask::PostInitializeDeferred { .. });
+                if post {
+                    assert_eq!(watch.state(), GenerationStepState::Pending);
+                }
+                test.worker.run_saved_light_task(
+                    &mut test.holders,
+                    &test.fixture.session,
+                    &mut test.dispatchers,
+                    &mut test.executor,
+                    task,
+                    &mut complete,
+                )?;
+                delivered += 1;
+                if post {
+                    saw_post = true;
+                    assert_eq!(watch.state(), GenerationStepState::Success);
+                }
+            }
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    assert!(saw_post);
+    assert_eq!(delivered, THREADED_LIGHT_BATCH_SIZE);
+    assert_eq!(test.executor.pending_tasks(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn cancelled_saved_initialization_still_finishes_its_started_stage() -> Result<()> {
+    let mut test = prepare_light_initialization(true, true)?;
+    let watch = begin_initialization(&mut test)?;
+    test.task.cancel()?;
+    let _ = deliver_initialization_tasks(&mut test)?;
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected external light callback")
+    };
+    test.worker.run_saved_light_update(
+        &mut test.holders,
+        &test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    assert_eq!(watch.state(), GenerationStepState::Success);
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        16,
+    )?;
+    assert!(matches!(
+        test.worker.poll_through_saved_light(
+            &mut test.task,
+            &mut test.holders,
+            &test.fixture.session,
+            16,
+        )?,
+        GenerationTaskPoll::Finished { cancelled: true }
+    ));
+    Ok(())
+}
+
+#[test]
+fn saved_initialization_keeps_pre_input_when_post_task_runs_first() -> Result<()> {
+    let mut test = prepare_light_initialization(true, true)?;
+    let watch = begin_initialization(&mut test)?;
+    let mut pre = None;
+    let mut post = None;
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected external light callback")
+    };
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            tasks, schedule, ..
+        } = step
+        {
+            for task in tasks {
+                match &task.task {
+                    LightQueueTask::PreInitialize { .. } => assert!(pre.replace(task).is_none()),
+                    LightQueueTask::PostInitializeDeferred { .. } => {
+                        assert!(post.replace(task).is_none())
+                    }
+                    LightQueueTask::PreEvent(_) => test.worker.run_saved_light_task(
+                        &mut test.holders,
+                        &test.fixture.session,
+                        &mut test.dispatchers,
+                        &mut test.executor,
+                        task,
+                        &mut complete,
+                    )?,
+                    _ => anyhow::bail!("unexpected light task"),
+                }
+            }
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    test.worker.run_saved_light_task(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        post.context("post task missing")?,
+        &mut complete,
+    )?;
+    test.worker.run_saved_light_update(
+        &mut test.holders,
+        &test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    assert_eq!(watch.state(), GenerationStepState::Success);
+    test.worker.run_saved_light_task(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        pre.context("pre task missing")?,
+        &mut complete,
+    )?;
+    test.worker.run_saved_light_update(
+        &mut test.holders,
+        &test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    assert_eq!(
+        test.worker.service_with_light(
+            &mut test.holders,
+            &test.fixture.session,
+            &mut test.dispatchers,
+            &mut test.executor,
+            16,
+        )?,
+        1
+    );
+    assert!(
+        test.worker
+            .with_completed_saved_light(&test.holders, &test.fixture.session, CENTER, |_, _| (),)?
+            .is_some()
+    );
     Ok(())
 }
 
@@ -1272,22 +2127,138 @@ fn saved_light_reads_a_real_world_copy() -> Result<()> {
     );
     assert_eq!(drain_saved_light(&mut test)?, expected.len());
     let stamp = test.fixture.guard.read_stamp()?;
-    let _lease = stamp.lock_current()?;
-    let view = test.executor.view().context("saved light view missing")?;
-    for event in &expected {
-        if let QueuedLightEvent::Queue {
-            channel,
-            position,
-            section_y,
-            bytes: Some(bytes),
-        } = event
-        {
-            let layer = view
-                .data_layer(*channel, *position, *section_y)
-                .context("light column missing")?
-                .context("saved light layer missing after re-read")?;
-            assert_eq!(layer.bytes().as_ref(), bytes.as_ref());
+    {
+        let _lease = stamp.lock_current()?;
+        let view = test.executor.view().context("saved light view missing")?;
+        for event in &expected {
+            if let QueuedLightEvent::Queue {
+                channel,
+                position,
+                section_y,
+                bytes: Some(bytes),
+            } = event
+            {
+                let layer = view
+                    .data_layer(*channel, *position, *section_y)
+                    .context("light column missing")?
+                    .context("saved light layer missing after re-read")?;
+                assert_eq!(layer.bytes().as_ref(), bytes.as_ref());
+            }
         }
     }
+    let minecraft =
+        native_resources::default_minecraft_dir().context("Minecraft directory missing")?;
+    let resources = native_resources::packs::ResourceStack::open(&minecraft)?;
+    test.fixture
+        .session
+        .set_vanilla_block_ids(resources.vanilla_block_ids_shared()?);
+    let area = ChunkArea {
+        center: chunk.position,
+        radius: 0,
+        chunks: BTreeMap::from([(chunk.position, chunk)]),
+        missing: Vec::new(),
+    };
+    let world = area.materialize(&test.fixture.dimension)?;
+    let expected_sources =
+        native_world::sky_light::generated_chunk_sky_sources(&world, bounds, position)
+            .context("real saved sky sources are incomplete")?;
+    test.fixture.session.queue_chunk_window(position, 0);
+    test.fixture.session.queue_streamed_chunk(
+        position,
+        Some(world),
+        None,
+        Some(SavedPoiData::Missing),
+        None,
+        Some(stamp),
+    );
+    test.fixture.session.update(Duration::from_millis(50));
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        16,
+    )?;
+    assert_eq!(second.state(), GenerationStepState::Success);
+    assert!(matches!(
+        test.worker.poll_through_empty(
+            &mut test.task,
+            &mut test.holders,
+            &test.fixture.session,
+            16,
+        )?,
+        GenerationTaskPoll::Finished { cancelled: false }
+    ));
+    request_light_target(&mut test, position)?;
+    let initialization = begin_initialization(&mut test)?;
+    assert_eq!(deliver_initialization_tasks(&mut test)?, ["pre", "post"]);
+    assert_eq!(initialization.state(), GenerationStepState::Pending);
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected external light callback")
+    };
+    test.worker.run_saved_light_update(
+        &mut test.holders,
+        &test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    assert_eq!(initialization.state(), GenerationStepState::Success);
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        16,
+    )?;
+    let same_sources = test.worker.with_completed_saved_light(
+        &test.holders,
+        &test.fixture.session,
+        position,
+        |_, sources| sources == Some(expected_sources.as_ref()),
+    )?;
+    assert_eq!(same_sources, Some(true));
+    let initialized = test
+        .worker
+        .completed
+        .get(&position)
+        .and_then(|entry| entry.source.light_initialization.as_ref())
+        .context("real saved light initialization missing")?;
+    let sections = initialized
+        .input
+        .initialization_events()?
+        .into_iter()
+        .map(|event| match event {
+            QueuedLightEvent::SectionStatus {
+                section_y,
+                nonempty: true,
+                ..
+            } => Ok(section_y.to_string()),
+            _ => anyhow::bail!("unexpected initialization event"),
+        })
+        .collect::<Result<Vec<_>>>()?
+        .join(",");
+    let heights = expected_sources
+        .iter()
+        .map(i32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let bytes = test
+        .worker
+        .with_completed_saved_source(&test.holders, &test.fixture.session, position, nbt::write)?
+        .context("real saved source missing")??;
+    let input = test
+        .fixture
+        .directory
+        .path()
+        .join("light-initialization-source.nbt");
+    std::fs::write(&input, bytes)?;
+    let input = input.to_str().context("source path is not Unicode")?;
+    let java = crate::worldgen::postprocessing_java_results(
+        "DeferredSavedLightOracle",
+        include_str!("../tests/java/DeferredSavedLightOracle.java"),
+        &[input],
+    );
+    assert_eq!(java, [format!("H|{heights}"), format!("S|{sections}")]);
     Ok(())
 }

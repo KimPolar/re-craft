@@ -1,15 +1,151 @@
 //! Validate a holder's saved source without requiring a simulation tick.
 
+use std::{collections::BTreeSet, sync::Arc};
+
 use anyhow::{Context, Result, ensure};
 use native_persistence::{save::WorldReadStamp, world::DimensionId};
 use native_world::{
     block_light::LightBounds,
-    loaded::{ChunkPos, World},
+    generation_light::{QueuedLightEvent, QueuedSectionLightTracker},
+    loaded::{Chunk, ChunkPos, World},
 };
 
 use super::LoadedSession;
 
+/// Shared block data captured when the holder starts INITIALIZE_LIGHT. The
+/// session must revalidate it at each actual light-queue phase.
+pub(crate) struct SavedHolderLightInput {
+    session: Arc<()>,
+    position: ChunkPos,
+    source: [u8; 32],
+    chunk: Arc<Chunk>,
+    world: World,
+    registered: Arc<BTreeSet<String>>,
+    bounds: LightBounds,
+    has_sky: bool,
+}
+
+impl SavedHolderLightInput {
+    pub(crate) fn position(&self) -> ChunkPos {
+        self.position
+    }
+
+    pub(crate) fn is_lighted(&self) -> bool {
+        self.chunk.block_light_correct
+    }
+
+    pub(crate) fn initialization_events(&self) -> Result<Vec<QueuedLightEvent>> {
+        QueuedSectionLightTracker::initialization_events(
+            &self.world,
+            self.position,
+            self.bounds,
+            |state| {
+                if !self.registered.contains(&state.name) {
+                    return None;
+                }
+                let air = matches!(
+                    state.name.as_str(),
+                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                );
+                (!air || state.properties.is_empty()).then_some(air)
+            },
+        )
+        .context("saved light sections are incomplete or unsupported")
+    }
+
+    pub(crate) fn sky_sources(&self) -> Result<Option<Arc<[i32; 256]>>> {
+        if !self.has_sky {
+            return Ok(None);
+        }
+        Ok(Some(Arc::from(
+            native_world::sky_light::generated_chunk_sky_sources(
+                &self.world,
+                self.bounds,
+                self.position,
+            )
+            .context("saved light sky sources are incomplete or unsupported")?,
+        )))
+    }
+}
+
 impl LoadedSession {
+    /// Capture only one shared chunk and its registries; do not pin a whole
+    /// world snapshot while the light task waits in the dispatcher.
+    pub(crate) fn capture_saved_holder_light_input(
+        &self,
+        stamp: &WorldReadStamp,
+        dimension: &DimensionId,
+        position: ChunkPos,
+        source: [u8; 32],
+    ) -> Result<SavedHolderLightInput> {
+        ensure!(
+            self.saved_full_chunk_attached(stamp, dimension, position, source)?
+                && !self.incoming.iter().any(|entry| entry.pos == position),
+            "saved light initialization needs the attached FULL chunk"
+        );
+        let chunk = self
+            .world
+            .chunks
+            .get(&position)
+            .or_else(|| self.parked_chunks.get(&position))
+            .context("saved light chunk is missing")?;
+        let registered = self
+            .vanilla_block_ids
+            .as_ref()
+            .context("saved light block registry is not installed")?;
+        let (bounds, has_sky) = self.saved_holder_light_configuration()?;
+        let mut world = World::new(self.world.dimension.clone());
+        ensure!(
+            world.adopt_registries_snapshot(&self.world.registries_snapshot()),
+            "saved light registries cannot be captured"
+        );
+        world.chunks.insert(position, Arc::clone(chunk));
+        Ok(SavedHolderLightInput {
+            session: Arc::clone(&self.generation_identity),
+            position,
+            source,
+            chunk: Arc::clone(chunk),
+            world,
+            registered: Arc::clone(registered),
+            bounds,
+            has_sky,
+        })
+    }
+
+    /// The old shared chunk must still be live at the actual queue phase;
+    /// reloading or editing it cannot reuse a stale initialization result.
+    pub(crate) fn verify_saved_holder_light_input(
+        &self,
+        stamp: &WorldReadStamp,
+        dimension: &DimensionId,
+        input: &SavedHolderLightInput,
+    ) -> Result<()> {
+        self.validate_saved_holder_world(stamp, dimension)?;
+        let current = self
+            .world
+            .chunks
+            .get(&input.position)
+            .or_else(|| self.parked_chunks.get(&input.position));
+        ensure!(
+            Arc::ptr_eq(&self.generation_identity, &input.session)
+                && current.is_some_and(|chunk| Arc::ptr_eq(chunk, &input.chunk))
+                && self.world.state_registry_extends(&input.world)
+                && self.world.saved_chunk_source(input.position) == Some(input.source)
+                && self
+                    .vanilla_block_ids
+                    .as_ref()
+                    .is_some_and(|ids| Arc::ptr_eq(ids, &input.registered))
+                && self.saved_holder_light_configuration()? == (input.bounds, input.has_sky)
+                && !self
+                    .incoming
+                    .iter()
+                    .any(|entry| entry.pos == input.position),
+            "saved light initialization input changed at {:?}",
+            input.position
+        );
+        Ok(())
+    }
+
     pub(crate) fn saved_holder_light_configuration(&self) -> Result<(LightBounds, bool)> {
         let bounds = LightBounds::new(self.bounds.min_y, self.bounds.max_y)
             .context("saved holder light bounds are unsupported")?;

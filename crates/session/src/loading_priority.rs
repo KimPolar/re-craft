@@ -7,7 +7,8 @@
 use super::*;
 use native_world::generation_light::{
     ChunkDispatchStep, ChunkPriorityLevels, ChunkTaskDispatcher, ChunkTaskPriority,
-    DispatchedLightTask, LightQueueTask, LightQueueView, LightScheduleReceipt, LightTaskReceipt,
+    DeferredLightId, DeferredLightInitialization, DispatchedLightTask, LightQueueHooks,
+    LightQueueTask, LightQueueView, LightScheduleReceipt, LightTaskReceipt, QueuedLightEvent,
     QueuedSectionLightTracker, ThreadedSectionLightQueue,
 };
 
@@ -221,6 +222,95 @@ struct LightUpdateGuard<'a> {
     succeeded: bool,
 }
 
+pub(crate) trait HolderLightHooks {
+    fn initialize_sections(
+        &mut self,
+        _holders: &mut LoadingHolders,
+        _request: &DeferredLightId,
+    ) -> Result<Vec<QueuedLightEvent>> {
+        anyhow::bail!("deferred light input requires its owner")
+    }
+
+    fn initialization(
+        &mut self,
+        _holders: &mut LoadingHolders,
+        _request: &DeferredLightId,
+    ) -> Result<DeferredLightInitialization> {
+        anyhow::bail!("deferred light input requires its owner")
+    }
+
+    fn initialized(
+        &mut self,
+        _holders: &mut LoadingHolders,
+        _request: &DeferredLightId,
+        _view: LightQueueView<'_>,
+    ) -> Result<()> {
+        anyhow::bail!("deferred light completion requires its owner")
+    }
+
+    fn completed(
+        &mut self,
+        holders: &mut LoadingHolders,
+        completion: u64,
+        view: LightQueueView<'_>,
+    ) -> Result<()>;
+}
+
+struct ExternalHolderLightCallbacks<'a, F>(&'a mut F);
+
+impl<F> HolderLightHooks for ExternalHolderLightCallbacks<'_, F>
+where
+    F: for<'a> FnMut(&mut LoadingHolders, u64, LightQueueView<'a>) -> Result<()>,
+{
+    fn completed(
+        &mut self,
+        holders: &mut LoadingHolders,
+        completion: u64,
+        view: LightQueueView<'_>,
+    ) -> Result<()> {
+        (self.0)(holders, completion, view)
+    }
+}
+
+struct HolderQueueHooks<'a, H> {
+    holders: &'a mut LoadingHolders,
+    hooks: &'a mut H,
+    error: Option<anyhow::Error>,
+}
+
+impl<H: HolderLightHooks> HolderQueueHooks<'_, H> {
+    fn call<T>(
+        &mut self,
+        operation: impl FnOnce(&mut H, &mut LoadingHolders) -> Result<T>,
+    ) -> Option<T> {
+        match operation(self.hooks, self.holders) {
+            Ok(result) => Some(result),
+            Err(error) => {
+                self.error = Some(error);
+                None
+            }
+        }
+    }
+}
+
+impl<H: HolderLightHooks> LightQueueHooks for HolderQueueHooks<'_, H> {
+    fn initialize_sections(&mut self, request: &DeferredLightId) -> Option<Vec<QueuedLightEvent>> {
+        self.call(|hooks, holders| hooks.initialize_sections(holders, request))
+    }
+
+    fn initialization(&mut self, request: &DeferredLightId) -> Option<DeferredLightInitialization> {
+        self.call(|hooks, holders| hooks.initialization(holders, request))
+    }
+
+    fn initialized(&mut self, request: &DeferredLightId, view: LightQueueView<'_>) -> Option<()> {
+        self.call(|hooks, holders| hooks.initialized(holders, request, view))
+    }
+
+    fn completed(&mut self, completion: u64, view: LightQueueView<'_>) -> Option<()> {
+        self.call(|hooks, holders| hooks.completed(holders, completion, view))
+    }
+}
+
 impl Drop for LightUpdateGuard<'_> {
     fn drop(&mut self) {
         if !self.succeeded {
@@ -369,6 +459,21 @@ impl HolderLightExecutor {
     where
         F: for<'a> FnMut(&mut LoadingHolders, u64, LightQueueView<'a>) -> Result<()>,
     {
+        self.run_task_with_hooks(
+            holders,
+            dispatchers,
+            task,
+            &mut ExternalHolderLightCallbacks(complete),
+        )
+    }
+
+    pub(crate) fn run_task_with_hooks<T, H: HolderLightHooks>(
+        &mut self,
+        holders: &mut LoadingHolders,
+        dispatchers: &mut HolderTaskDispatchers<T>,
+        task: DispatchedLightTask,
+        hooks: &mut H,
+    ) -> Result<()> {
         self.validate(holders, dispatchers)?;
         dispatchers.light.validate_task_receipt(task.receipt)?;
         self.failed = true;
@@ -376,15 +481,16 @@ impl HolderLightExecutor {
             holders,
             succeeded: false,
         };
-        let mut callback_error = None;
-        let mut callback = |id, view: LightQueueView<'_>| match complete(guard.holders, id, view) {
-            Ok(()) => Some(()),
-            Err(error) => {
-                callback_error = Some(error);
-                None
-            }
+        let (result, callback_error) = {
+            let mut adapter = HolderQueueHooks {
+                holders: &mut *guard.holders,
+                hooks,
+                error: None,
+            };
+            let result = self.queue.submit_with_hooks(task.task, &mut adapter);
+            (result, adapter.error)
         };
-        self.queue.submit(task.task, &mut callback).ok_or_else(|| {
+        result.ok_or_else(|| {
             callback_error.unwrap_or_else(|| anyhow::anyhow!("section light update failed"))
         })?;
         ensure!(self.saved_world_current(), "saved light world changed");
@@ -405,21 +511,35 @@ impl HolderLightExecutor {
     where
         F: for<'a> FnMut(&mut LoadingHolders, u64, LightQueueView<'a>) -> Result<()>,
     {
+        self.run_update_with_hooks(
+            holders,
+            dispatchers,
+            &mut ExternalHolderLightCallbacks(complete),
+        )
+    }
+
+    pub(crate) fn run_update_with_hooks<T, H: HolderLightHooks>(
+        &mut self,
+        holders: &mut LoadingHolders,
+        dispatchers: &HolderTaskDispatchers<T>,
+        hooks: &mut H,
+    ) -> Result<usize> {
         self.validate(holders, dispatchers)?;
         self.failed = true;
         let mut guard = LightUpdateGuard {
             holders,
             succeeded: false,
         };
-        let mut callback_error = None;
-        let mut callback = |id, view: LightQueueView<'_>| match complete(guard.holders, id, view) {
-            Ok(()) => Some(()),
-            Err(error) => {
-                callback_error = Some(error);
-                None
-            }
+        let (result, callback_error) = {
+            let mut adapter = HolderQueueHooks {
+                holders: &mut *guard.holders,
+                hooks,
+                error: None,
+            };
+            let result = self.queue.run_update_with_hooks(&mut adapter);
+            (result, adapter.error)
         };
-        let count = self.queue.run_update(&mut callback).ok_or_else(|| {
+        let count = result.ok_or_else(|| {
             callback_error.unwrap_or_else(|| anyhow::anyhow!("section light update failed"))
         })?;
         ensure!(self.saved_world_current(), "saved light world changed");

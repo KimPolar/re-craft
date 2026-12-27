@@ -1,6 +1,6 @@
 //! The section-light part of Java's threaded light-task executor.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use crate::loaded::ChunkPos;
 
@@ -12,6 +12,35 @@ use super::{
 /// `ThreadedLevelLightEngine` runs an update as soon as this many tasks arrive.
 pub const THREADED_LIGHT_BATCH_SIZE: usize = 1_000;
 
+/// A deferred light input belongs to one producer, even if another producer
+/// independently uses the same sequence number.
+#[derive(Clone, Debug)]
+pub struct DeferredLightId {
+    owner: Arc<()>,
+    sequence: u64,
+}
+
+impl DeferredLightId {
+    pub fn new(owner: Arc<()>, sequence: u64) -> Self {
+        Self { owner, sequence }
+    }
+
+    pub fn belongs_to(&self, owner: &Arc<()>) -> bool {
+        Arc::ptr_eq(&self.owner, owner)
+    }
+
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+}
+
+/// The current chunk inputs needed by an initialization post-update task.
+pub struct DeferredLightInitialization {
+    pub position: ChunkPos,
+    pub is_lighted: bool,
+    pub highest_source_y: Option<i32>,
+}
+
 /// One task already delivered by the chunk task dispatcher, in its actual
 /// execution order. A pre-update task may contain several section operations
 /// because Java's initialization runnable registers all of its sections.
@@ -20,6 +49,8 @@ pub enum LightQueueTask {
     PreEvent(QueuedLightEvent),
     /// Several section operations performed by one pre-update task.
     PreUpdate(Vec<QueuedLightEvent>),
+    /// Resolve a chunk's current section statuses when the pre-update runs.
+    PreInitialize { request: DeferredLightId },
     /// The initialization callback sets source enablement from the chunk's
     /// saved-light status, releases retained data, and completes its future.
     PostInitialize {
@@ -28,8 +59,42 @@ pub enum LightQueueTask {
         highest_source_y: Option<i32>,
         completion: u64,
     },
+    /// Resolve enablement at the post-update callback, then finish the request.
+    PostInitializeDeferred { request: DeferredLightId },
     /// A post-update completion with no section-storage changes.
     PostNotify { completion: u64 },
+}
+
+/// Supplies live inputs only at the phase where Java reads them. Callbacks
+/// must not reenter the queue. A failed callback poisons the whole executor.
+pub trait LightQueueHooks {
+    fn initialize_sections(&mut self, _request: &DeferredLightId) -> Option<Vec<QueuedLightEvent>> {
+        None
+    }
+
+    fn initialization(
+        &mut self,
+        _request: &DeferredLightId,
+    ) -> Option<DeferredLightInitialization> {
+        None
+    }
+
+    fn initialized(&mut self, _request: &DeferredLightId, _view: LightQueueView<'_>) -> Option<()> {
+        None
+    }
+
+    fn completed(&mut self, completion: u64, view: LightQueueView<'_>) -> Option<()>;
+}
+
+struct ExternalCallbacks<'a, F>(&'a mut F);
+
+impl<F> LightQueueHooks for ExternalCallbacks<'_, F>
+where
+    F: for<'a> FnMut(u64, LightQueueView<'a>) -> Option<()>,
+{
+    fn completed(&mut self, completion: u64, view: LightQueueView<'_>) -> Option<()> {
+        (self.0)(completion, view)
+    }
 }
 
 /// Published storage available to a post-update callback. The internal
@@ -134,12 +199,21 @@ impl ThreadedSectionLightQueue {
     where
         F: for<'a> FnMut(u64, LightQueueView<'a>) -> Option<()>,
     {
+        self.submit_with_hooks(task, &mut ExternalCallbacks(complete))
+    }
+
+    /// A 1,000-task automatic update uses these same hooks immediately.
+    pub fn submit_with_hooks<H: LightQueueHooks + ?Sized>(
+        &mut self,
+        task: LightQueueTask,
+        hooks: &mut H,
+    ) -> Option<()> {
         if self.failed {
             return None;
         }
         self.tasks.push_back(task);
         if self.tasks.len() == THREADED_LIGHT_BATCH_SIZE {
-            self.run_update(complete)?;
+            self.run_update_with_hooks(hooks)?;
         }
         Some(())
     }
@@ -155,6 +229,13 @@ impl ThreadedSectionLightQueue {
     where
         F: for<'a> FnMut(u64, LightQueueView<'a>) -> Option<()>,
     {
+        self.run_update_with_hooks(&mut ExternalCallbacks(complete))
+    }
+
+    pub fn run_update_with_hooks<H: LightQueueHooks + ?Sized>(
+        &mut self,
+        hooks: &mut H,
+    ) -> Option<usize> {
         if self.failed {
             return None;
         }
@@ -165,7 +246,12 @@ impl ThreadedSectionLightQueue {
             match task {
                 LightQueueTask::PreEvent(event) => before.push(event.clone()),
                 LightQueueTask::PreUpdate(events) => before.extend(events.iter().cloned()),
-                LightQueueTask::PostInitialize { .. } | LightQueueTask::PostNotify { .. } => {}
+                LightQueueTask::PreInitialize { request } => {
+                    before.extend(hooks.initialize_sections(request)?);
+                }
+                LightQueueTask::PostInitialize { .. }
+                | LightQueueTask::PostInitializeDeferred { .. }
+                | LightQueueTask::PostNotify { .. } => {}
             }
         }
 
@@ -190,7 +276,9 @@ impl ThreadedSectionLightQueue {
         self.post_changes.clear();
         for _ in 0..count {
             match self.tasks.pop_front()? {
-                LightQueueTask::PreEvent(_) | LightQueueTask::PreUpdate(_) => {}
+                LightQueueTask::PreEvent(_)
+                | LightQueueTask::PreUpdate(_)
+                | LightQueueTask::PreInitialize { .. } => {}
                 LightQueueTask::PostInitialize {
                     position,
                     is_lighted,
@@ -203,14 +291,34 @@ impl ThreadedSectionLightQueue {
                         is_lighted,
                         highest_source_y,
                     );
-                    complete(
+                    hooks.completed(
                         completion,
                         LightQueueView {
                             tracker: &self.tracker,
                         },
                     )?;
                 }
-                LightQueueTask::PostNotify { completion } => complete(
+                LightQueueTask::PostInitializeDeferred { request } => {
+                    let input = hooks.initialization(&request)?;
+                    self.tracker.validate_post_initialization(
+                        input.position,
+                        input.is_lighted,
+                        input.highest_source_y,
+                    )?;
+                    append_initialization(
+                        &mut self.post_changes,
+                        input.position,
+                        input.is_lighted,
+                        input.highest_source_y,
+                    );
+                    hooks.initialized(
+                        &request,
+                        LightQueueView {
+                            tracker: &self.tracker,
+                        },
+                    )?;
+                }
+                LightQueueTask::PostNotify { completion } => hooks.completed(
                     completion,
                     LightQueueView {
                         tracker: &self.tracker,
@@ -262,6 +370,167 @@ mod tests {
         )
         .unwrap();
         ThreadedSectionLightQueue::new(tracker)
+    }
+
+    struct DeferredHooks {
+        owner: Arc<()>,
+        nonempty: bool,
+        highest: i32,
+        calls: Vec<String>,
+    }
+
+    impl LightQueueHooks for DeferredHooks {
+        fn initialize_sections(
+            &mut self,
+            request: &DeferredLightId,
+        ) -> Option<Vec<QueuedLightEvent>> {
+            if !request.belongs_to(&self.owner) {
+                return None;
+            }
+            self.calls.push(format!("pre:{}", request.sequence()));
+            Some(if self.nonempty {
+                vec![QueuedLightEvent::SectionStatus {
+                    position: ChunkPos { x: 0, z: 0 },
+                    section_y: 0,
+                    nonempty: true,
+                }]
+            } else {
+                Vec::new()
+            })
+        }
+
+        fn initialization(
+            &mut self,
+            request: &DeferredLightId,
+        ) -> Option<DeferredLightInitialization> {
+            if !request.belongs_to(&self.owner) {
+                return None;
+            }
+            self.calls
+                .push(format!("post:{}:{}", request.sequence(), self.highest));
+            Some(DeferredLightInitialization {
+                position: ChunkPos { x: 0, z: 0 },
+                is_lighted: true,
+                highest_source_y: Some(self.highest),
+            })
+        }
+
+        fn initialized(
+            &mut self,
+            request: &DeferredLightId,
+            view: LightQueueView<'_>,
+        ) -> Option<()> {
+            view.visible_layer(LightChannel::Block, ChunkPos { x: 0, z: 0 }, 0)??;
+            self.calls.push(format!("done:{}", request.sequence()));
+            self.highest = 18;
+            Some(())
+        }
+
+        fn completed(&mut self, completion: u64, _: LightQueueView<'_>) -> Option<()> {
+            self.calls.push(format!("external:{completion}"));
+            Some(())
+        }
+    }
+
+    #[test]
+    fn deferred_initialization_reads_inputs_at_each_actual_update_phase() {
+        let owner = Arc::new(());
+        let mut hooks = DeferredHooks {
+            owner: Arc::clone(&owner),
+            nonempty: false,
+            highest: 1,
+            calls: Vec::new(),
+        };
+        let mut queue = fresh();
+        let first = DeferredLightId::new(Arc::clone(&owner), 10);
+        let second = DeferredLightId::new(owner, 11);
+        for task in [
+            LightQueueTask::PreInitialize {
+                request: first.clone(),
+            },
+            LightQueueTask::PostInitializeDeferred { request: first },
+            LightQueueTask::PostNotify { completion: 7 },
+            LightQueueTask::PostInitializeDeferred { request: second },
+        ] {
+            queue.submit_with_hooks(task, &mut hooks).unwrap();
+        }
+        assert!(hooks.calls.is_empty());
+        hooks.nonempty = true;
+        hooks.highest = 2;
+        assert_eq!(queue.run_update_with_hooks(&mut hooks), Some(4));
+        assert_eq!(
+            hooks.calls,
+            [
+                "pre:10",
+                "post:10:2",
+                "done:10",
+                "external:7",
+                "post:11:18",
+                "done:11"
+            ]
+        );
+        assert!(queue.has_deferred_changes());
+        assert_eq!(queue.run_update_with_hooks(&mut hooks), Some(0));
+        assert!(queue.try_into_tracker().is_ok());
+    }
+
+    #[test]
+    fn deferred_initialization_resolves_at_the_automatic_batch_boundary() {
+        let owner = Arc::new(());
+        let mut hooks = DeferredHooks {
+            owner: Arc::clone(&owner),
+            nonempty: true,
+            highest: 2,
+            calls: Vec::new(),
+        };
+        let mut queue = fresh();
+        queue
+            .submit_with_hooks(
+                LightQueueTask::PreInitialize {
+                    request: DeferredLightId::new(owner, 3),
+                },
+                &mut hooks,
+            )
+            .unwrap();
+        for _ in 1..THREADED_LIGHT_BATCH_SIZE {
+            queue
+                .submit_with_hooks(LightQueueTask::PreUpdate(Vec::new()), &mut hooks)
+                .unwrap();
+        }
+        assert_eq!(queue.pending_tasks(), 0);
+        assert_eq!(hooks.calls, ["pre:3"]);
+    }
+
+    #[test]
+    fn deferred_input_rejects_a_missing_or_unrelated_resolver() {
+        let owner = Arc::new(());
+        let request = DeferredLightId::new(Arc::clone(&owner), 1);
+        let mut queue = fresh();
+        let mut legacy = |_, _: LightQueueView<'_>| Some(());
+        queue
+            .submit(
+                LightQueueTask::PreInitialize {
+                    request: request.clone(),
+                },
+                &mut legacy,
+            )
+            .unwrap();
+        assert_eq!(queue.run_update(&mut legacy), None);
+        assert!(queue.view().is_none());
+
+        let mut queue = fresh();
+        let mut hooks = DeferredHooks {
+            owner: Arc::new(()),
+            nonempty: true,
+            highest: 2,
+            calls: Vec::new(),
+        };
+        queue
+            .submit_with_hooks(LightQueueTask::PreInitialize { request }, &mut hooks)
+            .unwrap();
+        assert_eq!(queue.run_update_with_hooks(&mut hooks), None);
+        assert!(queue.view().is_none());
+        assert!(hooks.calls.is_empty());
     }
 
     #[test]

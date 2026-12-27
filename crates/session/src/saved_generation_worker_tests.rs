@@ -89,6 +89,16 @@ fn fixture_with_sections(
     starts: Option<Tag>,
     sections: Option<Tag>,
 ) -> Result<Fixture> {
+    fixture_with_sections_and_lighting(status, attached, starts, sections, true)
+}
+
+fn fixture_with_sections_and_lighting(
+    status: Option<&str>,
+    attached: bool,
+    starts: Option<Tag>,
+    sections: Option<Tag>,
+    light_on: bool,
+) -> Result<Fixture> {
     let directory = tempfile::tempdir()?;
     let level = NamedTag {
         name: "".into(),
@@ -116,7 +126,7 @@ fn fixture_with_sections(
         }
         if let Some(sections) = sections {
             fields.push(("sections".into(), sections));
-            fields.push(("isLightOn".into(), Tag::Byte(1)));
+            fields.push(("isLightOn".into(), Tag::Byte(i8::from(light_on))));
         }
         let document = NamedTag {
             name: "".into(),

@@ -84,6 +84,7 @@ mod player_loading;
 
 #[path = "loaded_holder_source.rs"]
 mod holder_source;
+pub(crate) use holder_source::SavedHolderLightInput;
 
 #[path = "loaded_poi.rs"]
 mod poi_lookup;

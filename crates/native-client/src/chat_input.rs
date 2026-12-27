@@ -7,6 +7,48 @@ use crate::{
     menu_draw::{Canvas, Rect},
 };
 
+// ChatScreen uses Java's Character.isWhitespace, then converts NBSP to a
+// space separately. In particular, figure and narrow no-break spaces are not
+// treated as whitespace by that method.
+fn java_chat_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0009}'..='\u{000d}'
+            | '\u{001c}'..='\u{0020}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{2006}'
+            | '\u{2008}'..='\u{200a}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{205f}'
+            | '\u{3000}'
+    )
+}
+
+fn normalize_chat_message(text: &str) -> String {
+    // Java String.trim removes code units up to U+0020, not all Unicode
+    // whitespace. The same trim runs again after normalizeSpace.
+    let text = text.trim_matches(|ch| ch <= ' ');
+    let mut normalized = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if java_chat_whitespace(ch) {
+            pending_space |= !normalized.is_empty();
+        } else {
+            if pending_space {
+                normalized.push(' ');
+                pending_space = false;
+            }
+            normalized.push(if ch == '\u{00a0}' { ' ' } else { ch });
+        }
+    }
+    let trimmed = normalized.trim_matches(|ch| ch <= ' ');
+    if trimmed.len() == normalized.len() {
+        normalized
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ChatAction {
     None,
@@ -321,7 +363,7 @@ impl ChatInput {
                 return ChatAction::Close;
             }
             KeyCode::Enter | KeyCode::NumpadEnter => {
-                let text = self.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let text = normalize_chat_message(&self.text);
                 if !text.is_empty() && self.history.last() != Some(&text) {
                     if self.history.len() == 100 {
                         self.history.remove(0);
@@ -696,6 +738,112 @@ mod tests {
         input.key(KeyCode::ArrowDown, false, false);
         input.key(KeyCode::ArrowDown, false, false);
         assert_eq!(input.text, "draft");
+    }
+
+    #[test]
+    fn submitting_chat_preserves_java_unicode_spacing() {
+        for (text, expected) in [
+            ("  hello   world  ", "hello world"),
+            ("/say 가\u{00a0}\u{00a0}나", "/say 가  나"),
+            ("가\u{00a0} \u{00a0}나", "가   나"),
+            ("\u{00a0}가\u{00a0}", "가"),
+            ("가\u{2007}\u{202f}나", "가\u{2007}\u{202f}나"),
+            ("가\u{0085}나", "가\u{0085}나"),
+            ("가\u{3000}\u{2000}나", "가 나"),
+        ] {
+            let mut input = ChatInput::default();
+            input.open(false);
+            input.insert(text);
+            assert_eq!(
+                input.key(KeyCode::Enter, false, false),
+                ChatAction::Submit(expected.to_owned()),
+                "input={text:?}"
+            );
+            assert_eq!(input.history.last().map(String::as_str), Some(expected));
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "requires the locally installed Minecraft 26.3 and Java 25 JDK"]
+    fn submitted_text_normalization_matches_java_chat_screen() {
+        use std::{ffi::OsString, path::PathBuf, process::Command};
+
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("APPDATA").unwrap()).join(".minecraft")
+            });
+        let _verified = native_resources::packs::ResourceStack::open(&game).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let version = game.join("versions/26.3");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(version.join("26.3.json")).unwrap()).unwrap();
+        let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+        for library in manifest["libraries"].as_array().unwrap() {
+            if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+                let path = game.join("libraries").join(path);
+                if path.is_file() {
+                    paths.push(path);
+                }
+            }
+        }
+        let classpath: OsString = std::env::join_paths(paths).unwrap();
+        let bin = std::env::var_os("MINECRAFT_JAVA_HOME")
+            .or_else(|| std::env::var_os("JAVA_HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(
+                    "AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon",
+                )
+            })
+            .join("bin");
+        let source = temp.path().join("ChatNormalizeOracle.java");
+        let output = temp.path().join("output.json");
+        std::fs::write(
+            &source,
+            include_str!("../tests/java/ChatNormalizeOracle.java"),
+        )
+        .unwrap();
+        for command in [
+            Command::new(bin.join("javac"))
+                .arg("-cp")
+                .arg(&classpath)
+                .arg(&source)
+                .output()
+                .unwrap(),
+            Command::new(bin.join("java"))
+                .arg("-cp")
+                .arg(&classpath)
+                .arg("ChatNormalizeOracle")
+                .arg(&output)
+                .output()
+                .unwrap(),
+        ] {
+            assert!(
+                command.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&command.stdout),
+                String::from_utf8_lossy(&command.stderr)
+            );
+        }
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+        assert!(rows.len() > 200);
+        for row in &rows {
+            let text = row["input"].as_str().unwrap();
+            let expected = row["normalized"].as_str().unwrap();
+            let mut input = ChatInput::default();
+            input.text = text.to_owned();
+            input.caret = input.text.len();
+            input.anchor = input.caret;
+            assert_eq!(
+                input.key(KeyCode::Enter, false, false),
+                ChatAction::Submit(expected.to_owned()),
+                "input={text:?}"
+            );
+        }
+        eprintln!("Compared {} submitted messages with Java 26.3", rows.len());
     }
 
     #[test]

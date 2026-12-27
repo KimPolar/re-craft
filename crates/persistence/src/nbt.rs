@@ -238,6 +238,17 @@ pub fn write(root: &NamedTag) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Serialize a borrowed value as an unnamed root without cloning its tree.
+pub(crate) fn write_unnamed(value: &Tag) -> Result<Vec<u8>> {
+    let mut bytes = vec![value.tag_type() as u8, 0, 0];
+    write_payload(&mut bytes, value, 0)?;
+    ensure!(
+        bytes.len() <= MAX_NBT_BYTES,
+        "serialized NBT exceeds the {MAX_NBT_BYTES}-byte limit"
+    );
+    Ok(bytes)
+}
+
 /// Fingerprint the complete decoded document, including unknown fields, for
 /// comparison with the source used by a running session.
 pub fn fingerprint(root: &NamedTag) -> Result<[u8; 32]> {

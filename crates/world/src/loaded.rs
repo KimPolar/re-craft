@@ -220,10 +220,20 @@ pub enum SavedChunkActivation {
     Unavailable,
 }
 
+/// The structures field from the fingerprinted saved chunk, not a view of
+/// later live structure changes. Absent and unreadable data remain distinct.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SavedChunkStructureSource {
+    Absent,
+    Encoded(Arc<[u8]>),
+    Unavailable,
+}
+
 #[derive(Clone, Debug)]
 struct SavedChunkSource {
     fingerprint: [u8; 32],
     activation: Option<SavedChunkActivation>,
+    structures: Option<SavedChunkStructureSource>,
     section_order: Option<Arc<[i8]>>,
 }
 
@@ -282,6 +292,7 @@ impl World {
             SavedChunkSource {
                 fingerprint,
                 activation: None,
+                structures: None,
                 section_order: None,
             },
         );
@@ -299,6 +310,7 @@ impl World {
             SavedChunkSource {
                 fingerprint,
                 activation: Some(activation),
+                structures: None,
                 section_order: None,
             },
         );
@@ -312,6 +324,33 @@ impl World {
 
     pub fn saved_chunk_activation(&self, pos: ChunkPos) -> Option<&SavedChunkActivation> {
         self.saved_chunk_sources.get(&pos)?.activation.as_ref()
+    }
+
+    /// Attach structures captured from the same saved document. Replacing a
+    /// source clears this metadata until it is captured again.
+    pub fn remember_saved_chunk_structure_source(
+        &mut self,
+        pos: ChunkPos,
+        fingerprint: [u8; 32],
+        structures: SavedChunkStructureSource,
+    ) -> bool {
+        if self.saved_chunk_source(pos) != Some(fingerprint) {
+            return false;
+        }
+        Arc::make_mut(&mut self.saved_chunk_sources)
+            .get_mut(&pos)
+            .expect("saved chunk source was checked")
+            .structures = Some(structures);
+        true
+    }
+
+    /// This is original saved data only; holder readiness and live structure
+    /// changes must be checked separately before using it for spawning.
+    pub fn saved_chunk_structure_source(
+        &self,
+        pos: ChunkPos,
+    ) -> Option<&SavedChunkStructureSource> {
+        self.saved_chunk_sources.get(&pos)?.structures.as_ref()
     }
 
     /// Preserve the original serialized section order for saved-light tasks.
@@ -1338,6 +1377,14 @@ mod tests {
             [7; 32],
             SavedChunkActivation::Encoded(Arc::from([7u8, 8, 9])),
         );
+        let structure_data = SavedChunkStructureSource::Encoded(Arc::from([10u8, 11, 12]));
+        assert!(!source.remember_saved_chunk_structure_source(
+            pos,
+            [8; 32],
+            structure_data.clone()
+        ));
+        assert_eq!(source.saved_chunk_structure_source(pos), None);
+        assert!(source.remember_saved_chunk_structure_source(pos, [7; 32], structure_data));
         let mut dest = World::new("minecraft:overworld");
         let dest_air = dest.intern_state(BlockState {
             name: "minecraft:air".into(),
@@ -1362,6 +1409,17 @@ mod tests {
             panic!("saved preparation payload missing");
         };
         assert!(Arc::ptr_eq(source_payload, dest_payload));
+        let (
+            Some(SavedChunkStructureSource::Encoded(source_structures)),
+            Some(SavedChunkStructureSource::Encoded(dest_structures)),
+        ) = (
+            source.saved_chunk_structure_source(pos),
+            dest.saved_chunk_structure_source(pos),
+        )
+        else {
+            panic!("saved structure source missing");
+        };
+        assert!(Arc::ptr_eq(source_structures, dest_structures));
         assert!(dest.chunks[&pos].block_light_correct);
         assert_eq!(
             dest.saved_block_entities.get(&pos),
@@ -1408,6 +1466,8 @@ mod tests {
         dest.chunks.remove(&pos);
         let mut changed_source = source.clone();
         changed_source.remember_saved_chunk_source(pos, [8; 32]);
+        assert_eq!(changed_source.saved_chunk_structure_source(pos), None);
+        assert!(source.saved_chunk_structure_source(pos).is_some());
         assert_eq!(
             dest.import_chunk(&changed_source, pos),
             Err(ChunkImportError::StaleChunkSource)
@@ -1416,6 +1476,10 @@ mod tests {
         assert_eq!(
             dest.saved_chunk_activation(pos),
             source.saved_chunk_activation(pos)
+        );
+        assert_eq!(
+            dest.saved_chunk_structure_source(pos),
+            source.saved_chunk_structure_source(pos)
         );
         dest.saved_fluid_ticks.insert(
             pos,

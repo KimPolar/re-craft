@@ -1068,6 +1068,14 @@ impl ChunkArea {
                     fingerprint,
                     saved_chunk_activation_payload(&chunk.document.value),
                 );
+                ensure!(
+                    world.remember_saved_chunk_structure_source(
+                        position,
+                        fingerprint,
+                        saved_chunk_structure_source(&chunk.document.value),
+                    ),
+                    "saved structure source does not match the chunk"
+                );
                 if chunk.source_light_sections_match() {
                     ensure!(
                         world.remember_saved_section_order(
@@ -1092,6 +1100,30 @@ impl ChunkArea {
         }
         check()?;
         Ok(world)
+    }
+}
+
+/// Capture the original structures compound without assuming it describes
+/// later live changes. Malformed or ambiguous fields stay unavailable.
+pub(crate) fn saved_chunk_structure_source(
+    chunk: &Tag,
+) -> native_world::loaded::SavedChunkStructureSource {
+    use native_world::loaded::SavedChunkStructureSource;
+    let Tag::Compound(fields) = chunk else {
+        return SavedChunkStructureSource::Unavailable;
+    };
+    let mut entries = fields.iter().filter(|(name, _)| name.matches("structures"));
+    let first = entries.next();
+    if entries.next().is_some() {
+        return SavedChunkStructureSource::Unavailable;
+    }
+    match first.map(|(_, value)| value) {
+        None => SavedChunkStructureSource::Absent,
+        Some(value @ Tag::Compound(_)) => match crate::nbt::write_unnamed(value) {
+            Ok(bytes) => SavedChunkStructureSource::Encoded(bytes.into()),
+            Err(_) => SavedChunkStructureSource::Unavailable,
+        },
+        _ => SavedChunkStructureSource::Unavailable,
     }
 }
 
@@ -3466,7 +3498,7 @@ mod tests {
     #[test]
     fn materialized_chunks_retain_original_preparation_fields_and_source() {
         use super::*;
-        use native_world::loaded::SavedChunkActivation;
+        use native_world::loaded::{SavedChunkActivation, SavedChunkStructureSource};
 
         let position = ChunkPos { x: -2, z: 3 };
         let post = Tag::List {
@@ -3477,6 +3509,11 @@ mod tests {
             }],
         };
         let upgrade = Tag::Compound(vec![("unknown".into(), Tag::Int(7))]);
+        let structures = Tag::Compound(vec![
+            ("starts".into(), Tag::Compound(vec![])),
+            ("References".into(), Tag::Compound(vec![])),
+            ("unrecognized".into(), Tag::Long(42)),
+        ]);
         let block_ticks = Tag::List {
             element_type: crate::nbt::TagType::Compound,
             values: vec![Tag::Compound(vec![
@@ -3501,6 +3538,7 @@ mod tests {
                 ("Status".into(), Tag::String("minecraft:full".into())),
                 ("UpgradeData".into(), upgrade.clone()),
                 ("unrelated".into(), Tag::Int(123)),
+                ("structures".into(), structures.clone()),
                 ("PostProcessing".into(), post.clone()),
                 ("block_ticks".into(), block_ticks.clone()),
                 ("fluid_ticks".into(), fluid_ticks.clone()),
@@ -3538,6 +3576,12 @@ mod tests {
                 ("fluid_ticks".into(), fluid_ticks),
             ])
         );
+        let Some(SavedChunkStructureSource::Encoded(bytes)) =
+            runtime.saved_chunk_structure_source(pos)
+        else {
+            panic!("saved structures were not captured");
+        };
+        assert_eq!(nbt::read(bytes).unwrap().value, structures);
         assert_eq!(*area.chunks[&position].document, document);
 
         let duplicate = Tag::Compound(vec![
@@ -3566,6 +3610,47 @@ mod tests {
             saved_chunk_activation_payload(&Tag::Int(0)),
             SavedChunkActivation::Unavailable
         );
+    }
+
+    #[test]
+    fn structure_source_distinguishes_absent_empty_and_ambiguous_data() {
+        use super::*;
+        use native_world::loaded::SavedChunkStructureSource;
+
+        assert_eq!(
+            saved_chunk_structure_source(&Tag::Compound(vec![])),
+            SavedChunkStructureSource::Absent
+        );
+        let empty = Tag::Compound(vec![("structures".into(), Tag::Compound(vec![]))]);
+        let SavedChunkStructureSource::Encoded(bytes) = saved_chunk_structure_source(&empty) else {
+            panic!("empty structures compound was not captured");
+        };
+        assert_eq!(nbt::read(&bytes).unwrap().value, Tag::Compound(vec![]));
+        let duplicate = Tag::Compound(vec![
+            ("structures".into(), Tag::Compound(vec![])),
+            ("structures".into(), Tag::Compound(vec![])),
+        ]);
+        let malformed = Tag::Compound(vec![(
+            "structures".into(),
+            Tag::Compound(vec![(
+                "bad_list".into(),
+                Tag::List {
+                    element_type: TagType::Int,
+                    values: vec![Tag::String("wrong type".into())],
+                },
+            )]),
+        )]);
+        for value in [
+            duplicate,
+            Tag::Compound(vec![("structures".into(), Tag::Int(1))]),
+            Tag::Int(0),
+            malformed,
+        ] {
+            assert_eq!(
+                saved_chunk_structure_source(&value),
+                SavedChunkStructureSource::Unavailable
+            );
+        }
     }
 
     #[test]

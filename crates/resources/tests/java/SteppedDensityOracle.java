@@ -31,10 +31,14 @@ public class SteppedDensityOracle {
         for(var test:json.getAsJsonArray("volumes")) {
           var v=test.getAsJsonObject();var min=v.getAsJsonArray("min");var size=v.getAsJsonArray("size");var step=v.getAsJsonArray("step");
           var volume=new DensityVolume(size.get(0).getAsInt(),size.get(1).getAsInt(),size.get(2).getAsInt(),min.get(0).getAsInt(),min.get(1).getAsInt(),min.get(2).getAsInt(),step.get(0).getAsInt(),step.get(1).getAsInt(),step.get(2).getAsInt());
-          var buffer=DensityBuffer.createUnpooled(volume.size());
-          sampler.sampleVolume(SamplerContext.EMPTY_UNCACHED,buffer,volume);
-          out.println("S");
-          for(int i=0;i<buffer.size();i++) out.printf("P %d%n",Float.floatToRawIntBits(buffer.get(i)));
+          try {
+            var buffer=DensityBuffer.createUnpooled(volume.size());
+            sampler.sampleVolume(SamplerContext.EMPTY_UNCACHED,buffer,volume);
+            out.println("S");
+            for(int i=0;i<buffer.size();i++) out.printf("P %d%n",Float.floatToRawIntBits(buffer.get(i)));
+          } catch (IllegalArgumentException e) {
+            out.println("E");
+          }
         }
       }
     }

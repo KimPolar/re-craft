@@ -139,6 +139,32 @@ fn pure_functions_match_java_sampler() {
         expressions.push(json!({"type":"div", "left":left, "right":right}));
         expressions.push(json!({"type":"interpolated", "cell_size_xz":4, "cell_size_y":8, "input":{"type":"div", "left":left, "right":right}}));
     }
+    for input in [
+        json!({"type":"div", "left":reverse, "right":zero}),
+        json!({"type":"div", "left":zero, "right":zero}),
+        json!({"type":"mul", "left":zero, "right":{"type":"div", "left":1, "right":reverse}}),
+    ] {
+        for axis in ["x", "y", "z"] {
+            expressions.push(json!({"type":"slice", "axis":axis, "coordinate":3,
+                "input":{"type":"interpolated", "cell_size_xz":4, "cell_size_y":8,
+                    "input":input}}));
+        }
+    }
+    let sliced_height = json!({"type":"find_top_surface", "density":1,
+        "upper_bound":{"type":"add", "left":12, "right":{"type":"mul", "left":32,
+            "right":{"type":"interpolated", "cell_size_xz":4, "cell_size_y":8,
+                "input":gradient}}}, "lower_bound":-64, "cell_height":4});
+    for coordinate in [-7, 3, 13] {
+        expressions.push(json!({"type":"slice", "axis":"y", "coordinate":coordinate,
+            "input":sliced_height}));
+    }
+    let special_height = json!({"type":"find_top_surface", "density":{"type":"interpolated",
+        "cell_size_xz":4,"cell_size_y":8,"input":{"type":"div", "left":reverse,
+            "right":zero}}, "upper_bound":16,"lower_bound":-16,"cell_height":4});
+    for coordinate in [3, 4] {
+        expressions.push(json!({"type":"slice", "axis":"z", "coordinate":coordinate,
+            "input":special_height}));
+    }
     for thresholds in [vec![0.0], vec![-0.5, 0.0, 0.0, 0.5]] {
         let functions = (0..=thresholds.len())
             .map(|i| json!(i as f32 * 0.5 - 1.0))

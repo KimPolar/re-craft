@@ -31,10 +31,12 @@ const MAX_NODES: usize = 100_000;
 const MAX_SURFACE_STEPS: f64 = 1_000_000.0;
 
 /// An immutable graph. Referenced registry entries are shared across the graph.
+/// The flags after the domain axes track scope-free volume sampling, structure
+/// context, and interpolation in either point or volume sampling respectively.
 #[derive(Debug)]
-pub struct DensityFunction(Node, usize, usize, bool, Interval, u8, bool, bool);
+pub struct DensityFunction(Node, usize, usize, bool, Interval, u8, bool, bool, bool);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct BlockVolume {
     min: [i32; 3],
     max: [i32; 3],
@@ -42,17 +44,96 @@ struct BlockVolume {
     size: [u32; 3],
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct SampleScope {
+    volume: Option<BlockVolume>,
+    retained_axes: u8,
+    retained_coordinates: [i32; 3],
+}
+
+type SampleKey = (usize, i32, i32, i32, bool);
+type SampleValues = rustc_hash::FxHashMap<SampleKey, f32>;
+
 #[derive(Default)]
 struct SampleMemo {
     // Keys contain only graph addresses and sample coordinates; map order is
     // never observed, and datapack strings are not hashed here.
-    values: rustc_hash::FxHashMap<(usize, i32, i32, i32, bool), f32>,
+    values: SampleValues,
+    // A slice changes the volume seen by an interpolated child. Shared graph
+    // nodes may also be sampled outside that slice, so their cached values
+    // must stay separate for each transformed volume.
+    sliced_values: rustc_hash::FxHashMap<SampleScope, SampleValues>,
     volume: Option<BlockVolume>,
+    retained_axes: u8,
+    retained_coordinates: [i32; 3],
+    expanded_volume_overflow: bool,
     structure: Option<Arc<Beardifier>>,
     structure_volume: Option<Vec<f32>>,
 }
+impl SampleMemo {
+    fn clear(&mut self) {
+        self.values.clear();
+        self.sliced_values.clear();
+        self.retained_axes = 0;
+        self.retained_coordinates = [0; 3];
+        self.expanded_volume_overflow = false;
+    }
+
+    fn exceeds_limit(&self) -> bool {
+        let mut count = self.values.len();
+        count > 65_536
+            || self.sliced_values.values().any(|values| {
+                count += values.len();
+                count > 65_536
+            })
+    }
+
+    fn with_sliced_axis(
+        &mut self,
+        axis: usize,
+        coordinate: i32,
+        input_axes: u8,
+        volume: bool,
+        sample: impl FnOnce(&mut Self) -> f32,
+    ) -> f32 {
+        let previous = SampleScope {
+            volume: self.volume,
+            retained_axes: self.retained_axes,
+            retained_coordinates: self.retained_coordinates,
+        };
+        let bit = 1 << axis;
+        let mut sliced = previous;
+        if input_axes & bit == 0 {
+            sliced.retained_axes |= bit;
+            sliced.retained_coordinates[axis] = coordinate;
+        } else {
+            sliced.retained_axes &= !bit;
+            sliced.retained_coordinates[axis] = 0;
+        }
+        if volume && let Some(bounds) = &mut sliced.volume {
+            bounds.min[axis] = coordinate;
+            bounds.max[axis] = coordinate;
+            bounds.size[axis] = 1;
+        }
+        if sliced == previous {
+            return sample(self);
+        }
+        let scoped = self.sliced_values.remove(&sliced).unwrap_or_default();
+        let original = std::mem::replace(&mut self.values, scoped);
+        self.volume = sliced.volume;
+        self.retained_axes = sliced.retained_axes;
+        self.retained_coordinates = sliced.retained_coordinates;
+        let result = sample(self);
+        self.volume = previous.volume;
+        self.retained_axes = previous.retained_axes;
+        self.retained_coordinates = previous.retained_coordinates;
+        let scoped = std::mem::replace(&mut self.values, original);
+        self.sliced_values.insert(sliced, scoped);
+        result
+    }
+}
 impl Deref for SampleMemo {
-    type Target = rustc_hash::FxHashMap<(usize, i32, i32, i32, bool), f32>;
+    type Target = SampleValues;
     fn deref(&self) -> &Self::Target {
         &self.values
     }
@@ -63,13 +144,7 @@ impl DerefMut for SampleMemo {
     }
 }
 
-fn memo_key(
-    function: &DensityFunction,
-    x: i32,
-    y: i32,
-    z: i32,
-    volume: bool,
-) -> (usize, i32, i32, i32, bool) {
+fn memo_key(function: &DensityFunction, x: i32, y: i32, z: i32, volume: bool) -> SampleKey {
     (
         function as *const DensityFunction as usize,
         if function.5 & 1 == 0 { 0 } else { x },
@@ -169,7 +244,6 @@ impl DensityEvaluator {
     }
 
     /// Evaluate a unit-step block volume in Java's Z, X, Y buffer order.
-    /// Slices enclosing interpolated functions are not yet supported in bulk.
     pub fn sample_block_volume(
         &mut self,
         function: &DensityFunction,
@@ -187,10 +261,6 @@ impl DensityEvaluator {
         size: [u32; 3],
         step: [i32; 3],
     ) -> Result<Vec<f32>> {
-        ensure!(
-            function.6,
-            "bulk sampling of a slice enclosing interpolation is not supported"
-        );
         ensure!(
             size.iter().all(|n| *n > 0),
             "volume dimensions must be positive"
@@ -238,12 +308,28 @@ impl DensityEvaluator {
                 let x = (i64::from(min[0]) + i64::from(ix) * i64::from(step[0])) as i32;
                 // Neighboring columns share interpolated corner samples. Keep
                 // a short, bounded strip of memoized points within this volume.
-                if ix % 4 == 0 || self.memo.len() > 65_536 {
+                if ix % 4 == 0 || self.memo.exceeds_limit() {
                     self.memo.clear();
                 }
-                for iy in 0..size[1] {
-                    let y = (i64::from(min[1]) + i64::from(iy) * i64::from(step[1])) as i32;
-                    output.push(function.evaluate_cached(x, y, z, true, &mut self.memo));
+                // Graphs without transformed interpolation use the original
+                // volume, whose expanded bounds were checked above.
+                if function.6 {
+                    for iy in 0..size[1] {
+                        let y = (i64::from(min[1]) + i64::from(iy) * i64::from(step[1])) as i32;
+                        output.push(function.evaluate_cached(x, y, z, true, &mut self.memo));
+                    }
+                } else {
+                    for iy in 0..size[1] {
+                        let y = (i64::from(min[1]) + i64::from(iy) * i64::from(step[1])) as i32;
+                        let value = function.evaluate_cached(x, y, z, true, &mut self.memo);
+                        if self.memo.expanded_volume_overflow {
+                            self.memo.clear();
+                            self.memo.volume = None;
+                            self.memo.structure_volume = None;
+                            bail!("expanded interpolation volume coordinates overflow");
+                        }
+                        output.push(value);
+                    }
                 }
             }
         }
@@ -454,6 +540,24 @@ impl DensityFunction {
             } => {
                 let mut position = [x, y, z];
                 position[*axis] = *coordinate;
+                if input.8 {
+                    let key = memo_key(self, x, y, z, volume);
+                    if let Some(value) = memo.get(&key) {
+                        return *value;
+                    }
+                    let value =
+                        memo.with_sliced_axis(*axis, *coordinate, input.5, volume, |memo| {
+                            input.evaluate_cached(
+                                position[0],
+                                position[1],
+                                position[2],
+                                volume,
+                                memo,
+                            )
+                        });
+                    memo.insert(key, value);
+                    return value;
+                }
                 input.evaluate_cached(position[0], position[1], position[2], volume, memo)
             }
             Node::FindTopSurface {
@@ -462,9 +566,16 @@ impl DensityFunction {
                 lower,
                 cell_height,
             } => {
-                let x = if self.5 & 1 == 0 { 0 } else { x };
-                let z = if self.5 & 4 == 0 { 0 } else { z };
-                let upper = upper.evaluate_cached(x, 0, z, volume, memo);
+                let axes = self.5 | memo.retained_axes;
+                let x = if axes & 1 == 0 { 0 } else { x };
+                let z = if axes & 4 == 0 { 0 } else { z };
+                let upper = if upper.8 {
+                    memo.with_sliced_axis(1, 0, upper.5, volume, |memo| {
+                        upper.evaluate_cached(x, 0, z, volume, memo)
+                    })
+                } else {
+                    upper.evaluate_cached(x, 0, z, volume, memo)
+                };
                 let start =
                     ((upper / *cell_height as f32).floor() as i32).wrapping_mul(*cell_height);
                 if start <= *lower {
@@ -472,7 +583,14 @@ impl DensityFunction {
                 }
                 let mut y = start;
                 while y >= *lower {
-                    if density.evaluate_cached(x, y, z, false, memo) > 0.0 {
+                    let value = if density.8 {
+                        memo.with_sliced_axis(1, y, density.5, false, |memo| {
+                            density.evaluate_cached(x, y, z, false, memo)
+                        })
+                    } else {
+                        density.evaluate_cached(x, y, z, false, memo)
+                    };
+                    if value > 0.0 {
                         return y as f32;
                     }
                     y = y.wrapping_sub(*cell_height);
@@ -596,15 +714,16 @@ impl DensityFunction {
             } => {
                 // The Java compiler slices axes outside this function's domain
                 // to zero before sampling, even when the result is non-finite.
-                let x = if self.5 & 1 == 0 { 0 } else { x };
-                let y = if self.5 & 2 == 0 { 0 } else { y };
-                let z = if self.5 & 4 == 0 { 0 } else { z };
+                let axes = self.5 | memo.retained_axes;
+                let x = if axes & 1 == 0 { 0 } else { x };
+                let y = if axes & 2 == 0 { 0 } else { y };
+                let z = if axes & 4 == 0 { 0 } else { z };
                 if volume {
                     return interpolate_block_volume(
                         input,
                         *cell_xz,
                         *cell_y,
-                        self.5,
+                        axes,
                         [x, y, z],
                         memo,
                     );
@@ -755,7 +874,21 @@ fn interpolate_block_volume(
     // size*step samples on each axis, then Java reads the requested positions.
     if bounds.step != [1, 1, 1] {
         for axis in 0..3 {
-            bounds.max[axis] = bounds.max[axis].wrapping_add(bounds.step[axis] - 1);
+            let (max, overflowed) = bounds.max[axis].overflowing_add(bounds.step[axis] - 1);
+            if overflowed {
+                // Java uses wrapping integer coordinates and rejects only
+                // nonpositive cell-volume dimensions. A one-block cell can
+                // wrap and still form a valid positive dimension.
+                let first = bounds.min[axis].div_euclid(cell[axis]);
+                let last = max.div_euclid(cell[axis]);
+                let count = last.wrapping_sub(first).wrapping_add(1);
+                let corners = count.wrapping_add(i32::from(max.rem_euclid(cell[axis]) != 0));
+                if corners <= 0 {
+                    memo.expanded_volume_overflow = true;
+                    return 0.0;
+                }
+            }
+            bounds.max[axis] = max;
         }
     }
     let mut base = [0; 3];
@@ -889,7 +1022,9 @@ fn make(node: Node) -> Result<Arc<DensityFunction>> {
     }
     let mut has_interpolation =
         matches!(node, Node::Interpolated { .. }) || children.iter().any(|child| child.3);
-    let mut bulk_safe = children.iter().all(|child| child.6);
+    let mut has_any_interpolation =
+        matches!(node, Node::Interpolated { .. }) || children.iter().any(|child| child.8);
+    let mut scope_free = children.iter().all(|child| child.6);
     let mut has_structure =
         matches!(node, Node::StructureContext) || children.iter().any(|child| child.7);
     if matches!(
@@ -909,12 +1044,12 @@ fn make(node: Node) -> Result<Arc<DensityFunction>> {
         Node::OldBlendedNoise(_) => axes = 7,
         Node::Slice { axis, input, .. } => {
             axes &= !(1 << axis);
-            bulk_safe &= !input.3;
+            scope_free &= !input.3;
         }
         Node::FindTopSurface { upper, .. } => {
             axes &= !2;
             has_interpolation = upper.3;
-            bulk_safe = upper.6 && !upper.3;
+            scope_free = upper.6 && !upper.3;
         }
         Node::Noise {
             xz_scale, y_scale, ..
@@ -940,8 +1075,9 @@ fn make(node: Node) -> Result<Arc<DensityFunction>> {
         depth = 1 + spline.depth();
         work = 1usize.saturating_add(spline.work());
         has_interpolation = spline.has_interpolation();
+        has_any_interpolation = spline.has_any_interpolation();
         axes = spline.domain_axes();
-        bulk_safe = spline.bulk_safe();
+        scope_free = spline.scope_free();
         has_structure = spline.has_structure_context();
     }
     ensure!(depth <= MAX_DEPTH, "density function exceeds maximum depth");
@@ -1029,8 +1165,9 @@ fn make(node: Node) -> Result<Arc<DensityFunction>> {
         has_interpolation,
         range,
         axes,
-        bulk_safe,
+        scope_free,
         has_structure,
+        has_any_interpolation,
     )))
 }
 
@@ -2097,15 +2234,125 @@ mod tests {
     }
 
     #[test]
+    fn sliced_interpolation_keeps_shared_graph_caches_in_separate_volumes() {
+        let mut data = Data::default();
+        let mut compiler = DensityCompiler::new(&mut data);
+        let gradient = |axis, value, to_value| {
+            json!({"type":"gradient", "axis":axis,
+            "from_coordinate":-32, "to_coordinate":32,
+            "from_value":value, "to_value":to_value})
+        };
+        let interpolation = compiler
+            .compile(&json!({"type":"interpolated", "cell_size_xz":4,
+            "cell_size_y":8, "input":{"type":"mul", "left":gradient("x", -0.7, 0.9),
+                "right":{"type":"add", "left":gradient("y", 0.75, -0.3),
+                    "right":gradient("z", -0.2, 0.8)}}}))
+            .unwrap();
+        let shared = make(Node::Cache(interpolation)).unwrap();
+        let sliced = make(Node::Slice {
+            axis: 1,
+            coordinate: 3,
+            input: Arc::clone(&shared),
+        })
+        .unwrap();
+        let combined = make(Node::Binary {
+            op: Binary::Add,
+            left: Arc::clone(&shared),
+            right: Arc::clone(&sliced),
+        })
+        .unwrap();
+        let mut evaluator = DensityEvaluator::default();
+        let min = [-7, -3, 5];
+        let size = [5, 11, 3];
+        let left = evaluator.sample_block_volume(&shared, min, size).unwrap();
+        let right = evaluator.sample_block_volume(&sliced, min, size).unwrap();
+        let actual = evaluator.sample_block_volume(&combined, min, size).unwrap();
+        assert!(
+            left.iter()
+                .zip(&right)
+                .enumerate()
+                .any(|(i, (left, right))| {
+                    i % size[1] as usize == 6 && left.to_bits() != right.to_bits()
+                })
+        );
+        for (index, ((left, right), result)) in left.iter().zip(&right).zip(actual).enumerate() {
+            assert_eq!(result.to_bits(), (left + right).to_bits(), "sample {index}");
+        }
+
+        let surface = make(Node::FindTopSurface {
+            density: make(Node::Constant(1.0)).unwrap(),
+            upper: Arc::clone(&shared),
+            lower: -16,
+            cell_height: 4,
+        })
+        .unwrap();
+        let combined = make(Node::Binary {
+            op: Binary::Add,
+            left: Arc::clone(&shared),
+            right: Arc::clone(&surface),
+        })
+        .unwrap();
+        let upper = evaluator.sample_block_volume(&shared, min, size).unwrap();
+        let heights = evaluator.sample_block_volume(&surface, min, size).unwrap();
+        let actual = evaluator.sample_block_volume(&combined, min, size).unwrap();
+        for (index, ((upper, height), result)) in upper.iter().zip(&heights).zip(actual).enumerate()
+        {
+            assert_eq!(
+                result.to_bits(),
+                (upper + height).to_bits(),
+                "sample {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn point_samples_separate_fixed_coordinates_for_shared_interpolation() {
+        let mut data = Data::default();
+        let mut compiler = DensityCompiler::new(&mut data);
+        let input = compiler
+            .compile(&json!({"type":"cache", "input":{"type":"interpolated",
+                "cell_size_xz":4, "cell_size_y":8,
+                "input":{"type":"div", "left":{"type":"gradient", "axis":"x",
+                    "from_coordinate":-32,"to_coordinate":32,"from_value":-0.7,"to_value":0.9},
+                    "right":{"type":"gradient", "axis":"y", "from_coordinate":0,
+                        "to_coordinate":1,"from_value":0,"to_value":0}}}}))
+            .unwrap();
+        let slices = [3, 4].map(|coordinate| {
+            make(Node::Slice {
+                axis: 2,
+                coordinate,
+                input: Arc::clone(&input),
+            })
+            .unwrap()
+        });
+        let mut evaluator = DensityEvaluator::default();
+        let values = evaluator.sample_refs([slices[0].as_ref(), slices[1].as_ref()], 8, 0, 0);
+        assert!(values[0].is_nan());
+        assert_eq!(values[1], f32::INFINITY);
+    }
+
+    #[test]
     fn block_volume_rejects_unsupported_or_invalid_shapes() {
         let mut data = Data::default();
         let mut compiler = DensityCompiler::new(&mut data);
         let value = compiler.compile(&json!({"type":"slice","axis":"y","coordinate":3,"input":{"type":"interpolated","cell_size_xz":4,"cell_size_y":8,"input":1}})).unwrap();
         let mut evaluator = DensityEvaluator::default();
-        assert!(
+        assert_eq!(
             evaluator
                 .sample_block_volume(&value, [0, 0, 0], [2, 2, 2])
-                .is_err()
+                .unwrap(),
+            vec![1.0; 8]
+        );
+        let surface = compiler
+            .compile(&json!({"type":"find_top_surface", "density":1,
+            "upper_bound":{"type":"interpolated","cell_size_xz":4,"cell_size_y":8,"input":1},
+            "lower_bound":0,"cell_height":4}))
+            .unwrap();
+        assert_eq!(
+            evaluator
+                .sample_block_volume(&surface, [0, 0, 0], [2, 2, 2])
+                .unwrap(),
+            vec![0.0; 8]
         );
         let constant = compiler.compile(&json!(1)).unwrap();
         assert!(
@@ -2133,6 +2380,39 @@ mod tests {
             evaluator
                 .sample_stepped_volume(&constant, [i32::MAX - 2, 0, 0], [2, 1, 1], [4, 1, 1])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn sliced_volume_overflow_reports_error_and_allows_reuse() {
+        let mut data = Data::default();
+        let mut compiler = DensityCompiler::new(&mut data);
+        let expression = |cell| {
+            json!({"type":"slice", "axis":"x", "coordinate":i32::MAX,
+            "input":{"type":"interpolated", "cell_size_xz":cell, "cell_size_y":cell,
+                "input":{"type":"distance_to_point", "metric":"euclidean", "point":[0,0,0]}}})
+        };
+        let interpolated = compiler.compile(&expression(4)).unwrap();
+        let aligned = compiler.compile(&expression(1)).unwrap();
+        let mut evaluator = DensityEvaluator::default();
+        assert!(
+            evaluator
+                .sample_stepped_volume(&interpolated, [-1, -3, 5], [2, 3, 2], [4, 4, 4])
+                .is_err()
+        );
+        assert_eq!(
+            evaluator
+                .sample_stepped_volume(&aligned, [8, 8, 8], [1, 1, 1], [4, 4, 4])
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            evaluator
+                .sample_block_volume(&interpolated, [0, 0, 0], [1, 1, 1])
+                .unwrap()
+                .len(),
+            1
         );
     }
 }

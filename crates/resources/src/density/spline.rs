@@ -133,6 +133,19 @@ impl Spline {
             Self::Multipoint { interpolation, .. } => *interpolation,
         }
     }
+    pub fn has_any_interpolation(&self) -> bool {
+        match self {
+            Self::Constant(_) => false,
+            Self::Multipoint {
+                coordinate, points, ..
+            } => {
+                coordinate.8
+                    || points
+                        .iter()
+                        .any(|point| point.value.has_any_interpolation())
+            }
+        }
+    }
     pub fn domain_axes(&self) -> u8 {
         match self {
             Self::Constant(_) => 0,
@@ -143,12 +156,12 @@ impl Spline {
                 .fold(coordinate.5, |axes, point| axes | point.value.domain_axes()),
         }
     }
-    pub fn bulk_safe(&self) -> bool {
+    pub fn scope_free(&self) -> bool {
         match self {
             Self::Constant(_) => true,
             Self::Multipoint {
                 coordinate, points, ..
-            } => coordinate.6 && points.iter().all(|point| point.value.bulk_safe()),
+            } => coordinate.6 && points.iter().all(|point| point.value.scope_free()),
         }
     }
     pub fn has_structure_context(&self) -> bool {

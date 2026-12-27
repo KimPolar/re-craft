@@ -128,6 +128,7 @@ fn generated_brushable_replacement_matches_java() -> Result<()> {
                 bubble_fluids: &fluids,
                 shape_random: None,
                 aligned: &aligned,
+                temporary_jigsaws: BTreeSet::new(),
             };
             piece.place_template_block(pos, &target, None, &mut random)
         };

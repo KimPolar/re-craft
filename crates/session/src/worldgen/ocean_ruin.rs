@@ -171,6 +171,14 @@ pub struct RuinDataMarker {
     pub metadata: native_persistence::nbt::JavaString,
 }
 
+/// A jigsaw from the original template, finalized after DATA markers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RuinJigsawMarker {
+    pub source_index: usize,
+    pub position: [i32; 3],
+    pub final_state: native_world::loaded::BlockState,
+}
+
 /// World-dependent parts of structure drowned initialization. Implementations
 /// must isolate their state when cloned; the enclosing decoration attempt must
 /// also stage the context until the whole region is published.
@@ -314,6 +322,76 @@ impl PreparedPiece {
                 source_index,
                 position,
                 metadata,
+            });
+        }
+        Ok(markers)
+    }
+
+    /// Java scans the original template after placement, independently of
+    /// decay. The selected palette, rotation, clip, and local block order are
+    /// the same as for the preceding DATA-marker pass.
+    pub fn jigsaw_markers(
+        &self,
+        registry: &GeneratedBlockRegistry,
+        clip: native_core::beardifier::BoundingBox,
+    ) -> Result<Vec<RuinJigsawMarker>> {
+        let Some(index) = self.selected_palette_index()? else {
+            return Ok(Vec::new());
+        };
+        let palette = self.transformed_palette(registry, index)?;
+        self.jigsaw_markers_with_palette(registry, index, &palette, clip)
+    }
+
+    fn jigsaw_markers_with_palette(
+        &self,
+        registry: &GeneratedBlockRegistry,
+        palette_index: usize,
+        palette: &[PreparedPaletteState],
+        clip: native_core::beardifier::BoundingBox,
+    ) -> Result<Vec<RuinJigsawMarker>> {
+        ensure!(
+            (0..3).all(|axis| clip.min[axis] <= clip.max[axis]),
+            "invalid ruin clipping box"
+        );
+        let mut markers = Vec::new();
+        for source_index in self.order_for_palette(palette_index, palette)? {
+            let block = &self.template.blocks[source_index];
+            let PreparedPaletteState::Block(state) = &palette[block.state] else {
+                continue;
+            };
+            if !native_world::collision::jigsaw_state(state) {
+                continue;
+            }
+            let Some(nbt) = &block.nbt else { continue };
+            let Tag::Compound(fields) = nbt else {
+                anyhow::bail!("jigsaw marker is not a compound")
+            };
+            let position = self.block_position(block);
+            if !(0..3).all(|axis| (clip.min[axis]..=clip.max[axis]).contains(&position[axis])) {
+                continue;
+            }
+            ensure!(
+                fields
+                    .iter()
+                    .filter(|(key, _)| key.matches("final_state"))
+                    .count()
+                    <= 1,
+                "duplicate jigsaw final_state"
+            );
+            let raw = match nbt.get("final_state") {
+                Some(Tag::String(value)) => value.to_string_lossy(),
+                _ => "minecraft:air".to_owned(),
+            };
+            let final_state =
+                native_persistence::jigsaw_replacement::parse_final_state(registry, &raw)?
+                    .unwrap_or_else(|| native_world::loaded::BlockState {
+                        name: "minecraft:air".into(),
+                        properties: BTreeMap::new(),
+                    });
+            markers.push(RuinJigsawMarker {
+                source_index,
+                position,
+                final_state,
             });
         }
         Ok(markers)
@@ -578,6 +656,9 @@ impl PreparedPiece {
 /// Verified collision classes for the vanilla ocean-ruin palette. Unknown
 /// data-pack blocks remain errors until their dynamic shape is established.
 pub(super) fn ocean_template_static_full(state: &native_world::loaded::BlockState) -> Result<bool> {
+    if native_world::collision::jigsaw_state(state) {
+        return Ok(true);
+    }
     let id = state
         .name
         .strip_prefix("minecraft:")
@@ -607,6 +688,7 @@ pub(super) fn ocean_template_static_full(state: &native_world::loaded::BlockStat
             | "sandstone"
             | "sea_lantern"
             | "spruce_planks"
+            | "stone"
             | "stone_bricks"
     ) || id.ends_with("_glazed_terracotta")
     {
@@ -1004,6 +1086,195 @@ mod tests {
         );
         piece.selection.integrity = f32::NAN;
         assert!(piece.first_pass_with_palette(0, &palette).is_err());
+    }
+
+    #[test]
+    fn first_pass_sorts_jigsaws_with_template_block_entities() -> Result<()> {
+        use native_persistence::structure_template::TemplateBlock;
+        use native_resources::structure_transform::Rotation;
+        use native_world::loaded::BlockState;
+
+        let jigsaw = BlockState {
+            name: "minecraft:jigsaw".into(),
+            properties: BTreeMap::from([("orientation".into(), "north_up".into())]),
+        };
+        let stone = BlockState {
+            name: "minecraft:stone_bricks".into(),
+            properties: BTreeMap::new(),
+        };
+        let palette = vec![
+            PreparedPaletteState::Block(jigsaw.clone()),
+            PreparedPaletteState::Block(stone),
+        ];
+        let blocks = [
+            ([2, 0, 0], 0, true),
+            ([1, 0, 0], 0, false),
+            ([0, 0, 0], 1, false),
+            ([0, 0, 1], 0, true),
+        ]
+        .into_iter()
+        .map(|(position, state, nbt)| TemplateBlock {
+            position,
+            state,
+            nbt: nbt.then(|| Tag::Compound(vec![])),
+        })
+        .collect();
+        let piece = PreparedPiece {
+            selection: Piece {
+                template: "minecraft:test".into(),
+                position: [10, 40, -5],
+                rotation: Rotation::Clockwise90,
+                integrity: 1.0,
+                large: false,
+            },
+            temperature: Temperature::Warm,
+            template: Arc::new(StructureTemplate {
+                document: NamedTag {
+                    name: "".into(),
+                    value: Tag::Compound(vec![]),
+                },
+                data_version: Some(5023),
+                size: [3, 1, 2],
+                palettes: vec![vec![Tag::Compound(vec![]); 2]],
+                blocks,
+                entities: vec![],
+            }),
+            bounds: native_core::beardifier::BoundingBox::new([0; 3], [0; 3]).unwrap(),
+        };
+        let blocks = piece.first_pass_with_palette(0, &palette)?;
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|block| block.source_index)
+                .collect::<Vec<_>>(),
+            [2, 1, 3, 0]
+        );
+        assert_eq!(blocks[2].position, [9, 40, -5]);
+        let mut invalid = jigsaw;
+        invalid
+            .properties
+            .insert("orientation".into(), "invalid".into());
+        assert!(ocean_template_static_full(&invalid).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn ocean_ruin_jigsaw_markers_match_java() -> Result<()> {
+        use crate::worldgen::postprocessing_world::tests as post_tests;
+        use native_core::beardifier::BoundingBox;
+        use native_persistence::structure_template::TemplateBlock;
+        use native_resources::structure_transform::Rotation;
+
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let mut resources = native_resources::packs::ResourceStack::open(&game)?;
+        let registry = resources.vanilla_generated_block_registry()?;
+        let marker = |value: Option<&str>| {
+            value.map(|value| {
+                Tag::Compound(if value == "<missing>" {
+                    vec![]
+                } else {
+                    vec![("final_state".into(), Tag::String(value.into()))]
+                })
+            })
+        };
+        let blocks = [
+            ([2, 0, 0], 0, Some("minecraft:stone_bricks")),
+            (
+                [1, 0, 0],
+                0,
+                Some("minecraft:stone_bricks[not_a_property=true]"),
+            ),
+            ([0, 1, 0], 0, Some("<missing>")),
+            ([1, 1, 0], 0, None),
+            ([0, 0, 1], 0, Some("minecraft:magma_block")),
+            (
+                [1, 0, 1],
+                0,
+                Some("minecraft:stone_brick_stairs[facing=east,waterlogged=true]"),
+            ),
+            ([2, 1, 1], 1, None),
+        ]
+        .into_iter()
+        .map(|(position, state, nbt)| TemplateBlock {
+            position,
+            state,
+            nbt: marker(nbt),
+        })
+        .collect();
+        let template = Arc::new(StructureTemplate {
+            document: NamedTag {
+                name: "".into(),
+                value: Tag::Compound(vec![]),
+            },
+            data_version: Some(5023),
+            size: [3, 2, 2],
+            palettes: vec![
+                ["jigsaw", "stone_bricks"]
+                    .into_iter()
+                    .map(|id| {
+                        Tag::Compound(vec![(
+                            "id".into(),
+                            Tag::String(format!("minecraft:{id}").as_str().into()),
+                        )])
+                    })
+                    .collect(),
+            ],
+            blocks,
+            entities: vec![],
+        });
+        let mut actual = Vec::new();
+        for (rotation_index, rotation) in [
+            Rotation::None,
+            Rotation::Clockwise90,
+            Rotation::Clockwise180,
+            Rotation::Counterclockwise90,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let piece = PreparedPiece {
+                temperature: Temperature::Warm,
+                selection: Piece {
+                    template: "minecraft:test".into(),
+                    position: [10, 20, -5],
+                    rotation,
+                    integrity: 0.0,
+                    large: false,
+                },
+                template: Arc::clone(&template),
+                bounds: BoundingBox::new([0; 3], [0; 3]).unwrap(),
+            };
+            for (clip_index, clip) in [
+                BoundingBox::new([-100, -64, -100], [100, 320, 100]).unwrap(),
+                BoundingBox::new([10, 19, -5], [10, 22, -4]).unwrap(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let markers = piece.jigsaw_markers(&registry, clip)?;
+                actual.push(format!(
+                    "CASE {rotation_index} {clip_index} {}",
+                    markers.len()
+                ));
+                for marker in markers {
+                    let [x, y, z] = marker.position;
+                    let mut state = format!("{}|", marker.final_state.name);
+                    for (key, value) in &marker.final_state.properties {
+                        state.push_str(&format!("{key}={value};"));
+                    }
+                    actual.push(format!("MARK {x} {y} {z} {state}"));
+                }
+            }
+        }
+        let expected = post_tests::java_results(
+            "OceanRuinJigsawOracle",
+            include_str!("../../tests/java/OceanRuinJigsawOracle.java"),
+        );
+        assert_eq!(actual, expected);
+        Ok(())
     }
 
     #[test]

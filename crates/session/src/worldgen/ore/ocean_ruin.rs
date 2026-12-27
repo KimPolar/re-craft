@@ -311,6 +311,7 @@ impl DecorationRegion<'_> {
                 bubble_fluids,
                 shape_random,
                 aligned,
+                temporary_jigsaws: BTreeSet::new(),
             },
             registry,
             world_seed,
@@ -942,6 +943,7 @@ struct RuinPieceRegion<'r, 'a, 't, F> {
     bubble_fluids: &'t BTreeSet<String>,
     shape_random: Option<&'r RefCell<RegionRandom>>,
     aligned: &'r std::cell::Cell<Option<BoundingBox>>,
+    temporary_jigsaws: BTreeSet<[i32; 3]>,
 }
 
 impl<F> FloorWorld for RuinPieceRegion<'_, '_, '_, F> {
@@ -1006,6 +1008,17 @@ impl<F> ShapeEdgeWorld for RuinPieceRegion<'_, '_, '_, F> {
             stairs::{Neighbor, Stair},
         };
         let region = &mut *self.marker.region;
+        if native_world::collision::jigsaw_state(state) {
+            ensure!(
+                self.temporary_jigsaws.contains(&pos)
+                    && self
+                        .marker
+                        .registry
+                        .is_canonical_state(&state.name, &state.properties),
+                "untracked ruin jigsaw shape"
+            );
+            return Ok(state.clone());
+        }
         if matches!(
             state.name.as_str(),
             "minecraft:kelp" | "minecraft:kelp_plant"
@@ -1188,7 +1201,74 @@ where
             region.world.chunks.contains_key(&chunk(position)),
             "ruin block chunk missing"
         );
+        let jigsaw = native_world::collision::jigsaw_state(state);
         if region.is_outside(position[1]) {
+            ensure!(!jigsaw, "temporary ruin jigsaw is outside the build height");
+            return Ok(true);
+        }
+        if jigsaw {
+            ensure!(
+                matches!(nbt, Some(Tag::Compound(_)))
+                    && self
+                        .marker
+                        .registry
+                        .is_canonical_state(&state.name, &state.properties)
+                    && self.marker.registry.has_block_entity(&state.name) == Some(true),
+                "unsupported ruin jigsaw block entity"
+            );
+            ensure!(
+                !self.temporary_jigsaws.contains(&position),
+                "duplicate temporary ruin jigsaw"
+            );
+            ensure!(
+                !region
+                    .light_guard
+                    .as_ref()
+                    .is_some_and(|guard| guard.registered.contains(&chunk(position))),
+                "temporary ruin jigsaw in a registered light chunk is unsupported"
+            );
+            ensure!(
+                !region
+                    .target
+                    .converted_feature_chunks
+                    .contains(&chunk(position)),
+                "temporary ruin jigsaw in a converted feature chunk is unsupported"
+            );
+            let old = region.read(position)?;
+            let brushable = region.matches_generated_brushable(position, &old);
+            ensure!(
+                self.marker
+                    .registry
+                    .is_canonical_state(&old.name, &old.properties)
+                    && ((self.marker.registry.has_block_entity(&old.name) == Some(false)
+                        && (disk_safe_solid(&old.name).is_some()
+                            || (old.name == "minecraft:seagrass" && old.properties.is_empty())
+                            || super::super::ocean_ruin::ocean_template_static_full(&old)
+                                .is_ok())
+                        && !region.monster_entities.contains_key(&position))
+                        || (self.marker.registry.has_block_entity(&old.name) == Some(true)
+                            && brushable))
+                    && !region.bee_nests.contains_key(&position),
+                "unsupported temporary ruin jigsaw source at {position:?}: {old:?}"
+            );
+            if brushable {
+                region.remove_generated_brushable(position);
+            }
+            region.set_proto_block(
+                position,
+                &BlockState {
+                    name: "minecraft:barrier".into(),
+                    properties: BTreeMap::from([("waterlogged".into(), "false".into())]),
+                },
+            )?;
+            region.set_proto_block(position, state)?;
+            // The protochunk first records a DUMMY block entity and then
+            // materializes it when StructureTemplate loads the marker NBT.
+            let pending = Arc::make_mut(region.pending_order.entry(chunk(position)).or_default());
+            pending.insert(position);
+            pending.remove(position);
+            Arc::make_mut(region.entity_order.entry(chunk(position)).or_default()).insert(position);
+            self.temporary_jigsaws.insert(position);
             return Ok(true);
         }
         if let Some(nbt) = nbt {
@@ -1268,7 +1348,13 @@ where
     fn update_neighbors_at(&mut self, _: [i32; 3], _: &BlockState) -> Result<()> {
         Ok(())
     }
-    fn mark_block_entity_changed(&mut self, _: [i32; 3]) -> Result<()> {
+    fn mark_block_entity_changed(&mut self, pos: [i32; 3]) -> Result<()> {
+        if self.temporary_jigsaws.contains(&pos) {
+            ensure!(
+                native_world::collision::jigsaw_state(&self.marker.region.read(pos)?),
+                "temporary ruin jigsaw changed"
+            );
+        }
         Ok(())
     }
     fn place_template_entities(
@@ -1279,6 +1365,65 @@ where
         _: BoundingBox,
     ) -> Result<()> {
         bail!("ocean ruin template entities are unsupported")
+    }
+
+    fn finalize_jigsaw_marker(&mut self, position: [i32; 3], state: &BlockState) -> Result<()> {
+        let region = &mut self.marker.region;
+        if !region.writable.contains(&chunk(position)) {
+            return Ok(());
+        }
+        ensure!(
+            region.world.chunks.contains_key(&chunk(position)) && !region.is_outside(position[1]),
+            "ruin jigsaw final state is outside the supported region"
+        );
+        ensure!(
+            self.marker
+                .registry
+                .is_canonical_state(&state.name, &state.properties)
+                && self.marker.registry.has_block_entity(&state.name) == Some(false)
+                && super::super::ocean_ruin::ocean_template_static_full(state).is_ok(),
+            "unsupported ruin jigsaw final state: {state:?}"
+        );
+        if self.temporary_jigsaws.contains(&position) {
+            ensure!(
+                native_world::collision::jigsaw_state(&region.read(position)?),
+                "temporary ruin jigsaw was replaced"
+            );
+            region.magma_block_write = state.name == "minecraft:magma_block";
+            let result = region.set_proto_block(position, state);
+            region.magma_block_write = false;
+            result?;
+            if let Some(order) = region.entity_order.get_mut(&chunk(position)) {
+                Arc::make_mut(order).remove(position);
+            }
+            if let Some(pending) = region.pending_order.get_mut(&chunk(position)) {
+                Arc::make_mut(pending).remove(position);
+            }
+            self.temporary_jigsaws.remove(&position);
+        } else {
+            // Decay can omit the jigsaw placement; Java still finalizes the
+            // original marker against the current world state.
+            let mut unused = DecorationRandom::new(0);
+            self.marker.region.magma_block_write = state.name == "minecraft:magma_block";
+            let result = self.place_template_block(position, state, None, &mut unused);
+            self.marker.region.magma_block_write = false;
+            result?;
+        }
+        if state.name == "minecraft:magma_block" {
+            DiskWorld::mark_postprocessing(
+                self.marker.region,
+                [position[0], position[1].wrapping_add(1), position[2]],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn finish_jigsaw_markers(&mut self) -> Result<()> {
+        ensure!(
+            self.temporary_jigsaws.is_empty(),
+            "temporary ruin jigsaw survived marker finalization"
+        );
+        Ok(())
     }
 }
 
@@ -2134,6 +2279,139 @@ mod tests {
     fn region_places_ocean_ruin_piece_and_discards_failed_attempt() -> Result<()> {
         check_ocean_ruin_region(false)?;
         check_ocean_ruin_region(true)
+    }
+
+    #[test]
+    #[ignore = "requires installed Minecraft Java Edition 26.3"]
+    fn region_finalizes_ruin_jigsaws_and_rolls_back_unsupported_states() -> Result<()> {
+        use super::super::super::{GeneratedEntityRecord, ocean_ruin::PreparedPiece};
+        use native_persistence::structure_template::TemplateBlock;
+
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let mut resources = native_resources::packs::ResourceStack::open(&game)?;
+        let registry = resources.vanilla_generated_block_registry()?;
+        let ids = resources.vanilla_block_ids()?;
+        let ice = OreBlockTags::load(
+            &mut IceTag(false),
+            &ids,
+            &BTreeSet::from([ResourceId::parse("minecraft:ice")?]),
+        )?;
+        let motion = HeightmapTags::load(&mut resources, &ids)?;
+        let template = Arc::new(StructureTemplate {
+            document: NamedTag {
+                name: "".into(),
+                value: Tag::Compound(vec![]),
+            },
+            data_version: Some(5023),
+            size: [2, 1, 1],
+            palettes: vec![vec![Tag::Compound(vec![(
+                "id".into(),
+                Tag::String("minecraft:jigsaw".into()),
+            )])]],
+            blocks: ["minecraft:stone_bricks", "minecraft:magma_block"]
+                .into_iter()
+                .enumerate()
+                .map(|(x, final_state)| TemplateBlock {
+                    position: [x as i32, 0, 0],
+                    state: 0,
+                    nbt: Some(Tag::Compound(vec![(
+                        "final_state".into(),
+                        Tag::String(final_state.into()),
+                    )])),
+                })
+                .collect(),
+            entities: vec![],
+        });
+        let water = BTreeSet::from(["minecraft:water".into(), "minecraft:flowing_water".into()]);
+        let bubbles = BTreeSet::new();
+        let clip = BoundingBox::new([0, 0, 0], [15, 15, 15]).unwrap();
+        for integrity in [0.0, 1.0] {
+            let (mut terrain, tags, _, _) = super::super::tests::fixture();
+            let mut piece = PreparedPiece {
+                temperature: Temperature::Warm,
+                selection: Piece {
+                    template: "minecraft:test".into(),
+                    position: [1, 15, 1],
+                    rotation: Rotation::None,
+                    integrity,
+                    large: false,
+                },
+                template: Arc::clone(&template),
+                bounds: BoundingBox::new([1, 15, 1], [2, 15, 1]).unwrap(),
+            };
+            let writable = terrain.snapshot().chunks.keys().copied().collect();
+            let mut region = terrain.decoration_region(&tags, &motion, writable)?;
+            let mut random = DecorationRandom::new(42);
+            let mut expected_random = random.clone();
+            let mut no_spawn =
+                |_: [i32; 3], _: &World| -> Result<Option<GeneratedEntityRecord>> { Ok(None) };
+            assert!(region.place_ocean_ruin_piece(
+                &mut piece,
+                &ice,
+                &water,
+                &bubbles,
+                &registry,
+                63,
+                clip,
+                &mut random,
+                &mut no_spawn
+            )?);
+            assert_eq!(random.next_long(), expected_random.next_long());
+            assert_eq!(region.read([1, 8, 1])?.name, "minecraft:stone_bricks");
+            assert_eq!(region.read([2, 8, 1])?.name, "minecraft:magma_block");
+            let chunk = ChunkPos { x: 0, z: 0 };
+            let marks = &region.feature_marks[&chunk];
+            assert!(
+                marks
+                    .sections()
+                    .iter()
+                    .enumerate()
+                    .any(|(section, positions)| positions
+                        .iter()
+                        .any(|&packed| marks.unpack(section, packed, 0, 0) == Some([2, 9, 1])))
+            );
+            if let Some(live) = region.entity_order.get(&chunk) {
+                let saved = live.saving_order_with_pending(
+                    region.pending_order.get(&chunk).map(AsRef::as_ref),
+                )?;
+                assert!(!saved.contains(&[1, 8, 1]) && !saved.contains(&[2, 8, 1]));
+            }
+            region.finish()?;
+
+            let before = terrain.snapshot();
+            let writable = before.chunks.keys().copied().collect();
+            let mut region = terrain.decoration_region(&tags, &motion, writable)?;
+            let mut invalid = piece.clone();
+            Arc::make_mut(&mut invalid.template).blocks[1].nbt = Some(Tag::Compound(vec![(
+                "final_state".into(),
+                Tag::String("minecraft:chest".into()),
+            )]));
+            let before_piece = invalid.selection.clone();
+            let mut before_random = random.clone();
+            assert!(
+                region
+                    .place_ocean_ruin_piece(
+                        &mut invalid,
+                        &ice,
+                        &water,
+                        &bubbles,
+                        &registry,
+                        63,
+                        clip,
+                        &mut random,
+                        &mut no_spawn
+                    )
+                    .is_err()
+            );
+            assert_eq!(invalid.selection, before_piece);
+            assert_eq!(random.next_long(), before_random.next_long());
+            assert!(region.finish().is_err());
+            assert_eq!(terrain.snapshot().block(1, 8, 1), before.block(1, 8, 1));
+            assert_eq!(terrain.snapshot().block(2, 8, 1), before.block(2, 8, 1));
+        }
+        Ok(())
     }
 
     fn check_ocean_ruin_region(seagrass: bool) -> Result<()> {

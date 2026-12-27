@@ -45,6 +45,14 @@ pub trait OceanRuinPlacementWorld:
         rotation: ocean_ruin::Rotation,
         clip: BoundingBox,
     ) -> Result<()>;
+    /// Replace a jigsaw marker with its parsed final state using flag 3.
+    fn finalize_jigsaw_marker(&mut self, _position: [i32; 3], _state: &BlockState) -> Result<()> {
+        anyhow::bail!("ocean ruin jigsaw finalization is unsupported")
+    }
+    /// Refuse to commit a piece while a temporary jigsaw remains.
+    fn finish_jigsaw_markers(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 fn inside(clip: BoundingBox, pos: [i32; 3]) -> bool {
@@ -146,11 +154,8 @@ impl PreparedPiece {
         {
             return Ok(false);
         }
-        ensure!(
-            !self.template.palettes[index].iter().any(|entry| matches!(entry.get("id"), Some(Tag::String(id)) if id.matches("minecraft:jigsaw"))),
-            "ocean ruin jigsaw final-state processing is unsupported"
-        );
         let palette = self.transformed_palette(registry, index)?;
+        let jigsaws = self.jigsaw_markers_with_palette(registry, index, &palette, clip)?;
         let blocks = self.process_blocks_with_palette(index, &palette, world_seed, temperature)?;
         let mut unresolved = Vec::new();
         let mut template_sources = BTreeSet::new();
@@ -229,6 +234,10 @@ impl PreparedPiece {
             };
             handle_data_marker(world, random, kind, marker.position, self.selection.large)?;
         }
+        for marker in jigsaws {
+            world.finalize_jigsaw_marker(marker.position, &marker.final_state)?;
+        }
+        world.finish_jigsaw_markers()?;
         Ok(true)
     }
 }
@@ -364,6 +373,102 @@ mod tests {
             self.events.push(("entities", pos));
             Ok(())
         }
+        fn finalize_jigsaw_marker(&mut self, pos: [i32; 3], state: &BlockState) -> Result<()> {
+            self.events.push(("jigsaw", pos));
+            self.blocks.insert(pos, state.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[ignore = "requires installed Minecraft Java Edition 26.3"]
+    fn jigsaw_finalization_follows_data_markers_even_when_decay_omits_the_block() -> Result<()> {
+        use native_persistence::{
+            nbt::NamedTag,
+            structure_template::{StructureTemplate, TemplateBlock},
+        };
+        use std::sync::Arc;
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let mut resources = native_resources::packs::ResourceStack::open(&game)?;
+        let registry = resources.vanilla_generated_block_registry()?;
+        let template = Arc::new(StructureTemplate {
+            document: NamedTag {
+                name: "".into(),
+                value: Tag::Compound(vec![]),
+            },
+            data_version: Some(5023),
+            size: [2, 1, 1],
+            palettes: vec![
+                ["jigsaw", "structure_block"]
+                    .into_iter()
+                    .map(|id| {
+                        Tag::Compound(vec![(
+                            "id".into(),
+                            Tag::String(format!("minecraft:{id}").as_str().into()),
+                        )])
+                    })
+                    .collect(),
+            ],
+            blocks: vec![
+                TemplateBlock {
+                    position: [0, 0, 0],
+                    state: 0,
+                    nbt: Some(Tag::Compound(vec![(
+                        "final_state".into(),
+                        Tag::String("minecraft:stone_bricks".into()),
+                    )])),
+                },
+                TemplateBlock {
+                    position: [1, 0, 0],
+                    state: 1,
+                    nbt: Some(Tag::Compound(vec![
+                        ("mode".into(), Tag::String("DATA".into())),
+                        ("metadata".into(), Tag::String("chest".into())),
+                    ])),
+                },
+            ],
+            entities: vec![],
+        });
+        let clip = BoundingBox::new([-20, -64, -20], [20, 320, 20]).unwrap();
+        for integrity in [0.0, 1.0] {
+            let mut piece = PreparedPiece {
+                selection: Piece {
+                    template: "minecraft:test".into(),
+                    position: [0, 40, 0],
+                    rotation: ocean_ruin::Rotation::None,
+                    integrity,
+                    large: false,
+                },
+                temperature: Temperature::Warm,
+                template: Arc::clone(&template),
+                bounds: BoundingBox::new([0, 40, 0], [1, 40, 0]).unwrap(),
+            };
+            let mut world = World::default();
+            let mut random = DecorationRandom::new(123);
+            let mut expected = random.clone();
+            expected.next_long(); // the DATA chest's loot seed
+            assert!(piece.post_process(&mut world, &registry, 42, clip, &mut random)?);
+            assert_eq!(random.next_long(), expected.next_long());
+            assert_eq!(world.blocks[&[0, 20, 0]].name, "minecraft:stone_bricks");
+            let chest = world
+                .events
+                .iter()
+                .position(|(event, _)| *event == "chest")
+                .unwrap();
+            let jigsaw = world
+                .events
+                .iter()
+                .position(|(event, _)| *event == "jigsaw")
+                .unwrap();
+            assert!(chest < jigsaw);
+            assert_eq!(
+                world.events.iter().any(|(event, _)| *event == "block"),
+                integrity == 1.0
+            );
+        }
+        Ok(())
     }
 
     #[test]

@@ -27,6 +27,10 @@ use native_world::loaded::{ChunkPos, World};
 #[path = "chunk_stream_feature_worker.rs"]
 pub(crate) mod feature_worker;
 
+#[cfg(test)]
+#[path = "chunk_stream_split_tests.rs"]
+mod split_tests;
+
 type Defaults = BTreeMap<String, BTreeMap<String, String>>;
 type Window = (ChunkPos, u32);
 
@@ -47,6 +51,7 @@ struct Response {
     result: Result<Option<ChunkPayload>, ReadFailure>,
     stale: bool,
     entities_only: bool,
+    priority_required: bool,
     stamp: Option<WorldReadStamp>,
 }
 
@@ -89,9 +94,23 @@ struct ChunkPayload {
     heightmaps: Option<SpawnHeightmaps>,
 }
 
+struct EntityReadRequest {
+    request: Request,
+    /// An initial terrain/POI read waits for entities from the same stamp.
+    /// A retry has no terrain and can also refresh unavailable POI data.
+    terrain: Option<ChunkPayload>,
+}
+
+struct EntityReader {
+    requests: SyncSender<EntityReadRequest>,
+    responses: Receiver<Response>,
+    deferred: Option<EntityReadRequest>,
+}
+
 pub struct ChunkStreamer {
     requests: Option<SyncSender<Request>>,
     responses: Receiver<Response>,
+    entity_reader: Option<EntityReader>,
     window: Arc<Mutex<Option<ActiveWindows>>>,
     stop: Arc<AtomicBool>,
     center: Option<ChunkPos>,
@@ -7476,52 +7495,64 @@ impl ChunkStreamer {
         } else {
             missing
         };
-        let mut streamer = Self::with_entity_source(radius, missing, move |pos, entities_only| {
-            if entities_only {
-                let sidecars = reader.read_chunk_sidecars(pos.x, pos.z)?;
-                return Ok(Some(ChunkPayload {
-                    world: None,
-                    entities: entity_data_from_read(sidecars.entities, pos),
-                    poi: poi_data_from_read(sidecars.poi, pos),
-                    heightmaps: None,
-                }));
-            }
-            let Some(bundle) = reader.read_chunk_bundle(pos.x, pos.z)? else {
-                return Ok(None);
-            };
-            if !bundle.terrain.is_full() {
-                return Err(IncompleteSavedTerrain.into());
-            }
-            let saved = SavedChunkPos { x: pos.x, z: pos.z };
-            let chunk = Arc::new(bundle.terrain);
-            let area = ChunkArea {
-                center: saved,
-                radius: 0,
-                chunks: BTreeMap::from([(saved, Arc::clone(&chunk))]),
-                missing: Vec::new(),
-            };
-            let world = area.materialize_with_defaults(reader.dimension(), &defaults)?;
-            let entities = entity_data_from_read(bundle.sidecars.entities, pos);
-            let poi = poi_data_from_read(bundle.sidecars.poi, pos);
-            let heightmaps = heightmap_context.as_ref().and_then(|(bounds, tags)| {
-                match native_session::spawn_heightmaps::prepare(&chunk, &world, *bounds, tags) {
-                    Ok(maps) => Some(maps),
-                    Err(error) => {
-                        eprintln!(
-                            "Could not prepare spawn heightmaps for chunk {}, {}: {error:#}",
-                            pos.x, pos.z
-                        );
-                        None
-                    }
+        let mut entity_reader = reader.fork_for_region_reads()?;
+        let mut streamer = Self::with_split_entity_source(
+            radius,
+            missing,
+            move |pos, entities_only| {
+                anyhow::ensure!(!entities_only, "entity retry sent to terrain reader");
+                let Some(bundle) = reader.read_chunk_with_poi(pos.x, pos.z)? else {
+                    return Ok(None);
+                };
+                if !bundle.terrain.is_full() {
+                    return Err(IncompleteSavedTerrain.into());
                 }
-            });
-            Ok(Some(ChunkPayload {
-                world: Some(world),
-                entities,
-                poi,
-                heightmaps,
-            }))
-        })?;
+                let saved = SavedChunkPos { x: pos.x, z: pos.z };
+                let chunk = Arc::new(bundle.terrain);
+                let area = ChunkArea {
+                    center: saved,
+                    radius: 0,
+                    chunks: BTreeMap::from([(saved, Arc::clone(&chunk))]),
+                    missing: Vec::new(),
+                };
+                let world = area.materialize_with_defaults(reader.dimension(), &defaults)?;
+                let poi = poi_data_from_read(bundle.poi, pos);
+                let heightmaps = heightmap_context.as_ref().and_then(|(bounds, tags)| {
+                    match native_session::spawn_heightmaps::prepare(&chunk, &world, *bounds, tags) {
+                        Ok(maps) => Some(maps),
+                        Err(error) => {
+                            eprintln!(
+                                "Could not prepare spawn heightmaps for chunk {}, {}: {error:#}",
+                                pos.x, pos.z
+                            );
+                            None
+                        }
+                    }
+                });
+                Ok(Some(ChunkPayload {
+                    world: Some(world),
+                    entities: SavedEntityData::Unavailable,
+                    poi,
+                    heightmaps,
+                }))
+            },
+            move |pos, retry| {
+                if retry {
+                    let sidecars = entity_reader.read_chunk_sidecars(pos.x, pos.z)?;
+                    return Ok((
+                        entity_data_from_read(sidecars.entities, pos),
+                        Some(poi_data_from_read(sidecars.poi, pos)),
+                    ));
+                }
+                let entities = match entity_reader.read_entity_chunk(pos.x, pos.z) {
+                    Err(error) if error.is::<native_persistence::save::WorldIoBusy>() => {
+                        return Err(error);
+                    }
+                    result => entity_data_from_read(result, pos),
+                };
+                Ok((entities, None))
+            },
+        )?;
         streamer._world_guard = guard;
         streamer.observed_epoch = epoch;
         streamer.dimension = Some(dimension);
@@ -7571,15 +7602,7 @@ impl ChunkStreamer {
                     let result = if stale {
                         Ok(None)
                     } else {
-                        read(pos, request.entities_only).map_err(|error| {
-                            if error.is::<native_persistence::save::WorldIoBusy>() {
-                                ReadFailure::Busy
-                            } else if error.is::<IncompleteSavedTerrain>() {
-                                ReadFailure::Incomplete
-                            } else {
-                                ReadFailure::Failed(format!("{error:#}"))
-                            }
-                        })
+                        read(pos, request.entities_only).map_err(classify_read_error)
                     };
                     if response_tx
                         .send(Response {
@@ -7587,6 +7610,7 @@ impl ChunkStreamer {
                             result,
                             stale,
                             entities_only: request.entities_only,
+                            priority_required: request.priority_required,
                             stamp: request.stamp,
                         })
                         .is_err()
@@ -7599,6 +7623,7 @@ impl ChunkStreamer {
         Ok(Self {
             requests: Some(requests),
             responses,
+            entity_reader: None,
             window,
             stop,
             center: None,
@@ -7626,6 +7651,143 @@ impl ChunkStreamer {
             generation_owner: Arc::new(()),
             dimension: None,
         })
+    }
+
+    /// Read entity sidecars on a separate worker, joining each initial result
+    /// with its terrain and POI under the original world stamp. This preserves
+    /// the existing atomic session attachment until holder-driven entity
+    /// loading can accept the two results independently.
+    fn with_split_entity_source(
+        radius: u32,
+        missing: BTreeSet<ChunkPos>,
+        terrain: impl FnMut(ChunkPos, bool) -> Result<Option<ChunkPayload>> + Send + 'static,
+        mut sidecars: impl FnMut(ChunkPos, bool) -> Result<(SavedEntityData, Option<SavedPoiData>)>
+        + Send
+        + 'static,
+    ) -> Result<Self> {
+        let mut streamer = Self::with_entity_source(radius, missing, terrain)?;
+        let (requests, request_rx) = mpsc::sync_channel::<EntityReadRequest>(8);
+        let (response_tx, responses) = mpsc::channel();
+        let window = Arc::clone(&streamer.window);
+        let stop = Arc::clone(&streamer.stop);
+        thread::Builder::new()
+            .name("minecraft-entity-reader".into())
+            .spawn(move || {
+                while let Ok(EntityReadRequest { request, terrain }) = request_rx.recv() {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let pos = request.pos;
+                    let current = *window
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let stale = !request.priority_required
+                        && current.is_some_and(|windows| !windows.contains(pos));
+                    let result = if stale {
+                        Ok(None)
+                    } else {
+                        let retry = terrain.is_none();
+                        debug_assert_eq!(retry, request.entities_only);
+                        sidecars(pos, retry)
+                            .map(|(entities, poi)| {
+                                let mut payload = terrain.unwrap_or_else(|| ChunkPayload {
+                                    world: None,
+                                    entities: SavedEntityData::Unavailable,
+                                    poi: poi.unwrap_or(SavedPoiData::Unavailable),
+                                    heightmaps: None,
+                                });
+                                payload.entities = entities;
+                                Some(payload)
+                            })
+                            .map_err(classify_read_error)
+                    };
+                    if response_tx
+                        .send(Response {
+                            pos,
+                            result,
+                            stale,
+                            entities_only: request.entities_only,
+                            priority_required: request.priority_required,
+                            stamp: request.stamp,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .context("cannot start the entity reader thread")?;
+        streamer.entity_reader = Some(EntityReader {
+            requests,
+            responses,
+            deferred: None,
+        });
+        Ok(streamer)
+    }
+
+    fn try_send_request(&self, request: Request) -> Result<(), TrySendError<Request>> {
+        if request.entities_only
+            && let Some(reader) = &self.entity_reader
+        {
+            return reader
+                .requests
+                .try_send(EntityReadRequest {
+                    request,
+                    terrain: None,
+                })
+                .map_err(|error| match error {
+                    TrySendError::Full(request) => TrySendError::Full(request.request),
+                    TrySendError::Disconnected(request) => {
+                        TrySendError::Disconnected(request.request)
+                    }
+                });
+        }
+        match &self.requests {
+            Some(sender) => sender.try_send(request),
+            None => Err(TrySendError::Disconnected(request)),
+        }
+    }
+
+    /// Retry a joined terrain result without accumulating an unbounded queue
+    /// while entity I/O is slow. Obsolete joins never reach the session.
+    fn flush_deferred_entity(&mut self, windows: ActiveWindows) -> Result<bool> {
+        let Some(job) = self
+            .entity_reader
+            .as_mut()
+            .and_then(|reader| reader.deferred.take())
+        else {
+            return Ok(false);
+        };
+        let pos = job.request.pos;
+        let needed = windows.contains(pos)
+            || self.shape_required.contains(&pos)
+            || self.light_required.contains(&pos)
+            || self.simulation_required.contains(&pos)
+            || self.holder_required.contains(&pos);
+        if !needed
+            || job
+                .request
+                .stamp
+                .as_ref()
+                .is_some_and(|stamp| !stamp.is_current())
+        {
+            self.pending.remove(&pos);
+            self.settled_prefix = 0;
+            self.simulation_settled_prefix = 0;
+            return Ok(true);
+        }
+        let reader = self
+            .entity_reader
+            .as_mut()
+            .expect("deferred entity reader exists");
+        match reader.requests.try_send(job) {
+            Ok(()) => {}
+            Err(TrySendError::Full(job)) => reader.deferred = Some(job),
+            Err(TrySendError::Disconnected(_)) => {
+                anyhow::bail!("entity reader stopped unexpectedly")
+            }
+        }
+        Ok(false)
     }
 
     pub fn service(&mut self, session: &mut LoadedSession) -> Result<()> {
@@ -7825,115 +7987,168 @@ impl ChunkStreamer {
         }
         let mut received = false;
         loop {
-            match self.responses.try_recv() {
-                Ok(response) => {
-                    received = true;
-                    self.pending.remove(&response.pos);
-                    // The player may move while an I/O operation is running.
-                    // Do not let an obsolete missing/error result poison a
-                    // future visit to that chunk.
-                    if response.stale
-                        || (!windows.contains(response.pos)
-                            && !self.shape_required.contains(&response.pos)
-                            && !self.light_required.contains(&response.pos)
-                            && !self.simulation_required.contains(&response.pos)
-                            && !self.holder_required.contains(&response.pos))
-                        || response
-                            .stamp
-                            .as_ref()
-                            .is_some_and(|stamp| !stamp.is_current())
+            received |= self.flush_deferred_entity(windows)?;
+            let entity_response = self
+                .entity_reader
+                .as_ref()
+                .map(|reader| reader.responses.try_recv());
+            let (response, from_entity_reader) = match entity_response {
+                Some(Ok(response)) => (response, true),
+                Some(Err(TryRecvError::Disconnected)) => {
+                    anyhow::bail!("entity reader stopped unexpectedly")
+                }
+                _ => {
+                    if self
+                        .entity_reader
+                        .as_ref()
+                        .is_some_and(|reader| reader.deferred.is_some())
                     {
-                        continue;
+                        break;
                     }
-                    match response.result {
-                        Ok(Some(ChunkPayload {
-                            world,
-                            entities,
-                            poi,
-                            heightmaps,
-                        })) => {
-                            self.incomplete.remove(&response.pos);
-                            session.queue_streamed_chunk(
-                                response.pos,
-                                world,
-                                Some(entities),
-                                Some(poi),
-                                heightmaps,
-                                response.stamp,
-                            );
-                            self.awaiting_attachment.insert(response.pos);
-                        }
-                        Ok(None) if response.entities_only => {
-                            schedule_retry(&mut self.entity_retry, response.pos);
-                        }
-                        Ok(None) => {
-                            self.failed.remove(&response.pos);
-                            self.incomplete.remove(&response.pos);
-                            if session.has_chunk_or_pending(response.pos) {
-                                self.missing.remove(&response.pos);
-                                if !session.has_resident_or_parked_chunk(response.pos) {
-                                    self.awaiting_competing_attachment.insert(response.pos);
-                                }
-                                continue;
-                            }
-                            self.missing.insert(response.pos);
-                            if within(response.pos, (center, self.radius)) {
-                                session.queue_streamed_chunk(
-                                    response.pos,
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    response.stamp,
-                                );
-                            }
-                        }
-                        Err(ReadFailure::Busy) => {
-                            // An in-flight read raced a source capture. The
-                            // next service pass can retry without I/O backoff.
-                        }
-                        Err(ReadFailure::Incomplete) => {
-                            self.failed.remove(&response.pos);
-                            self.missing.remove(&response.pos);
-                            if session.has_chunk_or_pending(response.pos) {
-                                self.incomplete.remove(&response.pos);
-                                if !session.has_resident_or_parked_chunk(response.pos) {
-                                    self.awaiting_competing_attachment.insert(response.pos);
-                                }
-                                continue;
-                            }
-                            self.incomplete.insert(response.pos);
-                            if within(response.pos, (center, self.radius)) {
-                                session.queue_streamed_chunk(
-                                    response.pos,
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    response.stamp,
-                                );
-                            }
-                        }
-                        Err(ReadFailure::Failed(error)) => {
-                            if response.entities_only {
-                                schedule_retry(&mut self.entity_retry, response.pos);
-                            } else if !session.has_resident_or_parked_chunk(response.pos) {
-                                // A queued competing chunk can still fail validation.
-                                // Keep the retry until it is actually resident.
-                                schedule_retry(&mut self.failed, response.pos);
-                            } else {
-                                self.failed.remove(&response.pos);
-                            }
-                            eprintln!(
-                                "Could not load chunk {}, {}: {error}",
-                                response.pos.x, response.pos.z
-                            );
+                    match self.responses.try_recv() {
+                        Ok(response) => (response, false),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            anyhow::bail!("chunk reader stopped unexpectedly")
                         }
                     }
                 }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    anyhow::bail!("chunk reader stopped unexpectedly")
+            };
+            received = true;
+            // The player may move while an I/O operation is running. Do not
+            // let an obsolete result poison a future visit to that chunk.
+            if response.stale
+                || (!windows.contains(response.pos)
+                    && !self.shape_required.contains(&response.pos)
+                    && !self.light_required.contains(&response.pos)
+                    && !self.simulation_required.contains(&response.pos)
+                    && !self.holder_required.contains(&response.pos))
+                || response
+                    .stamp
+                    .as_ref()
+                    .is_some_and(|stamp| !stamp.is_current())
+            {
+                self.pending.remove(&response.pos);
+                continue;
+            }
+            if !from_entity_reader
+                && self.entity_reader.is_some()
+                && !response.entities_only
+                && matches!(&response.result, Ok(Some(payload)) if payload.world.is_some())
+            {
+                let Response {
+                    pos,
+                    result,
+                    priority_required,
+                    stamp,
+                    ..
+                } = response;
+                let Ok(Some(terrain)) = result else {
+                    unreachable!("terrain result was checked")
+                };
+                let job = EntityReadRequest {
+                    request: Request {
+                        pos,
+                        entities_only: false,
+                        priority_required,
+                        stamp,
+                    },
+                    terrain: Some(terrain),
+                };
+                let reader = self.entity_reader.as_mut().expect("entity reader exists");
+                match reader.requests.try_send(job) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(job)) => reader.deferred = Some(job),
+                    Err(TrySendError::Disconnected(_)) => {
+                        anyhow::bail!("entity reader stopped unexpectedly")
+                    }
+                }
+                continue;
+            }
+            self.pending.remove(&response.pos);
+            match response.result {
+                Ok(Some(ChunkPayload {
+                    world,
+                    entities,
+                    poi,
+                    heightmaps,
+                })) => {
+                    self.incomplete.remove(&response.pos);
+                    session.queue_streamed_chunk(
+                        response.pos,
+                        world,
+                        Some(entities),
+                        Some(poi),
+                        heightmaps,
+                        response.stamp,
+                    );
+                    self.awaiting_attachment.insert(response.pos);
+                }
+                Ok(None) if response.entities_only => {
+                    schedule_retry(&mut self.entity_retry, response.pos);
+                }
+                Ok(None) => {
+                    self.failed.remove(&response.pos);
+                    self.incomplete.remove(&response.pos);
+                    if session.has_chunk_or_pending(response.pos) {
+                        self.missing.remove(&response.pos);
+                        if !session.has_resident_or_parked_chunk(response.pos) {
+                            self.awaiting_competing_attachment.insert(response.pos);
+                        }
+                        continue;
+                    }
+                    self.missing.insert(response.pos);
+                    if within(response.pos, (center, self.radius)) {
+                        session.queue_streamed_chunk(
+                            response.pos,
+                            None,
+                            None,
+                            None,
+                            None,
+                            response.stamp,
+                        );
+                    }
+                }
+                Err(ReadFailure::Busy) => {
+                    // An in-flight read raced a source capture. The
+                    // next service pass can retry without I/O backoff.
+                }
+                Err(ReadFailure::Incomplete) => {
+                    self.failed.remove(&response.pos);
+                    self.missing.remove(&response.pos);
+                    if session.has_chunk_or_pending(response.pos) {
+                        self.incomplete.remove(&response.pos);
+                        if !session.has_resident_or_parked_chunk(response.pos) {
+                            self.awaiting_competing_attachment.insert(response.pos);
+                        }
+                        continue;
+                    }
+                    self.incomplete.insert(response.pos);
+                    if within(response.pos, (center, self.radius)) {
+                        session.queue_streamed_chunk(
+                            response.pos,
+                            None,
+                            None,
+                            None,
+                            None,
+                            response.stamp,
+                        );
+                    }
+                }
+                Err(ReadFailure::Failed(error)) => {
+                    if response.entities_only {
+                        schedule_retry(&mut self.entity_retry, response.pos);
+                    } else if !session.has_resident_or_parked_chunk(response.pos) {
+                        // A queued competing chunk can still fail validation.
+                        // Keep the retry until it is actually resident.
+                        schedule_retry(&mut self.failed, response.pos);
+                    } else {
+                        self.failed.remove(&response.pos);
+                    }
+                    eprintln!(
+                        "Could not load chunk {}, {}: {error}",
+                        response.pos.x, response.pos.z
+                    );
                 }
             }
         }
@@ -8000,6 +8215,16 @@ impl ChunkStreamer {
             .retain(|pos, _| !session.has_resident_or_parked_chunk(*pos));
         self.incomplete
             .retain(|pos| !session.has_resident_or_parked_chunk(*pos));
+        if self
+            .entity_reader
+            .as_ref()
+            .is_some_and(|reader| reader.deferred.is_some())
+        {
+            for error in session.take_stream_errors() {
+                eprintln!("Could not attach streamed {error}");
+            }
+            return Ok(());
+        }
         let now = Instant::now();
         let entity_retry_due = self.entity_retry.iter().any(|(pos, (at, _))| {
             *at <= now
@@ -8033,16 +8258,12 @@ impl ChunkStreamer {
             {
                 continue;
             }
-            match self
-                .requests
-                .as_ref()
-                .context("chunk reader is closed")?
-                .try_send(Request {
-                    pos,
-                    entities_only: false,
-                    priority_required: true,
-                    stamp: active_stamp.clone(),
-                }) {
+            match self.try_send_request(Request {
+                pos,
+                entities_only: false,
+                priority_required: true,
+                stamp: active_stamp.clone(),
+            }) {
                 Ok(()) => {
                     self.pending.insert(pos);
                 }
@@ -8089,16 +8310,12 @@ impl ChunkStreamer {
                 {
                     continue;
                 }
-                match self
-                    .requests
-                    .as_ref()
-                    .context("chunk reader is closed")?
-                    .try_send(Request {
-                        pos,
-                        entities_only: retry && session.has_chunk_or_pending(pos),
-                        priority_required: false,
-                        stamp: active_stamp.clone(),
-                    }) {
+                match self.try_send_request(Request {
+                    pos,
+                    entities_only: retry && session.has_chunk_or_pending(pos),
+                    priority_required: false,
+                    stamp: active_stamp.clone(),
+                }) {
                     Ok(()) => {
                         self.pending.insert(pos);
                     }
@@ -8146,16 +8363,12 @@ impl ChunkStreamer {
             {
                 continue;
             }
-            match self
-                .requests
-                .as_ref()
-                .context("chunk reader is closed")?
-                .try_send(Request {
-                    pos,
-                    entities_only: retry && session.has_chunk_or_pending(pos),
-                    priority_required: true,
-                    stamp: active_stamp.clone(),
-                }) {
+            match self.try_send_request(Request {
+                pos,
+                entities_only: retry && session.has_chunk_or_pending(pos),
+                priority_required: true,
+                stamp: active_stamp.clone(),
+            }) {
                 Ok(()) => {
                     self.pending.insert(pos);
                 }
@@ -8169,6 +8382,16 @@ impl ChunkStreamer {
             eprintln!("Could not attach streamed {error}");
         }
         Ok(())
+    }
+}
+
+fn classify_read_error(error: anyhow::Error) -> ReadFailure {
+    if error.is::<native_persistence::save::WorldIoBusy>() {
+        ReadFailure::Busy
+    } else if error.is::<IncompleteSavedTerrain>() {
+        ReadFailure::Incomplete
+    } else {
+        ReadFailure::Failed(format!("{error:#}"))
     }
 }
 
@@ -8312,7 +8535,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn locked_world_fixture() -> (tempfile::TempDir, WorldReader) {
+    pub(super) fn locked_world_fixture() -> (tempfile::TempDir, WorldReader) {
         use flate2::{Compression, write::GzEncoder};
         use native_persistence::{
             nbt::{self, NamedTag, Tag},
@@ -11187,6 +11410,7 @@ mod tests {
                 result: Ok(None),
                 stale: false,
                 entities_only: false,
+                priority_required: false,
                 stamp: None,
             })
             .unwrap();
@@ -11196,6 +11420,7 @@ mod tests {
                 result: Err("transient".into()),
                 stale: false,
                 entities_only: false,
+                priority_required: false,
                 stamp: None,
             })
             .unwrap();
@@ -11273,6 +11498,7 @@ mod tests {
                     },
                     stale: false,
                     entities_only: false,
+                    priority_required: false,
                     stamp: None,
                 })
                 .unwrap();
@@ -11355,6 +11581,7 @@ mod tests {
                     },
                     stale: false,
                     entities_only: false,
+                    priority_required: false,
                     stamp: None,
                 })
                 .unwrap();
@@ -11418,6 +11645,7 @@ mod tests {
                 result: Ok(None),
                 stale: false,
                 entities_only: false,
+                priority_required: false,
                 stamp: None,
             })
             .unwrap();
@@ -11437,6 +11665,7 @@ mod tests {
                 result: Ok(None),
                 stale: false,
                 entities_only: false,
+                priority_required: false,
                 stamp: None,
             })
             .unwrap();
@@ -11500,6 +11729,7 @@ mod tests {
                 result: Ok(None),
                 stale: false,
                 entities_only: false,
+                priority_required: false,
                 stamp: None,
             })
             .unwrap();
@@ -11680,7 +11910,7 @@ mod tests {
         );
     }
 
-    fn chunk_world(pos: ChunkPos) -> World {
+    pub(super) fn chunk_world(pos: ChunkPos) -> World {
         let mut world = World::new("minecraft:overworld");
         let air = world.intern_state(BlockState {
             name: "minecraft:air".into(),

@@ -1784,6 +1784,26 @@ impl WorldReader {
         self.session_guard.clone()
     }
 
+    /// Use a separate region-handle cache and share any held session guard.
+    /// Unlocked readers still require caller coordination with writers. The
+    /// level metadata remains the original snapshot; locked callers must use
+    /// a current `WorldReadStamp` when combining asynchronous reads.
+    pub fn fork_for_region_reads(&self) -> Result<Self> {
+        let region_cache = Arc::new(Mutex::new(WorldRegionCache::default()));
+        if let Some(session) = &self.session_guard {
+            session.register_region_cache(&region_cache);
+            session.ensure_reader_available()?;
+        }
+        Ok(Self {
+            info: self.info.clone(),
+            level: Arc::clone(&self.level),
+            dimension: self.dimension.clone(),
+            root: self.root.clone(),
+            session_guard: self.session_guard.clone(),
+            region_cache,
+        })
+    }
+
     /// Capture current level, player, clocks and selected region entries under
     /// one native writer lease. The caller must select every relevant chunk and
     /// separately coordinate the live simulation and its unsupported effects.
@@ -4801,8 +4821,19 @@ mod tests {
         std::fs::write(region_dir.join("r.0.0.mca"), vec![0_u8; 8192]).unwrap();
         let mut reader = WorldReader::open_for_session(dir.path(), dimension).unwrap();
         assert!(reader.read_chunk(0, 0).unwrap().is_none());
+        let mut background = reader.fork_for_region_reads().unwrap();
+        assert!(!Arc::ptr_eq(&reader.region_cache, &background.region_cache));
+        assert!(background.read_chunk(0, 0).unwrap().is_none());
         let session = reader.session_guard().unwrap();
-        let held = reader.region_cache.lock().unwrap();
+        assert!(
+            background
+                .session_guard()
+                .unwrap()
+                .read_stamp()
+                .unwrap()
+                .belongs_to_session(&session)
+        );
+        let held = background.region_cache.lock().unwrap();
         let (acquired_tx, acquired_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let worker_session = session.clone();
@@ -4821,6 +4852,8 @@ mod tests {
         drop(held);
         acquired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(reader.read_chunk(0, 0).is_err());
+        assert!(background.read_chunk(0, 0).is_err());
+        assert!(reader.fork_for_region_reads().is_err());
         assert!(reader.saved_chunk_positions(RegionStore::Terrain).is_err());
         assert!(
             WorldReader::open_with_session(
@@ -4833,7 +4866,9 @@ mod tests {
         release_tx.send(()).unwrap();
         worker.join().unwrap();
         assert!(reader.read_chunk(0, 0).unwrap().is_none());
+        assert!(background.read_chunk(0, 0).unwrap().is_none());
         assert_eq!(reader.region_cache.lock().unwrap().regions.len(), 1);
+        assert_eq!(background.region_cache.lock().unwrap().regions.len(), 1);
     }
 
     #[test]

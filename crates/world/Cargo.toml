@@ -22,3 +22,8 @@ name = "chunk_import"
 harness = false
 required-features = ["chunk-import-benchmark"]
 
+[[bench]]
+name = "chunk_view"
+harness = false
+required-features = ["chunk-import-benchmark"]
+

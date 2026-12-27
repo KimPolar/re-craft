@@ -985,7 +985,9 @@ impl GenerationReady {
                     );
                 }
             }
-            Arc::make_mut(chunk).block_light_correct = true;
+            if !chunk.block_light_correct {
+                Arc::make_mut(chunk).block_light_correct = true;
+            }
         }
         let generated_entities = match generated_drops {
             Some(drops) if drops.item_chunks().next().is_some() => Some(
@@ -1280,15 +1282,7 @@ fn generated_session_world(
     targets: &BTreeSet<ChunkPos>,
     completed: Option<&BTreeSet<ChunkPos>>,
 ) -> Result<native_world::loaded::World> {
-    let mut world = source.clone();
-    world.chunks.retain(|pos, _| targets.contains(pos));
-    world.missing_chunks.retain(|pos| targets.contains(pos));
-    world
-        .saved_block_ticks
-        .retain(|pos, _| targets.contains(pos));
-    world
-        .saved_fluid_ticks
-        .retain(|pos, _| targets.contains(pos));
+    let mut world = source.selected_chunk_view(targets);
     if let Some(completed) = completed {
         ensure!(
             targets.is_subset(completed),
@@ -1318,12 +1312,6 @@ fn generated_session_world(
         world.saved_block_ticks.clear();
         world.saved_fluid_ticks.clear();
     }
-    world
-        .saved_block_entities
-        .retain(|pos, _| targets.contains(pos));
-    world
-        .live_block_entities
-        .retain(|pos, _| targets.contains(pos));
     Ok(world)
 }
 

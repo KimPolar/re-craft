@@ -285,6 +285,50 @@ pub struct World {
 }
 
 impl World {
+    /// Share only the requested resident chunks and their per-chunk sidecars.
+    /// Source fingerprints and recorded edits remain available for unloaded
+    /// chunks, matching a cloned world whose resident maps were filtered.
+    pub fn selected_chunk_view(&self, positions: &BTreeSet<ChunkPos>) -> Self {
+        fn selected<V: Clone>(
+            source: &BTreeMap<ChunkPos, V>,
+            positions: &BTreeSet<ChunkPos>,
+        ) -> BTreeMap<ChunkPos, V> {
+            if positions.len() < source.len() {
+                positions
+                    .iter()
+                    .filter_map(|pos| source.get(pos).map(|value| (*pos, value.clone())))
+                    .collect()
+            } else {
+                source
+                    .iter()
+                    .filter(|(pos, _)| positions.contains(*pos))
+                    .map(|(pos, value)| (*pos, value.clone()))
+                    .collect()
+            }
+        }
+
+        Self {
+            dimension: self.dimension.clone(),
+            biome_zoom_seed: self.biome_zoom_seed,
+            dimension_type: self.dimension_type.clone(),
+            inline_dimension_type: self.inline_dimension_type.clone(),
+            states: self.states.clone(),
+            biomes: self.biomes.clone(),
+            chunks: selected(&self.chunks, positions),
+            missing_chunks: self
+                .missing_chunks
+                .intersection(positions)
+                .copied()
+                .collect(),
+            saved_fluid_ticks: selected(&self.saved_fluid_ticks, positions),
+            saved_block_ticks: selected(&self.saved_block_ticks, positions),
+            saved_block_entities: selected(&self.saved_block_entities, positions),
+            saved_chunk_sources: Arc::clone(&self.saved_chunk_sources),
+            live_block_entities: selected(&self.live_block_entities, positions),
+            block_edits: Arc::clone(&self.block_edits),
+        }
+    }
+
     /// Associate a saved chunk with the exact NBT document used to load it.
     pub fn remember_saved_chunk_source(&mut self, pos: ChunkPos, fingerprint: [u8; 32]) {
         Arc::make_mut(&mut self.saved_chunk_sources).insert(
@@ -1002,6 +1046,133 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_chunk_view_matches_filtered_snapshot_and_preserves_sidecars() {
+        let mut world = World::new("minecraft:overworld");
+        world.biome_zoom_seed = Some(123);
+        world.dimension_type = Some("minecraft:overworld".into());
+        world.inline_dimension_type = Some(Arc::from("{\"height\":384}"));
+        world.intern_state(BlockState {
+            name: "minecraft:stone".into(),
+            properties: BTreeMap::new(),
+        });
+        world.intern_biome("minecraft:plains".into());
+        for x in -2..4 {
+            let pos = ChunkPos { x, z: 0 };
+            world.chunks.insert(
+                pos,
+                Arc::new(Chunk {
+                    position: pos,
+                    status: Some("minecraft:full".into()),
+                    block_light_correct: false,
+                    sections: BTreeMap::new(),
+                }),
+            );
+            world.saved_block_ticks.insert(
+                pos,
+                vec![SavedBlockTick {
+                    block: "minecraft:sand".into(),
+                    position: [x * 16, 0, 0],
+                    delay: x,
+                    priority: 0,
+                }],
+            );
+            world.saved_fluid_ticks.insert(
+                pos,
+                vec![SavedFluidTick {
+                    fluid: "minecraft:water".into(),
+                    position: [x * 16, 1, 0],
+                    delay: x,
+                    priority: 1,
+                }],
+            );
+            world
+                .saved_block_entities
+                .insert(pos, SavedBlockEntities::Empty);
+            world
+                .live_block_entities
+                .insert(pos, SavedBlockEntities::Unavailable);
+            world.remember_saved_chunk_source(pos, [x as u8; 32]);
+            assert!(world.remember_saved_chunk_structure_source(
+                pos,
+                [x as u8; 32],
+                SavedChunkStructureSource::Absent,
+            ));
+        }
+        world
+            .missing_chunks
+            .extend([ChunkPos { x: -3, z: 0 }, ChunkPos { x: 9, z: 0 }]);
+        world.record_block_edit(
+            BlockPosition { x: 48, y: 0, z: 0 },
+            None,
+            BlockState {
+                name: "minecraft:stone".into(),
+                properties: BTreeMap::new(),
+            },
+        );
+
+        for positions in [
+            BTreeSet::new(),
+            BTreeSet::from([ChunkPos { x: -2, z: 0 }, ChunkPos { x: 9, z: 0 }]),
+            (-4..10).map(|x| ChunkPos { x, z: 0 }).collect(),
+        ] {
+            let mut expected = world.clone();
+            expected.chunks.retain(|pos, _| positions.contains(pos));
+            expected
+                .missing_chunks
+                .retain(|pos| positions.contains(pos));
+            expected
+                .saved_block_ticks
+                .retain(|pos, _| positions.contains(pos));
+            expected
+                .saved_fluid_ticks
+                .retain(|pos, _| positions.contains(pos));
+            expected
+                .saved_block_entities
+                .retain(|pos, _| positions.contains(pos));
+            expected
+                .live_block_entities
+                .retain(|pos, _| positions.contains(pos));
+            let actual = world.selected_chunk_view(&positions);
+
+            assert_eq!(actual.dimension, expected.dimension);
+            assert_eq!(actual.biome_zoom_seed, expected.biome_zoom_seed);
+            assert_eq!(actual.dimension_type, expected.dimension_type);
+            assert_eq!(actual.inline_dimension_type, expected.inline_dimension_type);
+            assert!(Arc::ptr_eq(
+                &actual.states.entries,
+                &expected.states.entries
+            ));
+            assert!(Arc::ptr_eq(
+                &actual.biomes.entries,
+                &expected.biomes.entries
+            ));
+            assert!(Arc::ptr_eq(
+                &actual.saved_chunk_sources,
+                &expected.saved_chunk_sources
+            ));
+            assert!(Arc::ptr_eq(&actual.block_edits, &expected.block_edits));
+            assert_eq!(actual.missing_chunks, expected.missing_chunks);
+            assert_eq!(actual.saved_block_ticks, expected.saved_block_ticks);
+            assert_eq!(actual.saved_fluid_ticks, expected.saved_fluid_ticks);
+            assert_eq!(actual.saved_block_entities, expected.saved_block_entities);
+            assert_eq!(actual.live_block_entities, expected.live_block_entities);
+            assert_eq!(actual.chunks.len(), expected.chunks.len());
+            for (pos, chunk) in &actual.chunks {
+                assert!(Arc::ptr_eq(chunk, &expected.chunks[pos]));
+            }
+            assert_eq!(
+                actual.saved_chunk_source(ChunkPos { x: 3, z: 0 }),
+                Some([3; 32])
+            );
+            assert_eq!(actual.block_edits().count(), 1);
+        }
+        let pos = ChunkPos { x: -2, z: 0 };
+        let mut view = world.selected_chunk_view(&BTreeSet::from([pos]));
+        Arc::make_mut(view.chunks.get_mut(&pos).unwrap()).block_light_correct = true;
+        assert!(!world.chunks[&pos].block_light_correct);
+    }
 
     #[test]
     fn private_chunk_view_restores_chunks_and_sidecars_without_losing_edits() {

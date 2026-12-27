@@ -103,6 +103,13 @@ mod precipitation;
 #[path = "loaded_spawn_phase.rs"]
 mod spawn_phase;
 
+#[path = "loaded_entity_activation.rs"]
+mod entity_activation;
+
+#[cfg(test)]
+#[path = "loaded_entity_order_tests.rs"]
+mod entity_order_tests;
+
 #[path = "loaded_natural_spawn_environment.rs"]
 mod natural_spawn_environment;
 
@@ -2295,6 +2302,8 @@ pub struct LoadedSession {
     parked_chunks: BTreeMap<ChunkPos, Arc<native_world::loaded::Chunk>>,
     released_tick_terrain: BTreeMap<ChunkPos, ReleasedTickTerrain>,
     entity_chunks: BTreeMap<ChunkPos, SavedEntityData>,
+    pending_entity_activation: VecDeque<ChunkPos>,
+    pending_entity_activation_set: BTreeSet<ChunkPos>,
     poi_chunks: BTreeMap<ChunkPos, SavedPoiData>,
     item_chunks_seen: BTreeSet<ChunkPos>,
     saved_item_uuids: BTreeMap<[i32; 4], ChunkPos>,
@@ -11775,6 +11784,8 @@ impl LoadedSession {
             parked_chunks: BTreeMap::new(),
             released_tick_terrain: BTreeMap::new(),
             entity_chunks: BTreeMap::new(),
+            pending_entity_activation: VecDeque::new(),
+            pending_entity_activation_set: BTreeSet::new(),
             poi_chunks: BTreeMap::new(),
             item_chunks_seen: BTreeSet::new(),
             saved_item_uuids: BTreeMap::new(),
@@ -12589,6 +12600,7 @@ impl LoadedSession {
         );
         validate_entity_chunk(pos, &entities)?;
         self.entity_chunks.insert(pos, entities);
+        self.note_entity_chunk_ready(pos);
         self.entity_collision_cache.insert(pos, OnceLock::new());
         Ok(())
     }
@@ -12850,6 +12862,7 @@ impl LoadedSession {
             }
         }
         self.entity_chunks.insert(pos, entities);
+        self.note_entity_chunk_ready(pos);
         self.entity_collision_cache.insert(pos, OnceLock::new());
         self.poi_chunks.insert(pos, poi);
         if let Some(maps) = heightmaps {
@@ -15794,25 +15807,7 @@ impl LoadedSession {
         &self,
         pos: ChunkPos,
     ) -> anyhow::Result<Option<Vec<crate::saved_item::SavedItemState>>> {
-        let chunk = match self.entity_chunks.get(&pos) {
-            Some(SavedEntityData::Empty) => return Ok(Some(Vec::new())),
-            Some(SavedEntityData::Present(chunk)) => chunk,
-            Some(SavedEntityData::Unavailable) | None => return Ok(None),
-        };
-        let mut seen = std::collections::BTreeSet::new();
-        let mut items = Vec::new();
-        for entity in chunk.entities() {
-            if let Some(item) = crate::saved_item::read(entity)? {
-                if let Some(uuid) = item.uuid {
-                    anyhow::ensure!(
-                        seen.insert(uuid),
-                        "duplicate saved item UUID in entity chunk"
-                    );
-                }
-                items.push(item);
-            }
-        }
-        Ok(Some(items))
+        self.collect_saved_items(pos, |_, item| item)
     }
 
     pub fn queue_missing_chunk(&mut self, pos: ChunkPos) {
@@ -17566,6 +17561,7 @@ impl LoadedSession {
                             match validate_entity_chunk(pos, &data) {
                                 Ok(()) => {
                                     self.entity_chunks.insert(pos, data);
+                                    self.note_entity_chunk_ready(pos);
                                     self.entity_collision_cache.insert(pos, OnceLock::new());
                                     respawn_changed = true;
                                     if self.world.chunks.contains_key(&pos) {
@@ -17612,6 +17608,7 @@ impl LoadedSession {
                             match validate_entity_chunk(pos, &data) {
                                 Ok(()) => {
                                     self.entity_chunks.insert(pos, data);
+                                    self.note_entity_chunk_ready(pos);
                                     self.entity_collision_cache.insert(pos, OnceLock::new());
                                     respawn_changed = true;
                                     if self.world.chunks.contains_key(&pos) {
@@ -17722,6 +17719,7 @@ impl LoadedSession {
                             ) {
                                 self.entity_chunks.insert(pos, entity_data);
                             }
+                            self.note_entity_chunk_ready(pos);
                             self.entity_collision_cache.insert(pos, OnceLock::new());
                             if let Some(maps) = heightmaps {
                                 Arc::make_mut(&mut self.spawn_heightmaps)
@@ -17849,251 +17847,13 @@ impl LoadedSession {
                 .set_active_chunks(self.world.chunks.keys().copied().collect());
             self.experience_orbs
                 .set_active_chunks(self.world.chunks.keys().copied().collect());
-            self.activate_saved_items();
-            self.activate_saved_orbs();
-            self.activate_saved_falling_sand();
+            self.activate_saved_entities();
         }
         if respawn_changed {
             self.respawn_revision += 1;
         }
         if changed || respawn_changed || self.tick == 0 {
             self.inspect_saved_chunk_preparation();
-        }
-    }
-
-    fn activate_saved_items(&mut self) {
-        let pending: Vec<_> = self
-            .world
-            .chunks
-            .keys()
-            .copied()
-            .filter(|pos| !self.item_chunks_seen.contains(pos))
-            .filter(|pos| {
-                matches!(
-                    self.entity_chunks.get(pos),
-                    Some(SavedEntityData::Empty | SavedEntityData::Present(_))
-                )
-            })
-            .collect();
-        for pos in pending {
-            self.item_chunks_seen.insert(pos);
-            let items = match self.saved_items_in_chunk(pos) {
-                Ok(Some(items)) => items,
-                Ok(None) => continue,
-                Err(error) => {
-                    self.stream_errors.push(format!(
-                        "saved items in chunk {}, {}: {error:#}",
-                        pos.x, pos.z
-                    ));
-                    continue;
-                }
-            };
-            if let Some(uuid) = items
-                .iter()
-                .filter_map(|item| item.uuid)
-                .find(|uuid| self.saved_item_uuids.contains_key(uuid))
-            {
-                self.stream_errors.push(format!(
-                    "duplicate saved item UUID {uuid:?} in chunk {}, {}",
-                    pos.x, pos.z
-                ));
-                continue;
-            }
-            for item in items {
-                if let Some(uuid) = item.uuid {
-                    self.saved_item_uuids.insert(uuid, pos);
-                }
-                self.dropped_items.spawn_saved(item);
-            }
-        }
-    }
-
-    fn activate_saved_orbs(&mut self) {
-        let pending: Vec<_> = self
-            .world
-            .chunks
-            .keys()
-            .copied()
-            .filter(|pos| !self.orb_chunks_seen.contains(pos))
-            .filter(|pos| {
-                matches!(
-                    self.entity_chunks.get(pos),
-                    Some(SavedEntityData::Empty | SavedEntityData::Present(_))
-                )
-            })
-            .collect();
-        for pos in pending {
-            self.orb_chunks_seen.insert(pos);
-            let Some(SavedEntityData::Present(chunk)) = self.entity_chunks.get(&pos) else {
-                continue;
-            };
-            for entity in chunk.entities() {
-                let saved = match crate::saved_orb::read(entity) {
-                    Ok(Some(saved)) => saved,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        self.stream_errors.push(format!(
-                            "saved experience orb in chunk {}, {}: {error:#}",
-                            pos.x, pos.z
-                        ));
-                        continue;
-                    }
-                };
-                if entity.get("Passengers").is_some() {
-                    self.stream_errors.push(format!(
-                        "saved experience orb has unsupported passengers in chunk {}, {}",
-                        pos.x, pos.z
-                    ));
-                    continue;
-                }
-                if let Some(uuid) = saved.uuid {
-                    if self.saved_orb_uuids.contains_key(&uuid) {
-                        self.stream_errors.push(format!(
-                            "duplicate saved experience-orb UUID {uuid:?} in chunk {}, {}",
-                            pos.x, pos.z
-                        ));
-                        continue;
-                    }
-                    self.saved_orb_uuids.insert(uuid, pos);
-                }
-                self.experience_orbs.spawn_saved(saved);
-            }
-        }
-    }
-
-    fn activate_saved_falling_sand(&mut self) {
-        let pending: Vec<_> = self
-            .world
-            .chunks
-            .keys()
-            .copied()
-            .filter(|pos| !self.falling_chunks_seen.contains(pos))
-            .filter(|pos| {
-                matches!(
-                    self.entity_chunks.get(pos),
-                    Some(SavedEntityData::Empty | SavedEntityData::Present(_))
-                )
-            })
-            .collect();
-        for pos in pending {
-            self.falling_chunks_seen.insert(pos);
-            let chunk = match self.entity_chunks.get(&pos) {
-                Some(SavedEntityData::Present(chunk)) => Arc::clone(chunk),
-                _ => continue,
-            };
-            for entity in chunk.entities() {
-                let saved = match crate::saved_falling_block::read(entity) {
-                    Ok(Some(saved)) => saved,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        self.stream_errors.push(format!(
-                            "saved falling block in chunk {}, {}: {error:#}",
-                            pos.x, pos.z
-                        ));
-                        continue;
-                    }
-                };
-                if matches!(
-                    saved.block.name.as_str(),
-                    "minecraft:pointed_dripstone" | "minecraft:sulfur_spike"
-                ) {
-                    // Unsupported saved cases must also prevent a world write:
-                    // their possible movement and effects have not been tracked.
-                    self.unresolved_stalactite_lifecycle = true;
-                }
-                if FallingKind::from_id(&saved.block.name).is_some_and(FallingKind::is_brushable) {
-                    // Its carried state and block-entity lifecycle are not yet
-                    // simulated; accepting it as ordinary sand loses data.
-                    self.unresolved_brushable_lifecycle = true;
-                    self.stream_errors.push(format!(
-                        "unsupported saved brushable falling block in chunk {}, {}",
-                        pos.x, pos.z
-                    ));
-                    continue;
-                }
-                if entity.get("TileEntityData").is_some() || entity.get("Passengers").is_some() {
-                    self.stream_errors.push(format!(
-                        "unsupported saved falling block in chunk {}, {}",
-                        pos.x, pos.z
-                    ));
-                    continue;
-                }
-                let (kind, stalactite) = if let Some(kind) = FallingKind::from_id(&saved.block.name)
-                {
-                    if !saved.block.properties.is_empty() || saved.hurt_entities.unwrap_or(false) {
-                        self.stream_errors.push(format!(
-                            "unsupported saved falling block in chunk {}, {}",
-                            pos.x, pos.z
-                        ));
-                        continue;
-                    }
-                    (kind, None)
-                } else {
-                    let kind = match saved.block.name.as_str() {
-                        "minecraft:pointed_dripstone" => FallingKind::PointedDripstone,
-                        "minecraft:sulfur_spike" => FallingKind::SulfurSpike,
-                        _ => {
-                            self.stream_errors.push(format!(
-                                "unsupported falling block {} in chunk {}, {}",
-                                saved.block.name, pos.x, pos.z
-                            ));
-                            continue;
-                        }
-                    };
-                    // A missing flag depends on the active anvil tag. Keep it
-                    // unsupported until that tag is available to this loader.
-                    let Some(hurts) = saved.hurt_entities else {
-                        self.stream_errors.push(format!(
-                            "saved falling speleothem has unresolved damage in chunk {}, {}",
-                            pos.x, pos.z
-                        ));
-                        continue;
-                    };
-                    let Some(body) = crate::falling_block::FallingStalactite::from_saved(
-                        &saved.block,
-                        hurts,
-                        saved.fall_damage,
-                        saved.position.floor().as_ivec3(),
-                    ) else {
-                        self.stream_errors.push(format!(
-                            "unsupported saved falling speleothem in chunk {}, {}",
-                            pos.x, pos.z
-                        ));
-                        continue;
-                    };
-                    (kind, Some(body))
-                };
-                if let Some(uuid) = saved.uuid {
-                    if self.saved_falling_uuids.contains_key(&uuid) {
-                        self.stream_errors.push(format!(
-                            "duplicate saved falling-block UUID {uuid:?} in chunk {}, {}",
-                            pos.x, pos.z
-                        ));
-                        continue;
-                    }
-                    self.saved_falling_uuids.insert(uuid, pos);
-                }
-                self.entity_ids.allocate();
-                self.falling_sand.push(FallingSand {
-                    motion: crate::falling_block::AirborneMotion {
-                        position: saved.position,
-                        velocity: saved.velocity,
-                        age: saved.time,
-                        no_gravity: saved.no_gravity,
-                    },
-                    previous: saved.position,
-                    fall_distance: saved.fall_distance,
-                    fall_distance_verified: true,
-                    impact_distance_verified: true,
-                    stalactite,
-                    kind,
-                    drop_item: saved.drop_item,
-                    cancel_drop: saved.cancel_drop,
-                    on_ground: saved.on_ground,
-                    source: Some(saved.source),
-                    created: None,
-                });
-            }
         }
     }
 
@@ -39349,7 +39109,7 @@ pub(crate) mod tests {
                 .unwrap(),
             drops.random_sequences().draft().unwrap()
         );
-        session.activate_saved_items();
+        session.activate_saved_entities();
         assert_eq!(session.dropped_items.snapshot().len(), 3);
         for (uuid, random, _) in expected {
             assert_eq!(
@@ -79030,7 +78790,7 @@ pub(crate) mod tests {
             session
                 .set_initial_entity_chunk(home, SavedEntityData::Present(chunk))
                 .unwrap();
-            session.activate_saved_falling_sand();
+            session.activate_saved_entities();
             assert!(!session.uncoordinated_falling_lifecycle);
             for _ in 0..20 {
                 session.advance_falling_sand();
@@ -79257,7 +79017,7 @@ pub(crate) mod tests {
         session
             .set_initial_entity_chunk(home, make_chunk(Arc::clone(&original)))
             .unwrap();
-        session.activate_saved_falling_sand();
+        session.activate_saved_entities();
         session.advance_falling_sand();
         let saved = session
             .draft_saved_falling_entity([1, 2, 3, 4])
@@ -79366,7 +79126,7 @@ pub(crate) mod tests {
                 })),
             )
             .unwrap();
-        session.activate_saved_falling_sand();
+        session.activate_saved_entities();
         for _ in 0..20 {
             session.advance_falling_sand();
             if session.falling_sand.is_empty() {
@@ -79439,7 +79199,7 @@ pub(crate) mod tests {
                 })),
             )
             .unwrap();
-        session.activate_saved_falling_sand();
+        session.activate_saved_entities();
         for _ in 0..30 {
             session.advance_falling_sand();
             if session.falling_sand.is_empty() {
@@ -99327,7 +99087,7 @@ pub(crate) mod tests {
                 })),
             )
             .unwrap();
-        session.activate_saved_falling_sand();
+        session.activate_saved_entities();
     }
 
     #[test]
@@ -99449,7 +99209,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 activate_test_falling_entity(&mut session, draft.document().value.clone());
-                session.activate_saved_falling_sand();
+                session.activate_saved_entities();
                 assert_eq!(session.falling_sand.len(), 1, "{name} {thickness}");
                 let restored = &session.falling_sand[0];
                 let restored_body = restored.stalactite.as_ref().unwrap();

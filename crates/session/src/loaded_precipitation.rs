@@ -2579,8 +2579,7 @@ mod tests {
         let position = sample(&cold);
         let entity_position = (position + IVec3::Y).as_dvec3() + DVec3::new(0.5, 0.0, 0.5);
         let home = install_saved_entities(&mut cold, saved_entities(entity_position))?;
-        cold.activate_saved_items();
-        cold.activate_saved_orbs();
+        cold.activate_saved_entities();
         cold.apply_precipitation_snow(position)?;
         cold.apply_precipitation_snow(position)?;
         let draft = cold.draft_existing_entity_chunk(home)?;
@@ -2612,8 +2611,7 @@ mod tests {
             let entity_position = top.as_dvec3() + DVec3::new(0.5, 0.0, 0.5);
             let entities = saved_entities(entity_position);
             install_saved_entities(&mut cold, entities.clone())?;
-            cold.activate_saved_items();
-            cold.activate_saved_orbs();
+            cold.activate_saved_entities();
             cold.apply_precipitation_snow(position)?;
             let mut malformed = entities;
             let Tag::Compound(fields) = &mut malformed[0] else {

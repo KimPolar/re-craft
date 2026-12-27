@@ -842,6 +842,87 @@ impl LoadedChunk {
             })
     }
 
+    /// Prepare the saved-light calls made while Java reads this chunk. The
+    /// returned events retain the source section order and do not materialize
+    /// block or biome palettes. The caller must submit them in this order at
+    /// the actual read boundary, before publishing the loaded chunk.
+    pub fn saved_light_events(
+        &self,
+        bounds: native_world::block_light::LightBounds,
+        has_sky: bool,
+    ) -> Result<Vec<native_world::generation_light::QueuedLightEvent>> {
+        use native_world::{
+            generation_light::{LightChannel, QueuedLightEvent},
+            loaded::{ChunkPos as RuntimePos, LIGHT_BYTES},
+        };
+
+        ensure!(
+            self.data_version == TARGET_DATA_VERSION
+                && matches!(
+                    self.document.value.get("DataVersion"),
+                    Some(Tag::Int(value)) if *value == self.data_version
+                )
+                && matches!(
+                    self.document.value.get("xPos"),
+                    Some(Tag::Int(value)) if *value == self.position.x
+                )
+                && matches!(
+                    self.document.value.get("zPos"),
+                    Some(Tag::Int(value)) if *value == self.position.z
+                ),
+            "saved light chunk identity differs from its source"
+        );
+        ensure!(
+            self.source_light_sections_match(),
+            "saved light sections differ from their source"
+        );
+        let position = RuntimePos {
+            x: self.position.x,
+            z: self.position.z,
+        };
+        let mut events = Vec::new();
+        let mut retained = false;
+        let mut seen = [false; 256];
+        for section in &self.sections {
+            let index = (i16::from(section.y) - i16::from(i8::MIN)) as usize;
+            ensure!(
+                !std::mem::replace(&mut seen[index], true),
+                "duplicate saved light section"
+            );
+            for (channel, data) in [
+                (LightChannel::Block, &section.block_light),
+                (LightChannel::Sky, &section.sky_light),
+            ] {
+                let Some(data) = data else { continue };
+                if channel == LightChannel::Sky && !has_sky {
+                    continue;
+                }
+                ensure!(
+                    bounds.contains_light_section(section.y),
+                    "saved light section is outside the light range"
+                );
+                let bytes: [u8; LIGHT_BYTES] = data
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid saved light array length"))?;
+                if !retained {
+                    events.push(QueuedLightEvent::Retain {
+                        position,
+                        retain: true,
+                    });
+                    retained = true;
+                }
+                events.push(QueuedLightEvent::Queue {
+                    channel,
+                    position,
+                    section_y: i32::from(section.y),
+                    bytes: Some(Arc::new(bytes)),
+                });
+            }
+        }
+        Ok(events)
+    }
+
     /// Java writes isLightOn when the saved chunk's light is complete. Treat
     /// malformed or duplicate markers as unknown rather than assuming darkness.
     pub fn block_light_correct(&self) -> bool {

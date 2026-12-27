@@ -1,12 +1,40 @@
 //! Validate a holder's saved source without requiring a simulation tick.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use native_persistence::{save::WorldReadStamp, world::DimensionId};
-use native_world::loaded::{ChunkPos, World};
+use native_world::{
+    block_light::LightBounds,
+    loaded::{ChunkPos, World},
+};
 
 use super::LoadedSession;
 
 impl LoadedSession {
+    pub(crate) fn saved_holder_light_configuration(&self) -> Result<(LightBounds, bool)> {
+        let bounds = LightBounds::new(self.bounds.min_y, self.bounds.max_y)
+            .context("saved holder light bounds are unsupported")?;
+        let has_sky = self
+            .sky_lighting
+            .capability()
+            .context("saved holder skylight capability is unknown")?;
+        Ok((bounds, has_sky))
+    }
+
+    /// Bind before any terrain can have reached a different light engine.
+    pub(crate) fn fresh_saved_holder_light_configuration(&self) -> Result<(LightBounds, bool)> {
+        ensure!(
+            self.tick == 0
+                && self.world.chunks.is_empty()
+                && self.parked_chunks.is_empty()
+                && self.incoming.is_empty()
+                && self.block_edits.is_empty()
+                && self.pending_light.is_empty()
+                && self.sky_lighting.settled(),
+            "saved light reader requires a fresh unloaded session"
+        );
+        self.saved_holder_light_configuration()
+    }
+
     /// A disk-backed holder can own its decoded source before the session
     /// attaches it. Existing and still-pending current-epoch chunks must not
     /// contradict that source. `false` means a candidate lacks enough proof;

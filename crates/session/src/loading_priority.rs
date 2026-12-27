@@ -201,12 +201,19 @@ impl<T> HolderTaskDispatchers<T> {
 ///
 /// The owner must deliver dispatched runnables and choose update boundaries in
 /// their actual execution order. This does not infer source propagation, live
-/// chunk changes, saved-data submission, or the lifetime of a world revision.
+/// chunk changes, or saved-data submission. A bound reader also ties this
+/// executor to its captured world revision.
 /// A light stage may be completed only by a post-update callback.
 pub struct HolderLightExecutor {
     identity: Arc<()>,
     queue: ThreadedSectionLightQueue,
     failed: bool,
+    saved_reader: Option<BoundSavedLightReader>,
+}
+
+struct BoundSavedLightReader {
+    identity: Arc<()>,
+    stamp: WorldReadStamp,
 }
 
 struct LightUpdateGuard<'a> {
@@ -223,6 +230,11 @@ impl Drop for LightUpdateGuard<'_> {
 }
 
 impl HolderLightExecutor {
+    /// A lost or partially submitted input invalidates this engine's history.
+    pub(crate) fn invalidate(&mut self) {
+        self.failed = true;
+    }
+
     /// Attach before any light task is submitted so no earlier task is missed.
     /// The supplied tracker must reflect all earlier events of this engine.
     pub fn attach<T>(
@@ -241,7 +253,50 @@ impl HolderLightExecutor {
             identity,
             queue: ThreadedSectionLightQueue::new(tracker),
             failed: false,
+            saved_reader: None,
         })
+    }
+
+    pub(crate) fn bind_saved_reader<T>(
+        &mut self,
+        holders: &LoadingHolders,
+        dispatchers: &HolderTaskDispatchers<T>,
+        has_sky: bool,
+        stamp: &WorldReadStamp,
+    ) -> Result<Arc<()>> {
+        self.validate(holders, dispatchers)?;
+        let view = self.queue.view().context("light engine is unavailable")?;
+        ensure!(
+            self.saved_reader.is_none()
+                && !dispatchers.light_tasks_submitted
+                && stamp.is_current()
+                && self.queue.is_fresh()
+                && view.snapshot().has_block_channel()
+                && view.snapshot().has_sky_channel() == has_sky,
+            "saved light reader requires a fresh matching engine"
+        );
+        let identity = Arc::new(());
+        self.saved_reader = Some(BoundSavedLightReader {
+            identity: Arc::clone(&identity),
+            stamp: stamp.clone(),
+        });
+        Ok(identity)
+    }
+
+    pub(crate) fn validate_saved_reader<T>(
+        &self,
+        holders: &LoadingHolders,
+        dispatchers: &HolderTaskDispatchers<T>,
+        identity: &Arc<()>,
+    ) -> Result<()> {
+        self.validate(holders, dispatchers)?;
+        ensure!(
+            self.saved_reader
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(&current.identity, identity)),
+            "saved light reader belongs to another engine"
+        );
+        Ok(())
     }
 
     fn validate<T>(
@@ -250,6 +305,7 @@ impl HolderLightExecutor {
         dispatchers: &HolderTaskDispatchers<T>,
     ) -> Result<()> {
         ensure!(!self.failed, "holder light executor has failed");
+        ensure!(self.saved_world_current(), "saved light world changed");
         dispatchers.validate(holders)?;
         ensure!(
             dispatchers
@@ -261,13 +317,25 @@ impl HolderLightExecutor {
         Ok(())
     }
 
-    /// Expose only the last completed light update, never partial state.
+    /// Expose only the last completed light update, never partial state. A
+    /// caller using a bound saved world must retain its read lease while using
+    /// this view; the epoch may change immediately after this method returns.
     pub fn view(&self) -> Option<LightQueueView<'_>> {
-        if self.failed { None } else { self.queue.view() }
+        if self.failed || !self.saved_world_current() {
+            None
+        } else {
+            self.queue.view()
+        }
     }
 
     pub fn pending_tasks(&self) -> Option<usize> {
-        (!self.failed).then(|| self.queue.pending_tasks())
+        (!self.failed && self.saved_world_current()).then(|| self.queue.pending_tasks())
+    }
+
+    fn saved_world_current(&self) -> bool {
+        self.saved_reader
+            .as_ref()
+            .is_none_or(|reader| reader.stamp.is_current())
     }
 
     /// Include columns affected by a later section-status event. The owner
@@ -315,6 +383,7 @@ impl HolderLightExecutor {
         self.queue.submit(task.task, &mut callback).ok_or_else(|| {
             callback_error.unwrap_or_else(|| anyhow::anyhow!("section light update failed"))
         })?;
+        ensure!(self.saved_world_current(), "saved light world changed");
         dispatchers.light.complete(task.receipt)?;
         guard.succeeded = true;
         self.failed = false;
@@ -349,6 +418,7 @@ impl HolderLightExecutor {
         let count = self.queue.run_update(&mut callback).ok_or_else(|| {
             callback_error.unwrap_or_else(|| anyhow::anyhow!("section light update failed"))
         })?;
+        ensure!(self.saved_world_current(), "saved light world changed");
         guard.succeeded = true;
         self.failed = false;
         Ok(count)

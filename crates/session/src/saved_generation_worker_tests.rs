@@ -18,6 +18,9 @@ use crate::{
     loading_holders::{GenerationRequest, GenerationStepState},
 };
 
+#[path = "saved_generation_light_tests.rs"]
+mod light_tests;
+
 const CENTER: ChunkPos = ChunkPos { x: 0, z: 0 };
 
 struct Fixture {
@@ -77,6 +80,15 @@ fn fixture_with_starts(
     attached: bool,
     starts: Option<Tag>,
 ) -> Result<Fixture> {
+    fixture_with_sections(status, attached, starts, None)
+}
+
+fn fixture_with_sections(
+    status: Option<&str>,
+    attached: bool,
+    starts: Option<Tag>,
+    sections: Option<Tag>,
+) -> Result<Fixture> {
     let directory = tempfile::tempdir()?;
     let level = NamedTag {
         name: "".into(),
@@ -102,18 +114,23 @@ fn fixture_with_starts(
                 Tag::Compound(vec![("starts".into(), starts)]),
             ));
         }
+        if let Some(sections) = sections {
+            fields.push(("sections".into(), sections));
+            fields.push(("isLightOn".into(), Tag::Byte(1)));
+        }
         let document = NamedTag {
             name: "".into(),
             value: Tag::Compound(fields),
         };
         let bytes = nbt::write(&document)?;
-        ensure!(bytes.len() + 5 <= 4096, "fixture chunk is too large");
+        let sectors = (bytes.len() + 5).div_ceil(4096);
+        ensure!(sectors <= 255, "fixture chunk is too large");
         let region = directory
             .path()
             .join("dimensions/minecraft/overworld/region");
         std::fs::create_dir_all(&region)?;
-        let mut file = vec![0_u8; 3 * 4096];
-        file[..4].copy_from_slice(&((2_u32 << 8) | 1).to_be_bytes());
+        let mut file = vec![0_u8; (2 + sectors) * 4096];
+        file[..4].copy_from_slice(&((2_u32 << 8) | sectors as u32).to_be_bytes());
         file[8192..8196].copy_from_slice(&((bytes.len() + 1) as u32).to_be_bytes());
         file[8196] = 3;
         file[8197..8197 + bytes.len()].copy_from_slice(&bytes);

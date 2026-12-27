@@ -107,6 +107,17 @@ impl ThreadedSectionLightQueue {
         !self.post_changes.is_empty()
     }
 
+    /// A new session may bind a reader only before this engine has received
+    /// any section, saved-light, or source-enablement history.
+    pub fn is_fresh(&self) -> bool {
+        !self.failed
+            && self.tasks.is_empty()
+            && self.post_changes.is_empty()
+            && self.tracker.data_sections().is_empty()
+            && self.tracker.active_chunks().is_empty()
+            && self.tracker.saved_history_chunks().next().is_none()
+    }
+
     /// Extend coverage only for an engine whose earlier events were all
     /// observed. This does not register sections or invent any saved data.
     pub fn cover_chunk_halo(&mut self, position: ChunkPos) -> Option<()> {

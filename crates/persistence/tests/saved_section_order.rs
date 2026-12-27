@@ -62,6 +62,8 @@ fn rust_trace(document: NamedTag, sky: bool) -> Result<String> {
         sections: palette::decode_sections(&document.value)?,
         document: Arc::new(document),
     };
+    let bounds = LightBounds::new(0, 32).context("light bounds invalid")?;
+    let direct = event_trace(chunk.saved_light_events(bounds, sky)?)?;
     let area = ChunkArea {
         center: position,
         radius: 0,
@@ -72,10 +74,15 @@ fn rust_trace(document: NamedTag, sky: bool) -> Result<String> {
     let events = QueuedSectionLightTracker::saved_chunk_events(
         &world,
         RuntimePos { x: 0, z: 0 },
-        LightBounds::new(0, 32).context("light bounds invalid")?,
+        bounds,
         sky,
     )
     .context("saved light events unavailable")?;
+    assert_eq!(direct, event_trace(events)?);
+    Ok(direct)
+}
+
+fn event_trace(events: Vec<QueuedLightEvent>) -> Result<String> {
     events
         .into_iter()
         .map(|event| match event {
@@ -108,6 +115,25 @@ fn saved_section_order_survives_materialization_and_rejects_duplicates() -> Resu
     );
     assert_eq!(rust_trace(doc.clone(), false)?, "R,B:1:51,B:2:119");
     let position = ChunkPos { x: 0, z: 0 };
+    for wrong_position in [true, false] {
+        let mut chunk = LoadedChunk {
+            position,
+            data_version: TARGET_DATA_VERSION,
+            status: Some("minecraft:full".into()),
+            sections: palette::decode_sections(&doc.value)?,
+            document: Arc::new(doc.clone()),
+        };
+        if wrong_position {
+            chunk.position.x += 1;
+        } else {
+            chunk.data_version -= 1;
+        }
+        assert!(
+            chunk
+                .saved_light_events(LightBounds::new(0, 32).unwrap(), true)
+                .is_err()
+        );
+    }
     for changed_order in [true, false] {
         let mut sections = palette::decode_sections(&doc.value)?;
         if changed_order {
@@ -122,6 +148,11 @@ fn saved_section_order_survives_materialization_and_rejects_duplicates() -> Resu
             sections,
             document: Arc::new(doc.clone()),
         };
+        assert!(
+            mismatch
+                .saved_light_events(LightBounds::new(0, 32).unwrap(), true)
+                .is_err()
+        );
         let area = ChunkArea {
             center: position,
             radius: 0,
@@ -151,6 +182,11 @@ fn saved_section_order_survives_materialization_and_rejects_duplicates() -> Resu
         sections,
         document: Arc::new(doc),
     };
+    assert!(
+        chunk
+            .saved_light_events(LightBounds::new(0, 32).unwrap(), true)
+            .is_err()
+    );
     let area = ChunkArea {
         center: position,
         radius: 0,

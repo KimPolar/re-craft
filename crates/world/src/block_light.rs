@@ -1080,6 +1080,11 @@ impl LightBounds {
         self.build_range().contains(&y)
     }
 
+    /// Whether a section belongs to Java's padded light-storage range.
+    pub fn contains_light_section(self, section_y: i8) -> bool {
+        self.light_range().contains(&(i32::from(section_y) * 16))
+    }
+
     pub(crate) fn build_range(self) -> std::ops::Range<i32> {
         self.min_y..self.max_y
     }

@@ -1,8 +1,9 @@
 //! Read an existing FULL chunk for its saved generation stages.
 //!
 //! The decoded result can be inspected before it is attached to the live
-//! session. EMPTY still waits for attachment; actual light-task submission and
-//! POI reconciliation must be connected before changing that boundary.
+//! session. An optional bound light executor receives saved data before the
+//! result is exposed. EMPTY still waits for attachment; POI reconciliation and
+//! subsequent light stages must be connected before changing that boundary.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -22,7 +23,11 @@ use native_persistence::{
     world::{DimensionId, LoadedChunk, TARGET_DATA_VERSION, WorldReader},
 };
 use native_resources::packs::ResourceId;
-use native_world::loaded::ChunkPos;
+use native_world::{
+    block_light::LightBounds,
+    generation_light::{LightQueueTask, QueuedLightEvent},
+    loaded::ChunkPos,
+};
 
 pub use crate::saved_structure_loader::SavedStructureResources;
 
@@ -33,7 +38,10 @@ use crate::{
         GenerationTaskRunner, GenerationTaskWorker, GenerationTaskWorkerIdentity,
     },
     loaded::{LoadedSession, SavedPoiData},
-    loading_holders::{LoadingHolders, LoadingHoldersOwner, StartedGenerationStage},
+    loading_holders::{
+        HolderLightExecutor, HolderTaskDispatchers, LoadingHolders, LoadingHoldersOwner,
+        StartedGenerationStage,
+    },
     saved_structure_loader::SavedStructureLoader,
     structure_check::{StructureStorageScan, scan_saved_starts},
     ticking_preparation::LoadedStructureStarts,
@@ -47,6 +55,19 @@ const REAP_PER_SERVICE: usize = 32;
 struct ReadRequest {
     id: u64,
     position: ChunkPos,
+    light: Option<SavedLightConfiguration>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct SavedLightConfiguration {
+    bounds: LightBounds,
+    has_sky: bool,
+}
+
+struct SavedLightBinding {
+    identity: Arc<()>,
+    configuration: SavedLightConfiguration,
+    submitted: BTreeSet<ChunkPos>,
 }
 
 struct SavedFullSource {
@@ -60,6 +81,7 @@ struct PreparedFullSource {
     chunk: Arc<LoadedChunk>,
     poi: SavedPoiData,
     structures: Option<Arc<LoadedStructureStarts>>,
+    light_events: Option<Vec<QueuedLightEvent>>,
 }
 
 enum ReadResult {
@@ -106,6 +128,8 @@ pub struct SavedGenerationWorker {
     pending_order: VecDeque<u64>,
     completed: BTreeMap<ChunkPos, CompletedRead>,
     completed_order: VecDeque<ChunkPos>,
+    ready_light_order: VecDeque<u64>,
+    light: Option<SavedLightBinding>,
     next_id: u64,
     failed: bool,
     structures_enabled: bool,
@@ -180,6 +204,7 @@ impl SavedGenerationWorker {
                         &thread_stamp,
                         structure_loader.as_mut(),
                         request.position,
+                        request.light,
                     );
                     if thread_stopped.load(Ordering::Acquire)
                         || reply_sender
@@ -207,6 +232,8 @@ impl SavedGenerationWorker {
             pending_order: VecDeque::new(),
             completed: BTreeMap::new(),
             completed_order: VecDeque::new(),
+            ready_light_order: VecDeque::new(),
+            light: None,
             next_id: 0,
             failed: false,
             structures_enabled,
@@ -230,7 +257,47 @@ impl SavedGenerationWorker {
             ),
             "saved generation reader belongs to another live session"
         );
-        session.validate_saved_holder_world(&self.stamp, &self.dimension)
+        session.validate_saved_holder_world(&self.stamp, &self.dimension)?;
+        if let Some(light) = &self.light {
+            let (bounds, has_sky) = session.saved_holder_light_configuration()?;
+            ensure!(
+                light.configuration == (SavedLightConfiguration { bounds, has_sky }),
+                "saved holder light configuration changed"
+            );
+        }
+        Ok(())
+    }
+
+    /// Route this reader's saved light calls through a fresh session engine.
+    /// Bind before any read or terrain attachment, then use `service_with_light`
+    /// for every service call. The owner must route all other light operations
+    /// through that same engine; this reader cannot observe unrelated session
+    /// loads. Re-reading a position is rejected until unload tracking is
+    /// connected. POI and later light stages remain separate; this does not
+    /// authorize playable or saved chunks.
+    pub fn bind_saved_light<T>(
+        &mut self,
+        holders: &LoadingHolders,
+        session: &LoadedSession,
+        dispatchers: &HolderTaskDispatchers<T>,
+        executor: &mut HolderLightExecutor,
+    ) -> Result<()> {
+        self.validate(holders, session)?;
+        ensure!(
+            self.light.is_none()
+                && self.next_id == 0
+                && self.pending.is_empty()
+                && self.completed.is_empty(),
+            "saved light reader must bind before starting any read"
+        );
+        let (bounds, has_sky) = session.fresh_saved_holder_light_configuration()?;
+        let identity = executor.bind_saved_reader(holders, dispatchers, has_sky, &self.stamp)?;
+        self.light = Some(SavedLightBinding {
+            identity,
+            configuration: SavedLightConfiguration { bounds, has_sky },
+            submitted: BTreeSet::new(),
+        });
+        Ok(())
     }
 
     /// Inspect a parsed disk result before it is attached to the session.
@@ -255,7 +322,7 @@ impl SavedGenerationWorker {
                 return None;
             }
             match &pending.state {
-                PendingState::ReadComplete(source) => Some(source),
+                PendingState::ReadComplete(source) if source.light_events.is_none() => Some(source),
                 _ => None,
             }
         });
@@ -408,12 +475,158 @@ impl SavedGenerationWorker {
         session: &LoadedSession,
         budget: usize,
     ) -> Result<usize> {
+        ensure!(
+            self.light.is_none(),
+            "saved light reader requires service_with_light"
+        );
+        self.service_inner::<()>(holders, session, None, budget)
+    }
+
+    /// Submit saved-light calls in actual reader reply order before exposing a
+    /// decoded chunk. Dispatcher execution and light drains remain separate.
+    pub fn service_with_light<T>(
+        &mut self,
+        holders: &mut LoadingHolders,
+        session: &LoadedSession,
+        dispatchers: &mut HolderTaskDispatchers<T>,
+        executor: &mut HolderLightExecutor,
+        budget: usize,
+    ) -> Result<usize> {
+        let binding = self
+            .light
+            .as_ref()
+            .context("saved light reader is not bound")?;
+        if let Err(error) = executor.validate_saved_reader(holders, dispatchers, &binding.identity)
+        {
+            if !self.stamp.is_current() {
+                self.invalidate_light(holders, executor);
+            }
+            return Err(error);
+        }
+        let result = self.service_inner(
+            holders,
+            session,
+            Some((dispatchers, &mut *executor)),
+            budget,
+        );
+        if result.is_err() && !self.stamp.is_current() {
+            self.invalidate_light(holders, executor);
+        }
+        result
+    }
+
+    fn invalidate_light(
+        &mut self,
+        holders: &mut LoadingHolders,
+        executor: &mut HolderLightExecutor,
+    ) {
+        for pending in self.pending.values() {
+            let _ = holders.fail_generation_stage(&pending.started);
+        }
+        self.failed = true;
+        executor.invalidate();
+        holders.fail_status_tracking();
+    }
+
+    fn submit_ready_light<T>(
+        &mut self,
+        holders: &mut LoadingHolders,
+        session: &LoadedSession,
+        dispatchers: &mut HolderTaskDispatchers<T>,
+        executor: &mut HolderLightExecutor,
+        budget: usize,
+    ) -> Result<()> {
+        for _ in 0..budget {
+            let Some(&id) = self.ready_light_order.front() else {
+                break;
+            };
+            let result = (|| -> Result<bool> {
+                let pending = self
+                    .pending
+                    .get_mut(&id)
+                    .context("saved light read is missing")?;
+                ensure!(
+                    holders.owns_running_generation_stage(&pending.started),
+                    "saved light read no longer belongs to its holder"
+                );
+                let PendingState::ReadComplete(source) = &mut pending.state else {
+                    anyhow::bail!("saved light read is not ready")
+                };
+                let position = pending.started.position();
+                ensure!(
+                    !self
+                        .light
+                        .as_ref()
+                        .expect("light is bound")
+                        .submitted
+                        .contains(&position),
+                    "saved light re-read requires an observed chunk unload"
+                );
+                ensure!(
+                    !session.has_resident_or_parked_chunk(position),
+                    "saved chunk attached before its light calls were submitted"
+                );
+                if !session.saved_holder_source_compatible(
+                    &self.stamp,
+                    &self.dimension,
+                    position,
+                    source.fingerprint,
+                )? {
+                    return Ok(false);
+                }
+                executor.cover_chunk_halo(holders, dispatchers, position)?;
+                let events = source
+                    .light_events
+                    .take()
+                    .context("saved light events are missing")?;
+                for event in events {
+                    dispatchers.submit_light_fixed(
+                        holders,
+                        position,
+                        0,
+                        LightQueueTask::PreEvent(event),
+                    )?;
+                }
+                ensure!(self.stamp.is_current(), "saved light world changed");
+                self.light
+                    .as_mut()
+                    .expect("light is bound")
+                    .submitted
+                    .insert(position);
+                Ok(true)
+            })();
+            match result {
+                Ok(true) => {
+                    self.ready_light_order.pop_front();
+                }
+                Ok(false) => break,
+                Err(error) => {
+                    self.invalidate_light(holders, executor);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn service_inner<T>(
+        &mut self,
+        holders: &mut LoadingHolders,
+        session: &LoadedSession,
+        mut light: Option<(&mut HolderTaskDispatchers<T>, &mut HolderLightExecutor)>,
+        budget: usize,
+    ) -> Result<usize> {
         self.validate(holders, session)?;
         for _ in 0..budget {
             let reply = match self.replies.try_recv() {
                 Ok(reply) => reply,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    if let Some((_, executor)) = light.as_mut() {
+                        self.invalidate_light(holders, executor);
+                    } else {
+                        self.failed = true;
+                    }
                     anyhow::bail!("saved generation reader stopped unexpectedly")
                 }
             };
@@ -426,7 +639,16 @@ impl SavedGenerationWorker {
                 "saved generation read completed twice"
             );
             pending.state = match reply.result {
-                ReadResult::Full(source) => PendingState::ReadComplete(source),
+                ReadResult::Full(source) => {
+                    ensure!(
+                        source.light_events.is_some() == self.light.is_some(),
+                        "saved light read configuration differs"
+                    );
+                    if source.light_events.is_some() {
+                        self.ready_light_order.push_back(reply.id);
+                    }
+                    PendingState::ReadComplete(source)
+                }
                 ReadResult::Busy => PendingState::Unsent,
                 ReadResult::Failed(error) => PendingState::Failed(error),
             };
@@ -434,13 +656,16 @@ impl SavedGenerationWorker {
 
         let stamp = self.stamp.clone();
         let _lease = stamp.lock_current()?;
+        if let Some((dispatchers, executor)) = light.as_mut() {
+            self.submit_ready_light(holders, session, dispatchers, executor, budget)?;
+        }
         let mut finished = 0;
         let mut queue_full = false;
         for _ in 0..budget.min(self.pending_order.len()) {
             let id = self.pending_order.pop_front().expect("pending id exists");
             let mut pending = self.pending.remove(&id).expect("pending read exists");
             let result = match &pending.state {
-                PendingState::ReadComplete(source) => session
+                PendingState::ReadComplete(source) if source.light_events.is_none() => session
                     .saved_full_chunk_attached(
                         &self.stamp,
                         &self.dimension,
@@ -487,6 +712,7 @@ impl SavedGenerationWorker {
                     let request = ReadRequest {
                         id,
                         position: pending.started.position(),
+                        light: self.light.as_ref().map(|binding| binding.configuration),
                     };
                     match self
                         .sender
@@ -538,7 +764,11 @@ impl SavedGenerationWorker {
                     let _ = holders.fail_generation_stage(&pending.started);
                     self.pending.insert(id, pending);
                     self.pending_order.push_front(id);
-                    self.failed = true;
+                    if let Some((_, executor)) = light.as_mut() {
+                        self.invalidate_light(holders, executor);
+                    } else {
+                        self.failed = true;
+                    }
                     return Err(error);
                 }
             }
@@ -692,6 +922,7 @@ fn read_full_source(
     stamp: &WorldReadStamp,
     structure_loader: Option<&mut std::result::Result<SavedStructureLoader, String>>,
     position: ChunkPos,
+    light: Option<SavedLightConfiguration>,
 ) -> ReadResult {
     let mut read = || -> Result<PreparedFullSource> {
         ensure!(stamp.is_current(), "saved generation world changed");
@@ -729,12 +960,16 @@ fn read_full_source(
             Some(Err(error)) => anyhow::bail!("cannot restore structure resources: {error}"),
             None => None,
         };
+        let light_events = light
+            .map(|config| chunk.saved_light_events(config.bounds, config.has_sky))
+            .transpose()?;
         ensure!(stamp.is_current(), "saved generation world changed");
         Ok(PreparedFullSource {
             fingerprint: source,
             chunk,
             poi,
             structures,
+            light_events,
         })
     };
     match read() {

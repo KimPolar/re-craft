@@ -4985,7 +4985,7 @@ mod tests {
                         seed: 42,
                         bonus_chest: false,
                         structures_enabled: true,
-                        data_packs: Some((world, selection)),
+                        data_packs: Some((world.into(), selection)),
                     },
                     Some(native_persistence::world::Difficulty::Hard),
                 )
@@ -5848,7 +5848,7 @@ mod tests {
                 bonus_chest: false,
                 structures_enabled: true,
                 data_packs: Some((
-                    world.clone(),
+                    world.clone().into(),
                     DataPackSettings {
                         enabled: vec!["vanilla".into(), "file/structures".into()],
                         disabled: vec![],
@@ -6079,7 +6079,7 @@ mod tests {
                 bonus_chest: false,
                 structures_enabled: true,
                 data_packs: Some((
-                    world,
+                    world.into(),
                     DataPackSettings {
                         enabled: vec!["vanilla".into(), "file/structures".into()],
                         disabled: vec![],
@@ -6152,7 +6152,7 @@ mod tests {
                 bonus_chest: false,
                 structures_enabled: true,
                 data_packs: Some((
-                    staged.path().to_path_buf(),
+                    staged.path().to_path_buf().into(),
                     DataPackSettings {
                         enabled: vec!["vanilla".into(), "file/structures".into()],
                         disabled: vec![],
@@ -6318,7 +6318,7 @@ mod tests {
                         bonus_chest: false,
                         structures_enabled: true,
                         data_packs: Some((
-                            comparison_world,
+                            comparison_world.into(),
                             DataPackSettings {
                                 enabled: vec!["vanilla".into(), "file/structures".into()],
                                 disabled: vec![],
@@ -7798,7 +7798,7 @@ mod tests {
                     seed: 42,
                     bonus_chest: true,
                     structures_enabled: false,
-                    data_packs: Some((bonus_world, packs.clone())),
+                    data_packs: Some((bonus_world.into(), packs.clone())),
                 })?;
                 let mut inputs = prepared.into_new_world_inputs(
                     native_session::respawn::RespawnBorder {
@@ -7971,7 +7971,7 @@ mod tests {
             bonus_chest: true,
             structures_enabled: false,
             data_packs: Some((
-                world.clone(),
+                world.clone().into(),
                 DataPackSettings {
                     enabled: vec!["vanilla".into(), "file/compact".into()],
                     disabled: vec![],

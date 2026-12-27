@@ -1078,6 +1078,33 @@ impl State {
         }
     }
 
+    /// Freeze the committed create-screen choices before starting a worker.
+    fn freeze_initial_world(&self) -> Result<crate::world_creation::FrozenWorldCreation> {
+        anyhow::ensure!(
+            self.screen == Screen::CreateWorld
+                && self.creation_pack_load.is_none()
+                && self.pack_draft.is_none()
+                && self.asset_load.is_none(),
+            "world creation settings are not ready"
+        );
+        let frozen = match &self.creation_packs {
+            Some(packs) => packs.freeze(&self.creation, self.minecraft_dir.clone()),
+            None => self.creation.freeze(self.minecraft_dir.clone(), None),
+        };
+        frozen.validate()?;
+        Ok(frozen)
+    }
+
+    fn start_initial_world(
+        &self,
+        options: crate::generation_pipeline::InitialWorldOptions,
+    ) -> Result<crate::generation_pipeline::InitialWorldPipeline> {
+        crate::generation_pipeline::InitialWorldPipeline::start(
+            self.freeze_initial_world()?,
+            options,
+        )
+    }
+
     fn cancel_creation_pack_selection(&mut self) {
         self.creation_pack_load = None;
         self.pack_draft = None;
@@ -8757,6 +8784,71 @@ public class GuiScaleOracle {
     }
 
     #[test]
+    fn frozen_creation_retains_selected_snapshot_after_the_screen_is_closed() {
+        use native_resources::{
+            datapack_snapshot::DataPackSnapshot, datapacks::DataPackSettings, packs::ResourceId,
+            world_presets::WorldPresets,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let pack = temp.path().join("chosen");
+        std::fs::create_dir(&pack).unwrap();
+        std::fs::write(pack.join("pack.mcmeta"), b"metadata").unwrap();
+        let disabled = temp.path().join("disabled.zip");
+        std::fs::write(&disabled, b"disabled pack").unwrap();
+        let snapshot = Arc::new(DataPackSnapshot::capture_paths(&[pack, disabled]).unwrap());
+        let copied = snapshot.pack_path(std::ffi::OsStr::new("chosen")).unwrap();
+        let copied_disabled = snapshot
+            .pack_path(std::ffi::OsStr::new("disabled.zip"))
+            .unwrap();
+        let weak = Arc::downgrade(&snapshot);
+        let normal = ResourceId::parse("minecraft:normal").unwrap();
+        let selection = DataPackSettings {
+            enabled: vec!["vanilla".into(), "file/chosen".into()],
+            disabled: vec!["file/disabled.zip".into()],
+            enabled_features: vec!["minecraft:vanilla".into()],
+        };
+        let mut state = State::new(temp.path().to_path_buf(), Vec::new());
+        state.asset_load = None;
+        state.screen = Screen::CreateWorld;
+        state.creation.seed = crate::chat_input::ChatInput::field("42");
+        state.creation_packs = Some(crate::creation_packs::CreationPacks {
+            snapshot,
+            selection: selection.clone(),
+            selected: vec![copied.clone()],
+            available: vec![copied_disabled],
+            presets: WorldPresets {
+                normal: vec![normal.clone()],
+                alternate: vec![normal],
+            },
+        });
+        let frozen = state.freeze_initial_world().unwrap();
+        assert_eq!(frozen.generation.seed, 42);
+        assert_eq!(frozen.level.packs, Some(selection.clone()));
+        match frozen.generation.data_packs.as_ref().unwrap() {
+            (crate::fresh_generation::DataPackSource::Snapshot(snapshot), actual) => {
+                assert!(Arc::ptr_eq(snapshot, &weak.upgrade().unwrap()));
+                assert_eq!(actual, &selection);
+            }
+            _ => panic!("create-screen snapshot was not retained"),
+        }
+        state.begin_creation_pack_selection();
+        state.screen = Screen::Packs;
+        assert!(state.freeze_initial_world().is_err());
+        state.cancel_creation_pack_selection();
+        state.clear_creation_packs();
+        assert!(copied.is_dir());
+        assert!(weak.upgrade().is_some());
+        drop(frozen);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (weak.upgrade().is_some() || copied.exists()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(weak.upgrade().is_none());
+        assert!(!copied.exists());
+    }
+
+    #[test]
     fn failed_or_cancelled_creation_pack_load_preserves_the_draft() {
         let tmp = tempfile::tempdir().unwrap();
         let mut state = State::new(tmp.path().to_path_buf(), Vec::new());
@@ -8855,6 +8947,334 @@ public class GuiScaleOracle {
             &previous,
             &state.creation_packs.as_ref().unwrap().snapshot
         ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and Java 25 JDK"]
+    fn selected_creation_packs_reach_the_staged_world_and_java() -> Result<()> {
+        use crate::generation_pipeline::{InitialWorldOptions, InitialWorldResult};
+        use crate::generation_staging::StagedWorld;
+        use native_persistence::world::{DimensionId, SavedWorldBorder, WorldReader};
+        use native_resources::packs::ResourceId;
+        use serde_json::{Value, json};
+        use std::process::Command;
+
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/region-test-temp");
+        std::fs::create_dir_all(&root)?;
+        let temp = tempfile::Builder::new()
+            .prefix("creation-packs-")
+            .tempdir_in(root)?;
+        let active = temp.path().join("active");
+        let disabled = temp.path().join("disabled");
+        let write = |root: &Path, path: &str, bytes: &[u8]| -> Result<()> {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().context("pack path has no parent")?)?;
+            std::fs::write(path, bytes)?;
+            Ok(())
+        };
+        let metadata = br#"{"pack":{"description":"test","min_format":121,"max_format":121}}"#;
+        write(&active, "pack.mcmeta", metadata)?;
+        write(&disabled, "pack.mcmeta", metadata)?;
+        write(
+            &active,
+            "data/example/marker/value.json",
+            br#"{"value":"captured"}"#,
+        )?;
+        write(
+            &disabled,
+            "data/example/marker/disabled.json",
+            br#"{"value":"disabled"}"#,
+        )?;
+        write(
+            &active,
+            "data/minecraft/tags/worldgen/world_preset/normal.json",
+            br#"{"values":["example:compact"]}"#,
+        )?;
+        let generator = json!({
+            "type":"minecraft:noise",
+            "biome_source":{"type":"minecraft:fixed","biome":"example:flat"},
+            "settings":{
+                "noise":{"min_y":0,"height":16},
+                "legacy_random_source":false,
+                "sea_level":8,
+                "default_block":"minecraft:stone",
+                "default_fluid":"minecraft:water",
+                "disable_mob_generation":true,
+                "spawn_target":[],
+                "material_rule":{"type":"minecraft:block","result_state":"minecraft:dirt"},
+                "noise_router":{
+                    "final_density":{"type":"minecraft:gradient","axis":"y", "from_coordinate":0,"to_coordinate":16,"from_value":1,"to_value":-1},
+                    "temperature":0,"vegetation":0,"continents":0,"erosion":0,
+                    "depth":0,"ridges":0,"chunk_surface_level":8
+                }
+            }
+        });
+        let preset = json!({"dimensions":{"minecraft:overworld":{
+            "type":"example:compact","generator":generator
+        }}});
+        write(
+            &active,
+            "data/example/worldgen/world_preset/compact.json",
+            &serde_json::to_vec(&preset)?,
+        )?;
+        write(
+            &active,
+            "data/example/dimension_type/compact.json",
+            br#"{"min_y":0,"height":16,"has_skylight":true,"has_ceiling":false,"ambient_light":0.0,"default_clock":"example:clock","timelines":["example:clock"]}"#,
+        )?;
+        write(&active, "data/example/world_clock/clock.json", b"{}")?;
+        write(
+            &active,
+            "data/example/timeline/clock.json",
+            br#"{"clock":"example:clock","period_ticks":20,"tracks":{}}"#,
+        )?;
+        write(
+            &active,
+            "data/example/worldgen/biome/flat.json",
+            br#"{"has_precipitation":true,"temperature":0.8,"downfall":0.4,"carvers":[],"features":[]}"#,
+        )?;
+
+        let mut state = State::new(temp.path().to_path_buf(), Vec::new());
+        state.asset_load = None;
+        state.minecraft_dir = game.clone();
+        state.begin_creation_pack_selection();
+        state.screen = Screen::Packs;
+        state.add_pack(active.clone());
+        state.add_pack(disabled.clone());
+        state.remove_selected_pack();
+        state.begin_creation_pack_load()?;
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while state.creation_pack_load.is_some() && Instant::now() < deadline {
+            state.poll_creation_pack_load();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        anyhow::ensure!(
+            state.creation_pack_load.is_none(),
+            "pack selection timed out"
+        );
+        anyhow::ensure!(state.error.is_none(), "{:?}", state.error);
+        assert_eq!(state.screen, Screen::CreateWorld);
+        let presets = state
+            .creation_presets()
+            .context("world presets missing")?
+            .clone();
+        let custom = ResourceId::parse("example:compact")?;
+        assert!(presets.normal.contains(&custom));
+        for _ in 0..presets.normal.len() {
+            if state.creation.preset == custom {
+                break;
+            }
+            state.creation.cycle_preset(&presets, false, false);
+        }
+        assert_eq!(state.creation.preset, custom);
+        state.creation.seed = crate::chat_input::ChatInput::field("42");
+        state.creation.generate_structures = false;
+        state.creation.game_rules.spawn_mobs = false;
+        state.creation.game_rules.random_tick_speed = 0;
+        state.creation.game_rules.respawn_radius = 0;
+        let snapshot = Arc::downgrade(&state.creation_packs.as_ref().unwrap().snapshot);
+        let mut pipeline = state.start_initial_world(InitialWorldOptions {
+            staging_parent: temp.path().to_path_buf(),
+            border: SavedWorldBorder::default(),
+            player_random_seed: 1234,
+            ceiling_spawn_height: None,
+            mesh_revision: 1,
+            biome_blend: 0,
+            last_played_ms: 123,
+            region_timestamp: 1,
+        })?;
+        state.clear_creation_packs();
+        drop(state);
+        write(
+            &active,
+            "data/example/marker/value.json",
+            br#"{"value":"changed"}"#,
+        )?;
+        assert!(snapshot.upgrade().is_some());
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let mut next_report = Instant::now() + Duration::from_secs(30);
+        let result = loop {
+            if let Some(result) = pipeline.poll() {
+                break result;
+            }
+            let now = Instant::now();
+            if now >= next_report {
+                eprintln!("creation pack pipeline: {:?}", pipeline.progress());
+                next_report = now + Duration::from_secs(30);
+            }
+            anyhow::ensure!(now < deadline, "initial world staging timed out");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let (generation, world) = match result {
+            InitialWorldResult::Ready {
+                generation, world, ..
+            } => (generation, world),
+            InitialWorldResult::Failed { error, .. } => return Err(error),
+            InitialWorldResult::Cancelled { .. } => anyhow::bail!("generation was cancelled"),
+        };
+        let retained = generation
+            .pack_snapshot
+            .as_ref()
+            .context("snapshot missing")?;
+        assert!(Arc::ptr_eq(retained, &snapshot.upgrade().unwrap()));
+        let StagedWorld::Regular(staged) = &world else {
+            anyhow::bail!("unexpected structured stage");
+        };
+        let world_path = staged.path();
+        assert_eq!(
+            std::fs::read(world_path.join("datapacks/active/data/example/marker/value.json"))?,
+            br#"{"value":"captured"}"#
+        );
+        assert!(world_path.join("datapacks/disabled/pack.mcmeta").is_file());
+        let reader = WorldReader::open(world_path, DimensionId::parse("overworld")?)?;
+        let settings = reader.data_pack_settings()?;
+        assert_eq!(settings.enabled, ["vanilla", "file/active"]);
+        assert_eq!(settings.disabled, ["file/disabled"]);
+        drop(reader);
+
+        let version = game.join("versions/26.3");
+        let manifest: Value = serde_json::from_slice(&std::fs::read(version.join("26.3.json"))?)?;
+        let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+        for library in manifest["libraries"]
+            .as_array()
+            .context("libraries missing")?
+        {
+            if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+                let path = game.join("libraries").join(path);
+                if path.is_file() {
+                    paths.push(path);
+                }
+            }
+        }
+        let classpath = std::env::join_paths(paths)?;
+        let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+            .or_else(|| std::env::var_os("JAVA_HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join("AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon"))
+            .join("bin");
+        let source = temp.path().join("CreationPackStageOracle.java");
+        std::fs::write(
+            &source,
+            include_str!("../tests/java/CreationPackStageOracle.java"),
+        )?;
+        let compiled = Command::new(java.join("javac.exe"))
+            .arg("-encoding")
+            .arg("UTF-8")
+            .arg("-cp")
+            .arg(&classpath)
+            .arg(&source)
+            .output()?;
+        anyhow::ensure!(
+            compiled.status.success(),
+            "Java compile failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let checked = Command::new(java.join("java.exe"))
+            .arg("-cp")
+            .arg(&classpath)
+            .arg("CreationPackStageOracle")
+            .arg(world_path)
+            .output()?;
+        anyhow::ensure!(
+            checked.status.success(),
+            "Java pack read failed: {}",
+            String::from_utf8_lossy(&checked.stderr)
+        );
+        assert!(String::from_utf8_lossy(&checked.stdout).contains("CREATION_PACK_STAGE_OK"));
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires the user's Minecraft Java Edition 26.3 installation"]
+    fn cancelled_initial_world_releases_its_selected_snapshot() -> Result<()> {
+        use crate::generation_pipeline::{InitialWorldOptions, InitialWorldResult};
+        use native_persistence::world::SavedWorldBorder;
+
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/region-test-temp");
+        std::fs::create_dir_all(&root)?;
+        let temp = tempfile::Builder::new()
+            .prefix("cancel-creation-packs-")
+            .tempdir_in(root)?;
+        let pack = temp.path().join("active");
+        std::fs::create_dir(&pack)?;
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            br#"{"pack":{"description":"test","min_format":121,"max_format":121}}"#,
+        )?;
+        let mut state = State::new(temp.path().to_path_buf(), Vec::new());
+        state.asset_load = None;
+        state.minecraft_dir = game;
+        state.begin_creation_pack_selection();
+        state.screen = Screen::Packs;
+        state.add_pack(pack.clone());
+        state.begin_creation_pack_load()?;
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while state.creation_pack_load.is_some() && Instant::now() < deadline {
+            state.poll_creation_pack_load();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        anyhow::ensure!(
+            state.creation_pack_load.is_none(),
+            "pack selection timed out"
+        );
+        anyhow::ensure!(state.error.is_none(), "{:?}", state.error);
+        state.creation.seed = crate::chat_input::ChatInput::field("42");
+        state.creation.generate_structures = false;
+        state.creation.game_rules.spawn_mobs = false;
+        let selected = &state.creation_packs.as_ref().unwrap().snapshot;
+        let weak = Arc::downgrade(selected);
+        let copied = selected.pack_path(std::ffi::OsStr::new("active")).unwrap();
+        let mut pipeline = state.start_initial_world(InitialWorldOptions {
+            staging_parent: temp.path().to_path_buf(),
+            border: SavedWorldBorder::default(),
+            player_random_seed: 1234,
+            ceiling_spawn_height: None,
+            mesh_revision: 1,
+            biome_blend: 0,
+            last_played_ms: 123,
+            region_timestamp: 1,
+        })?;
+        state.clear_creation_packs();
+        drop(state);
+        assert!(weak.upgrade().is_some());
+        let started = Instant::now();
+        pipeline.cancel();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            if let Some(result) = pipeline.poll() {
+                match result {
+                    InitialWorldResult::Cancelled { generation } => drop(generation),
+                    InitialWorldResult::Failed { error, .. } => return Err(error),
+                    InitialWorldResult::Ready { .. } => {
+                        anyhow::bail!("cancelled world became ready")
+                    }
+                }
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "cancelled generation did not stop"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(pipeline);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (weak.upgrade().is_some() || copied.exists()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(weak.upgrade().is_none());
+        assert!(!copied.exists());
+        assert!(pack.join("pack.mcmeta").is_file());
+        Ok(())
     }
 
     #[test]

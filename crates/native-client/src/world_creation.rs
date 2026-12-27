@@ -366,7 +366,7 @@ impl WorldCreationSettings {
             seed,
             bonus_chest: self.effective_bonus_chest(),
             structures_enabled: self.effective_generate_structures(),
-            data_packs,
+            data_packs: data_packs.map(|(path, settings)| (path.into(), settings)),
         };
         let session = InitialSessionSettings {
             seed,
@@ -384,6 +384,22 @@ impl WorldCreationSettings {
                 game_rules: self.game_rules,
             },
         }
+    }
+
+    /// Retain the selected immutable snapshot through generation and staging.
+    pub(crate) fn freeze_with_snapshot(
+        &self,
+        minecraft_dir: PathBuf,
+        snapshot: std::sync::Arc<native_resources::datapack_snapshot::DataPackSnapshot>,
+        selection: native_resources::datapacks::DataPackSettings,
+    ) -> FrozenWorldCreation {
+        let mut frozen = self.freeze(minecraft_dir, None);
+        frozen.level.packs = Some(selection.clone());
+        frozen.generation.data_packs = Some((
+            crate::fresh_generation::DataPackSource::Snapshot(snapshot),
+            selection,
+        ));
+        frozen
     }
 }
 

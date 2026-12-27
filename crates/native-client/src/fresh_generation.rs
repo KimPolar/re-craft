@@ -21,6 +21,18 @@ use serde_json::Value;
 
 pub(crate) mod existing;
 
+/// A pre-existing world's pack directory or a private create-screen snapshot.
+pub enum DataPackSource {
+    World(PathBuf),
+    Snapshot(Arc<native_resources::datapack_snapshot::DataPackSnapshot>),
+}
+
+impl From<PathBuf> for DataPackSource {
+    fn from(path: PathBuf) -> Self {
+        Self::World(path)
+    }
+}
+
 pub struct FreshGenerationSettings {
     pub minecraft_dir: PathBuf,
     pub preset: String,
@@ -29,7 +41,7 @@ pub struct FreshGenerationSettings {
     pub bonus_chest: bool,
     /// The ordinary fresh-generation batch does not yet support structures.
     pub structures_enabled: bool,
-    pub data_packs: Option<(PathBuf, DataPackSettings)>,
+    pub data_packs: Option<(DataPackSource, DataPackSettings)>,
 }
 
 pub(crate) type Classifier = Box<dyn FnMut(&Value) -> Result<CarverBlockState> + Send>;
@@ -898,9 +910,13 @@ fn open_resources(settings: &FreshGenerationSettings) -> Result<ResourceStack> {
         "initial bonus chest requires the overworld"
     );
     let mut resources = ResourceStack::open(&settings.minecraft_dir)?;
-    if let Some((world_dir, selection)) = &settings.data_packs {
-        let snapshot =
-            Arc::new(native_resources::datapack_snapshot::DataPackSnapshot::capture(world_dir)?);
+    if let Some((source, selection)) = &settings.data_packs {
+        let snapshot = match source {
+            DataPackSource::World(world_dir) => {
+                Arc::new(native_resources::datapack_snapshot::DataPackSnapshot::capture(world_dir)?)
+            }
+            DataPackSource::Snapshot(snapshot) => Arc::clone(snapshot),
+        };
         let warnings = resources.configure_snapshot_data(snapshot, selection)?;
         ensure!(
             warnings.is_empty(),
@@ -1319,7 +1335,7 @@ mod tests {
             bonus_chest: false,
             structures_enabled: true,
             data_packs: Some((
-                world,
+                world.into(),
                 DataPackSettings {
                     enabled: vec!["vanilla".into(), "file/overrides".into()],
                     disabled: vec![],
@@ -1468,7 +1484,7 @@ mod tests {
             bonus_chest: false,
             structures_enabled: false,
             data_packs: Some((
-                world.clone(),
+                world.clone().into(),
                 DataPackSettings {
                     enabled: vec!["vanilla".into(), "file/overrides".into()],
                     disabled: vec![],
@@ -1494,7 +1510,7 @@ mod tests {
             bonus_chest: true,
             structures_enabled: false,
             data_packs: Some((
-                world,
+                world.into(),
                 DataPackSettings {
                     enabled: vec!["vanilla".into(), "file/overrides".into()],
                     disabled: vec![],
@@ -1624,7 +1640,7 @@ mod tests {
             seed: 42,
             bonus_chest: false,
             structures_enabled,
-            data_packs: Some((world.clone(), selection.clone())),
+            data_packs: Some((world.clone().into(), selection.clone())),
         };
         let border = native_session::respawn::RespawnBorder {
             min_x: -100.0,

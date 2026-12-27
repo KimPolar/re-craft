@@ -23,6 +23,18 @@ pub(crate) struct CreationPacks {
 }
 
 impl CreationPacks {
+    pub fn freeze(
+        &self,
+        settings: &crate::world_creation::WorldCreationSettings,
+        minecraft_dir: PathBuf,
+    ) -> crate::world_creation::FrozenWorldCreation {
+        settings.freeze_with_snapshot(
+            minecraft_dir,
+            Arc::clone(&self.snapshot),
+            self.selection.clone(),
+        )
+    }
+
     /// Run on a worker: pack copying, JAR access and registry loading can be slow.
     pub fn prepare(
         minecraft_dir: &Path,
@@ -269,5 +281,106 @@ mod tests {
         .unwrap();
         assert_eq!(reopened.selection, imported.selection);
         assert_eq!(reopened.presets.normal, imported.presets.normal);
+    }
+
+    #[test]
+    #[ignore = "requires the user's Minecraft Java Edition 26.3 installation"]
+    fn frozen_selection_reuses_the_same_snapshot_for_both_generators() -> Result<()> {
+        use native_resources::packs::ResourceProvider;
+
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let temp = tempfile::tempdir()?;
+        let mut vanilla = ResourceStack::open(&game)?;
+        let original = vanilla
+            .read_data("data/minecraft/dimension_type/overworld.json")?
+            .context("vanilla overworld dimension is missing")?;
+        let mut dimension: serde_json::Value = serde_json::from_slice(&original)?;
+        let make_pack = |name: &str, ambient: f32| -> Result<PathBuf> {
+            let pack = temp.path().join(name);
+            let folder = pack.join("data/minecraft/dimension_type");
+            std::fs::create_dir_all(&folder)?;
+            std::fs::write(
+                pack.join("pack.mcmeta"),
+                br#"{"pack":{"description":"test","min_format":121,"max_format":121}}"#,
+            )?;
+            let mut data = dimension.clone();
+            data["ambient_light"] = serde_json::json!(ambient);
+            std::fs::write(folder.join("overworld.json"), serde_json::to_vec(&data)?)?;
+            Ok(pack)
+        };
+        let enabled = make_pack("enabled", 0.125)?;
+        let disabled = make_pack("disabled", 0.75)?;
+        let packs = CreationPacks::prepare(
+            &game,
+            std::slice::from_ref(&enabled),
+            std::slice::from_ref(&disabled),
+            &AtomicBool::new(false),
+        )?;
+        let expected = Arc::clone(&packs.snapshot);
+        let selection = packs.selection.clone();
+        let mut settings = crate::world_creation::WorldCreationSettings::new("Test".into());
+        settings.seed = crate::chat_input::ChatInput::field("42");
+        settings.generate_structures = false;
+        let ordinary = packs.freeze(&settings, game.clone());
+        settings.generate_structures = true;
+        let structured = packs.freeze(&settings, game.clone());
+        ordinary.validate()?;
+        structured.validate()?;
+        assert_eq!(ordinary.level.packs.as_ref(), Some(&selection));
+        assert_eq!(structured.level.packs.as_ref(), Some(&selection));
+        drop(packs);
+        std::fs::remove_dir_all(&enabled)?;
+        std::fs::remove_dir_all(&disabled)?;
+
+        let ordinary = crate::fresh_generation::prepare(ordinary.generation)?;
+        assert_eq!(ordinary.lighting.ambient_light, Some(0.125));
+        let (_, mut ordinary_resources, _, _) = ordinary.into_worker_inputs();
+        assert!(Arc::ptr_eq(
+            &expected,
+            &ordinary_resources.data_pack_snapshot().unwrap()
+        ));
+        let active: serde_json::Value = serde_json::from_slice(
+            &ordinary_resources
+                .read_data("data/minecraft/dimension_type/overworld.json")?
+                .context("active dimension is missing")?,
+        )?;
+        assert_eq!(active["ambient_light"], serde_json::json!(0.125));
+        let mut structured =
+            crate::fresh_generation::prepare_with_structures(structured.generation)?;
+        assert!(Arc::ptr_eq(
+            &expected,
+            structured.pack_snapshot.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &expected,
+            &structured.provider.data_pack_snapshot().unwrap()
+        ));
+        let active: serde_json::Value = serde_json::from_slice(
+            &structured
+                .provider
+                .read_data("data/minecraft/dimension_type/overworld.json")?
+                .context("active dimension is missing")?,
+        )?;
+        assert_eq!(active["ambient_light"], serde_json::json!(0.125));
+
+        // A modified private snapshot must not silently become generation input.
+        dimension["ambient_light"] = serde_json::json!(0.5);
+        std::fs::write(
+            expected
+                .pack_path(std::ffi::OsStr::new("enabled"))
+                .unwrap()
+                .join("data/minecraft/dimension_type/overworld.json"),
+            serde_json::to_vec(&dimension)?,
+        )?;
+        let mut settings = crate::world_creation::WorldCreationSettings::new("Test".into());
+        settings.generate_structures = false;
+        let altered = settings.freeze_with_snapshot(game, Arc::clone(&expected), selection);
+        let error = crate::fresh_generation::prepare(altered.generation)
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("snapshot changed"));
+        Ok(())
     }
 }

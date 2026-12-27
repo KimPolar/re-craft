@@ -40,6 +40,14 @@ impl DeferredLightId {
     }
 }
 
+impl PartialEq for DeferredLightId {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owner, &other.owner) && self.sequence == other.sequence
+    }
+}
+
+impl Eq for DeferredLightId {}
+
 /// The current chunk inputs needed by an initialization post-update task.
 pub struct DeferredLightInitialization {
     pub position: ChunkPos,
@@ -59,6 +67,7 @@ pub struct LightCheckInputs<'a> {
 /// One task already delivered by the chunk task dispatcher, in its actual
 /// execution order. A pre-update task may contain several section operations
 /// because Java's initialization runnable registers all of its sections.
+#[derive(Clone, Eq, PartialEq)]
 pub enum LightQueueTask {
     /// One section operation delivered as one pre-update task.
     PreEvent(QueuedLightEvent),

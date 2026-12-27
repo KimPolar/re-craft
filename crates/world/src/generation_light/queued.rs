@@ -45,7 +45,7 @@ impl StoredLightLayer {
 /// Events are applied in their supplied order before one engine drain. Saved
 /// bytes represent independent, byte-backed Java `DataLayer` instances. A
 /// `None` layer clears a pending queue entry, not an allocated visible layer.
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum QueuedLightEvent {
     Queue {
         channel: LightChannel,

@@ -88,7 +88,7 @@ fn bind_fixture_at(
     let tracker = QueuedSectionLightTracker::fresh(true, has_sky, []).unwrap();
     let mut executor = HolderLightExecutor::attach(&holders, &mut dispatchers, tracker)?;
     let mut worker = start(&fixture, &holders)?;
-    worker.bind_saved_light(&holders, &fixture.session, &dispatchers, &mut executor)?;
+    worker.bind_saved_light(&holders, &fixture.session, &mut dispatchers, &mut executor)?;
     let task = request_empty(&mut holders, &mut dispatchers, position)?;
     Ok(LightFixture {
         fixture,
@@ -1128,6 +1128,226 @@ fn settle_saved_chunk_light(mut test: LightFixture) -> Result<LightFixture> {
         16,
     )?;
     Ok(test)
+}
+
+fn assert_saved_light_routing(test: &LightFixture, trusted: bool) {
+    assert_eq!(
+        test.worker
+            .validate_saved_light_routing(
+                &test.holders,
+                &test.fixture.session,
+                &test.dispatchers,
+                &test.executor,
+            )
+            .is_ok(),
+        trusted,
+    );
+}
+
+#[test]
+fn saved_light_routing_tracks_completed_reader_tasks() -> Result<()> {
+    let test = settled_saved_chunk_light_for_test()?;
+    assert_saved_light_routing(&test, true);
+    assert!(
+        test.executor
+            .validate_saved_light_routing(&test.holders, &test.dispatchers, &Arc::new(()))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn saved_light_routing_compares_deferred_reader_identity() -> Result<()> {
+    let reader = Arc::new(());
+    let same = LightQueueTask::PreLightChunk {
+        request: DeferredLightId::new(Arc::clone(&reader), 7),
+    };
+    let copy = LightQueueTask::PreLightChunk {
+        request: DeferredLightId::new(reader, 7),
+    };
+    let other = LightQueueTask::PreLightChunk {
+        request: DeferredLightId::new(Arc::new(()), 7),
+    };
+    assert!(same == copy);
+    assert!(same != other);
+    Ok(())
+}
+
+#[test]
+fn saved_light_routing_rejects_external_submission_after_it_settles() -> Result<()> {
+    let mut test = settled_saved_chunk_light_for_test()?;
+    assert_saved_light_routing(&test, true);
+    test.dispatchers.submit_light_fixed(
+        &test.holders,
+        CENTER,
+        0,
+        LightQueueTask::PreEvent(QueuedLightEvent::Queue {
+            channel: LightChannel::Block,
+            position: CENTER,
+            section_y: 0,
+            bytes: Some(Arc::new([0x6a; 2048])),
+        }),
+    )?;
+    assert_saved_light_routing(&test, false);
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected external light callback")
+    };
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            tasks, schedule, ..
+        } = step
+        {
+            for task in tasks {
+                test.worker.run_saved_light_task_mut(
+                    &mut test.holders,
+                    &mut test.fixture.session,
+                    &mut test.dispatchers,
+                    &mut test.executor,
+                    task,
+                    &mut complete,
+                )?;
+            }
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    test.worker.run_saved_light_update_mut(
+        &mut test.holders,
+        &mut test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    assert_saved_light_routing(&test, false);
+    let capture = test.executor.capture_saved_chunk_light(
+        &test.holders,
+        &test.dispatchers,
+        CENTER,
+        LightBounds::new(0, 32).unwrap(),
+    )?;
+    test.executor.with_saved_chunk_light(
+        &test.holders,
+        &test.dispatchers,
+        &capture,
+        |capture| {
+            let section = capture
+                .sections()
+                .iter()
+                .find(|section| section.y == 0)
+                .context("captured section missing")?;
+            assert_eq!(section.block.as_ref().map(|bytes| bytes[0]), Some(0x6a));
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn saved_light_routing_rejects_a_replaced_dispatched_task() -> Result<()> {
+    let mut test = completed_initialization_for_chunk_light(false, true)?;
+    let watch = begin_saved_chunk_light_for_test(&mut test)?;
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        16,
+    )?;
+    let mut tasks = Vec::new();
+    while let Some(step) = test.dispatchers.step_light(&test.holders)? {
+        if let ChunkDispatchStep::Dispatched {
+            tasks: dispatched,
+            schedule,
+            ..
+        } = step
+        {
+            tasks.extend(dispatched);
+            test.dispatchers.finish_light_scheduling(schedule)?;
+        }
+    }
+    assert_saved_light_routing(&test, true);
+    let replaced = tasks
+        .iter_mut()
+        .find(|task| matches!(task.task, LightQueueTask::PreLightChunk { .. }))
+        .context("chunk pre task missing")?;
+    replaced.task = LightQueueTask::PreUpdate(Vec::new());
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
+        anyhow::bail!("unexpected external light callback")
+    };
+    for task in tasks {
+        test.worker.run_saved_light_task_mut(
+            &mut test.holders,
+            &mut test.fixture.session,
+            &mut test.dispatchers,
+            &mut test.executor,
+            task,
+            &mut complete,
+        )?;
+    }
+    test.worker.run_saved_light_update_mut(
+        &mut test.holders,
+        &mut test.fixture.session,
+        &test.dispatchers,
+        &mut test.executor,
+        &mut complete,
+    )?;
+    assert_eq!(watch.state(), GenerationStepState::Success);
+    assert_saved_light_routing(&test, false);
+    Ok(())
+}
+
+#[test]
+fn saved_light_routing_rejects_direct_execution_of_a_reader_task() -> Result<()> {
+    let mut test = completed_initialization_for_chunk_light(false, true)?;
+    let _watch = begin_saved_chunk_light_for_test(&mut test)?;
+    test.worker.service_with_light(
+        &mut test.holders,
+        &test.fixture.session,
+        &mut test.dispatchers,
+        &mut test.executor,
+        16,
+    )?;
+    let task = loop {
+        match test.dispatchers.step_light(&test.holders)? {
+            Some(ChunkDispatchStep::Dispatched {
+                mut tasks,
+                schedule,
+                ..
+            }) => {
+                test.dispatchers.finish_light_scheduling(schedule)?;
+                break tasks.remove(0);
+            }
+            Some(_) => {}
+            None => anyhow::bail!("saved light task was not dispatched"),
+        }
+    };
+    assert_saved_light_routing(&test, true);
+    let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| Ok(());
+    test.executor.run_task(
+        &mut test.holders,
+        &mut test.dispatchers,
+        task,
+        &mut complete,
+    )?;
+    assert_saved_light_routing(&test, false);
+    Ok(())
+}
+
+#[test]
+fn saved_light_routing_rejects_direct_engine_updates_and_coverage() -> Result<()> {
+    for update in [false, true] {
+        let mut test = settled_saved_chunk_light_for_test()?;
+        assert_saved_light_routing(&test, true);
+        if update {
+            let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| Ok(());
+            test.executor
+                .run_update(&mut test.holders, &test.dispatchers, &mut complete)?;
+        } else {
+            test.executor
+                .cover_chunk_halo(&test.holders, &test.dispatchers, CENTER)?;
+        }
+        assert_saved_light_routing(&test, false);
+    }
+    Ok(())
 }
 
 /// Feed the observed saved arrays back as the next fixture until loading and
@@ -3404,7 +3624,7 @@ fn saved_reader_rejects_wrong_engine_or_changed_dimension_light() -> Result<()> 
             .bind_saved_light(
                 &test.holders,
                 &test.fixture.session,
-                &test.dispatchers,
+                &mut test.dispatchers,
                 &mut test.executor,
             )
             .is_err()
@@ -3466,7 +3686,7 @@ fn saved_reader_cannot_bind_after_terrain_was_attached() -> Result<()> {
     let mut worker = start(&fixture, &holders)?;
     assert!(
         worker
-            .bind_saved_light(&holders, &fixture.session, &dispatchers, &mut executor,)
+            .bind_saved_light(&holders, &fixture.session, &mut dispatchers, &mut executor,)
             .is_err()
     );
     assert_eq!(worker.service(&mut holders, &fixture.session, 8)?, 0);
@@ -3493,7 +3713,7 @@ fn saved_reader_rejects_an_engine_with_prior_light_history() -> Result<()> {
     let mut worker = start(&fixture, &holders)?;
     assert!(
         worker
-            .bind_saved_light(&holders, &fixture.session, &dispatchers, &mut executor)
+            .bind_saved_light(&holders, &fixture.session, &mut dispatchers, &mut executor)
             .is_err()
     );
     assert_eq!(worker.service(&mut holders, &fixture.session, 8)?, 0);
@@ -3715,7 +3935,7 @@ fn light_patch_captured_before_saved_reader_binding_is_rejected() -> Result<()> 
         )
         .context("prepare unbound light patch")?;
     let mut worker = start(&fixture, &holders)?;
-    worker.bind_saved_light(&holders, &fixture.session, &dispatchers, &mut executor)?;
+    worker.bind_saved_light(&holders, &fixture.session, &mut dispatchers, &mut executor)?;
     assert!(
         executor
             .apply_world_patch(&holders, &dispatchers, patch, &mut world)

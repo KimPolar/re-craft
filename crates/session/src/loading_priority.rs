@@ -17,6 +17,7 @@ use native_world::{
     },
     loaded::World,
 };
+use std::collections::HashMap;
 
 #[derive(Clone)]
 enum PriorityHandle {
@@ -70,6 +71,20 @@ pub struct HolderTaskDispatchers<T> {
     light: ChunkTaskDispatcher<LightQueueTask, PriorityHandle>,
     light_executor: Option<Arc<()>>,
     light_tasks_submitted: bool,
+    saved_light_routing: Option<SavedLightRouting>,
+}
+
+struct SavedLightRouting {
+    reader: Arc<()>,
+    trusted: bool,
+    dispatched: HashMap<LightTaskReceipt, LightQueueTask>,
+}
+
+impl SavedLightRouting {
+    fn invalidate(&mut self) {
+        self.trusted = false;
+        self.dispatched.clear();
+    }
 }
 
 impl<T> HolderTaskDispatchers<T> {
@@ -94,6 +109,7 @@ impl<T> HolderTaskDispatchers<T> {
             light: ChunkTaskDispatcher::new(count),
             light_executor: None,
             light_tasks_submitted: false,
+            saved_light_routing: None,
         })
     }
 
@@ -143,6 +159,9 @@ impl<T> HolderTaskDispatchers<T> {
             task,
         )?;
         self.light_tasks_submitted = true;
+        if let Some(routing) = &mut self.saved_light_routing {
+            routing.invalidate();
+        }
         Ok(())
     }
 
@@ -158,6 +177,56 @@ impl<T> HolderTaskDispatchers<T> {
         self.light
             .submit(position, ChunkTaskPriority::Fixed(priority), task)?;
         self.light_tasks_submitted = true;
+        if let Some(routing) = &mut self.saved_light_routing {
+            routing.invalidate();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn submit_saved_light(
+        &mut self,
+        holders: &LoadingHolders,
+        reader: &Arc<()>,
+        position: ChunkPos,
+        task: LightQueueTask,
+    ) -> Result<()> {
+        self.validate_saved_light_submission(holders, reader)?;
+        self.light.submit(
+            position,
+            ChunkTaskPriority::Supplied(PriorityHandle::Visible(position)),
+            task,
+        )?;
+        self.light_tasks_submitted = true;
+        Ok(())
+    }
+
+    pub(crate) fn submit_saved_light_fixed(
+        &mut self,
+        holders: &LoadingHolders,
+        reader: &Arc<()>,
+        position: ChunkPos,
+        priority: usize,
+        task: LightQueueTask,
+    ) -> Result<()> {
+        self.validate_saved_light_submission(holders, reader)?;
+        self.light
+            .submit(position, ChunkTaskPriority::Fixed(priority), task)?;
+        self.light_tasks_submitted = true;
+        Ok(())
+    }
+
+    fn validate_saved_light_submission(
+        &self,
+        holders: &LoadingHolders,
+        reader: &Arc<()>,
+    ) -> Result<()> {
+        self.validate(holders)?;
+        ensure!(
+            self.saved_light_routing
+                .as_ref()
+                .is_some_and(|routing| Arc::ptr_eq(&routing.reader, reader)),
+            "saved light submission belongs to another reader"
+        );
         Ok(())
     }
 
@@ -176,9 +245,26 @@ impl<T> HolderTaskDispatchers<T> {
         holders: &LoadingHolders,
     ) -> Result<Option<ChunkDispatchStep<LightQueueTask>>> {
         self.validate(holders)?;
-        Ok(self.light.step(&mut PriorityView {
+        let step = self.light.step(&mut PriorityView {
             visible: &holders.visible_holders,
-        })?)
+        })?;
+        if let (Some(routing), Some(ChunkDispatchStep::Dispatched { tasks, .. })) =
+            (&mut self.saved_light_routing, &step)
+        {
+            if routing.trusted {
+                for task in tasks {
+                    if routing
+                        .dispatched
+                        .insert(task.receipt, task.task.clone())
+                        .is_some()
+                    {
+                        routing.invalidate();
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(step)
     }
 
     pub fn finish_generation_scheduling(&mut self, receipt: LightScheduleReceipt) -> Result<()> {
@@ -216,6 +302,7 @@ pub struct HolderLightExecutor {
     queue: ThreadedSectionLightQueue,
     failed: bool,
     saved_reader: Option<BoundSavedLightReader>,
+    saved_light_routing_trusted: bool,
 }
 
 #[derive(Clone)]
@@ -488,13 +575,14 @@ impl HolderLightExecutor {
             queue: ThreadedSectionLightQueue::new(tracker),
             failed: false,
             saved_reader: None,
+            saved_light_routing_trusted: true,
         })
     }
 
     pub(crate) fn bind_saved_reader<T>(
         &mut self,
         holders: &LoadingHolders,
-        dispatchers: &HolderTaskDispatchers<T>,
+        dispatchers: &mut HolderTaskDispatchers<T>,
         has_sky: bool,
         stamp: &WorldReadStamp,
     ) -> Result<Arc<()>> {
@@ -514,7 +602,35 @@ impl HolderLightExecutor {
             identity: Arc::clone(&identity),
             stamp: stamp.clone(),
         });
+        dispatchers.saved_light_routing = Some(SavedLightRouting {
+            reader: Arc::clone(&identity),
+            trusted: true,
+            dispatched: HashMap::new(),
+        });
         Ok(identity)
+    }
+
+    /// Check only the provenance of work routed through this bound reader.
+    /// This does not prove that all required session events were submitted,
+    /// that work has settled, or that a changed chunk is safe to save.
+    pub(crate) fn validate_saved_light_routing<T>(
+        &self,
+        holders: &LoadingHolders,
+        dispatchers: &HolderTaskDispatchers<T>,
+        reader: &Arc<()>,
+    ) -> Result<()> {
+        self.validate_saved_reader(holders, dispatchers, reader)?;
+        ensure!(
+            self.saved_light_routing_trusted
+                && dispatchers
+                    .saved_light_routing
+                    .as_ref()
+                    .is_some_and(|routing| {
+                        routing.trusted && Arc::ptr_eq(&routing.reader, reader)
+                    }),
+            "saved light task routing is incomplete or was modified"
+        );
+        Ok(())
     }
 
     pub(crate) fn validate_saved_reader<T>(
@@ -746,6 +862,22 @@ impl HolderLightExecutor {
         position: ChunkPos,
     ) -> Result<()> {
         self.validate(holders, dispatchers)?;
+        if self.saved_reader.is_some() {
+            self.saved_light_routing_trusted = false;
+        }
+        self.queue
+            .cover_chunk_halo(position)
+            .context("cannot extend light engine coverage")
+    }
+
+    pub(crate) fn cover_saved_chunk_halo<T>(
+        &mut self,
+        holders: &LoadingHolders,
+        dispatchers: &HolderTaskDispatchers<T>,
+        reader: &Arc<()>,
+        position: ChunkPos,
+    ) -> Result<()> {
+        self.validate_saved_reader(holders, dispatchers, reader)?;
         self.queue
             .cover_chunk_halo(position)
             .context("cannot extend light engine coverage")
@@ -779,8 +911,47 @@ impl HolderLightExecutor {
         task: DispatchedLightTask,
         hooks: &mut H,
     ) -> Result<()> {
+        self.run_task_inner(holders, dispatchers, task, hooks, None)
+    }
+
+    pub(crate) fn run_saved_task_with_hooks<T, H: HolderLightHooks>(
+        &mut self,
+        holders: &mut LoadingHolders,
+        dispatchers: &mut HolderTaskDispatchers<T>,
+        reader: &Arc<()>,
+        task: DispatchedLightTask,
+        hooks: &mut H,
+    ) -> Result<()> {
+        self.run_task_inner(holders, dispatchers, task, hooks, Some(reader))
+    }
+
+    fn run_task_inner<T, H: HolderLightHooks>(
+        &mut self,
+        holders: &mut LoadingHolders,
+        dispatchers: &mut HolderTaskDispatchers<T>,
+        task: DispatchedLightTask,
+        hooks: &mut H,
+        reader: Option<&Arc<()>>,
+    ) -> Result<()> {
         self.validate(holders, dispatchers)?;
+        if let Some(reader) = reader {
+            self.validate_saved_reader(holders, dispatchers, reader)?;
+        } else if self.saved_reader.is_some() {
+            self.saved_light_routing_trusted = false;
+        }
         dispatchers.light.validate_task_receipt(task.receipt)?;
+        if let Some(routing) = &mut dispatchers.saved_light_routing {
+            if routing.trusted {
+                let same_reader = reader.is_some_and(|reader| Arc::ptr_eq(&routing.reader, reader));
+                let same_task = routing
+                    .dispatched
+                    .remove(&task.receipt)
+                    .is_some_and(|expected| expected == task.task);
+                if !same_reader || !same_task {
+                    routing.invalidate();
+                }
+            }
+        }
         self.failed = true;
         let mut guard = LightUpdateGuard {
             holders,
@@ -829,7 +1000,32 @@ impl HolderLightExecutor {
         dispatchers: &HolderTaskDispatchers<T>,
         hooks: &mut H,
     ) -> Result<usize> {
+        self.run_update_inner(holders, dispatchers, hooks, None)
+    }
+
+    pub(crate) fn run_saved_update_with_hooks<T, H: HolderLightHooks>(
+        &mut self,
+        holders: &mut LoadingHolders,
+        dispatchers: &HolderTaskDispatchers<T>,
+        reader: &Arc<()>,
+        hooks: &mut H,
+    ) -> Result<usize> {
+        self.run_update_inner(holders, dispatchers, hooks, Some(reader))
+    }
+
+    fn run_update_inner<T, H: HolderLightHooks>(
+        &mut self,
+        holders: &mut LoadingHolders,
+        dispatchers: &HolderTaskDispatchers<T>,
+        hooks: &mut H,
+        reader: Option<&Arc<()>>,
+    ) -> Result<usize> {
         self.validate(holders, dispatchers)?;
+        if let Some(reader) = reader {
+            self.validate_saved_reader(holders, dispatchers, reader)?;
+        } else if self.saved_reader.is_some() {
+            self.saved_light_routing_trusted = false;
+        }
         self.failed = true;
         let mut guard = LightUpdateGuard {
             holders,

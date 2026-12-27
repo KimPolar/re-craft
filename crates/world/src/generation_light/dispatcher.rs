@@ -98,7 +98,7 @@ impl std::error::Error for LightDispatchError {}
 
 /// A completion for a single scheduled worker runnable. Once all runnables are
 /// scheduled and completed, the dispatcher schedules its next poll.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct LightTaskReceipt {
     owner: u64,
     batch: u64,

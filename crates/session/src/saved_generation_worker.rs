@@ -361,7 +361,7 @@ impl SavedGenerationWorker {
         &mut self,
         holders: &LoadingHolders,
         session: &LoadedSession,
-        dispatchers: &HolderTaskDispatchers<T>,
+        dispatchers: &mut HolderTaskDispatchers<T>,
         executor: &mut HolderLightExecutor,
     ) -> Result<()> {
         self.validate(holders, session)?;
@@ -385,6 +385,24 @@ impl SavedGenerationWorker {
             published: None,
         });
         Ok(())
+    }
+
+    /// Check that saved-light work was submitted and executed through this
+    /// reader without altered dispatched tasks. This does not establish that
+    /// every required session event was supplied or authorize a world save.
+    pub fn validate_saved_light_routing<T>(
+        &self,
+        holders: &LoadingHolders,
+        session: &LoadedSession,
+        dispatchers: &HolderTaskDispatchers<T>,
+        executor: &HolderLightExecutor,
+    ) -> Result<()> {
+        self.validate(holders, session)?;
+        let light = self
+            .light
+            .as_ref()
+            .context("saved light reader is not bound")?;
+        executor.validate_saved_light_routing(holders, dispatchers, &light.identity)
     }
 
     /// Inspect a parsed disk result before it is attached to the session.
@@ -869,6 +887,7 @@ impl SavedGenerationWorker {
         F: for<'a> FnMut(&mut LoadingHolders, u64, LightQueueView<'a>) -> Result<()>,
     {
         self.validate_saved_light_execution(holders, session, dispatchers, executor)?;
+        let reader = Arc::clone(&self.light.as_ref().expect("light is bound").identity);
         let result = {
             let mut hooks = SavedLightHooks {
                 worker: self,
@@ -877,7 +896,7 @@ impl SavedGenerationWorker {
                 source_positions: Vec::new(),
                 propagation: None,
             };
-            executor.run_task_with_hooks(holders, dispatchers, task, &mut hooks)
+            executor.run_saved_task_with_hooks(holders, dispatchers, &reader, task, &mut hooks)
         };
         if result.is_err() && (executor.pending_tasks().is_none() || !self.stamp.is_current()) {
             self.invalidate_light(holders, executor);
@@ -899,6 +918,7 @@ impl SavedGenerationWorker {
         F: for<'a> FnMut(&mut LoadingHolders, u64, LightQueueView<'a>) -> Result<()>,
     {
         self.validate_saved_light_execution(holders, session, dispatchers, executor)?;
+        let reader = Arc::clone(&self.light.as_ref().expect("light is bound").identity);
         let result = {
             let mut hooks = SavedLightHooks {
                 worker: self,
@@ -907,7 +927,7 @@ impl SavedGenerationWorker {
                 source_positions: Vec::new(),
                 propagation: None,
             };
-            executor.run_update_with_hooks(holders, dispatchers, &mut hooks)
+            executor.run_saved_update_with_hooks(holders, dispatchers, &reader, &mut hooks)
         };
         if result.is_err() && (executor.pending_tasks().is_none() || !self.stamp.is_current()) {
             self.invalidate_light(holders, executor);
@@ -930,6 +950,7 @@ impl SavedGenerationWorker {
         F: for<'a> FnMut(&mut LoadingHolders, u64, LightQueueView<'a>) -> Result<()>,
     {
         self.validate_saved_light_execution(holders, session, dispatchers, executor)?;
+        let reader = Arc::clone(&self.light.as_ref().expect("light is bound").identity);
         let result = {
             let mut hooks = SavedLightHooks {
                 worker: self,
@@ -938,7 +959,7 @@ impl SavedGenerationWorker {
                 source_positions: Vec::new(),
                 propagation: None,
             };
-            executor.run_task_with_hooks(holders, dispatchers, task, &mut hooks)
+            executor.run_saved_task_with_hooks(holders, dispatchers, &reader, task, &mut hooks)
         };
         if result.is_err() && (executor.pending_tasks().is_none() || !self.stamp.is_current()) {
             self.invalidate_light(holders, executor);
@@ -960,6 +981,7 @@ impl SavedGenerationWorker {
         F: for<'a> FnMut(&mut LoadingHolders, u64, LightQueueView<'a>) -> Result<()>,
     {
         self.validate_saved_light_execution(holders, session, dispatchers, executor)?;
+        let reader = Arc::clone(&self.light.as_ref().expect("light is bound").identity);
         let result = {
             let mut hooks = SavedLightHooks {
                 worker: self,
@@ -968,7 +990,7 @@ impl SavedGenerationWorker {
                 source_positions: Vec::new(),
                 propagation: None,
             };
-            executor.run_update_with_hooks(holders, dispatchers, &mut hooks)
+            executor.run_saved_update_with_hooks(holders, dispatchers, &reader, &mut hooks)
         };
         if result.is_err() && (executor.pending_tasks().is_none() || !self.stamp.is_current()) {
             self.invalidate_light(holders, executor);
@@ -1072,8 +1094,14 @@ impl SavedGenerationWorker {
                 return Err(error);
             }
         };
-        let result =
-            dispatchers.submit_light_fixed(holders, position, 0, LightQueueTask::PreUpdate(events));
+        let reader = Arc::clone(&self.light.as_ref().expect("light was validated").identity);
+        let result = dispatchers.submit_saved_light_fixed(
+            holders,
+            &reader,
+            position,
+            0,
+            LightQueueTask::PreUpdate(events),
+        );
         if let Err(error) = result {
             self.invalidate_light(holders, executor);
             return Err(error);
@@ -1197,6 +1225,7 @@ impl SavedGenerationWorker {
                 break;
             };
             let result = (|| -> Result<bool> {
+                let reader = Arc::clone(&self.light.as_ref().expect("light is bound").identity);
                 let pending = self
                     .pending
                     .get_mut(&id)
@@ -1229,14 +1258,15 @@ impl SavedGenerationWorker {
                         )? {
                             return Ok(false);
                         }
-                        executor.cover_chunk_halo(holders, dispatchers, position)?;
+                        executor.cover_saved_chunk_halo(holders, dispatchers, &reader, position)?;
                         let events = source
                             .light_events
                             .take()
                             .context("saved light events are missing")?;
                         for event in events {
-                            dispatchers.submit_light_fixed(
+                            dispatchers.submit_saved_light_fixed(
                                 holders,
+                                &reader,
                                 position,
                                 0,
                                 LightQueueTask::PreEvent(event),
@@ -1262,18 +1292,18 @@ impl SavedGenerationWorker {
                             &self.dimension,
                             &initialization.input,
                         )?;
-                        let owner =
-                            Arc::clone(&self.light.as_ref().expect("light is bound").identity);
-                        let request = DeferredLightId::new(owner, id);
-                        dispatchers.submit_light(
+                        let request = DeferredLightId::new(Arc::clone(&reader), id);
+                        dispatchers.submit_saved_light(
                             holders,
+                            &reader,
                             position,
                             LightQueueTask::PreInitialize {
                                 request: request.clone(),
                             },
                         )?;
-                        dispatchers.submit_light(
+                        dispatchers.submit_saved_light(
                             holders,
+                            &reader,
                             position,
                             LightQueueTask::PostInitializeDeferred { request },
                         )?;
@@ -1287,18 +1317,18 @@ impl SavedGenerationWorker {
                             &self.dimension,
                             &light.input,
                         )?;
-                        let owner =
-                            Arc::clone(&self.light.as_ref().expect("light is bound").identity);
-                        let request = DeferredLightId::new(owner, id);
-                        dispatchers.submit_light(
+                        let request = DeferredLightId::new(Arc::clone(&reader), id);
+                        dispatchers.submit_saved_light(
                             holders,
+                            &reader,
                             position,
                             LightQueueTask::PreLightChunk {
                                 request: request.clone(),
                             },
                         )?;
-                        dispatchers.submit_light(
+                        dispatchers.submit_saved_light(
                             holders,
+                            &reader,
                             position,
                             LightQueueTask::PostLightChunk { request },
                         )?;

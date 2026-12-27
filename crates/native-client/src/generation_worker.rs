@@ -7727,7 +7727,7 @@ mod tests {
         let timeline = json!({"clock":"example:creatures","period_ticks":20,"time_markers":{"example:wake":7},"tracks":{
             "minecraft:visual/moon_phase":{"modifier":"override","keyframes":[{"ticks":0,"value":"full_moon"},{"ticks":10,"value":"new_moon"}]},
             "minecraft:gameplay/creature_world_gen_spawn_probability":{
-                "modifier":"override","keyframes":[{"ticks":0,"value":0.75},{"ticks":10,"value":0.0}]
+                "modifier":"override","keyframes":[{"ticks":0,"value":0.0},{"ticks":10,"value":0.75}]
             },
             "minecraft:gameplay/fast_lava":{"modifier":"xor","keyframes":[{"ticks":0,"value":false},{"ticks":2,"value":true}]},
             "minecraft:gameplay/water_evaporates":{"modifier":"xor","keyframes":[{"ticks":0,"value":false},{"ticks":2,"value":true}]}
@@ -7747,8 +7747,9 @@ mod tests {
             pack.join("data/example/pig_variant/moon.json"),
             serde_json::to_vec(&moon_pig)?,
         )?;
+        // WorldGenRegion uses the static biome probability, not the timeline.
         let biome = json!({"has_precipitation":true,"temperature":0.8,"downfall":0.4,"carvers":[],"features":[],"attributes":{
-            "minecraft:gameplay/creature_world_gen_spawn_probability":0.0,
+            "minecraft:gameplay/creature_world_gen_spawn_probability":0.75,
             "minecraft:gameplay/natural_mob_spawns":{"spawn_costs":{},"spawns_by_category":{"creature":[{"type":"minecraft:sheep","count":1,"weight":1}]}}
         }});
         std::fs::write(
@@ -8590,7 +8591,10 @@ mod tests {
                 .map(|&pos| ready.batch.recorded_generated_entities(pos).unwrap().len())
                 .sum();
             if spawn_mobs && !disabled {
-                assert!(count > 0, "expected generated {species}");
+                assert!(
+                    count > 0,
+                    "expected generated {species} for feature kind {feature_kind}"
+                );
                 for &pos in targets.iter() {
                     for entity in ready.batch.recorded_generated_entities(pos)? {
                         assert!(

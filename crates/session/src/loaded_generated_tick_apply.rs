@@ -209,7 +209,7 @@ impl LoadedSession {
             transfer,
         )?;
         for (position, entities, poi) in sidecars {
-            self.entity_chunks.insert(position, entities);
+            self.install_saved_entity_chunk(position, entities);
             self.entity_collision_cache
                 .insert(position, OnceLock::new());
             self.poi_chunks.insert(position, poi);

@@ -2305,6 +2305,8 @@ pub struct LoadedSession {
     poi_edited_positions: BTreeSet<BlockPosition>,
     parked_chunks: BTreeMap<ChunkPos, Arc<native_world::loaded::Chunk>>,
     released_tick_terrain: BTreeMap<ChunkPos, ReleasedTickTerrain>,
+    // Install sidecars through install_saved_entity_chunk so every ready
+    // chunk is represented in the ordered activation queue.
     entity_chunks: BTreeMap<ChunkPos, SavedEntityData>,
     pending_entity_activation: VecDeque<ChunkPos>,
     pending_entity_activation_set: BTreeSet<ChunkPos>,
@@ -12648,8 +12650,7 @@ impl LoadedSession {
             "entity chunk has no loaded block chunk"
         );
         validate_entity_chunk(pos, &entities)?;
-        self.entity_chunks.insert(pos, entities);
-        self.note_entity_chunk_ready(pos);
+        self.install_saved_entity_chunk(pos, entities);
         self.entity_collision_cache.insert(pos, OnceLock::new());
         Ok(())
     }
@@ -12910,8 +12911,7 @@ impl LoadedSession {
                     .push(crate::spawn_heightmaps::classify(state, tags).ok());
             }
         }
-        self.entity_chunks.insert(pos, entities);
-        self.note_entity_chunk_ready(pos);
+        self.install_saved_entity_chunk(pos, entities);
         self.entity_collision_cache.insert(pos, OnceLock::new());
         self.poi_chunks.insert(pos, poi);
         if let Some(maps) = heightmaps {
@@ -17617,8 +17617,7 @@ impl LoadedSession {
                         {
                             match validate_entity_chunk(pos, &data) {
                                 Ok(()) => {
-                                    self.entity_chunks.insert(pos, data);
-                                    self.note_entity_chunk_ready(pos);
+                                    self.install_saved_entity_chunk(pos, data);
                                     self.entity_collision_cache.insert(pos, OnceLock::new());
                                     respawn_changed = true;
                                     if self.world.chunks.contains_key(&pos) {
@@ -17664,8 +17663,7 @@ impl LoadedSession {
                         {
                             match validate_entity_chunk(pos, &data) {
                                 Ok(()) => {
-                                    self.entity_chunks.insert(pos, data);
-                                    self.note_entity_chunk_ready(pos);
+                                    self.install_saved_entity_chunk(pos, data);
                                     self.entity_collision_cache.insert(pos, OnceLock::new());
                                     respawn_changed = true;
                                     if self.world.chunks.contains_key(&pos) {
@@ -17774,9 +17772,10 @@ impl LoadedSession {
                                 self.entity_chunks.get(&pos),
                                 Some(SavedEntityData::Present(_) | SavedEntityData::Empty)
                             ) {
-                                self.entity_chunks.insert(pos, entity_data);
+                                self.install_saved_entity_chunk(pos, entity_data);
+                            } else {
+                                self.note_entity_chunk_ready(pos);
                             }
-                            self.note_entity_chunk_ready(pos);
                             self.entity_collision_cache.insert(pos, OnceLock::new());
                             if let Some(maps) = heightmaps {
                                 Arc::make_mut(&mut self.spawn_heightmaps)

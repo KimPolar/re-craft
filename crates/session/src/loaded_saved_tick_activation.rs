@@ -2315,12 +2315,39 @@ mod tests {
         );
         assert!(Arc::ptr_eq(&session.world, &previous_world));
         session.verify_saved_tick_queues(&previous_ticks)?;
+        let point = at(missing, 1);
+        let vector = |values: [f64; 3]| Tag::List {
+            element_type: TagType::Double,
+            values: values.into_iter().map(Tag::Double).collect(),
+        };
         let entity = native_persistence::generated_chunk::assemble_entity_chunk(
             missing,
-            &[Tag::Compound(vec![
-                ("id".into(), Tag::String("minecraft:cow".into())),
-                ("custom".into(), Tag::Int(37)),
-            ])],
+            &[
+                Tag::Compound(vec![
+                    ("id".into(), Tag::String("minecraft:cow".into())),
+                    ("custom".into(), Tag::Int(37)),
+                ]),
+                Tag::Compound(vec![
+                    ("id".into(), Tag::String("minecraft:item".into())),
+                    ("UUID".into(), Tag::IntArray(vec![0, 0, 0, 37])),
+                    (
+                        "Pos".into(),
+                        vector([
+                            f64::from(point[0]) + 0.5,
+                            f64::from(point[1]),
+                            f64::from(point[2]) + 0.5,
+                        ]),
+                    ),
+                    ("Motion".into(), vector([0.0; 3])),
+                    (
+                        "Item".into(),
+                        Tag::Compound(vec![
+                            ("id".into(), Tag::String("minecraft:stone".into())),
+                            ("count".into(), Tag::Int(1)),
+                        ]),
+                    ),
+                ]),
+            ],
         )?;
         let poi = NamedTag {
             name: "".into(),
@@ -2544,6 +2571,14 @@ mod tests {
             assert!(current.blocks.container(position) == Some(&expected.blocks));
             assert!(current.fluids.container(position) == Some(&expected.fluids));
         }
+        assert!(session.dropped_items.snapshot().is_empty());
+        session.activate_saved_entities();
+        assert_eq!(session.dropped_items.snapshot().len(), 1);
+        assert_eq!(
+            session.dropped_items.snapshot()[0].position.x.floor() as i32,
+            point[0]
+        );
+        assert!(session.prepared_saved_entities.is_empty());
         Ok(())
     }
 

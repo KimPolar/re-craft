@@ -10,6 +10,13 @@ pub(super) enum PreparedSavedEntity {
 }
 
 impl LoadedSession {
+    /// Keep every installed sidecar in the ordered activation queue. The
+    /// terrain may be parked; that entry is retained until it becomes live.
+    pub(super) fn install_saved_entity_chunk(&mut self, pos: ChunkPos, data: SavedEntityData) {
+        self.entity_chunks.insert(pos, data);
+        self.note_entity_chunk_ready(pos);
+    }
+
     pub(super) fn collect_saved_items<T>(
         &self,
         pos: ChunkPos,
@@ -68,18 +75,6 @@ impl LoadedSession {
             } else if self.parked_chunks.contains_key(&pos) {
                 self.note_entity_chunk_ready(pos);
             }
-        }
-        // Some internal callers install prepared data directly; keep those
-        // safe even if they have not supplied a recorded load order yet.
-        let pending: Vec<_> = self
-            .world
-            .chunks
-            .keys()
-            .copied()
-            .filter(|pos| self.needs_saved_entity_activation(*pos))
-            .collect();
-        for pos in pending {
-            self.activate_saved_entity_chunk(pos);
         }
         if !self.advancing_tick {
             self.publish_pending_saved_entities();

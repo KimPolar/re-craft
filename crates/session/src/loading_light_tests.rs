@@ -2,9 +2,11 @@ use std::cell::{Cell, RefCell};
 
 use super::*;
 use native_world::generation_light::{
-    ChunkDispatchStep, DispatchedLightTask, LightChannel, LightQueueTask, LightQueueView,
-    LightScheduleReceipt, QueuedLightEvent, QueuedSectionLightTracker, THREADED_LIGHT_BATCH_SIZE,
+    ChunkDispatchStep, DispatchedLightTask, LightChannel, LightCheckInputs, LightQueueTask,
+    LightQueueView, LightScheduleReceipt, QueuedLightEvent, QueuedSectionLightTracker,
+    THREADED_LIGHT_BATCH_SIZE,
 };
+use native_world::{block_light::LightBounds, loaded::World};
 
 fn setup() -> Result<(
     LoadingHolders,
@@ -32,6 +34,74 @@ fn dispatched(
             None => anyhow::bail!("light task was not dispatched"),
         }
     }
+}
+
+#[test]
+fn holder_light_resolves_block_checks_only_during_the_observed_update() -> Result<()> {
+    struct Checks {
+        world: World,
+        sources: BTreeMap<ChunkPos, Arc<[i32; 256]>>,
+        checks: Vec<Vec<[i32; 3]>>,
+        completed: Vec<u64>,
+    }
+
+    impl HolderLightHooks for Checks {
+        fn block_checks(
+            &mut self,
+            _: &mut LoadingHolders,
+            positions: &[[i32; 3]],
+        ) -> Result<LightCheckInputs<'_>> {
+            self.checks.push(positions.to_vec());
+            Ok(LightCheckInputs {
+                world: &self.world,
+                bounds: LightBounds::new(0, 32).context("light bounds")?,
+                sky_sources: &self.sources,
+            })
+        }
+
+        fn completed(
+            &mut self,
+            _: &mut LoadingHolders,
+            completion: u64,
+            _: LightQueueView<'_>,
+        ) -> Result<()> {
+            self.completed.push(completion);
+            Ok(())
+        }
+    }
+
+    let position = ChunkPos { x: 0, z: 0 };
+    let block = [8, 8, 8];
+    let (mut holders, mut dispatchers, mut light) = setup()?;
+    light.cover_chunk_halo(&holders, &dispatchers, position)?;
+    for task in [
+        LightQueueTask::PostNotify { completion: 5 },
+        LightQueueTask::PreCheckBlock { position: block },
+        LightQueueTask::PreCheckBlock { position: block },
+    ] {
+        dispatchers.submit_light_fixed(&holders, position, 0, task)?;
+    }
+    let mut hooks = Checks {
+        world: World::new("minecraft:overworld"),
+        sources: BTreeMap::new(),
+        checks: Vec::new(),
+        completed: Vec::new(),
+    };
+    let (tasks, schedule) = dispatched(&holders, &mut dispatchers)?;
+    for task in tasks {
+        light.run_task_with_hooks(&mut holders, &mut dispatchers, task, &mut hooks)?;
+    }
+    dispatchers.finish_light_scheduling(schedule)?;
+    assert!(hooks.checks.is_empty());
+    assert!(hooks.completed.is_empty());
+    assert_eq!(
+        light.run_update_with_hooks(&mut holders, &dispatchers, &mut hooks)?,
+        3
+    );
+    assert_eq!(hooks.checks, [vec![block, block]]);
+    assert_eq!(hooks.completed, [5]);
+    assert!(light.view().is_some());
+    Ok(())
 }
 
 #[test]

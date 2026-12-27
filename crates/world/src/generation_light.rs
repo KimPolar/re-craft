@@ -24,8 +24,8 @@ pub use dispatcher::{
 };
 pub use queued::{LightChannel, QueuedLightEvent, QueuedSectionLightTracker, StoredLightLayer};
 pub use threaded::{
-    DeferredLightId, DeferredLightInitialization, LightQueueHooks, LightQueueTask, LightQueueView,
-    THREADED_LIGHT_BATCH_SIZE, ThreadedSectionLightQueue,
+    DeferredLightId, DeferredLightInitialization, LightCheckInputs, LightQueueHooks, LightQueueTask,
+    LightQueueView, THREADED_LIGHT_BATCH_SIZE, ThreadedSectionLightQueue,
 };
 
 /// Nibble-packed visible layers indexed by absolute section Y.

@@ -38,9 +38,8 @@ use crate::{
 mod priority;
 #[path = "loading_status.rs"]
 mod status;
-pub(crate) use priority::HolderLightHooks;
 use priority::HolderPrioritySink;
-pub use priority::{HolderLightExecutor, HolderTaskDispatchers};
+pub use priority::{HolderLightExecutor, HolderLightHooks, HolderTaskDispatchers};
 pub use status::HolderStatusDriver;
 use status::{HolderStatusTracking, TrackedHolderStatus};
 

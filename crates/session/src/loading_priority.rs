@@ -7,9 +7,9 @@
 use super::*;
 use native_world::generation_light::{
     ChunkDispatchStep, ChunkPriorityLevels, ChunkTaskDispatcher, ChunkTaskPriority,
-    DeferredLightId, DeferredLightInitialization, DispatchedLightTask, LightQueueHooks,
-    LightQueueTask, LightQueueView, LightScheduleReceipt, LightTaskReceipt, QueuedLightEvent,
-    QueuedSectionLightTracker, ThreadedSectionLightQueue,
+    DeferredLightId, DeferredLightInitialization, DispatchedLightTask, LightCheckInputs,
+    LightQueueHooks, LightQueueTask, LightQueueView, LightScheduleReceipt, LightTaskReceipt,
+    QueuedLightEvent, QueuedSectionLightTracker, ThreadedSectionLightQueue,
 };
 
 #[derive(Clone)]
@@ -222,7 +222,10 @@ struct LightUpdateGuard<'a> {
     succeeded: bool,
 }
 
-pub(crate) trait HolderLightHooks {
+/// Resolve deferred inputs at the actual light update, including automatic
+/// 1,000-task updates. The caller must provide the complete observed task and
+/// world history for this executor; an unavailable input fails the executor.
+pub trait HolderLightHooks {
     fn initialize_sections(
         &mut self,
         _holders: &mut LoadingHolders,
@@ -246,6 +249,14 @@ pub(crate) trait HolderLightHooks {
         _view: LightQueueView<'_>,
     ) -> Result<()> {
         anyhow::bail!("deferred light completion requires its owner")
+    }
+
+    fn block_checks(
+        &mut self,
+        _holders: &mut LoadingHolders,
+        _positions: &[[i32; 3]],
+    ) -> Result<LightCheckInputs<'_>> {
+        anyhow::bail!("block checks require their observed world")
     }
 
     fn completed(
@@ -304,6 +315,16 @@ impl<H: HolderLightHooks> LightQueueHooks for HolderQueueHooks<'_, H> {
 
     fn initialized(&mut self, request: &DeferredLightId, view: LightQueueView<'_>) -> Option<()> {
         self.call(|hooks, holders| hooks.initialized(holders, request, view))
+    }
+
+    fn block_checks(&mut self, positions: &[[i32; 3]]) -> Option<LightCheckInputs<'_>> {
+        match self.hooks.block_checks(self.holders, positions) {
+            Ok(inputs) => Some(inputs),
+            Err(error) => {
+                self.error = Some(error);
+                None
+            }
+        }
     }
 
     fn completed(&mut self, completion: u64, view: LightQueueView<'_>) -> Option<()> {
@@ -467,7 +488,7 @@ impl HolderLightExecutor {
         )
     }
 
-    pub(crate) fn run_task_with_hooks<T, H: HolderLightHooks>(
+    pub fn run_task_with_hooks<T, H: HolderLightHooks>(
         &mut self,
         holders: &mut LoadingHolders,
         dispatchers: &mut HolderTaskDispatchers<T>,
@@ -518,7 +539,7 @@ impl HolderLightExecutor {
         )
     }
 
-    pub(crate) fn run_update_with_hooks<T, H: HolderLightHooks>(
+    pub fn run_update_with_hooks<T, H: HolderLightHooks>(
         &mut self,
         holders: &mut LoadingHolders,
         dispatchers: &HolderTaskDispatchers<T>,

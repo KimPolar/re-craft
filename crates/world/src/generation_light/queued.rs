@@ -508,6 +508,22 @@ impl QueuedSectionLightTracker {
         positions: &[[i32; 3]],
         sky_sources: &BTreeMap<ChunkPos, Arc<[i32; 256]>>,
     ) -> Option<()> {
+        let mut draft = self.clone();
+        draft.apply_changes_in_place(world, bounds, events, positions, sky_sources)?;
+        *self = draft;
+        Some(())
+    }
+
+    /// Apply one combined drain to an exclusively owned draft. Callers must
+    /// discard or poison the draft if any part of the update fails.
+    pub(super) fn apply_changes_in_place(
+        &mut self,
+        world: &World,
+        bounds: LightBounds,
+        events: &[QueuedLightEvent],
+        positions: &[[i32; 3]],
+        sky_sources: &BTreeMap<ChunkPos, Arc<[i32; 256]>>,
+    ) -> Option<()> {
         let build = bounds.build_range();
         let sections = build.start.div_euclid(16)..build.end.div_euclid(16);
         if events.iter().any(|event| {
@@ -515,20 +531,16 @@ impl QueuedSectionLightTracker {
         }) {
             return None;
         }
-        let mut draft = self.clone();
-        let (removed, aliases) = draft.apply_events_inner(events)?;
-        let before = draft.tracker.visible.clone();
-        draft
-            .tracker
+        let (removed, aliases) = self.apply_events_inner(events)?;
+        let before = self.tracker.visible.clone();
+        self.tracker
             .apply_checks(world, bounds, positions, sky_sources)?;
-        draft.mark_materialized(&before)?;
+        self.mark_materialized(&before)?;
         for (channel, position, y) in aliases {
-            let layer = draft.visible_layer(channel, position, y)??;
-            *draft.queued.get_mut(&(channel, position, y))? = layer;
+            let layer = self.visible_layer(channel, position, y)??;
+            *self.queued.get_mut(&(channel, position, y))? = layer;
         }
-        draft.drain(removed)?;
-        *self = draft;
-        Some(())
+        self.drain(removed)
     }
 
     /// Run `propagateLightSources` for one generated chunk against the
@@ -2262,4 +2274,7 @@ C initialized_without_retention_no_sky
             assert!(lines.next().is_none());
         }
     }
+
+    #[cfg(target_os = "windows")]
+    include!("threaded_live_tests.rs");
 }

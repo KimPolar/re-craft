@@ -1,8 +1,14 @@
 //! The section-light part of Java's threaded light-task executor.
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
 
-use crate::loaded::ChunkPos;
+use crate::{
+    block_light::LightBounds,
+    loaded::{ChunkPos, World},
+};
 
 use super::{
     LightChannel, QueuedLightEvent, QueuedSectionLightTracker, StoredLightLayer,
@@ -41,6 +47,15 @@ pub struct DeferredLightInitialization {
     pub highest_source_y: Option<i32>,
 }
 
+/// The final block revision and initialized sky-source heights observed when
+/// a batch of block checks is actually drained. All affected chunks and prior
+/// light tasks must belong to this same engine history.
+pub struct LightCheckInputs<'a> {
+    pub world: &'a World,
+    pub bounds: LightBounds,
+    pub sky_sources: &'a BTreeMap<ChunkPos, Arc<[i32; 256]>>,
+}
+
 /// One task already delivered by the chunk task dispatcher, in its actual
 /// execution order. A pre-update task may contain several section operations
 /// because Java's initialization runnable registers all of its sections.
@@ -51,6 +66,9 @@ pub enum LightQueueTask {
     PreUpdate(Vec<QueuedLightEvent>),
     /// Resolve a chunk's current section statuses when the pre-update runs.
     PreInitialize { request: DeferredLightId },
+    /// Queue a block check for the shared light update. Repeated positions are
+    /// retained here and coalesced in Java's pending-node order at the drain.
+    PreCheckBlock { position: [i32; 3] },
     /// The initialization callback sets source enablement from the chunk's
     /// saved-light status, releases retained data, and completes its future.
     PostInitialize {
@@ -80,6 +98,12 @@ pub trait LightQueueHooks {
     }
 
     fn initialized(&mut self, _request: &DeferredLightId, _view: LightQueueView<'_>) -> Option<()> {
+        None
+    }
+
+    /// Resolve the final world only after all pre-update tasks have run. The
+    /// positions are in delivery order, including duplicate checks.
+    fn block_checks(&mut self, _positions: &[[i32; 3]]) -> Option<LightCheckInputs<'_>> {
         None
     }
 
@@ -136,7 +160,7 @@ impl LightQueueView<'_> {
 
 /// Replays the section-storage tasks of one consecutive light executor.
 /// The caller supplies the dispatch order and every update boundary; this does
-/// not infer task priority, block checks, propagation, or live-world history.
+/// not infer task priority, block edits, source propagation, or live-world history.
 /// Post-initialization source heights must match the actual callback time.
 pub struct ThreadedSectionLightQueue {
     tracker: QueuedSectionLightTracker,
@@ -242,6 +266,7 @@ impl ThreadedSectionLightQueue {
         self.failed = true;
         let count = self.tasks.len().min(THREADED_LIGHT_BATCH_SIZE);
         let mut before = self.post_changes.clone();
+        let mut checks = Vec::new();
         for task in self.tasks.iter().take(count) {
             match task {
                 LightQueueTask::PreEvent(event) => before.push(event.clone()),
@@ -249,6 +274,7 @@ impl ThreadedSectionLightQueue {
                 LightQueueTask::PreInitialize { request } => {
                     before.extend(hooks.initialize_sections(request)?);
                 }
+                LightQueueTask::PreCheckBlock { position } => checks.push(*position),
                 LightQueueTask::PostInitialize { .. }
                 | LightQueueTask::PostInitializeDeferred { .. }
                 | LightQueueTask::PostNotify { .. } => {}
@@ -257,7 +283,18 @@ impl ThreadedSectionLightQueue {
 
         // The queue owns its tracker. A failure poisons the queue and prevents
         // access to the partial state, so the update needs no full map clone.
-        self.tracker.apply_drain_in_place(&before)?;
+        if checks.is_empty() {
+            self.tracker.apply_drain_in_place(&before)?;
+        } else {
+            let input = hooks.block_checks(&checks)?;
+            self.tracker.apply_changes_in_place(
+                input.world,
+                input.bounds,
+                &before,
+                &checks,
+                input.sky_sources,
+            )?;
+        }
         for task in self.tasks.iter().take(count) {
             if let LightQueueTask::PostInitialize {
                 position,
@@ -278,7 +315,8 @@ impl ThreadedSectionLightQueue {
             match self.tasks.pop_front()? {
                 LightQueueTask::PreEvent(_)
                 | LightQueueTask::PreUpdate(_)
-                | LightQueueTask::PreInitialize { .. } => {}
+                | LightQueueTask::PreInitialize { .. }
+                | LightQueueTask::PreCheckBlock { .. } => {}
                 LightQueueTask::PostInitialize {
                     position,
                     is_lighted,
@@ -430,6 +468,98 @@ mod tests {
             self.calls.push(format!("external:{completion}"));
             Some(())
         }
+    }
+
+    struct CheckHooks {
+        world: World,
+        sky_sources: BTreeMap<ChunkPos, Arc<[i32; 256]>>,
+        checks: Vec<Vec<[i32; 3]>>,
+        completions: Vec<u64>,
+    }
+
+    impl LightQueueHooks for CheckHooks {
+        fn block_checks(&mut self, positions: &[[i32; 3]]) -> Option<LightCheckInputs<'_>> {
+            self.checks.push(positions.to_vec());
+            Some(LightCheckInputs {
+                world: &self.world,
+                bounds: LightBounds::new(0, 32)?,
+                sky_sources: &self.sky_sources,
+            })
+        }
+
+        fn completed(&mut self, completion: u64, _: LightQueueView<'_>) -> Option<()> {
+            self.completions.push(completion);
+            Some(())
+        }
+    }
+
+    fn check_hooks() -> CheckHooks {
+        CheckHooks {
+            world: World::new("minecraft:overworld"),
+            sky_sources: BTreeMap::new(),
+            checks: Vec::new(),
+            completions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn block_checks_resolve_at_the_automatic_update_before_post_callbacks() {
+        let mut queue = fresh();
+        let mut hooks = check_hooks();
+        let position = [8, 8, 8];
+        queue
+            .submit_with_hooks(LightQueueTask::PostNotify { completion: 1 }, &mut hooks)
+            .unwrap();
+        for _ in 0..2 {
+            queue
+                .submit_with_hooks(LightQueueTask::PreCheckBlock { position }, &mut hooks)
+                .unwrap();
+        }
+        for _ in 3..THREADED_LIGHT_BATCH_SIZE {
+            queue
+                .submit_with_hooks(LightQueueTask::PreUpdate(Vec::new()), &mut hooks)
+                .unwrap();
+        }
+        assert_eq!(hooks.checks, [vec![position, position]]);
+        assert_eq!(hooks.completions, [1]);
+        assert_eq!(queue.pending_tasks(), 0);
+        assert!(queue.view().is_some());
+    }
+
+    #[test]
+    fn block_checks_require_the_observed_world_and_fail_closed() {
+        let position = [8, 8, 8];
+        let mut queue = fresh();
+        let mut complete = |_, _: LightQueueView<'_>| Some(());
+        queue
+            .submit(LightQueueTask::PreCheckBlock { position }, &mut complete)
+            .unwrap();
+        assert_eq!(queue.run_update(&mut complete), None);
+        assert!(queue.view().is_none());
+
+        let mut queue = fresh();
+        let mut hooks = check_hooks();
+        queue
+            .submit_with_hooks(
+                LightQueueTask::PreEvent(QueuedLightEvent::SectionStatus {
+                    position: ChunkPos { x: 0, z: 0 },
+                    section_y: 0,
+                    nonempty: true,
+                }),
+                &mut hooks,
+            )
+            .unwrap();
+        queue
+            .submit_with_hooks(LightQueueTask::PreCheckBlock { position }, &mut hooks)
+            .unwrap();
+        queue
+            .submit_with_hooks(LightQueueTask::PostNotify { completion: 2 }, &mut hooks)
+            .unwrap();
+        assert_eq!(queue.run_update_with_hooks(&mut hooks), None);
+        assert_eq!(hooks.checks, [vec![position]]);
+        assert!(hooks.completions.is_empty());
+        assert!(queue.view().is_none());
+        assert!(queue.try_into_tracker().is_err());
     }
 
     #[test]

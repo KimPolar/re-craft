@@ -1,6 +1,7 @@
 //! Freeze world data packs before generation, without changing the source.
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -71,9 +72,76 @@ impl DataPackSnapshot {
         })
     }
 
+    /// Copy individually chosen pack files and directories into one private
+    /// world-shaped snapshot. Both enabled and disabled packs must be supplied.
+    pub fn capture_paths(paths: &[PathBuf]) -> Result<Self> {
+        Self::capture_paths_with_checkpoint(paths, || Ok(()))
+    }
+
+    /// As `capture_paths`, but permits a background import to stop during I/O.
+    pub fn capture_paths_with_checkpoint(
+        paths: &[PathBuf],
+        mut checkpoint: impl FnMut() -> Result<()>,
+    ) -> Result<Self> {
+        checkpoint()?;
+        let directory = tempfile::Builder::new()
+            .prefix("re-craft-packs-")
+            .tempdir()?;
+        let target = directory.path().join("datapacks");
+        fs::create_dir(&target)?;
+        let mut copied = Vec::with_capacity(paths.len());
+        for source in paths {
+            checkpoint()?;
+            let name = source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .context("data pack name is missing or contains invalid Unicode")?;
+            let destination = target.join(name);
+            let contents = scan_pack(source, Some(&destination), &mut checkpoint)
+                .with_context(|| format!("cannot import data pack {}", source.display()))?;
+            copied.push((source, destination, contents));
+        }
+        let manifest = scan_with(&target, None, &mut checkpoint)?;
+        for (source, destination, expected) in copied {
+            ensure!(
+                scan_pack(source, None, &mut checkpoint)? == expected,
+                "data pack changed while being copied: {}",
+                source.display()
+            );
+            ensure!(
+                scan_pack(&destination, None, &mut checkpoint)? == expected,
+                "imported data pack did not round-trip: {}",
+                source.display()
+            );
+        }
+        checkpoint()?;
+        let snapshot = Self {
+            directory,
+            present: true,
+            manifest,
+        };
+        snapshot.verify_with(&mut checkpoint)?;
+        Ok(snapshot)
+    }
+
     /// Root used by the resource stack; callers must not modify its files.
     pub(crate) fn world_path(&self) -> &Path {
         self.directory.path()
+    }
+
+    /// Locate a top-level pack while this snapshot is alive.
+    pub fn pack_path(&self, name: &OsStr) -> Option<PathBuf> {
+        let relative = Path::new(name);
+        let mut components = relative.components();
+        if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+            || components.next().is_some()
+        {
+            return None;
+        }
+        self.manifest
+            .contains_key(relative)
+            .then(|| self.directory.path().join("datapacks").join(relative))
     }
 
     pub fn verify(&self) -> Result<()> {
@@ -256,6 +324,87 @@ fn ordinary(metadata: &fs::Metadata) -> bool {
     true
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct PackManifest {
+    root: Entry,
+    contents: BTreeMap<PathBuf, Entry>,
+}
+
+fn scan_pack(
+    source: &Path,
+    target: Option<&Path>,
+    checkpoint: &mut impl FnMut() -> Result<()>,
+) -> Result<PackManifest> {
+    checkpoint()?;
+    let metadata = fs::symlink_metadata(source)?;
+    ensure!(
+        ordinary(&metadata),
+        "data pack is a symbolic link or reparse point"
+    );
+    if metadata.is_dir() {
+        if let Some(target) = target {
+            let source_root = source.canonicalize()?;
+            let target_parent = target.parent().context("data pack target has no parent")?;
+            ensure!(
+                !target_parent.canonicalize()?.starts_with(source_root),
+                "data pack import cannot copy a directory into itself"
+            );
+            fs::create_dir(target)?;
+        }
+        Ok(PackManifest {
+            root: Entry::Directory,
+            contents: scan_with(source, target, checkpoint)?,
+        })
+    } else {
+        ensure!(metadata.is_file(), "data pack is not a file or directory");
+        ensure!(
+            source
+                .extension()
+                .is_some_and(|extension| extension == "zip"),
+            "data pack archive must have a .zip extension"
+        );
+        Ok(PackManifest {
+            root: scan_file(source, target, checkpoint)?,
+            contents: BTreeMap::new(),
+        })
+    }
+}
+
+fn scan_file(
+    source: &Path,
+    target: Option<&Path>,
+    checkpoint: &mut impl FnMut() -> Result<()>,
+) -> Result<Entry> {
+    let mut input = File::open(source)?;
+    let mut output = target
+        .map(|target| OpenOptions::new().write(true).create_new(true).open(target))
+        .transpose()?;
+    let mut hash = Sha256::new();
+    let mut size = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        checkpoint()?;
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+        if let Some(output) = &mut output {
+            output.write_all(&buffer[..count])?;
+        }
+        size = size
+            .checked_add(count as u64)
+            .context("data pack size overflow")?;
+    }
+    if let Some(output) = &mut output {
+        output.flush()?;
+    }
+    Ok(Entry::File {
+        len: size,
+        hash: hash.finalize().into(),
+    })
+}
+
 fn scan(root: &Path, target: Option<&Path>) -> Result<BTreeMap<PathBuf, Entry>> {
     scan_with(root, target, &mut || Ok(()))
 }
@@ -292,39 +441,11 @@ fn scan_with(
                 Entry::Directory
             } else {
                 ensure!(metadata.is_file(), "data pack contains a non-file entry");
-                let mut input = File::open(&source)?;
-                let mut output = target
-                    .map(|target| {
-                        OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(target.join(&path))
-                    })
-                    .transpose()?;
-                let mut hash = Sha256::new();
-                let mut size = 0u64;
-                let mut buffer = [0u8; 64 * 1024];
-                loop {
-                    checkpoint()?;
-                    let count = input.read(&mut buffer)?;
-                    if count == 0 {
-                        break;
-                    }
-                    hash.update(&buffer[..count]);
-                    if let Some(output) = &mut output {
-                        output.write_all(&buffer[..count])?;
-                    }
-                    size = size
-                        .checked_add(count as u64)
-                        .context("data pack size overflow")?;
-                }
-                if let Some(output) = &mut output {
-                    output.flush()?;
-                }
-                Entry::File {
-                    len: size,
-                    hash: hash.finalize().into(),
-                }
+                scan_file(
+                    &source,
+                    target.map(|target| target.join(&path)).as_deref(),
+                    checkpoint,
+                )?
             };
             ensure!(
                 manifest.insert(path, entry).is_none(),
@@ -339,6 +460,90 @@ fn scan_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chosen_packs_are_copied_and_preserve_disabled_content() {
+        let source = tempfile::tempdir().unwrap();
+        let folder = source.path().join("custom");
+        fs::create_dir_all(folder.join("data/example")).unwrap();
+        fs::write(folder.join("data/example/value.json"), b"before").unwrap();
+        fs::create_dir(folder.join("empty")).unwrap();
+        let archive = source.path().join("disabled.zip");
+        fs::write(&archive, b"archive").unwrap();
+
+        let snapshot = DataPackSnapshot::capture_paths(&[folder.clone(), archive.clone()]).unwrap();
+        fs::write(folder.join("data/example/value.json"), b"after").unwrap();
+        fs::write(&archive, b"modified").unwrap();
+        let world = tempfile::tempdir().unwrap();
+        snapshot.copy_into(world.path()).unwrap();
+        assert_eq!(
+            fs::read(
+                world
+                    .path()
+                    .join("datapacks/custom/data/example/value.json")
+            )
+            .unwrap(),
+            b"before"
+        );
+        assert_eq!(
+            fs::read(world.path().join("datapacks/disabled.zip")).unwrap(),
+            b"archive"
+        );
+        assert!(world.path().join("datapacks/custom/empty").is_dir());
+        snapshot.verify().unwrap();
+    }
+
+    #[test]
+    fn import_rejects_duplicate_names_and_non_zip_files_without_modifying_sources() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let a = first.path().join("same.zip");
+        let b = second.path().join("same.zip");
+        fs::write(&a, b"first").unwrap();
+        fs::write(&b, b"second").unwrap();
+        assert!(DataPackSnapshot::capture_paths(&[a.clone(), b.clone()]).is_err());
+        assert_eq!(fs::read(&a).unwrap(), b"first");
+        assert_eq!(fs::read(&b).unwrap(), b"second");
+        let invalid = first.path().join("pack.txt");
+        fs::write(&invalid, b"source").unwrap();
+        assert!(DataPackSnapshot::capture_paths(&[invalid.clone()]).is_err());
+        assert_eq!(fs::read(invalid).unwrap(), b"source");
+    }
+
+    #[test]
+    fn import_detects_source_changes_and_can_be_cancelled() {
+        let source = tempfile::tempdir().unwrap();
+        let archive = source.path().join("test.zip");
+        fs::write(&archive, b"first").unwrap();
+        let mut checkpoints = 0;
+        let result =
+            DataPackSnapshot::capture_paths_with_checkpoint(std::slice::from_ref(&archive), || {
+                checkpoints += 1;
+                if checkpoints == 8 {
+                    fs::write(&archive, b"changed")?;
+                }
+                Ok(())
+            });
+        assert!(result.err().unwrap().to_string().contains("changed while"));
+        let mut checkpoints = 0;
+        let result =
+            DataPackSnapshot::capture_paths_with_checkpoint(std::slice::from_ref(&archive), || {
+                checkpoints += 1;
+                anyhow::ensure!(checkpoints < 4, "cancelled");
+                Ok(())
+            });
+        assert!(format!("{:#}", result.err().unwrap()).contains("cancelled"));
+        assert_eq!(fs::read(archive).unwrap(), b"changed");
+    }
+
+    #[test]
+    fn import_cannot_copy_a_directory_into_itself() {
+        let source = tempfile::tempdir().unwrap();
+        let target = source.path().join("nested");
+        let error = scan_pack(source.path(), Some(&target), &mut || Ok(())).unwrap_err();
+        assert!(error.to_string().contains("into itself"));
+        assert!(!target.exists());
+    }
 
     #[test]
     fn snapshot_preserves_all_packs_and_is_independent_of_later_source_edits() {

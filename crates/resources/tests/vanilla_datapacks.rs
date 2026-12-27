@@ -5,6 +5,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 
 use native_resources::{
@@ -291,11 +292,27 @@ fn pack_selection_and_resources_match_vanilla() {
             true,
         ),
     ];
+    let sources = std::fs::read_dir(&packs)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    let imported = Arc::new(
+        native_resources::datapack_snapshot::DataPackSnapshot::capture_paths(&sources).unwrap(),
+    );
     let mut expected = Vec::new();
     for (index, settings) in settings.iter().enumerate() {
         let mut stack = ResourceStack::open(&game).unwrap();
         let warnings = stack.configure_world_data(&world, settings).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
+        let mut captured = ResourceStack::open(&game).unwrap();
+        let warnings = captured
+            .configure_snapshot_data(Arc::clone(&imported), settings)
+            .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            captured.selected_data_pack_ids(),
+            stack.selected_data_pack_ids()
+        );
         if index == 0 {
             let biome =
                 BiomeColors::load_world(&mut stack, "example:custom", &ColorMaps::default())
@@ -329,6 +346,12 @@ fn pack_selection_and_resources_match_vanilla() {
                 .unwrap()
                 .map(|bytes| String::from_utf8(bytes).unwrap())
                 .unwrap_or_else(|| "-".into());
+            let captured_value = captured
+                .read_data(&path)
+                .unwrap()
+                .map(|bytes| String::from_utf8(bytes).unwrap())
+                .unwrap_or_else(|| "-".into());
+            assert_eq!(captured_value, value, "imported {path}");
             expected.push(format!("R {index} {name} {value}"));
             let versions = stack
                 .read_data_stack(&path)
@@ -336,6 +359,13 @@ fn pack_selection_and_resources_match_vanilla() {
                 .into_iter()
                 .map(|bytes| String::from_utf8(bytes).unwrap())
                 .collect::<Vec<_>>();
+            let captured_versions = captured
+                .read_data_stack(&path)
+                .unwrap()
+                .into_iter()
+                .map(|bytes| String::from_utf8(bytes).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(captured_versions, versions, "imported stack {path}");
             expected.push(format!(
                 "T {index} {name} {}",
                 if versions.is_empty() {
@@ -352,6 +382,14 @@ fn pack_selection_and_resources_match_vanilla() {
             .filter(|id| id.namespace == "example")
             .map(|id| id.path)
             .collect();
+        let captured_names: Vec<_> = captured
+            .list_data("worldgen/biome")
+            .unwrap()
+            .into_iter()
+            .filter(|id| id.namespace == "example")
+            .map(|id| id.path)
+            .collect();
+        assert_eq!(captured_names, names);
         expected.push(format!(
             "L {index} {}",
             if names.is_empty() {

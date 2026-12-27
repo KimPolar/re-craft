@@ -1147,7 +1147,7 @@ impl State {
         Ok(())
     }
 
-    fn poll_creation_pack_load(&mut self) -> bool {
+    fn poll_creation_pack_load(&mut self, alt: bool) -> bool {
         let result = match self
             .creation_pack_load
             .as_ref()
@@ -1173,7 +1173,7 @@ impl State {
         });
         match result {
             Ok(packs) => {
-                self.creation.align_preset_index(&packs.presets);
+                self.creation.align_preset_index(&packs.presets, alt);
                 if let Some(previous) = self.creation_packs.replace(packs) {
                     crate::generation_staging::discard_async(previous);
                 }
@@ -3325,7 +3325,9 @@ impl<'a> Menu<'a> {
                     .as_ref()
                     .and_then(|assets| assets.world_presets.as_ref())
                 {
-                    self.state.creation.align_preset_index(presets);
+                    self.state
+                        .creation
+                        .align_preset_index(presets, self.modifiers.alt_key());
                 }
                 match crate::world_creation::FolderProposalWorker::new(
                     self.state.minecraft_dir.join("saves"),
@@ -6073,7 +6075,7 @@ impl ApplicationHandler for Menu<'_> {
         if self.state.poll_asset_load()
             | self.state.poll_world_load()
             | self.state.poll_pack_load()
-            | self.state.poll_creation_pack_load()
+            | self.state.poll_creation_pack_load(self.modifiers.alt_key())
             | icons_changed
         {
             if self.state.screen == Screen::Packs {
@@ -6826,7 +6828,7 @@ mod tests {
         state.assets = Some(Arc::clone(&assets));
         state.screen = Screen::CreateWorld;
         state.creation_tab = CreationTab::World;
-        state.creation.align_preset_index(&presets);
+        state.creation.align_preset_index(&presets, false);
         let mut menu = Menu::new(&mut state);
         menu.size = (800, 600);
         for id in [
@@ -8818,6 +8820,7 @@ public class GuiScaleOracle {
             selected: vec![copied.clone()],
             available: vec![copied_disabled],
             presets: WorldPresets {
+                registered: [normal.clone()].into_iter().collect(),
                 normal: vec![normal.clone()],
                 alternate: vec![normal],
             },
@@ -8874,7 +8877,7 @@ public class GuiScaleOracle {
             assert!(!menu.click_pack_row((187, 70)));
         }
         sender.send(Err(anyhow::anyhow!("bad metadata"))).unwrap();
-        assert!(state.poll_creation_pack_load());
+        assert!(state.poll_creation_pack_load(false));
         assert_eq!(state.screen, Screen::Packs);
         assert_eq!(state.selected_packs(), &[pack]);
         assert!(state.error.as_deref().unwrap().contains("bad metadata"));
@@ -8896,8 +8899,65 @@ public class GuiScaleOracle {
     }
 
     #[test]
+    fn completed_creation_pack_load_rebinds_the_preset_before_freezing() {
+        use native_resources::{
+            datapack_snapshot::DataPackSnapshot, datapacks::DataPackSettings, packs::ResourceId,
+            world_presets::WorldPresets,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let pack = temp.path().join("disabled");
+        std::fs::create_dir(&pack).unwrap();
+        std::fs::write(pack.join("pack.mcmeta"), b"metadata").unwrap();
+        let snapshot = Arc::new(DataPackSnapshot::capture_paths(&[pack]).unwrap());
+        let available = snapshot
+            .pack_path(std::ffi::OsStr::new("disabled"))
+            .unwrap();
+        let normal = ResourceId::parse("minecraft:normal").unwrap();
+        let flat = ResourceId::parse("minecraft:flat").unwrap();
+        let packs = crate::creation_packs::CreationPacks {
+            snapshot,
+            selection: DataPackSettings {
+                enabled: vec!["vanilla".into()],
+                disabled: vec!["file/disabled".into()],
+                enabled_features: vec!["minecraft:vanilla".into()],
+            },
+            selected: Vec::new(),
+            available: vec![available],
+            presets: WorldPresets {
+                registered: [normal.clone(), flat.clone()].into_iter().collect(),
+                normal: vec![flat.clone(), normal.clone()],
+                alternate: vec![normal.clone(), flat.clone()],
+            },
+        };
+        let mut state = State::new(temp.path().to_path_buf(), Vec::new());
+        state.asset_load = None;
+        state.screen = Screen::Packs;
+        state.pack_draft = Some(Vec::new());
+        state.creation.preset = ResourceId::parse("example:removed").unwrap();
+        let (sender, receiver) = mpsc::channel();
+        state.creation_pack_load = Some(PendingCreationPacks {
+            result: BackgroundResult::new(receiver),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        sender.send(Ok(packs)).unwrap();
+
+        assert!(state.poll_creation_pack_load(true));
+        assert_eq!(state.screen, Screen::CreateWorld);
+        assert_eq!(state.creation.preset, flat);
+        let frozen = state.freeze_initial_world().unwrap();
+        assert_eq!(frozen.generation.preset, "minecraft:flat");
+        assert_eq!(frozen.level.packs.unwrap().disabled, ["file/disabled"]);
+        let presets = state.creation_presets().unwrap().clone();
+        state.creation.cycle_preset(&presets, true, false);
+        assert_eq!(state.creation.preset, normal);
+    }
+
+    #[test]
     #[ignore = "requires the user's Minecraft Java Edition 26.3 installation"]
-    fn creation_pack_screen_keeps_previous_selection_after_a_failed_reload() {
+    fn creation_pack_screen_preserves_failed_selection_and_rebinds_removed_preset() {
+        use native_resources::packs::{ResourceId, ResourceProvider, ResourceStack};
+
         let game = std::env::var_os("MINECRAFT_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
@@ -8909,6 +8969,21 @@ public class GuiScaleOracle {
             br#"{"pack":{"description":"custom","min_format":121,"max_format":121}}"#,
         )
         .unwrap();
+        let tags = pack.join("data/minecraft/tags/worldgen/world_preset");
+        let presets = pack.join("data/example/worldgen/world_preset");
+        std::fs::create_dir_all(&tags).unwrap();
+        std::fs::create_dir_all(&presets).unwrap();
+        std::fs::write(
+            tags.join("normal.json"),
+            br#"{"values":["example:custom"]}"#,
+        )
+        .unwrap();
+        let vanilla_preset = ResourceStack::open(&game)
+            .unwrap()
+            .read_data("data/minecraft/worldgen/world_preset/normal.json")
+            .unwrap()
+            .unwrap();
+        std::fs::write(presets.join("custom.json"), vanilla_preset).unwrap();
         let mut state = State::new(tmp.path().to_path_buf(), Vec::new());
         state.asset_load = None;
         state.minecraft_dir = game;
@@ -8919,7 +8994,7 @@ public class GuiScaleOracle {
         let wait = |state: &mut State| {
             let deadline = Instant::now() + Duration::from_secs(30);
             while state.creation_pack_load.is_some() && Instant::now() < deadline {
-                state.poll_creation_pack_load();
+                state.poll_creation_pack_load(false);
                 std::thread::sleep(Duration::from_millis(2));
             }
             assert!(
@@ -8930,6 +9005,15 @@ public class GuiScaleOracle {
         wait(&mut state);
         assert_eq!(state.screen, Screen::CreateWorld);
         assert!(state.error.is_none(), "{:?}", state.error);
+        let presets = state.creation_presets().unwrap().clone();
+        let custom = ResourceId::parse("example:custom").unwrap();
+        for _ in 0..presets.normal.len() {
+            if state.creation.preset == custom {
+                break;
+            }
+            state.creation.cycle_preset(&presets, false, false);
+        }
+        assert_eq!(state.creation.preset, custom);
         let previous = Arc::clone(&state.creation_packs.as_ref().unwrap().snapshot);
         std::fs::remove_dir_all(pack).unwrap();
         state.begin_creation_pack_selection();
@@ -8947,6 +9031,25 @@ public class GuiScaleOracle {
             &previous,
             &state.creation_packs.as_ref().unwrap().snapshot
         ));
+        assert_eq!(state.creation.preset, custom);
+
+        state.cancel_creation_pack_selection();
+        state.error = None;
+        state.begin_creation_pack_selection();
+        state.screen = Screen::Packs;
+        state.selected_pack = Some(0);
+        state.remove_selected_pack();
+        state.begin_creation_pack_load().unwrap();
+        wait(&mut state);
+        assert_eq!(state.screen, Screen::CreateWorld);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        assert_eq!(
+            state.creation.preset,
+            ResourceId::parse("minecraft:normal").unwrap()
+        );
+        let frozen = state.freeze_initial_world().unwrap();
+        assert_eq!(frozen.generation.preset, "minecraft:normal");
+        assert_eq!(frozen.level.packs.unwrap().disabled, ["file/custom"]);
     }
 
     #[cfg(target_os = "windows")]
@@ -9049,7 +9152,7 @@ public class GuiScaleOracle {
         state.begin_creation_pack_load()?;
         let deadline = Instant::now() + Duration::from_secs(45);
         while state.creation_pack_load.is_some() && Instant::now() < deadline {
-            state.poll_creation_pack_load();
+            state.poll_creation_pack_load(false);
             std::thread::sleep(Duration::from_millis(5));
         }
         anyhow::ensure!(
@@ -9218,7 +9321,7 @@ public class GuiScaleOracle {
         state.begin_creation_pack_load()?;
         let deadline = Instant::now() + Duration::from_secs(45);
         while state.creation_pack_load.is_some() && Instant::now() < deadline {
-            state.poll_creation_pack_load();
+            state.poll_creation_pack_load(false);
             std::thread::sleep(Duration::from_millis(5));
         }
         anyhow::ensure!(

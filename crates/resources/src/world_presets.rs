@@ -9,6 +9,8 @@ use anyhow::{Context, Result, bail, ensure};
 
 #[derive(Clone, Debug)]
 pub struct WorldPresets {
+    /// Every registered preset, including those omitted from both screen tags.
+    pub registered: BTreeSet<ResourceId>,
     pub normal: Vec<ResourceId>,
     pub alternate: Vec<ResourceId>,
 }
@@ -17,10 +19,8 @@ impl WorldPresets {
     /// Resolve the tag layers from the selected data-pack stack. The first
     /// occurrence of a preset wins, including across nested tag references.
     pub fn load(provider: &mut impl ResourceProvider) -> Result<Self> {
-        let registry: BTreeSet<_> = provider
-            .list_data("worldgen/world_preset")?
-            .into_iter()
-            .collect();
+        let registry_order = provider.list_registry_data("worldgen/world_preset")?;
+        let registry: BTreeSet<_> = registry_order.iter().cloned().collect();
         ensure!(!registry.is_empty(), "world preset registry is empty");
         let mut cache = BTreeMap::new();
         let normal = resolve(
@@ -31,7 +31,7 @@ impl WorldPresets {
             &mut BTreeSet::new(),
         )?
         .filter(|list| !list.is_empty())
-        .unwrap_or_else(|| registry.iter().cloned().collect());
+        .unwrap_or(registry_order);
         let alternate = resolve(
             provider,
             &ResourceId::parse("minecraft:extended")?,
@@ -41,7 +41,11 @@ impl WorldPresets {
         )?
         .filter(|list| !list.is_empty())
         .unwrap_or_else(|| normal.clone());
-        Ok(Self { normal, alternate })
+        Ok(Self {
+            registered: registry,
+            normal,
+            alternate,
+        })
     }
 }
 
@@ -147,6 +151,11 @@ mod tests {
             vec![br#"{"values":["example:custom","minecraft:flat"]}"#.to_vec()],
         );
         let lists = WorldPresets::load(&mut source).unwrap();
+        assert!(
+            lists
+                .registered
+                .contains(&ResourceId::parse("example:custom").unwrap())
+        );
         let expected: Vec<_> = ["minecraft:flat", "example:custom", "minecraft:normal"]
             .into_iter()
             .map(|v| ResourceId::parse(v).unwrap())
@@ -162,6 +171,12 @@ mod tests {
             WorldPresets::load(&mut source).unwrap().normal,
             vec![ResourceId::parse("minecraft:normal").unwrap()]
         );
+        assert!(
+            WorldPresets::load(&mut source)
+                .unwrap()
+                .registered
+                .contains(&ResourceId::parse("example:custom").unwrap())
+        );
         source
             .0
             .get_mut("data/example/tags/worldgen/world_preset/extra.json")
@@ -173,6 +188,57 @@ mod tests {
             .unwrap()
             .pop();
         assert!(WorldPresets::load(&mut source).is_err());
+    }
+
+    #[test]
+    fn missing_or_empty_tags_fall_back_to_resource_file_registration_order() {
+        struct Untagged(bool);
+        impl ResourceProvider for Untagged {
+            fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn list_data(&mut self, _: &str) -> Result<Vec<ResourceId>> {
+                [
+                    "z:a",
+                    "a:b",
+                    "a:a",
+                    "z:a-foo",
+                    "a:a/child",
+                    "a:a_foo",
+                    "a:a.foo",
+                    "a:a-foo",
+                ]
+                .into_iter()
+                .map(ResourceId::parse)
+                .collect()
+            }
+            fn read_data_stack(&mut self, _: &str) -> Result<Vec<Vec<u8>>> {
+                Ok(if self.0 {
+                    vec![br#"{"values":[]}"#.to_vec()]
+                } else {
+                    Vec::new()
+                })
+            }
+        }
+        let expected: Vec<_> = [
+            "a:a-foo",
+            "z:a-foo",
+            "a:a.foo",
+            "a:a",
+            "z:a",
+            "a:a/child",
+            "a:a_foo",
+            "a:b",
+        ]
+        .into_iter()
+        .map(|id| ResourceId::parse(id).unwrap())
+        .collect();
+        for empty_tags in [false, true] {
+            let presets = WorldPresets::load(&mut Untagged(empty_tags)).unwrap();
+            assert_eq!(presets.normal, expected);
+            assert_eq!(presets.alternate, expected);
+            assert_eq!(presets.registered.len(), expected.len());
+        }
     }
 
     #[test]

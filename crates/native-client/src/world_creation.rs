@@ -292,12 +292,24 @@ impl WorldCreationSettings {
         !self.is_debug() && self.generate_structures
     }
 
-    pub fn align_preset_index(&mut self, presets: &native_resources::world_presets::WorldPresets) {
-        if let Some(index) = presets
-            .normal
-            .iter()
-            .position(|preset| preset == &self.preset)
-        {
+    /// Rebind the selected type after a registry reload. A registered preset
+    /// remains selected even if it is absent from the screen's cycling tags.
+    pub fn align_preset_index(
+        &mut self,
+        presets: &native_resources::world_presets::WorldPresets,
+        alt: bool,
+    ) {
+        if !presets.registered.contains(&self.preset) {
+            if let Some(first) = presets.normal.first() {
+                self.preset = first.clone();
+            }
+        }
+        let values = if alt {
+            &presets.alternate
+        } else {
+            &presets.normal
+        };
+        if let Some(index) = values.iter().position(|preset| preset == &self.preset) {
             self.preset_index = index;
         }
     }
@@ -501,6 +513,16 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let presets = WorldPresets {
+            registered: ids(&[
+                "normal",
+                "flat",
+                "large_biomes",
+                "amplified",
+                "single_biome_surface",
+                "debug_all_block_states",
+            ])
+            .into_iter()
+            .collect(),
             normal: ids(&[
                 "normal",
                 "flat",
@@ -562,6 +584,218 @@ mod tests {
         assert_eq!(state.effective_difficulty(), Difficulty::Hard);
         assert!(!state.effective_allow_commands());
         assert!(state.generate_structures && state.bonus_chest);
+    }
+
+    #[test]
+    fn preset_reload_rebinds_registered_types_and_falls_back_only_when_removed() {
+        use native_resources::{packs::ResourceId, world_presets::WorldPresets};
+        let ids = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| ResourceId::parse(name).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let mut state = WorldCreationSettings::new("World".into());
+        state.preset = ResourceId::parse("example:custom").unwrap();
+        state.preset_index = 2;
+        let mut presets = WorldPresets {
+            registered: ids(&["normal", "flat", "example:custom"])
+                .into_iter()
+                .collect(),
+            normal: ids(&["flat", "normal"]),
+            alternate: ids(&["normal", "example:custom", "flat"]),
+        };
+
+        // A type hidden by the tags is still a registered world preset.
+        state.align_preset_index(&presets, false);
+        assert_eq!(state.preset, ResourceId::parse("example:custom").unwrap());
+        assert_eq!(state.preset_index, 2);
+        state.align_preset_index(&presets, true);
+        assert_eq!(state.preset_index, 1);
+
+        presets.registered.remove(&state.preset);
+        presets.alternate = ids(&["normal", "flat"]);
+        state.align_preset_index(&presets, true);
+        assert_eq!(state.preset, ResourceId::parse("flat").unwrap());
+        assert_eq!(state.preset_index, 1);
+        assert_eq!(
+            state
+                .fresh_generation_settings(PathBuf::from("game"), None)
+                .preset,
+            "minecraft:flat"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires Minecraft Java Edition 26.3 and a Java 25 JDK"]
+    fn preset_reload_and_cycle_follow_java_world_creation_state() {
+        use native_resources::{packs::ResourceId, world_presets::WorldPresets};
+        use std::process::Command;
+
+        let game = std::env::var_os("MINECRAFT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| native_resources::default_minecraft_dir().unwrap());
+        let java = std::env::var_os("MINECRAFT_JAVA_HOME")
+            .or_else(|| std::env::var_os("JAVA_HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join("AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon"))
+            .join("bin");
+        let temp = tempfile::tempdir().unwrap();
+        let version = game.join("versions/26.3");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(version.join("26.3.json")).unwrap()).unwrap();
+        assert_eq!(manifest["id"], "26.3");
+        let mut paths = vec![version.join("26.3.jar"), temp.path().to_path_buf()];
+        for library in manifest["libraries"].as_array().unwrap() {
+            if let Some(path) = library["downloads"]["artifact"]["path"].as_str() {
+                let path = game.join("libraries").join(path);
+                if path.is_file() {
+                    paths.push(path);
+                }
+            }
+        }
+        let classpath = std::env::join_paths(paths).unwrap();
+        let source = temp.path().join("WorldPresetReloadOracle.java");
+        std::fs::write(
+            &source,
+            include_str!("../tests/java/WorldPresetReloadOracle.java"),
+        )
+        .unwrap();
+        let compiled = Command::new(java.join("javac.exe"))
+            .arg("-cp")
+            .arg(&classpath)
+            .arg(source)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let result_path = temp.path().join("results.txt");
+        let output = Command::new(java.join("java.exe"))
+            .arg("-cp")
+            .arg(&classpath)
+            .arg("WorldPresetReloadOracle")
+            .arg(&result_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let java_rows: Vec<_> = std::fs::read_to_string(result_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+
+        const NORMAL: &str = "minecraft:normal";
+        const FLAT: &str = "minecraft:flat";
+        const CUSTOM: &str = "example:custom";
+        const DEBUG: &str = "minecraft:debug_all_block_states";
+        let scenarios: &[(&[&str], &[&str], &[&str])] = &[
+            (
+                &[NORMAL, FLAT, DEBUG],
+                &[NORMAL, FLAT],
+                &[NORMAL, FLAT, DEBUG],
+            ),
+            (
+                &[NORMAL, FLAT, CUSTOM, DEBUG],
+                &[FLAT, NORMAL],
+                &[FLAT, NORMAL, DEBUG],
+            ),
+            (
+                &[NORMAL, FLAT, CUSTOM, DEBUG],
+                &[CUSTOM, FLAT, NORMAL],
+                &[CUSTOM, FLAT, NORMAL, DEBUG],
+            ),
+            (
+                &[NORMAL, FLAT, DEBUG],
+                &[FLAT, NORMAL],
+                &[NORMAL, FLAT, DEBUG],
+            ),
+            (
+                &[NORMAL, FLAT, CUSTOM, DEBUG],
+                &[NORMAL, FLAT],
+                &[NORMAL, CUSTOM, FLAT, DEBUG],
+            ),
+        ];
+        let ids = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| ResourceId::parse(name).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let mut rows = Vec::new();
+        for (scenario, (registered, normal, alternate)) in scenarios.iter().enumerate() {
+            let presets = WorldPresets {
+                registered: ids(registered).into_iter().collect(),
+                normal: ids(normal),
+                alternate: ids(alternate),
+            };
+            for alt in [false, true] {
+                let mut state = WorldCreationSettings::new("World".into());
+                state.preset = ResourceId::parse(CUSTOM).unwrap();
+                state.preset_index = 2;
+                state.align_preset_index(&presets, alt);
+                for step in 0..3 {
+                    if step != 0 {
+                        state.cycle_preset(&presets, alt, step == 2);
+                    }
+                    rows.push(format!(
+                        "{scenario} {alt} {step} {}:{} {}",
+                        state.preset.namespace, state.preset.path, state.preset_index
+                    ));
+                }
+            }
+        }
+        struct EmptyTags;
+        impl native_resources::packs::ResourceProvider for EmptyTags {
+            fn read_asset(&mut self, _: &str) -> anyhow::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn list_data(&mut self, _: &str) -> anyhow::Result<Vec<ResourceId>> {
+                [
+                    "z:a",
+                    "a:b",
+                    "a:a",
+                    "z:a-foo",
+                    "a:a/child",
+                    "a:a_foo",
+                    "a:a.foo",
+                    "a:a-foo",
+                ]
+                .into_iter()
+                .map(ResourceId::parse)
+                .collect()
+            }
+            fn read_data_stack(&mut self, _: &str) -> anyhow::Result<Vec<Vec<u8>>> {
+                Ok(vec![br#"{"values":[]}"#.to_vec()])
+            }
+        }
+        let presets = WorldPresets::load(&mut EmptyTags).unwrap();
+        let mut state = WorldCreationSettings::new("World".into());
+        state.preset = ResourceId::parse(CUSTOM).unwrap();
+        state.align_preset_index(&presets, false);
+        let display = |values: &[ResourceId]| {
+            values
+                .iter()
+                .map(|id| format!("{}:{}", id.namespace, id.path))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        rows.push(format!(
+            "FALLBACK {}:{} {} {}",
+            state.preset.namespace,
+            state.preset.path,
+            display(&presets.normal),
+            display(&presets.alternate)
+        ));
+        assert_eq!(rows, java_rows);
     }
 
     #[test]

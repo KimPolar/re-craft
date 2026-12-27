@@ -41,7 +41,10 @@ use crate::{
         GenerationDispatch, GenerationDispatchError, GenerationStepMode, GenerationTaskPoll,
         GenerationTaskRunner, GenerationTaskWorker, GenerationTaskWorkerIdentity,
     },
-    loaded::{LoadedSession, SavedHolderLightChange, SavedHolderLightInput, SavedPoiData},
+    loaded::{
+        LoadedSession, SavedHolderLightChange, SavedHolderLightInput, SavedPoiData,
+        UnchangedSavedHolderLight,
+    },
     loading_holders::{
         HolderLightExecutor, HolderLightHooks, HolderTaskDispatchers, LoadingHolders,
         LoadingHoldersOwner, StartedGenerationStage,
@@ -561,6 +564,57 @@ impl SavedGenerationWorker {
                 Ok(Some(draft))
             },
         )
+    }
+
+    /// Establish that every holder-light change can be omitted from this
+    /// save because its complete raw NBT is byte-for-byte unchanged. This does
+    /// not certify changed light or any other gameplay state.
+    pub(crate) fn capture_unchanged_holder_lights<T>(
+        &self,
+        holders: &LoadingHolders,
+        session: &LoadedSession,
+        dispatchers: &HolderTaskDispatchers<T>,
+        executor: &HolderLightExecutor,
+    ) -> Result<BTreeMap<ChunkPos, UnchangedSavedHolderLight>> {
+        self.validate(holders, session)?;
+        let mut proofs = BTreeMap::new();
+        for &position in session.unchanged_holder_light_positions() {
+            let source = self
+                .completed
+                .get(&position)
+                .context("saved light source is missing")?;
+            let light = source
+                .source
+                .chunk_light
+                .as_ref()
+                .context("saved chunk LIGHT has not completed")?;
+            let draft = self
+                .draft_completed_saved_chunk_light(
+                    holders,
+                    session,
+                    dispatchers,
+                    executor,
+                    position,
+                )?
+                .context("saved chunk light no longer belongs to its holder")?;
+            ensure!(
+                nbt::write(draft.document())? == nbt::write(&source.source.document)?,
+                "saved light differs from its original NBT at {position:?}"
+            );
+            let proof = session.capture_unchanged_holder_light(
+                &self.stamp,
+                &self.dimension,
+                Arc::clone(&light.input),
+            )?;
+            proofs.insert(position, proof);
+        }
+        let _lease = self.stamp.lock_current()?;
+        self.validate(holders, session)?;
+        ensure!(
+            self.stamp.is_current(),
+            "saved light world changed during verification"
+        );
+        Ok(proofs)
     }
 
     /// The decision captured at the beginning of the completed LIGHT stage.

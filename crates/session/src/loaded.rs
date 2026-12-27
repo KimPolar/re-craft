@@ -84,7 +84,9 @@ mod player_loading;
 
 #[path = "loaded_holder_source.rs"]
 mod holder_source;
-pub(crate) use holder_source::{SavedHolderLightChange, SavedHolderLightInput};
+pub(crate) use holder_source::{
+    SavedHolderLightChange, SavedHolderLightInput, UnchangedSavedHolderLight,
+};
 
 #[path = "loaded_poi.rs"]
 mod poi_lookup;
@@ -1427,6 +1429,7 @@ impl FrozenPartialSave {
     pub fn resume(self) -> LoadedSession {
         debug_assert!(self.session.commands.is_empty());
         let mut session = *self.session;
+        session.verified_unchanged_holder_light.clear();
         session.commands = self.paused_commands;
         self.streaming.restore(&mut session);
         session
@@ -2273,6 +2276,7 @@ pub struct LoadedSession {
     // Holder light output is not writable until its original NBT and complete
     // engine history have been reconciled with the saved representation.
     unverified_holder_light: BTreeSet<ChunkPos>,
+    verified_unchanged_holder_light: BTreeMap<ChunkPos, UnchangedSavedHolderLight>,
     light_generation: u64,
     sky_lighting: crate::sky_lighting::SkyLighting,
     original_light_chunks: BTreeMap<ChunkPos, Arc<native_world::loaded::Chunk>>,
@@ -6373,6 +6377,46 @@ impl LoadedSession {
         )
     }
 
+    /// Freeze after proving that every holder-light result is identical to its
+    /// original saved NBT. Changed lighting still requires a coordinated
+    /// neighbor and event-history proof and is rejected by this path. This
+    /// scans and encodes chunk NBT; call it away from the window thread.
+    pub fn freeze_with_unchanged_saved_holder_light<T>(
+        mut self,
+        worker: &crate::saved_generation_worker::SavedGenerationWorker,
+        holders: &crate::loading_holders::LoadingHolders,
+        dispatchers: &crate::loading_holders::HolderTaskDispatchers<T>,
+        executor: &crate::loading_holders::HolderLightExecutor,
+    ) -> Result<FrozenPartialSave, FreezePartialSaveError> {
+        let proofs = match worker.capture_unchanged_holder_lights(holders, &self, dispatchers, executor) {
+            Ok(proofs) => proofs,
+            Err(error) => {
+                return Err(FreezePartialSaveError {
+                    session: Box::new(self),
+                    error,
+                });
+            }
+        };
+        if proofs.len() != self.unverified_holder_light.len()
+            || proofs
+                .keys()
+                .any(|position| !self.unverified_holder_light.contains(position))
+        {
+            return Err(FreezePartialSaveError {
+                session: Box::new(self),
+                error: anyhow::anyhow!("saved light proof does not cover the session"),
+            });
+        }
+        self.verified_unchanged_holder_light = proofs;
+        match self.freeze_partial_save() {
+            Ok(frozen) => Ok(frozen),
+            Err(mut failure) => {
+                failure.session.verified_unchanged_holder_light.clear();
+                Err(failure)
+            }
+        }
+    }
+
     /// Freeze a tick-boundary session while collecting partial save inputs.
     /// Queued screen-release controls are set aside without being applied;
     /// cancelling restores them in their original order. Stamped chunk results
@@ -7587,6 +7631,9 @@ impl LoadedSession {
             air_and_fluid,
             preparation,
         )?;
+        if self.retain_unchanged_holder_light_in_draft(position, original)? {
+            return Ok(draft);
+        }
         let Some(before) = self.original_light_chunks.get(&position) else {
             return Ok(draft);
         };
@@ -11806,6 +11853,7 @@ impl LoadedSession {
             pending_light: BTreeMap::new(),
             save_lighting_failed: false,
             unverified_holder_light: BTreeSet::new(),
+            verified_unchanged_holder_light: BTreeMap::new(),
             light_generation: 0,
             sky_lighting: crate::sky_lighting::SkyLighting::default(),
             original_light_chunks: BTreeMap::new(),

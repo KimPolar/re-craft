@@ -108,7 +108,15 @@ fn prepare_light_initialization(has_sky: bool, is_lighted: bool) -> Result<Light
         Some(initialized_sections()),
         is_lighted,
     )?;
+    prepare_light_initialization_from_fixture(fixture, has_sky)
+}
+
+fn prepare_light_initialization_from_fixture(
+    fixture: Fixture,
+    has_sky: bool,
+) -> Result<LightFixture> {
     let mut test = bind_fixture(fixture, has_sky)?;
+    test.fixture.session.isolate_spawning_for_test();
     test.fixture
         .session
         .set_vanilla_block_ids(Arc::new(BTreeSet::from([
@@ -747,7 +755,10 @@ fn completed_initialization_for_chunk_light(
     has_sky: bool,
     is_lighted: bool,
 ) -> Result<LightFixture> {
-    let mut test = prepare_light_initialization(has_sky, is_lighted)?;
+    complete_prepared_light_initialization(prepare_light_initialization(has_sky, is_lighted)?)
+}
+
+fn complete_prepared_light_initialization(mut test: LightFixture) -> Result<LightFixture> {
     let watch = begin_initialization(&mut test)?;
     deliver_initialization_tasks(&mut test)?;
     let mut complete = |_: &mut LoadingHolders, _: u64, _: LightQueueView<'_>| -> Result<()> {
@@ -1061,7 +1072,10 @@ fn saved_chunk_light_publishes_arrays_and_completes_at_the_actual_post() -> Resu
 }
 
 fn settled_saved_chunk_light_for_test() -> Result<LightFixture> {
-    let mut test = completed_initialization_for_chunk_light(false, true)?;
+    settle_saved_chunk_light(completed_initialization_for_chunk_light(false, true)?)
+}
+
+fn settle_saved_chunk_light(mut test: LightFixture) -> Result<LightFixture> {
     let watch = begin_saved_chunk_light_for_test(&mut test)?;
     test.worker.service_with_light(
         &mut test.holders,
@@ -1114,6 +1128,289 @@ fn settled_saved_chunk_light_for_test() -> Result<LightFixture> {
         16,
     )?;
     Ok(test)
+}
+
+/// Feed the observed saved arrays back as the next fixture until loading and
+/// completing LIGHT no longer changes any serialized chunk data.
+fn unchanged_saved_chunk_light_for_test() -> Result<LightFixture> {
+    let mut test = settled_saved_chunk_light_for_test()?;
+    for _ in 0..3 {
+        let source = Arc::clone(&test.worker.completed[&CENTER].source.document);
+        let draft = test
+            .worker
+            .draft_completed_saved_chunk_light(
+                &test.holders,
+                &test.fixture.session,
+                &test.dispatchers,
+                &test.executor,
+                CENTER,
+            )?
+            .context("saved light draft missing")?;
+        if nbt::write(draft.document())? == nbt::write(&source)? {
+            return Ok(test);
+        }
+        let sections = draft
+            .document()
+            .value
+            .get("sections")
+            .context("saved sections missing")?
+            .clone();
+        let fixture = fixture_with_sections_and_lighting(
+            Some("minecraft:full"),
+            false,
+            None,
+            Some(sections),
+            true,
+        )?;
+        test = settle_saved_chunk_light(complete_prepared_light_initialization(
+            prepare_light_initialization_from_fixture(fixture, false)?,
+        )?)?;
+    }
+    anyhow::bail!("saved light did not reach an unchanged fixture")
+}
+
+#[test]
+fn unchanged_holder_light_can_freeze_and_resume_without_reusing_proof() -> Result<()> {
+    let mut test = unchanged_saved_chunk_light_for_test()?;
+    let original = std::fs::read(
+        test.fixture
+            .directory
+            .path()
+            .join("dimensions/minecraft/overworld/region/r.0.0.mca"),
+    )?;
+    let replacement = make_session(World::new("minecraft:overworld"), &test.fixture.guard)?;
+    let session = std::mem::replace(&mut test.fixture.session, replacement);
+    let frozen = session
+        .freeze_with_unchanged_saved_holder_light(
+            &test.worker,
+            &test.holders,
+            &test.dispatchers,
+            &test.executor,
+        )
+        .map_err(|failure| failure.into_parts().1)?;
+    assert!(frozen.session().validate_holder_light_for_save().is_ok());
+    let resumed = frozen.resume();
+    assert!(resumed.validate_holder_light_for_save().is_err());
+    let (resumed, error) = resumed
+        .freeze_partial_save()
+        .err()
+        .context("resumed session unexpectedly reused saved light proof")?
+        .into_parts();
+    assert!(format!("{error:#}").contains("holder light changes have not been verified"));
+    assert!(resumed.validate_holder_light_for_save().is_err());
+    assert_eq!(
+        std::fs::read(
+            test.fixture
+                .directory
+                .path()
+                .join("dimensions/minecraft/overworld/region/r.0.0.mca")
+        )?,
+        original
+    );
+    Ok(())
+}
+
+#[test]
+fn changed_or_pending_holder_light_cannot_freeze_as_unchanged() -> Result<()> {
+    for pending in [false, true] {
+        let mut test = if pending {
+            unchanged_saved_chunk_light_for_test()?
+        } else {
+            settled_saved_chunk_light_for_test()?
+        };
+        if pending {
+            test.dispatchers.submit_light_fixed(
+                &test.holders,
+                CENTER,
+                0,
+                LightQueueTask::PreUpdate(Vec::new()),
+            )?;
+        }
+        let region = test
+            .fixture
+            .directory
+            .path()
+            .join("dimensions/minecraft/overworld/region/r.0.0.mca");
+        let original = std::fs::read(&region)?;
+        let replacement = make_session(World::new("minecraft:overworld"), &test.fixture.guard)?;
+        let session = std::mem::replace(&mut test.fixture.session, replacement);
+        let (session, error) = session
+            .freeze_with_unchanged_saved_holder_light(
+                &test.worker,
+                &test.holders,
+                &test.dispatchers,
+                &test.executor,
+            )
+            .err()
+            .context("unverified lighting unexpectedly froze")?
+            .into_parts();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(if pending { "not settled" } else { "differs" }),
+            "{message}"
+        );
+        assert!(session.validate_holder_light_for_save().is_err());
+        assert_eq!(std::fs::read(region)?, original);
+    }
+    Ok(())
+}
+
+#[test]
+fn unchanged_holder_light_is_preserved_in_a_transactional_chunk_save() -> Result<()> {
+    struct Tags;
+    impl native_resources::packs::ResourceProvider for Tags {
+        fn read_asset(&mut self, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn read_data_stack(&mut self, _: &str) -> Result<Vec<Vec<u8>>> {
+            Ok(vec![br#"{"values":["minecraft:stone"]}"#.to_vec()])
+        }
+    }
+    let tags = native_resources::heightmap_tags::HeightmapTags::load(
+        &mut Tags,
+        &BTreeSet::from(["minecraft:air".into(), "minecraft:stone".into()]),
+    )?;
+    let mut test = unchanged_saved_chunk_light_for_test()?;
+    let original = Arc::clone(&test.worker.completed[&CENTER].source.document);
+    let region = test
+        .fixture
+        .directory
+        .path()
+        .join("dimensions/minecraft/overworld/region/r.0.0.mca");
+    let original_region = std::fs::read(&region)?;
+    let replacement = make_session(World::new("minecraft:overworld"), &test.fixture.guard)?;
+    let session = std::mem::replace(&mut test.fixture.session, replacement);
+    let frozen = session
+        .freeze_with_unchanged_saved_holder_light(
+            &test.worker,
+            &test.holders,
+            &test.dispatchers,
+            &test.executor,
+        )
+        .map_err(|failure| failure.into_parts().1)?;
+    let draft =
+        frozen
+            .session()
+            .draft_dirty_chunk_with_lighting(CENTER, &original, &tags, |_| Ok((false, false)))?;
+    let source_sections = native_persistence::palette::decode_sections(&original.value)?;
+    let draft_sections = native_persistence::palette::decode_sections(&draft.document().value)?;
+    for source in &source_sections {
+        let actual = draft_sections
+            .iter()
+            .find(|section| section.y == source.y)
+            .context("saved section missing")?;
+        assert_eq!(actual.block_light, source.block_light);
+        assert_eq!(actual.sky_light, source.sky_light);
+    }
+    assert_eq!(
+        draft.document().value.get("isLightOn"),
+        original.value.get("isLightOn")
+    );
+    let mut plan = native_persistence::save::WorldSavePlan::new();
+    plan.add_chunk(test.fixture.dimension.clone(), draft, 123)?;
+    let result = test
+        .fixture
+        .guard
+        .acquire_write()?
+        .write_plan(plan, |_, _| Ok(()))?;
+    assert_eq!(
+        std::fs::read(result.backup_directory.join("region-0/r.0.0.mca"))?,
+        original_region
+    );
+    let mut reader = WorldReader::open_with_session(
+        test.fixture.directory.path(),
+        test.fixture.dimension.clone(),
+        test.fixture.guard.clone(),
+    )?;
+    let saved = reader
+        .read_chunk(CENTER.x, CENTER.z)?
+        .context("saved chunk missing")?;
+    let saved_sections = native_persistence::palette::decode_sections(&saved.document.value)?;
+    for source in &source_sections {
+        let actual = saved_sections
+            .iter()
+            .find(|section| section.y == source.y)
+            .context("saved section missing")?;
+        assert_eq!(actual.block_light, source.block_light);
+        assert_eq!(actual.sky_light, source.sky_light);
+    }
+    Ok(())
+}
+
+#[test]
+fn unchanged_holder_light_proof_rejects_a_new_world_revision() -> Result<()> {
+    let mut test = unchanged_saved_chunk_light_for_test()?;
+    let replacement = make_session(World::new("minecraft:overworld"), &test.fixture.guard)?;
+    let session = std::mem::replace(&mut test.fixture.session, replacement);
+    let frozen = session
+        .freeze_with_unchanged_saved_holder_light(
+            &test.worker,
+            &test.holders,
+            &test.dispatchers,
+            &test.executor,
+        )
+        .map_err(|failure| failure.into_parts().1)?;
+    assert!(frozen.session().validate_holder_light_for_save().is_ok());
+    drop(test.fixture.guard.acquire_write()?);
+    assert!(frozen.session().validate_holder_light_for_save().is_err());
+    let resumed = frozen.resume();
+    assert!(resumed.validate_holder_light_for_save().is_err());
+    Ok(())
+}
+
+#[test]
+fn unchanged_holder_light_rejects_unobserved_neighbor_block_edits() -> Result<()> {
+    let mut test = unchanged_saved_chunk_light_for_test()?;
+    let original_world = test.fixture.session.world_for_postprocessing_test();
+    let original_center = Arc::clone(&original_world.chunks[&CENTER]);
+    let neighbor = ChunkPos { x: 1, z: 0 };
+    let mut streamed = World::new("minecraft:overworld");
+    assert!(streamed.adopt_registries_snapshot(&original_world.registries_snapshot()));
+    let mut chunk = (*original_center).clone();
+    chunk.position = neighbor;
+    streamed.chunks.insert(neighbor, Arc::new(chunk));
+    streamed.remember_saved_chunk_source(neighbor, [17; 32]);
+    test.fixture.session.queue_chunk_window(CENTER, 1);
+    test.fixture.session.queue_streamed_chunk(
+        neighbor,
+        Some(streamed),
+        None,
+        Some(SavedPoiData::Missing),
+        None,
+        Some(test.fixture.guard.read_stamp()?),
+    );
+    test.fixture.session.update(Duration::from_millis(50));
+    assert!(test.fixture.session.set_block_for_postprocessing_test(
+        IVec3::new(16, 0, 0),
+        native_world::loaded::BlockState {
+            name: "minecraft:dirt".into(),
+            properties: BTreeMap::new(),
+        },
+    ));
+    let current = test.fixture.session.world_for_postprocessing_test();
+    assert!(Arc::ptr_eq(&original_center, &current.chunks[&CENTER]));
+    assert!(current.block_edits_in_chunk(neighbor).next().is_some());
+    let region = test
+        .fixture
+        .directory
+        .path()
+        .join("dimensions/minecraft/overworld/region/r.0.0.mca");
+    let original = std::fs::read(&region)?;
+    let replacement = make_session(World::new("minecraft:overworld"), &test.fixture.guard)?;
+    let session = std::mem::replace(&mut test.fixture.session, replacement);
+    let (session, _) = session
+        .freeze_with_unchanged_saved_holder_light(
+            &test.worker,
+            &test.holders,
+            &test.dispatchers,
+            &test.executor,
+        )
+        .err()
+        .context("unobserved neighbor edit unexpectedly froze")?
+        .into_parts();
+    assert!(session.validate_holder_light_for_save().is_err());
+    assert_eq!(std::fs::read(region)?, original);
+    Ok(())
 }
 
 #[test]

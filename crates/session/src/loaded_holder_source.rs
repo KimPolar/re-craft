@@ -41,6 +41,15 @@ pub(crate) struct SavedHolderLightChange {
     after: Arc<Chunk>,
 }
 
+/// An unchanged serialized light result tied to its exact session chunk and
+/// saved-world revision. Only the saved light worker may request this after
+/// comparing the complete copied draft with its source document.
+pub(crate) struct UnchangedSavedHolderLight {
+    stamp: WorldReadStamp,
+    dimension: DimensionId,
+    input: Arc<SavedHolderLightInput>,
+}
+
 /// Detached preparation. The session must still match every covered chunk
 /// before the prepared arrays are installed.
 pub(crate) struct SavedHolderLightPublication {
@@ -222,7 +231,11 @@ impl LoadedSession {
 
     pub(crate) fn validate_holder_light_for_save(&self) -> Result<()> {
         ensure!(
-            self.unverified_holder_light.is_empty(),
+            self.unverified_holder_light.iter().all(|&position| {
+                self.verified_unchanged_holder_light
+                    .get(&position)
+                    .is_some_and(|proof| self.unchanged_holder_light_is_current(position, proof))
+            }),
             "holder light changes have not been verified for saving"
         );
         Ok(())
@@ -230,10 +243,84 @@ impl LoadedSession {
 
     pub(crate) fn validate_holder_chunk_light_for_save(&self, position: ChunkPos) -> Result<()> {
         ensure!(
-            !self.unverified_holder_light.contains(&position),
+            !self.unverified_holder_light.contains(&position)
+                || self
+                    .verified_unchanged_holder_light
+                    .get(&position)
+                    .is_some_and(|proof| self.unchanged_holder_light_is_current(position, proof)),
             "holder light at {position:?} has not been verified for saving"
         );
         Ok(())
+    }
+
+    pub(crate) fn unchanged_holder_light_positions(&self) -> &BTreeSet<ChunkPos> {
+        &self.unverified_holder_light
+    }
+
+    fn unchanged_holder_light_is_current(
+        &self,
+        position: ChunkPos,
+        proof: &UnchangedSavedHolderLight,
+    ) -> bool {
+        proof.input.position == position
+            && proof.input.current_lighted()
+            && !self.advancing_tick
+            && self.pending_light.is_empty()
+            && self.sky_lighting.settled()
+            && self.incoming.is_empty()
+            && self.block_edits.is_empty()
+            && self.world.block_edits().next().is_none()
+            && self
+                .original_light_chunks
+                .keys()
+                .all(|position| self.unverified_holder_light.contains(position))
+            && (self.world.chunks.contains_key(&position)
+                != self.parked_chunks.contains_key(&position))
+            && self
+                .verify_saved_holder_light_input(&proof.stamp, &proof.dimension, &proof.input)
+                .is_ok()
+    }
+
+    pub(crate) fn capture_unchanged_holder_light(
+        &self,
+        stamp: &WorldReadStamp,
+        dimension: &DimensionId,
+        input: Arc<SavedHolderLightInput>,
+    ) -> Result<UnchangedSavedHolderLight> {
+        ensure!(
+            self.unverified_holder_light.contains(&input.position),
+            "saved holder light is not awaiting verification"
+        );
+        let proof = UnchangedSavedHolderLight {
+            stamp: stamp.clone(),
+            dimension: dimension.clone(),
+            input,
+        };
+        ensure!(
+            self.unchanged_holder_light_is_current(proof.input.position, &proof),
+            "saved holder light changed since capture"
+        );
+        Ok(proof)
+    }
+
+    pub(super) fn retain_unchanged_holder_light_in_draft(
+        &self,
+        position: ChunkPos,
+        original: &native_persistence::nbt::NamedTag,
+    ) -> Result<bool> {
+        if !self.unverified_holder_light.contains(&position) {
+            return Ok(false);
+        }
+        self.validate_holder_chunk_light_for_save(position)?;
+        let proof = self
+            .verified_unchanged_holder_light
+            .get(&position)
+            .context("unchanged saved holder light proof is missing")?;
+        ensure!(
+            native_persistence::nbt::fingerprint(original)? == proof.input.source,
+            "unchanged saved light source differs from the draft"
+        );
+        Ok(true)
     }
 
     /// Prepare Java's `isLightCorrect` state change without mutating the
@@ -516,6 +603,13 @@ impl LoadedSession {
                     .context("world revision exhausted")?,
             )
         };
+        for position in &publication.mark_unverified {
+            self.verified_unchanged_holder_light.remove(position);
+        }
+        for change in &publication.changes {
+            self.verified_unchanged_holder_light
+                .remove(&change.position);
+        }
         self.unverified_holder_light
             .extend(publication.mark_unverified);
         let Some(revision) = revision else {

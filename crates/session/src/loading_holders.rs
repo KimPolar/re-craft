@@ -19,6 +19,7 @@ use native_world::loaded::ChunkPos;
 
 use crate::{
     accessible_chunk::{GenerationFuture, GenerationFutureResult, accessible_dependencies},
+    chunk_visibility::FullChunkStatus,
     distance_updates::{DistanceDriverIdentity, DistanceUpdateDriver, HolderIdentity},
     full_generation::{FullFutureIds, FullGenerationHolder, FullGenerationOwner},
     loading_chunks::{LoadingLevelChange, unloaded_level},
@@ -28,7 +29,7 @@ use crate::{
         EntityTickingHolder, EntityTickingTransition, FullFuture, FullFutureId, FullFutureResult,
         LoadedStructureStarts, StructureLoadId, TickingExecutorEvent, TickingFutureState,
         TickingHolder, TickingHolderTransition, TickingPreparations, TickingRequestId,
-        entity_ticking_dependencies, ticking_dependencies,
+        TickingStatusFuture, entity_ticking_dependencies, ticking_dependencies,
     },
     worldgen::schedule::GenerationStage,
 };
@@ -849,6 +850,32 @@ impl LoadingHolders {
         match self.holders.get(&position) {
             Some(holder) => holder.entity.state(&self.preparations),
             None => Ok(TickingFutureState::Unavailable),
+        }
+    }
+
+    /// The holder's currently exposed future, not an older callback that may
+    /// still be draining after a ticket change. Use this with a confirmation
+    /// registry bound to this coordinator's preparations.
+    pub fn ticking_status_future(
+        &mut self,
+        position: ChunkPos,
+        status: FullChunkStatus,
+    ) -> Result<Option<TickingStatusFuture>> {
+        let Some(holder) = self.holders.get(&position) else {
+            return Ok(None);
+        };
+        match status {
+            FullChunkStatus::BlockTicking => holder
+                .block
+                .current_request()
+                .map(|id| self.preparations.block_status_future(id))
+                .transpose(),
+            FullChunkStatus::EntityTicking => holder
+                .entity
+                .current_request()
+                .map(|id| self.preparations.entity_status_future(id))
+                .transpose(),
+            FullChunkStatus::Inaccessible | FullChunkStatus::Full => Ok(None),
         }
     }
 

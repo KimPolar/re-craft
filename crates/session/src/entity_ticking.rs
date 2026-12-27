@@ -34,7 +34,7 @@ pub enum TickingExecutorEvent {
     BlockQueued(TickingRequestId),
     /// A structure-start load has queued its world cache notification.
     StructureLoad(StructureLoadId),
-    /// A successful accessible future has already queued this status callback.
+    /// A successful accessible or ticking future queued this status callback.
     AccessibleStatus(AccessibleListenerId),
     EntityListener {
         listener: EntityListenerId,
@@ -50,11 +50,19 @@ pub fn entity_ticking_dependencies(center: ChunkPos) -> [ChunkPos; 25] {
     })
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum EntityFutureListener {
+    Player(EntityListenerId),
+    Status(AccessibleListenerId),
+}
+
 struct EntityPreparation {
+    center: ChunkPos,
     dependencies: Vec<Dependency>,
     state: TickingFutureState,
-    listeners: Vec<EntityListenerId>,
+    listeners: Vec<EntityFutureListener>,
     retained_by_holder: Option<Weak<()>>,
+    status_identity: Option<Arc<()>>,
 }
 
 impl EntityPreparation {
@@ -63,10 +71,12 @@ impl EntityPreparation {
         mut request: impl FnMut(ChunkPos) -> Option<FullFuture>,
     ) -> Result<Self> {
         let mut preparation = Self {
+            center,
             dependencies: Vec::with_capacity(25),
             state: TickingFutureState::Waiting,
             listeners: Vec::new(),
             retained_by_holder: None,
+            status_identity: None,
         };
         for position in entity_ticking_dependencies(center) {
             let Some(mut future) = request(position) else {
@@ -311,7 +321,9 @@ impl TickingPreparations {
             "entity listener identity is already in use"
         );
         if request.state == TickingFutureState::Waiting {
-            request.listeners.push(listener);
+            request
+                .listeners
+                .push(EntityFutureListener::Player(listener));
         } else {
             entity
                 .events
@@ -321,6 +333,115 @@ impl TickingPreparations {
                 });
         }
         Ok(())
+    }
+
+    pub(super) fn entity_status_center(&self, id: EntityRequestId) -> Option<ChunkPos> {
+        self.entity
+            .as_ref()?
+            .requests
+            .get(&id)
+            .map(|request| request.center)
+    }
+
+    pub(super) fn entity_status_identity(&self, id: EntityRequestId) -> Option<&Arc<()>> {
+        self.entity
+            .as_ref()?
+            .requests
+            .get(&id)?
+            .status_identity
+            .as_ref()
+    }
+
+    pub(super) fn ensure_entity_status_identity(
+        &mut self,
+        id: EntityRequestId,
+    ) -> Result<Weak<()>> {
+        let request = self
+            .entity
+            .as_mut()
+            .and_then(|entity| entity.requests.get_mut(&id))
+            .ok_or_else(|| anyhow::anyhow!("entity future is missing"))?;
+        Ok(Arc::downgrade(
+            request.status_identity.get_or_insert_with(|| Arc::new(())),
+        ))
+    }
+
+    pub(super) fn register_entity_status_listener(
+        &mut self,
+        id: EntityRequestId,
+        listener: AccessibleListenerId,
+    ) -> Result<()> {
+        let state = self
+            .entity_state(id)
+            .ok_or_else(|| anyhow::anyhow!("entity future is missing"))?;
+        ensure!(
+            matches!(
+                state,
+                TickingFutureState::Waiting | TickingFutureState::Available
+            ),
+            "entity future cannot confirm a status"
+        );
+        self.claim_accessible_listener(listener)?;
+        if state == TickingFutureState::Waiting {
+            self.entity
+                .as_mut()
+                .expect("entity tracker exists")
+                .requests
+                .get_mut(&id)
+                .expect("entity future exists")
+                .listeners
+                .push(EntityFutureListener::Status(listener));
+        } else {
+            self.note_accessible_status(listener);
+        }
+        Ok(())
+    }
+
+    pub(super) fn cancel_entity_status_listener(
+        &mut self,
+        id: EntityRequestId,
+        listener: AccessibleListenerId,
+    ) -> Result<bool> {
+        let request = self
+            .entity
+            .as_mut()
+            .and_then(|entity| entity.requests.get_mut(&id))
+            .ok_or_else(|| anyhow::anyhow!("entity future is missing"))?;
+        let Some(index) = request
+            .listeners
+            .iter()
+            .position(|&candidate| candidate == EntityFutureListener::Status(listener))
+        else {
+            return Ok(false);
+        };
+        request.listeners.remove(index);
+        self.release_accessible_listener(listener);
+        Ok(true)
+    }
+
+    fn finish_entity_listeners(
+        &mut self,
+        listeners: impl IntoIterator<Item = EntityFutureListener>,
+        state: TickingFutureState,
+    ) {
+        for listener in listeners {
+            match listener {
+                EntityFutureListener::Player(listener) => self
+                    .entity
+                    .as_mut()
+                    .expect("entity tracker exists")
+                    .events
+                    .push_back(TickingExecutorEvent::EntityListener { listener, state }),
+                EntityFutureListener::Status(listener)
+                    if state == TickingFutureState::Available =>
+                {
+                    self.note_accessible_status(listener);
+                }
+                EntityFutureListener::Status(listener) => {
+                    self.release_accessible_listener(listener)
+                }
+            }
+        }
     }
 
     fn register_unavailable_listener(&mut self, listener: EntityListenerId) -> Result<()> {
@@ -364,24 +485,22 @@ impl TickingPreparations {
         id: FullFutureId,
         result: FullFutureResult,
     ) -> Result<()> {
-        let entity = self.entity.as_mut().expect("entity tracker exists");
-        let preparation = entity
+        let preparation = self
+            .entity
+            .as_mut()
+            .expect("entity tracker exists")
             .requests
             .get_mut(&request)
             .expect("registered entity request");
         preparation.complete(id, result)?;
-        if preparation.state != TickingFutureState::Waiting {
-            // Completing the allOf-dependent future runs its listeners in the
-            // observed Java order. Direct completion uses the opposite order.
-            for listener in preparation.listeners.drain(..) {
-                entity
-                    .events
-                    .push_back(TickingExecutorEvent::EntityListener {
-                        listener,
-                        state: preparation.state,
-                    });
-            }
-        }
+        let state = preparation.state;
+        let listeners = if state != TickingFutureState::Waiting {
+            std::mem::take(&mut preparation.listeners)
+        } else {
+            Vec::new()
+        };
+        // An allOf-dependent completion uses the observed registration order.
+        self.finish_entity_listeners(listeners, state);
         Ok(())
     }
 
@@ -399,14 +518,8 @@ impl TickingPreparations {
             return Ok(false);
         }
         request.state = TickingFutureState::Unavailable;
-        for listener in request.listeners.drain(..).rev() {
-            entity
-                .events
-                .push_back(TickingExecutorEvent::EntityListener {
-                    listener,
-                    state: TickingFutureState::Unavailable,
-                });
-        }
+        let listeners = std::mem::take(&mut request.listeners);
+        self.finish_entity_listeners(listeners.into_iter().rev(), TickingFutureState::Unavailable);
         Ok(true)
     }
 

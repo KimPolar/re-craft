@@ -1,6 +1,9 @@
 //! Accessible-chunk futures sharing sources and executor order with ticking.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use anyhow::{Result, ensure};
 use native_world::loaded::ChunkPos;
@@ -17,7 +20,9 @@ use super::{FullFutureId, FullSubscriber, TickingPreparations};
 
 #[path = "accessible_confirmation.rs"]
 mod confirmation;
-pub use confirmation::{AccessibleConfirmationLinks, AccessibleStatusNotification};
+pub use confirmation::{
+    AccessibleConfirmationLinks, AccessibleStatusNotification, TickingStatusFuture,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct AccessibleRequestId(pub u64);
@@ -29,6 +34,7 @@ struct AccessibleRequest {
     center: ChunkPos,
     preparation: AccessibleChunk,
     listeners: Vec<AccessibleListenerId>,
+    status_identity: Option<Arc<()>>,
 }
 
 #[derive(Default)]
@@ -39,6 +45,10 @@ pub(super) struct AccessibleTracker {
 }
 
 impl TickingPreparations {
+    pub(super) fn ensure_accessible_tracker(&mut self) {
+        self.accessible.get_or_insert_with(Default::default);
+    }
+
     /// Start an accessible request using the real generation-stage futures.
     /// Sources are shared with block and entity requests, including their
     /// completion order. No chunk is marked ready by requesting it.
@@ -104,6 +114,7 @@ impl TickingPreparations {
                     center,
                     preparation,
                     listeners: Vec::new(),
+                    status_identity: None,
                 },
             );
         Ok(())
@@ -236,7 +247,22 @@ impl TickingPreparations {
             .remove(&listener);
     }
 
-    fn allocate_accessible_listener(&mut self) -> Result<AccessibleListenerId> {
+    pub(super) fn claim_accessible_listener(
+        &mut self,
+        listener: AccessibleListenerId,
+    ) -> Result<()> {
+        let tracker = self
+            .accessible
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("accessible tracking is not enabled"))?;
+        ensure!(
+            tracker.claimed_listeners.insert(listener),
+            "status listener identity is already in use"
+        );
+        Ok(())
+    }
+
+    pub(super) fn allocate_accessible_listener(&mut self) -> Result<AccessibleListenerId> {
         let tracker = self
             .accessible
             .as_mut()

@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use native_world::loaded::ChunkPos;
 
 use crate::accessible_chunk::{GenerationFutureId, GenerationFutureResult};
@@ -22,7 +22,7 @@ mod entity;
 mod structure_load;
 pub use accessible::{
     AccessibleConfirmationLinks, AccessibleListenerId, AccessibleRequestId,
-    AccessibleStatusNotification,
+    AccessibleStatusNotification, TickingStatusFuture,
 };
 pub use entity::{
     EntityListenerId, EntityLoadingLinks, EntityRequestId, EntityTickingHolder,
@@ -421,6 +421,7 @@ pub struct TickingPreparations {
     futures: BTreeMap<FullFutureId, Option<GenerationFutureResult>>,
     subscribers: BTreeMap<FullFutureId, Vec<FullSubscriber>>,
     requests: BTreeMap<TickingRequestId, TickingPreparation>,
+    block_status_listeners: BTreeMap<TickingRequestId, Vec<AccessibleListenerId>>,
     queued: VecDeque<TickingRequestId>,
     running: Option<TickingRequestId>,
     entity: Option<entity::EntityTracker>,
@@ -521,6 +522,7 @@ impl TickingPreparations {
                         self.queued.push_back(request_id);
                         self.note_block_queued(request_id);
                     }
+                    self.finish_block_status_listeners(request_id);
                 }
                 FullSubscriber::Entity(request_id) => {
                     let result = full_result(result).ok_or_else(|| {
@@ -567,14 +569,102 @@ impl TickingPreparations {
         self.requests.get(&id).map(TickingPreparation::state)
     }
 
+    fn block_status_center(&self, id: TickingRequestId) -> Option<ChunkPos> {
+        self.requests.get(&id).map(TickingPreparation::center)
+    }
+
+    fn block_status_identity(&self, id: TickingRequestId) -> Option<&Arc<()>> {
+        self.requests.get(&id).map(|request| &request.identity)
+    }
+
+    fn register_block_status_listener(
+        &mut self,
+        id: TickingRequestId,
+        listener: AccessibleListenerId,
+    ) -> Result<()> {
+        let state = self.state(id).context("ticking future is missing")?;
+        ensure!(
+            matches!(
+                state,
+                TickingFutureState::Waiting | TickingFutureState::Available
+            ),
+            "ticking future cannot confirm a status"
+        );
+        self.claim_accessible_listener(listener)?;
+        if state == TickingFutureState::Waiting {
+            self.block_status_listeners
+                .entry(id)
+                .or_default()
+                .push(listener);
+        } else {
+            self.note_accessible_status(listener);
+        }
+        Ok(())
+    }
+
+    fn cancel_block_status_listener(
+        &mut self,
+        id: TickingRequestId,
+        listener: AccessibleListenerId,
+    ) -> Result<bool> {
+        ensure!(self.requests.contains_key(&id), "ticking future is missing");
+        let Some(listeners) = self.block_status_listeners.get_mut(&id) else {
+            return Ok(false);
+        };
+        let Some(index) = listeners
+            .iter()
+            .position(|&candidate| candidate == listener)
+        else {
+            return Ok(false);
+        };
+        listeners.remove(index);
+        if listeners.is_empty() {
+            self.block_status_listeners.remove(&id);
+        }
+        self.release_accessible_listener(listener);
+        Ok(true)
+    }
+
+    fn finish_block_status_listeners(&mut self, id: TickingRequestId) {
+        if self.block_status_listeners.is_empty() {
+            return;
+        }
+        let Some(state) = self.state(id) else {
+            return;
+        };
+        if state == TickingFutureState::Waiting {
+            return;
+        }
+        // The ticking callback directly completes its exposed future; Java
+        // runs directly completed CompletableFuture dependents in LIFO order.
+        for listener in self
+            .block_status_listeners
+            .remove(&id)
+            .unwrap_or_default()
+            .into_iter()
+            .rev()
+        {
+            if state == TickingFutureState::Available {
+                self.note_accessible_status(listener);
+            } else {
+                self.release_accessible_listener(listener);
+            }
+        }
+    }
+
     pub fn cancel(&mut self, id: TickingRequestId) -> Option<bool> {
-        self.requests.get_mut(&id).map(TickingPreparation::cancel)
+        let cancelled = self.requests.get_mut(&id).map(TickingPreparation::cancel);
+        self.finish_block_status_listeners(id);
+        cancelled
     }
 
     pub fn complete_exceptionally(&mut self, id: TickingRequestId) -> Option<bool> {
-        self.requests
+        let completed = self
+            .requests
             .get_mut(&id)
-            .map(TickingPreparation::complete_exceptionally)
+            .map(TickingPreparation::complete_exceptionally);
+        self.finish_block_status_listeners(id);
+        completed
     }
 
     pub fn queued_len(&self) -> usize {
@@ -652,6 +742,7 @@ impl TickingPreparations {
         if !preparation.is_running_callback() {
             self.running = None;
         }
+        self.finish_block_status_listeners(id);
         result.map(|value| Some((id, value)))
     }
 
@@ -673,6 +764,7 @@ impl TickingPreparations {
         if preparation.has_queued_callback() {
             self.queued.push_front(id);
         }
+        self.finish_block_status_listeners(id);
         result.map(|value| Some((id, value)))
     }
 

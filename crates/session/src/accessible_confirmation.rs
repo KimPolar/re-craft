@@ -1,8 +1,8 @@
-//! Bind accessible futures to holder status confirmations.
+//! Bind accessible and ticking futures to holder status confirmations.
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -16,15 +16,88 @@ use crate::{
     },
 };
 
+use super::super::{EntityRequestId, TickingFutureState, TickingRequestId};
 use super::{AccessibleListenerId, AccessibleRequestId, TickingPreparations};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TickingStatusRequest {
+    Block(TickingRequestId),
+    Entity(EntityRequestId),
+}
+
+/// The exact ticking future and executor used to confirm a holder status.
+/// A new future at the same request ID cannot satisfy an older handle.
+#[derive(Clone, Debug)]
+pub struct TickingStatusFuture {
+    request: TickingStatusRequest,
+    queue_identity: Weak<()>,
+    source_identity: Weak<()>,
+}
+
+#[derive(Clone, Copy)]
+enum StatusRequest {
+    Accessible(AccessibleRequestId),
+    Ticking(TickingStatusRequest),
+}
+
+impl StatusRequest {
+    fn identity<'a>(&self, queue: &'a TickingPreparations) -> Option<&'a Arc<()>> {
+        match *self {
+            StatusRequest::Accessible(id) => queue
+                .accessible
+                .as_ref()
+                .and_then(|tracker| tracker.requests.get(&id))
+                .and_then(|request| request.status_identity.as_ref()),
+            StatusRequest::Ticking(TickingStatusRequest::Block(id)) => {
+                queue.block_status_identity(id)
+            }
+            StatusRequest::Ticking(TickingStatusRequest::Entity(id)) => {
+                queue.entity_status_identity(id)
+            }
+        }
+    }
+}
+
+impl TickingPreparations {
+    /// Capture the current block-ticking future's identity before subscribing.
+    pub fn block_status_future(&self, id: TickingRequestId) -> Result<TickingStatusFuture> {
+        Ok(TickingStatusFuture {
+            request: TickingStatusRequest::Block(id),
+            queue_identity: Arc::downgrade(&self.identity),
+            source_identity: Arc::downgrade(
+                self.block_status_identity(id)
+                    .context("ticking future is missing")?,
+            ),
+        })
+    }
+
+    /// Capture the current entity-ticking future's identity before subscribing.
+    pub fn entity_status_future(&mut self, id: EntityRequestId) -> Result<TickingStatusFuture> {
+        let source_identity = self.ensure_entity_status_identity(id)?;
+        Ok(TickingStatusFuture {
+            request: TickingStatusRequest::Entity(id),
+            queue_identity: Arc::downgrade(&self.identity),
+            source_identity,
+        })
+    }
+}
 
 struct Binding {
     position: ChunkPos,
-    request: AccessibleRequestId,
+    request: StatusRequest,
+    source_identity: Weak<()>,
     confirmation: StatusConfirmation,
 }
 
-/// Outstanding accessible confirmations for one shared chunk executor.
+impl Binding {
+    fn source_is_current(&self, queue: &TickingPreparations) -> bool {
+        self.request
+            .identity(queue)
+            .is_some_and(|identity| Weak::ptr_eq(&self.source_identity, &Arc::downgrade(identity)))
+    }
+}
+
+/// Outstanding holder confirmations for one shared chunk executor.
 /// Queued notifications survive later holder demotion or replacement.
 pub struct AccessibleConfirmationLinks {
     queue_identity: Arc<()>,
@@ -72,8 +145,8 @@ impl AccessibleConfirmationLinks {
         );
         let entry = queue
             .accessible
-            .as_ref()
-            .and_then(|tracker| tracker.requests.get(&request))
+            .as_mut()
+            .and_then(|tracker| tracker.requests.get_mut(&request))
             .context("accessible future is missing")?;
         ensure!(
             entry.center == position,
@@ -88,6 +161,8 @@ impl AccessibleConfirmationLinks {
             }
             AccessibleState::Waiting | AccessibleState::Available => {}
         }
+        let source_identity =
+            Arc::downgrade(entry.status_identity.get_or_insert_with(|| Arc::new(())));
         let listener = queue.allocate_accessible_listener()?;
         queue.register_accessible_listener(request, listener)?;
         self.by_confirmation.insert(confirmation.clone(), listener);
@@ -95,7 +170,84 @@ impl AccessibleConfirmationLinks {
             listener,
             Binding {
                 position,
+                request: StatusRequest::Accessible(request),
+                source_identity,
+                confirmation,
+            },
+        );
+        Ok(FutureObservation::Pending)
+    }
+
+    /// Subscribe a block- or entity-ticking confirmation to its exact future.
+    /// Success queues the status on the same executor as accessible status,
+    /// block preparation, and player-loading releases.
+    pub fn subscribe_ticking(
+        &mut self,
+        queue: &mut TickingPreparations,
+        future: TickingStatusFuture,
+        position: ChunkPos,
+        confirmation: StatusConfirmation,
+    ) -> Result<FutureObservation> {
+        self.check_queue(queue)?;
+        ensure!(
+            !self.by_confirmation.contains_key(&confirmation),
+            "status confirmation is already subscribed"
+        );
+        ensure!(
+            Weak::ptr_eq(&future.queue_identity, &Arc::downgrade(&queue.identity)),
+            "ticking future belongs to another executor"
+        );
+        let request = StatusRequest::Ticking(future.request);
+        ensure!(
+            request.identity(queue).is_some_and(|identity| Weak::ptr_eq(
+                &future.source_identity,
+                &Arc::downgrade(identity)
+            )),
+            "ticking future is no longer current"
+        );
+        let (center, state, status) = match future.request {
+            TickingStatusRequest::Block(id) => (
+                queue.block_status_center(id),
+                queue.state(id),
+                FullChunkStatus::BlockTicking,
+            ),
+            TickingStatusRequest::Entity(id) => (
+                queue.entity_status_center(id),
+                queue.entity_state(id),
+                FullChunkStatus::EntityTicking,
+            ),
+        };
+        ensure!(
+            confirmation.status() == status,
+            "status confirmation differs from future"
+        );
+        ensure!(center == Some(position), "status holder position differs");
+        match state.context("ticking future is missing")? {
+            TickingFutureState::Unavailable => {
+                return Ok(FutureObservation::Completed(FutureCompletion::Unavailable));
+            }
+            TickingFutureState::Exceptional => {
+                return Ok(FutureObservation::Completed(FutureCompletion::Exceptional));
+            }
+            TickingFutureState::Waiting | TickingFutureState::Available => {}
+        }
+        queue.ensure_accessible_tracker();
+        let listener = queue.allocate_accessible_listener()?;
+        match future.request {
+            TickingStatusRequest::Block(id) => {
+                queue.register_block_status_listener(id, listener)?
+            }
+            TickingStatusRequest::Entity(id) => {
+                queue.register_entity_status_listener(id, listener)?
+            }
+        }
+        self.by_confirmation.insert(confirmation.clone(), listener);
+        self.by_listener.insert(
+            listener,
+            Binding {
+                position,
                 request,
+                source_identity: future.source_identity,
                 confirmation,
             },
         );
@@ -117,17 +269,53 @@ impl AccessibleConfirmationLinks {
             .by_listener
             .get(&listener)
             .expect("confirmation binding exists");
-        let state = queue.accessible_state(binding.request);
-        let cancelled = if state.is_some() {
-            queue.cancel_accessible_listener(binding.request, listener)?
+        let (state, cancelled) = if !binding.source_is_current(queue) {
+            (None, false)
         } else {
-            false
+            match binding.request {
+                StatusRequest::Accessible(id) => {
+                    let state = queue.accessible_state(id);
+                    let cancelled = if state.is_some() {
+                        queue.cancel_accessible_listener(id, listener)?
+                    } else {
+                        false
+                    };
+                    (
+                        state.map(|state| state == AccessibleState::Available),
+                        cancelled,
+                    )
+                }
+                StatusRequest::Ticking(TickingStatusRequest::Block(id)) => {
+                    let state = queue.state(id);
+                    let cancelled = if state.is_some() {
+                        queue.cancel_block_status_listener(id, listener)?
+                    } else {
+                        false
+                    };
+                    (
+                        state.map(|state| state == TickingFutureState::Available),
+                        cancelled,
+                    )
+                }
+                StatusRequest::Ticking(TickingStatusRequest::Entity(id)) => {
+                    let state = queue.entity_state(id);
+                    let cancelled = if state.is_some() {
+                        queue.cancel_entity_status_listener(id, listener)?
+                    } else {
+                        false
+                    };
+                    (
+                        state.map(|state| state == TickingFutureState::Available),
+                        cancelled,
+                    )
+                }
+            }
         };
         let claimed = queue
             .accessible
             .as_ref()
             .is_some_and(|tracker| tracker.claimed_listeners.contains(&listener));
-        if !claimed && state != Some(AccessibleState::Available) {
+        if !claimed && state != Some(true) {
             self.by_listener.remove(&listener);
             self.by_confirmation.remove(confirmation);
         }
@@ -153,11 +341,23 @@ impl AccessibleConfirmationLinks {
             .by_listener
             .get(&listener)
             .context("accessible confirmation is missing")?;
-        if let Some(state) = queue.accessible_state(binding.request) {
-            ensure!(
-                state == AccessibleState::Available,
-                "accessible future did not succeed"
-            );
+        let succeeded = if !binding.source_is_current(queue) {
+            None
+        } else {
+            match binding.request {
+                StatusRequest::Accessible(id) => queue
+                    .accessible_state(id)
+                    .map(|state| state == AccessibleState::Available),
+                StatusRequest::Ticking(TickingStatusRequest::Block(id)) => queue
+                    .state(id)
+                    .map(|state| state == TickingFutureState::Available),
+                StatusRequest::Ticking(TickingStatusRequest::Entity(id)) => queue
+                    .entity_state(id)
+                    .map(|state| state == TickingFutureState::Available),
+            }
+        };
+        if let Some(succeeded) = succeeded {
+            ensure!(succeeded, "status future did not succeed");
         }
         let binding = self
             .by_listener
@@ -175,7 +375,8 @@ impl AccessibleConfirmationLinks {
     }
 }
 
-/// A status callback already removed from the shared executor queue.
+/// A FULL, block-ticking, or entity-ticking status callback already removed
+/// from the shared executor queue.
 pub struct AccessibleStatusNotification {
     position: ChunkPos,
     confirmation: StatusConfirmation,
@@ -187,7 +388,7 @@ impl AccessibleStatusNotification {
     }
 
     pub fn status(&self) -> FullChunkStatus {
-        FullChunkStatus::Full
+        self.confirmation.status()
     }
 
     /// Update the original holder's bookkeeping if it is still current. The

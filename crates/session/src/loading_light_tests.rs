@@ -2,9 +2,9 @@ use std::cell::{Cell, RefCell};
 
 use super::*;
 use native_world::generation_light::{
-    ChunkDispatchStep, DispatchedLightTask, LightChannel, LightCheckInputs, LightQueueTask,
-    LightQueueView, LightScheduleReceipt, QueuedLightEvent, QueuedSectionLightTracker,
-    THREADED_LIGHT_BATCH_SIZE,
+    ChunkDispatchStep, DeferredLightId, DispatchedLightTask, LightChannel, LightCheckInputs,
+    LightQueueTask, LightQueueView, LightScheduleReceipt, QueuedLightEvent,
+    QueuedSectionLightTracker, THREADED_LIGHT_BATCH_SIZE,
 };
 use native_world::{
     block_light::LightBounds,
@@ -207,6 +207,182 @@ fn holder_light_resolves_source_tasks_in_the_same_observed_update() -> Result<()
     assert_eq!(hooks.observed, [vec![position]]);
     assert_eq!(hooks.completed, [6]);
     assert!(light.view().is_some());
+    Ok(())
+}
+
+#[test]
+fn holder_light_chunk_finishes_only_in_the_deferred_post_update() -> Result<()> {
+    struct ChunkHooks {
+        owner: Arc<()>,
+        started: StartedGenerationStage,
+        world: World,
+        sky: BTreeMap<ChunkPos, Arc<[i32; 256]>>,
+        initially_lit: bool,
+        pre_done: bool,
+        post_done: bool,
+        sources: usize,
+    }
+
+    impl HolderLightHooks for ChunkHooks {
+        fn light_chunk(
+            &mut self,
+            holders: &mut LoadingHolders,
+            request: &DeferredLightId,
+        ) -> Result<Option<ChunkPos>> {
+            ensure!(
+                request.belongs_to(&self.owner)
+                    && !self.pre_done
+                    && holders.owns_running_generation_stage(&self.started),
+                "chunk light pre-update is stale"
+            );
+            self.pre_done = true;
+            Ok((!self.initially_lit).then_some(self.started.position()))
+        }
+
+        fn light_chunk_completed(
+            &mut self,
+            holders: &mut LoadingHolders,
+            request: &DeferredLightId,
+            _: LightQueueView<'_>,
+        ) -> Result<()> {
+            ensure!(
+                request.belongs_to(&self.owner)
+                    && !self.post_done
+                    && holders.owns_running_generation_stage(&self.started),
+                "chunk light post-update is stale"
+            );
+            self.post_done = true;
+            holders
+                .finish_generation_stage(&self.started, GenerationFutureResult::ImposterProtoChunk)
+        }
+
+        fn source_propagations(
+            &mut self,
+            _: &mut LoadingHolders,
+            chunks: &[ChunkPos],
+            checks: &[[i32; 3]],
+        ) -> Result<LightCheckInputs<'_>> {
+            ensure!(
+                chunks == [self.started.position()] && checks.is_empty(),
+                "unexpected sources"
+            );
+            self.sources += 1;
+            Ok(LightCheckInputs {
+                world: &self.world,
+                bounds: LightBounds::new(0, 16).context("light bounds")?,
+                sky_sources: &self.sky,
+            })
+        }
+
+        fn completed(
+            &mut self,
+            _: &mut LoadingHolders,
+            _: u64,
+            _: LightQueueView<'_>,
+        ) -> Result<()> {
+            anyhow::bail!("unexpected external callback")
+        }
+    }
+
+    for initially_lit in [false, true] {
+        let position = ChunkPos { x: 0, z: 0 };
+        let mut holders = LoadingHolders::new_with_status_tracking()?;
+        let mut dispatchers = HolderTaskDispatchers::<()>::attach(&mut holders)?;
+        let tracker = QueuedSectionLightTracker::fresh(true, false, []).context("light tracker")?;
+        let mut light = HolderLightExecutor::attach(&holders, &mut dispatchers, tracker)?;
+        light.cover_chunk_halo(&holders, &dispatchers, position)?;
+        let identity = holders
+            .schedule(LoadingLevelChange {
+                position,
+                previous: unloaded_level(),
+                level: 33,
+            })?
+            .context("holder missing")?;
+        holders.update_highest_allowed_status(identity)?;
+        let mut light_stage = None;
+        for stage in GenerationStage::ALL {
+            let GenerationStep::Started(started) = holders
+                .begin_generation_stage(position, stage)?
+                .context("holder missing")?
+            else {
+                anyhow::bail!("stage did not start")
+            };
+            if stage == GenerationStage::Light {
+                light_stage = Some(started);
+                break;
+            }
+            holders.finish_generation_stage(&started, GenerationFutureResult::ProtoChunk)?;
+        }
+        let started = light_stage.context("LIGHT stage did not start")?;
+        let watch = started.watch();
+        let owner = Arc::new(());
+        let request = DeferredLightId::new(Arc::clone(&owner), 1);
+        let mut world = World::new("minecraft:the_nether");
+        let air = world.intern_state(BlockState {
+            name: "minecraft:air".into(),
+            properties: BTreeMap::new(),
+        });
+        let stone = world.intern_state(BlockState {
+            name: "minecraft:stone".into(),
+            properties: BTreeMap::new(),
+        });
+        let mut blocks = Box::new([air; BLOCK_COUNT]);
+        blocks[0] = stone;
+        world.chunks.insert(
+            position,
+            Arc::new(Chunk {
+                position,
+                status: Some("minecraft:full".into()),
+                block_light_correct: false,
+                sections: BTreeMap::from([(
+                    0,
+                    Arc::new(Section {
+                        blocks: Some(blocks),
+                        biomes: None,
+                        block_light: None,
+                        sky_light: None,
+                    }),
+                )]),
+            }),
+        );
+        let mut hooks = ChunkHooks {
+            owner,
+            started,
+            world,
+            sky: BTreeMap::new(),
+            initially_lit,
+            pre_done: false,
+            post_done: false,
+            sources: 0,
+        };
+        for task in [
+            LightQueueTask::PreEvent(QueuedLightEvent::SectionStatus {
+                position,
+                section_y: 0,
+                nonempty: true,
+            }),
+            LightQueueTask::PreLightChunk {
+                request: request.clone(),
+            },
+            LightQueueTask::PostLightChunk { request },
+        ] {
+            dispatchers.submit_light_fixed(&holders, position, 0, task)?;
+        }
+        let (tasks, schedule) = dispatched(&holders, &mut dispatchers)?;
+        for task in tasks {
+            light.run_task_with_hooks(&mut holders, &mut dispatchers, task, &mut hooks)?;
+        }
+        dispatchers.finish_light_scheduling(schedule)?;
+        assert_eq!(watch.state(), GenerationStepState::Pending);
+        assert!(!hooks.pre_done && !hooks.post_done);
+        assert_eq!(
+            light.run_update_with_hooks(&mut holders, &dispatchers, &mut hooks)?,
+            3
+        );
+        assert_eq!(watch.state(), GenerationStepState::Success);
+        assert!(hooks.pre_done && hooks.post_done);
+        assert_eq!(hooks.sources, usize::from(!initially_lit));
+    }
     Ok(())
 }
 

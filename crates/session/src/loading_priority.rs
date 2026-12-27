@@ -251,6 +251,23 @@ pub trait HolderLightHooks {
         anyhow::bail!("deferred light completion requires its owner")
     }
 
+    fn light_chunk(
+        &mut self,
+        _holders: &mut LoadingHolders,
+        _request: &DeferredLightId,
+    ) -> Result<Option<ChunkPos>> {
+        anyhow::bail!("deferred chunk lighting requires its owner")
+    }
+
+    fn light_chunk_completed(
+        &mut self,
+        _holders: &mut LoadingHolders,
+        _request: &DeferredLightId,
+        _view: LightQueueView<'_>,
+    ) -> Result<()> {
+        anyhow::bail!("deferred chunk lighting completion requires its owner")
+    }
+
     fn block_checks(
         &mut self,
         _holders: &mut LoadingHolders,
@@ -324,6 +341,18 @@ impl<H: HolderLightHooks> LightQueueHooks for HolderQueueHooks<'_, H> {
 
     fn initialized(&mut self, request: &DeferredLightId, view: LightQueueView<'_>) -> Option<()> {
         self.call(|hooks, holders| hooks.initialized(holders, request, view))
+    }
+
+    fn light_chunk(&mut self, request: &DeferredLightId) -> Option<Option<ChunkPos>> {
+        self.call(|hooks, holders| hooks.light_chunk(holders, request))
+    }
+
+    fn light_chunk_completed(
+        &mut self,
+        request: &DeferredLightId,
+        view: LightQueueView<'_>,
+    ) -> Option<()> {
+        self.call(|hooks, holders| hooks.light_chunk_completed(holders, request, view))
     }
 
     fn block_checks(&mut self, positions: &[[i32; 3]]) -> Option<LightCheckInputs<'_>> {

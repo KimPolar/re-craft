@@ -22,6 +22,62 @@ struct ThreadedSourceHooks<'a> {
     complete: &'a mut dyn for<'b> FnMut(u64, LightQueueView<'b>) -> Option<()>,
 }
 
+struct DeferredChunkHooks<'a> {
+    owner: Arc<()>,
+    world: &'a World,
+    bounds: LightBounds,
+    sources: &'a BTreeMap<ChunkPos, Arc<[i32; 256]>>,
+    captured_lit: bool,
+    correct: bool,
+    pre_done: bool,
+    post_done: bool,
+}
+
+impl LightQueueHooks for DeferredChunkHooks<'_> {
+    fn light_chunk(
+        &mut self,
+        request: &crate::generation_light::DeferredLightId,
+    ) -> Option<Option<ChunkPos>> {
+        if !request.belongs_to(&self.owner) || self.pre_done {
+            return None;
+        }
+        self.pre_done = true;
+        Some((!self.captured_lit).then_some(center()))
+    }
+
+    fn light_chunk_completed(
+        &mut self,
+        request: &crate::generation_light::DeferredLightId,
+        _: LightQueueView<'_>,
+    ) -> Option<()> {
+        if !request.belongs_to(&self.owner) || self.post_done {
+            return None;
+        }
+        self.correct = true;
+        self.post_done = true;
+        Some(())
+    }
+
+    fn source_propagations(
+        &mut self,
+        chunks: &[ChunkPos],
+        checks: &[[i32; 3]],
+    ) -> Option<LightCheckInputs<'_>> {
+        if chunks != [center()] || !checks.is_empty() {
+            return None;
+        }
+        Some(LightCheckInputs {
+            world: self.world,
+            bounds: self.bounds,
+            sky_sources: self.sources,
+        })
+    }
+
+    fn completed(&mut self, _: u64, _: LightQueueView<'_>) -> Option<()> {
+        None
+    }
+}
+
 impl LightQueueHooks for ThreadedSourceHooks<'_> {
     fn source_propagations(
         &mut self,
@@ -139,6 +195,10 @@ impl ThreadedOracle {
                 "ThreadedPropagationOracle.java",
                 include_str!("../../tests/java/ThreadedPropagationOracle.java"),
             ),
+            (
+                "DeferredChunkLightOracle.java",
+                include_str!("../../tests/java/DeferredChunkLightOracle.java"),
+            ),
         ] {
             let path = temp.path().join(name);
             std::fs::write(&path, source).unwrap();
@@ -158,14 +218,20 @@ impl ThreadedOracle {
     }
 
     fn run(&self, class: &str, sky: bool, saved: bool) -> String {
+        self.run_with(class, |command| {
+            if !sky {
+                command.arg("no-sky");
+            }
+            if !saved {
+                command.arg("no-saved");
+            }
+        })
+    }
+
+    fn run_with(&self, class: &str, configure: impl FnOnce(&mut std::process::Command)) -> String {
         let mut command = std::process::Command::new(self.java.join("java.exe"));
         command.arg("-cp").arg(&self.classpath).arg(class);
-        if !sky {
-            command.arg("no-sky");
-        }
-        if !saved {
-            command.arg("no-saved");
-        }
+        configure(&mut command);
         let output = command.output().unwrap();
         assert!(
             output.status.success(),
@@ -254,6 +320,144 @@ fn threaded_world(has_sky: bool, light_correct: bool) -> ThreadedWorld {
         air,
         stone,
         torch,
+    }
+}
+
+#[test]
+#[ignore = "requires Minecraft 26.3 and Java 25 JDK"]
+fn deferred_chunk_lighting_matches_installed_java() {
+    use crate::generation_light::DeferredLightId;
+
+    let oracle = ThreadedOracle::compile();
+    for has_sky in [false, true] {
+        for initially_lit in [false, true] {
+            for post_first in [false, true] {
+                let output = oracle.run_with("DeferredChunkLightOracle", |command| {
+                    if !has_sky {
+                        command.arg("no-sky");
+                    }
+                    if !initially_lit {
+                        command.arg("unlit");
+                    }
+                    if post_first {
+                        command.arg("post-first");
+                    }
+                });
+                let states: Vec<_> = output
+                    .lines()
+                    .filter(|line| line.starts_with("S|"))
+                    .collect();
+                let mut lines = output
+                    .lines()
+                    .filter(|line| line.starts_with("H ") || line.starts_with("L "))
+                    .peekable();
+                let ThreadedWorld {
+                    mut world,
+                    bounds,
+                    mut sources,
+                    torch,
+                    ..
+                } = threaded_world(has_sky, initially_lit);
+                edit_threaded_world(&mut world, &mut sources, bounds, [8, 20, 8], torch);
+                let covered = (-3..=3).flat_map(|x| (-3..=3).map(move |z| ChunkPos { x, z }));
+                let tracker = QueuedSectionLightTracker::fresh(true, has_sky, covered).unwrap();
+                let mut queue = ThreadedSectionLightQueue::new(tracker);
+                let mut noop = |_, _: LightQueueView<'_>| Some(());
+                for x in -2..=2 {
+                    for z in -2..=2 {
+                        queue
+                            .submit(
+                                LightQueueTask::PreEvent(QueuedLightEvent::SectionStatus {
+                                    position: ChunkPos { x, z },
+                                    section_y: 0,
+                                    nonempty: true,
+                                }),
+                                &mut noop,
+                            )
+                            .unwrap();
+                    }
+                }
+                queue
+                    .submit(LightQueueTask::PreEvent(status(1, true)), &mut noop)
+                    .unwrap();
+                queue
+                    .submit(
+                        LightQueueTask::PostInitialize {
+                            position: center(),
+                            is_lighted: initially_lit,
+                            highest_source_y: Some(2),
+                            completion: 0,
+                        },
+                        &mut noop,
+                    )
+                    .unwrap();
+                queue.run_update(&mut noop).unwrap();
+                queue.run_update(&mut noop).unwrap();
+                compare_capture(&mut lines, "initial", queue.view().unwrap().tracker());
+
+                let owner = Arc::new(());
+                let request = DeferredLightId::new(Arc::clone(&owner), 7);
+                let mut hooks = DeferredChunkHooks {
+                    owner,
+                    world: &world,
+                    bounds,
+                    sources: &sources,
+                    captured_lit: initially_lit,
+                    correct: false,
+                    pre_done: false,
+                    post_done: false,
+                };
+                if !post_first {
+                    queue
+                        .submit_with_hooks(
+                            LightQueueTask::PreLightChunk {
+                                request: request.clone(),
+                            },
+                            &mut hooks,
+                        )
+                        .unwrap();
+                }
+                queue
+                    .submit_with_hooks(
+                        LightQueueTask::PostLightChunk {
+                            request: request.clone(),
+                        },
+                        &mut hooks,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    states.first().copied(),
+                    Some(
+                        format!(
+                            "S|start|{}|{}|{}",
+                            hooks.captured_lit, hooks.correct, hooks.post_done
+                        )
+                        .as_str()
+                    )
+                );
+                queue.run_update_with_hooks(&mut hooks).unwrap();
+                assert_eq!(
+                    states.get(1).copied(),
+                    Some(format!("S|post|{}|{}", hooks.correct, hooks.post_done).as_str())
+                );
+                compare_capture(&mut lines, "post", queue.view().unwrap().tracker());
+                if post_first {
+                    assert!(!hooks.pre_done);
+                    queue
+                        .submit_with_hooks(LightQueueTask::PreLightChunk { request }, &mut hooks)
+                        .unwrap();
+                    queue.run_update_with_hooks(&mut hooks).unwrap();
+                    assert_eq!(
+                        states.get(2).copied(),
+                        Some(format!("S|pre|{}|{}", hooks.correct, hooks.post_done).as_str())
+                    );
+                    compare_capture(&mut lines, "late-pre", queue.view().unwrap().tracker());
+                }
+                assert!(hooks.pre_done && hooks.post_done && hooks.correct);
+                assert_eq!(states.len(), if post_first { 3 } else { 2 });
+                assert!(lines.next().is_none());
+            }
+        }
     }
 }
 

@@ -72,6 +72,9 @@ pub enum LightQueueTask {
     /// Enqueue the block and sky sources for this chunk at this pre-update
     /// position; their propagation runs with the other work in this batch.
     PrePropagateSources { position: ChunkPos },
+    /// Resolve `lightChunk`'s captured is-lighted decision at its actual
+    /// pre-update. An already-lit chunk enqueues no source propagation.
+    PreLightChunk { request: DeferredLightId },
     /// The initialization callback sets source enablement from the chunk's
     /// saved-light status, releases retained data, and completes its future.
     PostInitialize {
@@ -82,6 +85,9 @@ pub enum LightQueueTask {
     },
     /// Resolve enablement at the post-update callback, then finish the request.
     PostInitializeDeferred { request: DeferredLightId },
+    /// Mark a chunk's light correct and finish its `LIGHT` future at the
+    /// actual post-update callback. Its pre task may arrive in another update.
+    PostLightChunk { request: DeferredLightId },
     /// A post-update completion with no section-storage changes.
     PostNotify { completion: u64 },
 }
@@ -101,6 +107,21 @@ pub trait LightQueueHooks {
     }
 
     fn initialized(&mut self, _request: &DeferredLightId, _view: LightQueueView<'_>) -> Option<()> {
+        None
+    }
+
+    /// Resolve the `lightChunk` decision captured before the chunk was marked
+    /// incorrect. `Some(None)` skips propagation; `None` rejects the request.
+    fn light_chunk(&mut self, _request: &DeferredLightId) -> Option<Option<ChunkPos>> {
+        None
+    }
+
+    /// Publish the chunk's completed state and future after this update.
+    fn light_chunk_completed(
+        &mut self,
+        _request: &DeferredLightId,
+        _view: LightQueueView<'_>,
+    ) -> Option<()> {
         None
     }
 
@@ -292,8 +313,14 @@ impl ThreadedSectionLightQueue {
                 LightQueueTask::PrePropagateSources { position } => {
                     propagations.push((before.len(), *position));
                 }
+                LightQueueTask::PreLightChunk { request } => {
+                    if let Some(position) = hooks.light_chunk(request)? {
+                        propagations.push((before.len(), position));
+                    }
+                }
                 LightQueueTask::PostInitialize { .. }
                 | LightQueueTask::PostInitializeDeferred { .. }
+                | LightQueueTask::PostLightChunk { .. }
                 | LightQueueTask::PostNotify { .. } => {}
             }
         }
@@ -345,7 +372,8 @@ impl ThreadedSectionLightQueue {
                 | LightQueueTask::PreUpdate(_)
                 | LightQueueTask::PreInitialize { .. }
                 | LightQueueTask::PreCheckBlock { .. }
-                | LightQueueTask::PrePropagateSources { .. } => {}
+                | LightQueueTask::PrePropagateSources { .. }
+                | LightQueueTask::PreLightChunk { .. } => {}
                 LightQueueTask::PostInitialize {
                     position,
                     is_lighted,
@@ -385,6 +413,12 @@ impl ThreadedSectionLightQueue {
                         },
                     )?;
                 }
+                LightQueueTask::PostLightChunk { request } => hooks.light_chunk_completed(
+                    &request,
+                    LightQueueView {
+                        tracker: &self.tracker,
+                    },
+                )?,
                 LightQueueTask::PostNotify { completion } => hooks.completed(
                     completion,
                     LightQueueView {
@@ -637,8 +671,7 @@ mod tests {
         assert!(queue.try_into_tracker().is_err());
     }
 
-    #[test]
-    fn source_and_block_checks_share_one_update() {
+    fn source_fixture() -> (ThreadedSectionLightQueue, CheckHooks) {
         use crate::loaded::{BLOCK_COUNT, BlockState, Chunk, Section};
 
         let mut world = World::new("minecraft:the_nether");
@@ -678,11 +711,18 @@ mod tests {
         world.set_block_id(8, 8, 8, torch).unwrap();
         let covered = (-1..=1).flat_map(|x| (-1..=1).map(move |z| ChunkPos { x, z }));
         let tracker = QueuedSectionLightTracker::fresh(true, false, covered).unwrap();
-        let mut queue = ThreadedSectionLightQueue::new(tracker);
-        let mut hooks = CheckHooks {
-            world,
-            ..check_hooks()
-        };
+        (
+            ThreadedSectionLightQueue::new(tracker),
+            CheckHooks {
+                world,
+                ..check_hooks()
+            },
+        )
+    }
+
+    #[test]
+    fn source_and_block_checks_share_one_update() {
+        let (mut queue, mut hooks) = source_fixture();
         let position = ChunkPos { x: 0, z: 0 };
         for task in [
             LightQueueTask::PreEvent(QueuedLightEvent::SectionStatus {
@@ -705,6 +745,154 @@ mod tests {
         assert_eq!(snapshot.block_light([9, 8, 8]), Some(13));
         assert_eq!(hooks.checks, [vec![[8, 8, 8]]]);
         assert_eq!(hooks.completions, [4]);
+    }
+
+    struct LightChunkHooks {
+        source: CheckHooks,
+        owner: Arc<()>,
+        previously_lit: BTreeMap<u64, bool>,
+        pre: std::collections::BTreeSet<u64>,
+        post: std::collections::BTreeSet<u64>,
+        calls: Vec<String>,
+    }
+
+    impl LightQueueHooks for LightChunkHooks {
+        fn light_chunk(&mut self, request: &DeferredLightId) -> Option<Option<ChunkPos>> {
+            if !request.belongs_to(&self.owner) || !self.pre.insert(request.sequence()) {
+                return None;
+            }
+            let lit = *self.previously_lit.get(&request.sequence())?;
+            self.calls.push(format!("pre:{}:{lit}", request.sequence()));
+            Some((!lit).then_some(ChunkPos { x: 0, z: 0 }))
+        }
+
+        fn light_chunk_completed(
+            &mut self,
+            request: &DeferredLightId,
+            view: LightQueueView<'_>,
+        ) -> Option<()> {
+            if !request.belongs_to(&self.owner)
+                || !self.previously_lit.contains_key(&request.sequence())
+                || !self.post.insert(request.sequence())
+            {
+                return None;
+            }
+            self.calls.push(format!(
+                "post:{}:{}",
+                request.sequence(),
+                view.snapshot().block_light([8, 8, 8])?
+            ));
+            Some(())
+        }
+
+        fn source_propagations(
+            &mut self,
+            chunks: &[ChunkPos],
+            positions: &[[i32; 3]],
+        ) -> Option<LightCheckInputs<'_>> {
+            self.calls.push(format!("sources:{}", chunks.len()));
+            self.source.source_propagations(chunks, positions)
+        }
+
+        fn completed(&mut self, completion: u64, _: LightQueueView<'_>) -> Option<()> {
+            self.calls.push(format!("external:{completion}"));
+            Some(())
+        }
+    }
+
+    fn light_chunk_hooks(source: CheckHooks, owner: Arc<()>) -> LightChunkHooks {
+        LightChunkHooks {
+            source,
+            owner,
+            previously_lit: BTreeMap::from([(1, true), (2, false)]),
+            pre: Default::default(),
+            post: Default::default(),
+            calls: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn deferred_chunk_lighting_propagates_only_the_captured_unlit_requests() {
+        let (mut queue, source) = source_fixture();
+        let owner = Arc::new(());
+        let mut hooks = light_chunk_hooks(source, Arc::clone(&owner));
+        let lit = DeferredLightId::new(Arc::clone(&owner), 1);
+        let unlit = DeferredLightId::new(owner, 2);
+        for task in [
+            LightQueueTask::PreEvent(QueuedLightEvent::SectionStatus {
+                position: ChunkPos { x: 0, z: 0 },
+                section_y: 0,
+                nonempty: true,
+            }),
+            LightQueueTask::PostLightChunk {
+                request: lit.clone(),
+            },
+            LightQueueTask::PreLightChunk {
+                request: unlit.clone(),
+            },
+            LightQueueTask::PreLightChunk { request: lit },
+            LightQueueTask::PostLightChunk { request: unlit },
+        ] {
+            queue.submit_with_hooks(task, &mut hooks).unwrap();
+        }
+        assert!(hooks.calls.is_empty());
+        assert_eq!(queue.run_update_with_hooks(&mut hooks), Some(5));
+        assert_eq!(
+            hooks.calls,
+            [
+                "pre:2:false",
+                "pre:1:true",
+                "sources:1",
+                "post:1:14",
+                "post:2:14"
+            ]
+        );
+        assert_eq!(hooks.source.checks, [Vec::<[i32; 3]>::new()]);
+    }
+
+    #[test]
+    fn deferred_chunk_lighting_retains_its_start_decision_when_post_arrives_first() {
+        let (mut queue, source) = source_fixture();
+        let owner = Arc::new(());
+        let mut hooks = light_chunk_hooks(source, Arc::clone(&owner));
+        let request = DeferredLightId::new(owner, 2);
+        for task in [
+            LightQueueTask::PreEvent(QueuedLightEvent::SectionStatus {
+                position: ChunkPos { x: 0, z: 0 },
+                section_y: 0,
+                nonempty: true,
+            }),
+            LightQueueTask::PostLightChunk {
+                request: request.clone(),
+            },
+        ] {
+            queue.submit_with_hooks(task, &mut hooks).unwrap();
+        }
+        assert_eq!(queue.run_update_with_hooks(&mut hooks), Some(2));
+        assert_eq!(hooks.calls, ["post:2:0"]);
+        queue
+            .submit_with_hooks(LightQueueTask::PreLightChunk { request }, &mut hooks)
+            .unwrap();
+        assert_eq!(queue.run_update_with_hooks(&mut hooks), Some(1));
+        assert_eq!(hooks.calls, ["post:2:0", "pre:2:false", "sources:1"]);
+        assert_eq!(
+            queue.view().unwrap().snapshot().block_light([8, 8, 8]),
+            Some(14)
+        );
+    }
+
+    #[test]
+    fn deferred_chunk_lighting_rejects_an_unrelated_owner() {
+        let (mut queue, source) = source_fixture();
+        let owner = Arc::new(());
+        let mut hooks = light_chunk_hooks(source, owner);
+        let request = DeferredLightId::new(Arc::new(()), 1);
+        queue
+            .submit_with_hooks(LightQueueTask::PreLightChunk { request }, &mut hooks)
+            .unwrap();
+        assert_eq!(queue.run_update_with_hooks(&mut hooks), None);
+        assert!(queue.view().is_none());
+        assert!(hooks.calls.is_empty());
     }
 
     #[test]

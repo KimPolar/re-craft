@@ -259,6 +259,15 @@ pub trait HolderLightHooks {
         anyhow::bail!("block checks require their observed world")
     }
 
+    fn source_propagations(
+        &mut self,
+        _holders: &mut LoadingHolders,
+        _chunks: &[ChunkPos],
+        _checks: &[[i32; 3]],
+    ) -> Result<LightCheckInputs<'_>> {
+        anyhow::bail!("source propagation requires its observed world")
+    }
+
     fn completed(
         &mut self,
         holders: &mut LoadingHolders,
@@ -319,6 +328,20 @@ impl<H: HolderLightHooks> LightQueueHooks for HolderQueueHooks<'_, H> {
 
     fn block_checks(&mut self, positions: &[[i32; 3]]) -> Option<LightCheckInputs<'_>> {
         match self.hooks.block_checks(self.holders, positions) {
+            Ok(inputs) => Some(inputs),
+            Err(error) => {
+                self.error = Some(error);
+                None
+            }
+        }
+    }
+
+    fn source_propagations(
+        &mut self,
+        chunks: &[ChunkPos],
+        checks: &[[i32; 3]],
+    ) -> Option<LightCheckInputs<'_>> {
+        match self.hooks.source_propagations(self.holders, chunks, checks) {
             Ok(inputs) => Some(inputs),
             Err(error) => {
                 self.error = Some(error);

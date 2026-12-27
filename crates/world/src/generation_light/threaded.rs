@@ -47,9 +47,9 @@ pub struct DeferredLightInitialization {
     pub highest_source_y: Option<i32>,
 }
 
-/// The final block revision and initialized sky-source heights observed when
-/// a batch of block checks is actually drained. All affected chunks and prior
-/// light tasks must belong to this same engine history.
+/// The block revision and initialized sky-source heights observed during a
+/// light update. All affected chunks and prior light tasks must belong to the
+/// same engine history, and inputs must remain stable throughout that update.
 pub struct LightCheckInputs<'a> {
     pub world: &'a World,
     pub bounds: LightBounds,
@@ -69,6 +69,9 @@ pub enum LightQueueTask {
     /// Queue a block check for the shared light update. Repeated positions are
     /// retained here and coalesced in Java's pending-node order at the drain.
     PreCheckBlock { position: [i32; 3] },
+    /// Enqueue the block and sky sources for this chunk at this pre-update
+    /// position; their propagation runs with the other work in this batch.
+    PrePropagateSources { position: ChunkPos },
     /// The initialization callback sets source enablement from the chunk's
     /// saved-light status, releases retained data, and completes its future.
     PostInitialize {
@@ -104,6 +107,16 @@ pub trait LightQueueHooks {
     /// Resolve the final world only after all pre-update tasks have run. The
     /// positions are in delivery order, including duplicate checks.
     fn block_checks(&mut self, _positions: &[[i32; 3]]) -> Option<LightCheckInputs<'_>> {
+        None
+    }
+
+    /// Resolve one stable revision for all source tasks and block checks in
+    /// the update. Positions preserve delivery order and include duplicates.
+    fn source_propagations(
+        &mut self,
+        _chunks: &[ChunkPos],
+        _checks: &[[i32; 3]],
+    ) -> Option<LightCheckInputs<'_>> {
         None
     }
 
@@ -160,7 +173,7 @@ impl LightQueueView<'_> {
 
 /// Replays the section-storage tasks of one consecutive light executor.
 /// The caller supplies the dispatch order and every update boundary; this does
-/// not infer task priority, block edits, source propagation, or live-world history.
+/// not infer task priority, block edits, source tasks, or live-world history.
 /// Post-initialization source heights must match the actual callback time.
 pub struct ThreadedSectionLightQueue {
     tracker: QueuedSectionLightTracker,
@@ -267,6 +280,7 @@ impl ThreadedSectionLightQueue {
         let count = self.tasks.len().min(THREADED_LIGHT_BATCH_SIZE);
         let mut before = self.post_changes.clone();
         let mut checks = Vec::new();
+        let mut propagations = Vec::new();
         for task in self.tasks.iter().take(count) {
             match task {
                 LightQueueTask::PreEvent(event) => before.push(event.clone()),
@@ -275,6 +289,9 @@ impl ThreadedSectionLightQueue {
                     before.extend(hooks.initialize_sections(request)?);
                 }
                 LightQueueTask::PreCheckBlock { position } => checks.push(*position),
+                LightQueueTask::PrePropagateSources { position } => {
+                    propagations.push((before.len(), *position));
+                }
                 LightQueueTask::PostInitialize { .. }
                 | LightQueueTask::PostInitializeDeferred { .. }
                 | LightQueueTask::PostNotify { .. } => {}
@@ -283,7 +300,18 @@ impl ThreadedSectionLightQueue {
 
         // The queue owns its tracker. A failure poisons the queue and prevents
         // access to the partial state, so the update needs no full map clone.
-        if checks.is_empty() {
+        if !propagations.is_empty() {
+            let chunks: Vec<_> = propagations.iter().map(|(_, position)| *position).collect();
+            let input = hooks.source_propagations(&chunks, &checks)?;
+            self.tracker.apply_mixed_in_place(
+                input.world,
+                input.bounds,
+                &before,
+                &checks,
+                &propagations,
+                input.sky_sources,
+            )?;
+        } else if checks.is_empty() {
             self.tracker.apply_drain_in_place(&before)?;
         } else {
             let input = hooks.block_checks(&checks)?;
@@ -316,7 +344,8 @@ impl ThreadedSectionLightQueue {
                 LightQueueTask::PreEvent(_)
                 | LightQueueTask::PreUpdate(_)
                 | LightQueueTask::PreInitialize { .. }
-                | LightQueueTask::PreCheckBlock { .. } => {}
+                | LightQueueTask::PreCheckBlock { .. }
+                | LightQueueTask::PrePropagateSources { .. } => {}
                 LightQueueTask::PostInitialize {
                     position,
                     is_lighted,
@@ -491,6 +520,14 @@ mod tests {
             self.completions.push(completion);
             Some(())
         }
+
+        fn source_propagations(
+            &mut self,
+            _: &[ChunkPos],
+            positions: &[[i32; 3]],
+        ) -> Option<LightCheckInputs<'_>> {
+            self.block_checks(positions)
+        }
     }
 
     fn check_hooks() -> CheckHooks {
@@ -560,6 +597,114 @@ mod tests {
         assert!(hooks.completions.is_empty());
         assert!(queue.view().is_none());
         assert!(queue.try_into_tracker().is_err());
+    }
+
+    #[test]
+    fn propagation_requires_the_observed_world_and_fails_closed() {
+        let position = ChunkPos { x: 0, z: 0 };
+        let mut queue = fresh();
+        let mut complete = |_, _: LightQueueView<'_>| Some(());
+        queue
+            .submit(
+                LightQueueTask::PrePropagateSources { position },
+                &mut complete,
+            )
+            .unwrap();
+        assert_eq!(queue.run_update(&mut complete), None);
+        assert!(queue.view().is_none());
+
+        let mut queue = fresh();
+        let mut hooks = check_hooks();
+        queue
+            .submit_with_hooks(
+                LightQueueTask::PreEvent(QueuedLightEvent::SectionStatus {
+                    position,
+                    section_y: 0,
+                    nonempty: true,
+                }),
+                &mut hooks,
+            )
+            .unwrap();
+        queue
+            .submit_with_hooks(LightQueueTask::PrePropagateSources { position }, &mut hooks)
+            .unwrap();
+        queue
+            .submit_with_hooks(LightQueueTask::PostNotify { completion: 3 }, &mut hooks)
+            .unwrap();
+        assert_eq!(queue.run_update_with_hooks(&mut hooks), None);
+        assert!(hooks.completions.is_empty());
+        assert!(queue.view().is_none());
+        assert!(queue.try_into_tracker().is_err());
+    }
+
+    #[test]
+    fn source_and_block_checks_share_one_update() {
+        use crate::loaded::{BLOCK_COUNT, BlockState, Chunk, Section};
+
+        let mut world = World::new("minecraft:the_nether");
+        let state = |name: &str| BlockState {
+            name: format!("minecraft:{name}"),
+            properties: BTreeMap::new(),
+        };
+        let air = world.intern_state(state("air"));
+        let torch = world.intern_state(state("torch"));
+        for x in -1..=1 {
+            for z in -1..=1 {
+                let position = ChunkPos { x, z };
+                let sections = (0..2)
+                    .map(|y| {
+                        (
+                            y,
+                            Arc::new(Section {
+                                blocks: Some(Box::new([air; BLOCK_COUNT])),
+                                biomes: None,
+                                block_light: None,
+                                sky_light: None,
+                            }),
+                        )
+                    })
+                    .collect();
+                world.chunks.insert(
+                    position,
+                    Arc::new(Chunk {
+                        position,
+                        status: Some("minecraft:full".into()),
+                        block_light_correct: false,
+                        sections,
+                    }),
+                );
+            }
+        }
+        world.set_block_id(8, 8, 8, torch).unwrap();
+        let covered = (-1..=1).flat_map(|x| (-1..=1).map(move |z| ChunkPos { x, z }));
+        let tracker = QueuedSectionLightTracker::fresh(true, false, covered).unwrap();
+        let mut queue = ThreadedSectionLightQueue::new(tracker);
+        let mut hooks = CheckHooks {
+            world,
+            ..check_hooks()
+        };
+        let position = ChunkPos { x: 0, z: 0 };
+        for task in [
+            LightQueueTask::PreEvent(QueuedLightEvent::SectionStatus {
+                position,
+                section_y: 0,
+                nonempty: true,
+            }),
+            LightQueueTask::PrePropagateSources { position },
+            LightQueueTask::PreCheckBlock {
+                position: [8, 8, 8],
+            },
+            LightQueueTask::PostNotify { completion: 4 },
+        ] {
+            queue.submit_with_hooks(task, &mut hooks).unwrap();
+        }
+        assert_eq!(queue.run_update_with_hooks(&mut hooks), Some(4));
+        let view = queue.view().unwrap();
+        let snapshot = view.snapshot();
+        assert_eq!(snapshot.block_light([8, 8, 8]), Some(14));
+        assert_eq!(snapshot.block_light([9, 8, 8]), Some(13));
+        assert_eq!(hooks.checks, [vec![[8, 8, 8]]]);
+        assert_eq!(hooks.completions, [4]);
     }
 
     #[test]

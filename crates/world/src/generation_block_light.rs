@@ -44,11 +44,23 @@ pub fn activate_generated_block_light(
     if !before.has_block_channel() {
         return None;
     }
+    let mut sources = Vec::new();
+    append_generated_block_sources(world, bounds, chunk, &mut sources)?;
+    apply_generated_block_light(world, bounds, before, &BTreeSet::new(), &[], &sources)
+}
+
+/// Enqueue source positions without draining propagation. Several chunk
+/// sources and later block checks may belong to the same light update.
+pub(crate) fn append_generated_block_sources(
+    world: &World,
+    bounds: LightBounds,
+    chunk: ChunkPos,
+    sources: &mut Vec<([i32; 3], u8)>,
+) -> Option<()> {
     let start_x = chunk.x.checked_mul(16)?;
     let start_z = chunk.z.checked_mul(16)?;
     let data = world.chunks.get(&chunk)?;
     let mut properties = HashMap::new();
-    let mut sources = Vec::new();
     let range = bounds.build_range();
     for sy in range.start.div_euclid(16)..range.end.div_euclid(16) {
         let blocks = data
@@ -77,10 +89,10 @@ pub fn activate_generated_block_light(
             }
         }
     }
-    apply_generated_block_light(world, bounds, before, &BTreeSet::new(), &[], &sources)
+    Some(())
 }
 
-fn apply_generated_block_light(
+pub(crate) fn apply_generated_block_light(
     world: &World,
     bounds: LightBounds,
     before: &VisibleLightSnapshot,
@@ -136,6 +148,16 @@ fn apply_generated_block_light(
     };
     let mut decreases = VecDeque::new();
     let mut increases = VecDeque::new();
+    // `propagateLightSources` enqueues these during PRE_UPDATE. Pending block
+    // checks enqueue their work later, inside `runLightUpdates`.
+    for &(pos, level) in sources {
+        increases.push_back(Entry {
+            pos,
+            level,
+            directions: ALL,
+            emission: true,
+        });
+    }
     for position in order_pending_light_checks(positions.iter().copied())? {
         if !bounds.build_range().contains(&position[1]) {
             return None;
@@ -161,14 +183,6 @@ fn apply_generated_block_light(
                 emission: true,
             });
         }
-    }
-    for &(pos, level) in sources {
-        increases.push_back(Entry {
-            pos,
-            level,
-            directions: ALL,
-            emission: true,
-        });
     }
     while let Some(entry) = decreases.pop_front() {
         for direction in ORDER {

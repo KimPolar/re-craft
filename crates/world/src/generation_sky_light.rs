@@ -13,6 +13,24 @@ use crate::{
     loaded::{ChunkPos, LIGHT_BYTES, World},
 };
 
+#[derive(Clone, Copy)]
+struct Entry {
+    pos: [i32; 3],
+    level: u8,
+    directions: u8,
+    source: bool,
+}
+
+const ALL: u8 = 0b11_1111;
+// Direction.values(): DOWN, UP, NORTH, SOUTH, WEST, EAST.
+const ORDER: [usize; 6] = [3, 2, 5, 4, 1, 0];
+
+/// Source increases enqueued by PRE_UPDATE before pending checks are run.
+#[derive(Default)]
+pub(crate) struct PendingSkyLight {
+    increases: VecDeque<Entry>,
+}
+
 /// Computes a draft without changing the world or publishing engine sections.
 /// All blocks in the 3x3 input area must be from one final feature revision.
 pub fn initialize_generated_sky_light(
@@ -95,7 +113,15 @@ pub fn check_inactive_sky_blocks(
     active: &BTreeSet<ChunkPos>,
     positions: &[[i32; 3]],
 ) -> Option<VisibleLightSnapshot> {
-    apply_sky_updates(world, bounds, before, active, positions, None, None)
+    apply_sky_updates(
+        world,
+        bounds,
+        before,
+        active,
+        positions,
+        PendingSkyLight::default(),
+        None,
+    )
 }
 
 /// Drain checks in active and inactive chunks with current source heights.
@@ -115,7 +141,7 @@ pub fn check_generated_sky_blocks(
         before,
         active,
         positions,
-        None,
+        PendingSkyLight::default(),
         Some(sources),
     )
 }
@@ -130,42 +156,127 @@ pub fn activate_generated_sky_light(
     pos: ChunkPos,
     sources: &BTreeMap<ChunkPos, Arc<[i32; 256]>>,
 ) -> Option<VisibleLightSnapshot> {
-    apply_sky_updates(
-        world,
-        bounds,
-        before,
-        &BTreeSet::new(),
-        &[],
-        Some((pos, sources)),
-        None,
-    )
+    let mut draft = before.clone();
+    let mut pending = PendingSkyLight::default();
+    let mut touched = BTreeSet::new();
+    queue_generated_sky_sources(bounds, &mut draft, pos, sources, &mut pending, &mut touched)?;
+    apply_sky_updates_owned(world, bounds, draft, &BTreeSet::new(), &[], pending, None)
 }
 
-fn apply_sky_updates(
+/// Apply direct sky-source writes at the PRE_UPDATE task, but retain their
+/// propagation work until the shared light update. `touched` records only
+/// layers materialized by these writes, including writes of the same value.
+pub(crate) fn queue_generated_sky_sources(
+    bounds: LightBounds,
+    draft: &mut VisibleLightSnapshot,
+    chunk: ChunkPos,
+    sources: &BTreeMap<ChunkPos, Arc<[i32; 256]>>,
+    pending: &mut PendingSkyLight,
+    touched: &mut BTreeSet<(ChunkPos, i32)>,
+) -> Option<()> {
+    if !draft.has_sky_channel() {
+        return None;
+    }
+    let base_x = chunk.x.checked_mul(16)?;
+    let base_z = chunk.z.checked_mul(16)?;
+    let height = |x: i32, z: i32| -> Option<i32> {
+        let pos = ChunkPos {
+            x: x.div_euclid(16),
+            z: z.div_euclid(16),
+        };
+        let index = (x.rem_euclid(16) + z.rem_euclid(16) * 16) as usize;
+        Some(*sources.get(&pos)?.get(index)?)
+    };
+    let light = bounds.light_range();
+    let mut found_section = false;
+    for sy in (light.start.div_euclid(16)..light.end.div_euclid(16)).rev() {
+        if !draft.sky_section_allocated(chunk, sy)? {
+            if found_section {
+                return None;
+            }
+            continue;
+        }
+        found_section = true;
+        let mut wrote_section = false;
+        for z in 0..16 {
+            for x in 0..16 {
+                let wx = base_x.checked_add(x)?;
+                let wz = base_z.checked_add(z)?;
+                let own = height(wx, wz)?;
+                let neighbors = [
+                    height(wx.checked_add(1)?, wz)?,
+                    height(wx.checked_sub(1)?, wz)?,
+                    height(wx, wz.checked_add(1)?)?,
+                    height(wx, wz.checked_sub(1)?)?,
+                ];
+                for y in (sy * 16..sy * 16 + 16).rev() {
+                    if y < own {
+                        break;
+                    }
+                    let p = [wx, y, wz];
+                    draft.set_stored_sky(p, 15)?;
+                    wrote_section = true;
+                    let mut directions = 0;
+                    if y == own {
+                        directions |= 1 << 3;
+                    }
+                    for (i, neighbor) in neighbors.into_iter().enumerate() {
+                        if y < neighbor {
+                            directions |= 1 << [0, 1, 4, 5][i];
+                        }
+                    }
+                    if directions != 0 {
+                        pending.increases.push_back(Entry {
+                            pos: p,
+                            level: 15,
+                            directions,
+                            source: true,
+                        });
+                    }
+                }
+            }
+        }
+        if wrote_section {
+            touched.insert((chunk, sy));
+        }
+    }
+    found_section.then_some(())
+}
+
+pub(crate) fn apply_sky_updates(
     world: &World,
     bounds: LightBounds,
     before: &VisibleLightSnapshot,
     active: &BTreeSet<ChunkPos>,
     positions: &[[i32; 3]],
-    activation: Option<(ChunkPos, &BTreeMap<ChunkPos, Arc<[i32; 256]>>)>,
+    pending: PendingSkyLight,
     current_sources: Option<&BTreeMap<ChunkPos, Arc<[i32; 256]>>>,
 ) -> Option<VisibleLightSnapshot> {
-    #[derive(Clone, Copy)]
-    struct Entry {
-        pos: [i32; 3],
-        level: u8,
-        directions: u8,
-        source: bool,
-    }
-    const ALL: u8 = 0b11_1111;
-    // Direction.values(): DOWN, UP, NORTH, SOUTH, WEST, EAST.
-    const ORDER: [usize; 6] = [3, 2, 5, 4, 1, 0];
-    if !before.has_sky_channel() {
+    apply_sky_updates_owned(
+        world,
+        bounds,
+        before.clone(),
+        active,
+        positions,
+        pending,
+        current_sources,
+    )
+}
+
+pub(crate) fn apply_sky_updates_owned(
+    world: &World,
+    bounds: LightBounds,
+    mut draft: VisibleLightSnapshot,
+    active: &BTreeSet<ChunkPos>,
+    positions: &[[i32; 3]],
+    pending: PendingSkyLight,
+    current_sources: Option<&BTreeMap<ChunkPos, Arc<[i32; 256]>>>,
+) -> Option<VisibleLightSnapshot> {
+    if !draft.has_sky_channel() {
         return None;
     }
-    let mut draft = before.clone();
     let mut decreases = VecDeque::new();
-    let mut increases = VecDeque::new();
+    let mut increases = pending.increases;
     let mut checked_active = BTreeSet::new();
     let ordered = order_pending_light_checks(positions.iter().copied())?;
     for position in ordered {
@@ -290,69 +401,6 @@ fn apply_sky_updates(
             directions: ALL,
             source: false,
         });
-    }
-    if let Some((chunk, sources)) = activation {
-        let base_x = chunk.x.checked_mul(16)?;
-        let base_z = chunk.z.checked_mul(16)?;
-        let height = |x: i32, z: i32| -> Option<i32> {
-            let pos = ChunkPos {
-                x: x.div_euclid(16),
-                z: z.div_euclid(16),
-            };
-            let index = (x.rem_euclid(16) + z.rem_euclid(16) * 16) as usize;
-            Some(*sources.get(&pos)?.get(index)?)
-        };
-        let light = bounds.light_range();
-        let mut found_section = false;
-        for sy in (light.start.div_euclid(16)..light.end.div_euclid(16)).rev() {
-            if !draft.sky_section_allocated(chunk, sy)? {
-                if found_section {
-                    return None;
-                }
-                continue;
-            }
-            found_section = true;
-            for z in 0..16 {
-                for x in 0..16 {
-                    let wx = base_x.checked_add(x)?;
-                    let wz = base_z.checked_add(z)?;
-                    let own = height(wx, wz)?;
-                    let neighbors = [
-                        height(wx.checked_add(1)?, wz)?,
-                        height(wx.checked_sub(1)?, wz)?,
-                        height(wx, wz.checked_add(1)?)?,
-                        height(wx, wz.checked_sub(1)?)?,
-                    ];
-                    for y in (sy * 16..sy * 16 + 16).rev() {
-                        if y < own {
-                            break;
-                        }
-                        let p = [wx, y, wz];
-                        draft.set_stored_sky(p, 15)?;
-                        let mut directions = 0;
-                        if y == own {
-                            directions |= 1 << 3;
-                        }
-                        for (i, neighbor) in neighbors.into_iter().enumerate() {
-                            if y < neighbor {
-                                directions |= 1 << [0, 1, 4, 5][i];
-                            }
-                        }
-                        if directions != 0 {
-                            increases.push_back(Entry {
-                                pos: p,
-                                level: 15,
-                                directions,
-                                source: true,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        if !found_section {
-            return None;
-        }
     }
     let mut properties = HashMap::<u32, LightProperties>::new();
     let get_properties = |p: [i32; 3], cache: &mut HashMap<u32, LightProperties>| {

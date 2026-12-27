@@ -6,7 +6,10 @@ use native_world::generation_light::{
     LightQueueView, LightScheduleReceipt, QueuedLightEvent, QueuedSectionLightTracker,
     THREADED_LIGHT_BATCH_SIZE,
 };
-use native_world::{block_light::LightBounds, loaded::World};
+use native_world::{
+    block_light::LightBounds,
+    loaded::{BLOCK_COUNT, BlockState, Chunk, Section, World},
+};
 
 fn setup() -> Result<(
     LoadingHolders,
@@ -100,6 +103,109 @@ fn holder_light_resolves_block_checks_only_during_the_observed_update() -> Resul
     );
     assert_eq!(hooks.checks, [vec![block, block]]);
     assert_eq!(hooks.completed, [5]);
+    assert!(light.view().is_some());
+    Ok(())
+}
+
+#[test]
+fn holder_light_resolves_source_tasks_in_the_same_observed_update() -> Result<()> {
+    struct Sources {
+        world: World,
+        sky: BTreeMap<ChunkPos, Arc<[i32; 256]>>,
+        observed: Vec<Vec<ChunkPos>>,
+        completed: Vec<u64>,
+    }
+
+    impl HolderLightHooks for Sources {
+        fn source_propagations(
+            &mut self,
+            _: &mut LoadingHolders,
+            chunks: &[ChunkPos],
+            positions: &[[i32; 3]],
+        ) -> Result<LightCheckInputs<'_>> {
+            ensure!(positions.is_empty(), "unexpected block checks");
+            self.observed.push(chunks.to_vec());
+            Ok(LightCheckInputs {
+                world: &self.world,
+                bounds: LightBounds::new(0, 16).context("light bounds")?,
+                sky_sources: &self.sky,
+            })
+        }
+
+        fn completed(
+            &mut self,
+            _: &mut LoadingHolders,
+            completion: u64,
+            view: LightQueueView<'_>,
+        ) -> Result<()> {
+            ensure!(
+                view.visible_layer(LightChannel::Block, ChunkPos { x: 0, z: 0 }, 0)
+                    .flatten()
+                    .is_some(),
+                "source section is missing"
+            );
+            self.completed.push(completion);
+            Ok(())
+        }
+    }
+
+    let position = ChunkPos { x: 0, z: 0 };
+    let mut world = World::new("minecraft:the_nether");
+    let air = world.intern_state(BlockState {
+        name: "minecraft:air".into(),
+        properties: BTreeMap::new(),
+    });
+    world.chunks.insert(
+        position,
+        Arc::new(Chunk {
+            position,
+            status: Some("minecraft:full".into()),
+            block_light_correct: false,
+            sections: BTreeMap::from([(
+                0,
+                Arc::new(Section {
+                    blocks: Some(Box::new([air; BLOCK_COUNT])),
+                    biomes: None,
+                    block_light: None,
+                    sky_light: None,
+                }),
+            )]),
+        }),
+    );
+    let mut holders = LoadingHolders::new_with_status_tracking()?;
+    let mut dispatchers = HolderTaskDispatchers::<()>::attach(&mut holders)?;
+    let tracker = QueuedSectionLightTracker::fresh(true, false, []).context("light tracker")?;
+    let mut light = HolderLightExecutor::attach(&holders, &mut dispatchers, tracker)?;
+    light.cover_chunk_halo(&holders, &dispatchers, position)?;
+    for task in [
+        LightQueueTask::PreEvent(QueuedLightEvent::SectionStatus {
+            position,
+            section_y: 0,
+            nonempty: true,
+        }),
+        LightQueueTask::PrePropagateSources { position },
+        LightQueueTask::PostNotify { completion: 6 },
+    ] {
+        dispatchers.submit_light_fixed(&holders, position, 0, task)?;
+    }
+    let mut hooks = Sources {
+        world,
+        sky: BTreeMap::new(),
+        observed: Vec::new(),
+        completed: Vec::new(),
+    };
+    let (tasks, schedule) = dispatched(&holders, &mut dispatchers)?;
+    for task in tasks {
+        light.run_task_with_hooks(&mut holders, &mut dispatchers, task, &mut hooks)?;
+    }
+    dispatchers.finish_light_scheduling(schedule)?;
+    assert!(hooks.observed.is_empty());
+    assert_eq!(
+        light.run_update_with_hooks(&mut holders, &dispatchers, &mut hooks)?,
+        3
+    );
+    assert_eq!(hooks.observed, [vec![position]]);
+    assert_eq!(hooks.completed, [6]);
     assert!(light.view().is_some());
     Ok(())
 }

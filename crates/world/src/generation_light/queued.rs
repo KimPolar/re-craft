@@ -543,12 +543,152 @@ impl QueuedSectionLightTracker {
         self.drain(removed)
     }
 
+    /// Execute source activations at their observed positions among the
+    /// section events, then drain their pending increases and all block
+    /// checks together. Failure leaves this private draft unusable.
+    pub(super) fn apply_mixed_in_place(
+        &mut self,
+        world: &World,
+        bounds: LightBounds,
+        events: &[QueuedLightEvent],
+        positions: &[[i32; 3]],
+        propagations: &[(usize, ChunkPos)],
+        sky_sources: &BTreeMap<ChunkPos, Arc<[i32; 256]>>,
+    ) -> Option<()> {
+        let build = bounds.build_range();
+        let sections = build.start.div_euclid(16)..build.end.div_euclid(16);
+        if events.iter().any(|event| {
+            matches!(event, QueuedLightEvent::SectionStatus { section_y, .. } if !sections.contains(section_y))
+        }) {
+            return None;
+        }
+        let mut removed = BTreeSet::new();
+        let mut aliases = BTreeSet::new();
+        let mut block_sources = Vec::new();
+        let mut sky_pending = crate::generation_sky_light::PendingSkyLight::default();
+        let mut next_propagation = 0;
+        for index in 0..=events.len() {
+            while propagations
+                .get(next_propagation)
+                .is_some_and(|(at, _)| *at == index)
+            {
+                let position = propagations[next_propagation].1;
+                self.validate_propagation(world, bounds, position, sky_sources)?;
+                // SkyLightEngine.propagateLightSources enables storage
+                // directly; unlike setLightEnabled it does not prefill empty
+                // layers above the highest source.
+                self.tracker.active.insert(position);
+                if self.enabled(LightChannel::Block) {
+                    crate::generation_block_light::append_generated_block_sources(
+                        world,
+                        bounds,
+                        position,
+                        &mut block_sources,
+                    )?;
+                }
+                if self.enabled(LightChannel::Sky) {
+                    let mut touched = BTreeSet::new();
+                    crate::generation_sky_light::queue_generated_sky_sources(
+                        bounds,
+                        &mut self.tracker.visible,
+                        position,
+                        sky_sources,
+                        &mut sky_pending,
+                        &mut touched,
+                    )?;
+                    for (chunk, y) in touched {
+                        let key = (LightChannel::Sky, chunk, y);
+                        *self.forms.get_mut(&key)? = None;
+                        if aliases.contains(&key) {
+                            let layer = self.visible_layer(key.0, chunk, y)??;
+                            *self.queued.get_mut(&key)? = layer;
+                        }
+                    }
+                }
+                next_propagation += 1;
+            }
+            if let Some(event) = events.get(index) {
+                self.apply_event_inner(event, &mut removed, &mut aliases)?;
+            }
+        }
+        if next_propagation != propagations.len() {
+            return None;
+        }
+        let before = self.tracker.visible.clone();
+        let mut after = if self.enabled(LightChannel::Block)
+            && (!positions.is_empty() || !block_sources.is_empty())
+        {
+            crate::generation_block_light::apply_generated_block_light(
+                world,
+                bounds,
+                &before,
+                &self.tracker.active,
+                positions,
+                &block_sources,
+            )?
+        } else {
+            before.clone()
+        };
+        if self.enabled(LightChannel::Sky) {
+            after = crate::generation_sky_light::apply_sky_updates_owned(
+                world,
+                bounds,
+                after,
+                &self.tracker.active,
+                positions,
+                sky_pending,
+                Some(sky_sources),
+            )?;
+        }
+        self.tracker.visible = after;
+        self.mark_materialized(&before)?;
+        for (channel, position, y) in aliases {
+            let layer = self.visible_layer(channel, position, y)??;
+            *self.queued.get_mut(&(channel, position, y))? = layer;
+        }
+        self.drain(removed)
+    }
+
     /// Run `propagateLightSources` for one generated chunk against the
     /// current saved/visible revision. The caller supplies the actual current
     /// source heights and a fully drained engine; queued, unallocated saved
     /// layers remain queued. Missing inputs reject both channels atomically.
     pub fn propagate_chunk(
         &mut self,
+        world: &World,
+        bounds: LightBounds,
+        position: ChunkPos,
+        sky_sources: &BTreeMap<ChunkPos, Arc<[i32; 256]>>,
+    ) -> Option<()> {
+        self.validate_propagation(world, bounds, position, sky_sources)?;
+        let mut draft = self.clone();
+        let before = draft.tracker.visible.clone();
+        let after_block = if draft.enabled(LightChannel::Block) {
+            crate::generation_block_light::activate_generated_block_light(
+                world, bounds, &before, position,
+            )?
+        } else {
+            before.clone()
+        };
+        draft.tracker.visible = if draft.enabled(LightChannel::Sky) {
+            crate::generation_sky_light::activate_generated_sky_light(
+                world,
+                bounds,
+                &after_block,
+                position,
+                sky_sources,
+            )?
+        } else {
+            after_block
+        };
+        draft.mark_materialized(&before)?;
+        draft.tracker.active.insert(position);
+        *self = draft;
+        Some(())
+    }
+
+    fn validate_propagation(
+        &self,
         world: &World,
         bounds: LightBounds,
         position: ChunkPos,
@@ -574,29 +714,6 @@ impl QueuedSectionLightTracker {
                 }
             }
         }
-        let mut draft = self.clone();
-        let before = draft.tracker.visible.clone();
-        let after_block = if draft.enabled(LightChannel::Block) {
-            crate::generation_block_light::activate_generated_block_light(
-                world, bounds, &before, position,
-            )?
-        } else {
-            before.clone()
-        };
-        draft.tracker.visible = if draft.enabled(LightChannel::Sky) {
-            crate::generation_sky_light::activate_generated_sky_light(
-                world,
-                bounds,
-                &after_block,
-                position,
-                sky_sources,
-            )?
-        } else {
-            after_block
-        };
-        draft.mark_materialized(&before)?;
-        draft.tracker.active.insert(position);
-        *self = draft;
         Some(())
     }
 
@@ -627,65 +744,75 @@ impl QueuedSectionLightTracker {
         let mut removed = BTreeSet::new();
         let mut aliases = BTreeSet::new();
         for event in events {
-            match event {
-                QueuedLightEvent::Queue {
-                    channel,
-                    position,
-                    section_y,
-                    bytes,
-                } => {
-                    self.valid_position(*position, *section_y)?;
-                    self.tracker.visible.columns.get(position)?;
-                    if !self.enabled(*channel) {
-                        continue;
-                    }
-                    let key = (*channel, *position, *section_y);
-                    aliases.remove(&key);
-                    if let Some(bytes) = bytes {
-                        self.queued.insert(
-                            key,
-                            StoredLightLayer {
-                                bytes: Arc::clone(bytes),
-                                homogeneous: None,
-                            },
-                        );
-                    } else {
-                        self.queued.remove(&key);
-                    }
+            self.apply_event_inner(event, &mut removed, &mut aliases)?;
+        }
+        Some((removed, aliases))
+    }
+
+    fn apply_event_inner(
+        &mut self,
+        event: &QueuedLightEvent,
+        removed: &mut BTreeSet<(ChunkPos, i32)>,
+        aliases: &mut BTreeSet<LayerKey>,
+    ) -> Option<()> {
+        match event {
+            QueuedLightEvent::Queue {
+                channel,
+                position,
+                section_y,
+                bytes,
+            } => {
+                self.valid_position(*position, *section_y)?;
+                self.tracker.visible.columns.get(position)?;
+                if !self.enabled(*channel) {
+                    return Some(());
                 }
-                QueuedLightEvent::SectionStatus {
-                    position,
-                    section_y,
-                    nonempty,
-                } => self.status(*position, *section_y, *nonempty, &mut removed, &mut aliases)?,
-                QueuedLightEvent::Enable {
-                    position,
-                    enabled,
-                    highest_source_y,
-                } => {
-                    self.valid_position(*position, 0)?;
-                    self.tracker.visible.columns.get(position)?;
-                    if *enabled {
-                        self.tracker.active.insert(*position);
-                        if self.enabled(LightChannel::Sky) {
-                            self.enable_sky(*position, (*highest_source_y)?, &aliases)?;
-                        }
-                    } else {
-                        self.tracker.active.remove(position);
-                    }
+                let key = (*channel, *position, *section_y);
+                aliases.remove(&key);
+                if let Some(bytes) = bytes {
+                    self.queued.insert(
+                        key,
+                        StoredLightLayer {
+                            bytes: Arc::clone(bytes),
+                            homogeneous: None,
+                        },
+                    );
+                } else {
+                    self.queued.remove(&key);
                 }
-                QueuedLightEvent::Retain { position, retain } => {
-                    self.valid_position(*position, 0)?;
-                    self.tracker.visible.columns.get(position)?;
-                    if *retain {
-                        self.retained.insert(*position);
-                    } else {
-                        self.retained.remove(position);
+            }
+            QueuedLightEvent::SectionStatus {
+                position,
+                section_y,
+                nonempty,
+            } => self.status(*position, *section_y, *nonempty, removed, aliases)?,
+            QueuedLightEvent::Enable {
+                position,
+                enabled,
+                highest_source_y,
+            } => {
+                self.valid_position(*position, 0)?;
+                self.tracker.visible.columns.get(position)?;
+                if *enabled {
+                    self.tracker.active.insert(*position);
+                    if self.enabled(LightChannel::Sky) {
+                        self.enable_sky(*position, (*highest_source_y)?, aliases)?;
                     }
+                } else {
+                    self.tracker.active.remove(position);
+                }
+            }
+            QueuedLightEvent::Retain { position, retain } => {
+                self.valid_position(*position, 0)?;
+                self.tracker.visible.columns.get(position)?;
+                if *retain {
+                    self.retained.insert(*position);
+                } else {
+                    self.retained.remove(position);
                 }
             }
         }
-        Some((removed, aliases))
+        Some(())
     }
 
     fn valid_position(&self, position: ChunkPos, y: i32) -> Option<()> {

@@ -36,6 +36,8 @@ use crate::{
 struct Holder {
     identity: HolderIdentity,
     level: u8,
+    // ChunkMap's visible map retains the same holder when its ticket changes.
+    visible_level: Arc<AtomicU8>,
     generation: FullGenerationHolder,
     saved_full_source: Option<SavedFullSource>,
     block: TickingHolder,
@@ -319,6 +321,10 @@ pub struct LoadingHolders {
     owner: Arc<()>,
     holders: BTreeMap<ChunkPos, Holder>,
     positions: BTreeMap<u64, ChunkPos>,
+    visible_holders: BTreeMap<ChunkPos, Arc<AtomicU8>>,
+    visible_membership_dirty: bool,
+    visible_full: Arc<BTreeSet<ChunkPos>>,
+    visible_full_dirty: bool,
     full_ids: FullFutureIds,
     preparations: TickingPreparations,
     links: EntityLoadingLinks,
@@ -351,6 +357,10 @@ impl LoadingHolders {
             owner: Arc::new(()),
             holders: BTreeMap::new(),
             positions: BTreeMap::new(),
+            visible_holders: BTreeMap::new(),
+            visible_membership_dirty: false,
+            visible_full: Arc::new(BTreeSet::new()),
+            visible_full_dirty: false,
             full_ids: FullFutureIds::default(),
             preparations,
             links,
@@ -377,6 +387,48 @@ impl LoadingHolders {
 
     pub fn belongs_to_owner(&self, owner: &LoadingHoldersOwner) -> bool {
         Arc::ptr_eq(&self.owner, &owner.0)
+    }
+
+    /// Publish holder membership after one distance-manager update, matching
+    /// ChunkMap.promoteChunkMap. Existing holder levels remain live references.
+    pub fn promote_visible(&mut self) -> bool {
+        if !self.visible_membership_dirty {
+            return false;
+        }
+        self.visible_holders = self
+            .holders
+            .iter()
+            .map(|(&position, holder)| (position, Arc::clone(&holder.visible_level)))
+            .collect();
+        self.visible_membership_dirty = false;
+        self.visible_full_dirty = true;
+        true
+    }
+
+    /// Java's ServerChunkCache.hasChunk checks the published holder and its
+    /// current ticket level, not the completion of its FULL future.
+    pub fn has_visible_full(&self, position: ChunkPos) -> bool {
+        self.visible_holders
+            .get(&position)
+            .is_some_and(|level| level.load(Ordering::Relaxed) <= 33)
+    }
+
+    /// Share the published hasChunk membership until it actually changes.
+    pub fn visible_full_positions(&mut self) -> &Arc<BTreeSet<ChunkPos>> {
+        if self.visible_full_dirty {
+            let visible = self
+                .visible_holders
+                .iter()
+                .filter_map(|(&position, level)| {
+                    (level.load(Ordering::Relaxed) <= 33).then_some(position)
+                })
+                .collect();
+            if self.visible_full.as_ref() != &visible {
+                self.visible_full = Arc::new(visible);
+            }
+            self.visible_full_dirty = false;
+        }
+        &self.visible_full
     }
 
     /// A worker's cached stage belongs only to the holder that produced it.
@@ -892,6 +944,8 @@ impl LoadingHolders {
         let identity = holder.identity;
         self.holders.remove(&position);
         self.positions.remove(&identity.id);
+        self.visible_membership_dirty = true;
+        self.visible_full_dirty = true;
         self.required_full_dirty = true;
         self.ticking_ready_dirty = true;
         self.reap_retired();
@@ -1454,7 +1508,9 @@ impl DistanceUpdateDriver for LoadingHolders {
             if holder.level == change.level {
                 return Ok(None);
             }
+            self.visible_full_dirty |= (holder.level <= 33) != (change.level <= 33);
             holder.level = change.level;
+            holder.visible_level.store(change.level, Ordering::Relaxed);
             holder.block.set_ticket_level(i32::from(change.level));
             holder.entity.set_ticket_level(i32::from(change.level));
             return Ok(Some(holder.identity));
@@ -1479,6 +1535,7 @@ impl DistanceUpdateDriver for LoadingHolders {
             Holder {
                 identity,
                 level: change.level,
+                visible_level: Arc::new(AtomicU8::new(change.level)),
                 generation: FullGenerationHolder::default(),
                 saved_full_source: None,
                 block: TickingHolder::new(change.position, level, &self.preparations),
@@ -1491,6 +1548,7 @@ impl DistanceUpdateDriver for LoadingHolders {
             },
         );
         self.positions.insert(id, change.position);
+        self.visible_membership_dirty = true;
         Ok(Some(identity))
     }
 
@@ -1605,3 +1663,7 @@ mod tests;
 #[cfg(test)]
 #[path = "loading_stage_tests.rs"]
 mod stage_tests;
+
+#[cfg(test)]
+#[path = "visible_holders_tests.rs"]
+mod visible_tests;

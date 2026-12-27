@@ -2286,6 +2286,7 @@ pub struct LoadedSession {
     pending_saved_tick_activation: BTreeMap<ChunkPos, PendingSavedTickActivation>,
     holder_managed_saved_ticks: bool,
     holder_ticking_owner: Option<crate::loading_holders::LoadingHoldersOwner>,
+    holder_visible_full: Option<Arc<BTreeSet<ChunkPos>>>,
     holder_block_ticking: Arc<BTreeSet<ChunkPos>>,
     holder_entity_ticking: Arc<BTreeSet<ChunkPos>>,
     dirty_chunks: BTreeSet<ChunkPos>,
@@ -4636,6 +4637,9 @@ impl LoadedSession {
             state.player.run_updates();
         }
         if changed || previous_loading_center != state.player.player_loading_center() {
+            // The real holder owner must publish its next distance update
+            // before another tick may use this visibility snapshot.
+            self.holder_visible_full = None;
             let dependencies =
                 Self::simulation_full_dependencies(&state.player, state.view_distance);
             if self.simulation_dependencies.as_ref() != &dependencies {
@@ -11808,6 +11812,7 @@ impl LoadedSession {
             pending_saved_tick_activation: BTreeMap::new(),
             holder_managed_saved_ticks: false,
             holder_ticking_owner: None,
+            holder_visible_full: None,
             holder_block_ticking: Arc::new(BTreeSet::new()),
             holder_entity_ticking: Arc::new(BTreeSet::new()),
             dirty_chunks: BTreeSet::new(),
@@ -29663,16 +29668,29 @@ impl LoadedSession {
         i128::from(self.tick) + i128::from(u8::from(self.advancing_tick))
     }
 
-    fn advance_player_time_statistics(&mut self, was_dead: bool) {
+    fn advance_player_time_statistics(
+        &mut self,
+        was_dead: bool,
+        initial_mode: GameMode,
+        spectator_touches_unloaded: Option<bool>,
+        spectator_mode_command: bool,
+    ) {
         self.note_player_statistic_sources();
-        let unknown = if self.game_mode == GameMode::Spectator {
-            // Java skips doTick when a spectator touches an invisible chunk.
-            // Resident terrain alone does not establish holder visibility.
-            Some("spectator chunk visibility")
-        } else if self.saved_sleeping_state {
+        let spectator = self.game_mode == GameMode::Spectator;
+        let unknown = if self.saved_sleeping_state {
             Some("saved sleeping and wake-up state")
         } else if was_dead && self.death.is_none() {
             Some("player respawn tick ordering")
+        } else if spectator_mode_command || (initial_mode == GameMode::Spectator) != spectator {
+            Some("spectator game mode transition ordering")
+        } else if spectator {
+            match spectator_touches_unloaded {
+                Some(false) => None,
+                // Java skips Player.tick here. The rest of that skip is not
+                // yet modeled by this session, so its effects cannot be saved.
+                Some(true) => Some("spectator player tick in an unloaded chunk"),
+                None => Some("spectator chunk visibility"),
+            }
         } else {
             None
         };
@@ -29716,10 +29734,37 @@ impl LoadedSession {
     fn advance_tick(&mut self) {
         self.camera.tick_hurt();
         let was_dead = self.death.is_some();
+        let initial_mode = self.game_mode;
+        let mut commanded_mode = initial_mode;
+        let spectator_mode_command = self.game_master_permission
+            && self.commands.iter().any(|command| {
+                let PlayerCommand::SetGameMode(mode) = command else {
+                    return false;
+                };
+                let changed =
+                    (commanded_mode == GameMode::Spectator) != (*mode == GameMode::Spectator);
+                commanded_mode = *mode;
+                changed
+            });
+        let spectator_touches_unloaded = (initial_mode == GameMode::Spectator)
+            .then(|| {
+                self.holder_visible_full.as_deref().and_then(|visible| {
+                    crate::player_chunk_visibility::player_touches_unloaded(
+                        self.origin.as_dvec3() + self.motion.position,
+                        visible,
+                    )
+                })
+            })
+            .flatten();
         self.advancing_tick = true;
         let exposed = self.advance_tick_inner();
         self.advancing_tick = false;
-        self.advance_player_time_statistics(was_dead);
+        self.advance_player_time_statistics(
+            was_dead,
+            initial_mode,
+            spectator_touches_unloaded,
+            spectator_mode_command,
+        );
         self.camera.synchronize_health(self.vitals.health);
         self.update_player_simulation();
         self.chest_lids.tick(self.inventory.menu());

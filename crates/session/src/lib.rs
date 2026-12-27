@@ -76,6 +76,7 @@ pub mod natural_spawn_chunk;
 pub mod observed_terrain;
 pub mod orbs;
 pub mod physics;
+mod player_chunk_visibility;
 pub mod player_data;
 mod player_loading;
 mod player_statistics;

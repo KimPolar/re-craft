@@ -90,9 +90,16 @@ impl LoadedSession {
             .player
             .tracker()
             .has_pending_updates();
+        if self.holder_managed_saved_ticks {
+            self.holder_visible_full = None;
+        }
         let changed = updates.run(self.loading_player_mut()?, holders)?;
+        holders.promote_visible();
         if self.holder_managed_saved_ticks && self.holder_ticking_owner.is_none() {
             self.holder_ticking_owner = Some(holders.owner());
+        }
+        if self.holder_managed_saved_ticks {
+            self.holder_visible_full = Some(Arc::clone(holders.visible_full_positions()));
         }
         if simulation_changed || self.player_loading_dependencies_dirty {
             let state = self.player_simulation.as_ref().expect("player was checked");
@@ -242,6 +249,95 @@ mod tests {
             .tickets()
             .filter(|ticket| ticket.kind == TicketKind::PlayerLoading)
             .count()
+    }
+
+    #[test]
+    fn spectator_time_uses_the_live_published_holder_view() -> Result<()> {
+        use crate::{GameMode, GameSession, TICK};
+        use native_persistence::{
+            scoreboard::Scoreboard,
+            statistics::{PlayerStatistics, StatisticType},
+        };
+
+        let (_dir, _reader, mut session) = player_loading_session_with_holders(true)?;
+        session.isolate_spawning_for_test();
+        let uuid = [1, 2, 3, 4];
+        session.set_player_uuid(Some(uuid));
+        session.restore_player_statistics(uuid, PlayerStatistics::read(None)?)?;
+        session.restore_scoreboard(uuid, None, Scoreboard::read(None)?)?;
+        session.set_game_mode(GameMode::Spectator);
+        session.update_player_simulation();
+        pump_player(&mut session)?;
+        let mut updates = DistanceUpdates::default();
+        let mut holders = LoadingHolders::new()?;
+        while session.update_player_loading_holders(&mut updates, &mut holders)? {}
+        let center = session.player_chunk().context("player chunk missing")?;
+        assert!(holders.has_visible_full(center));
+        assert_eq!(holders.full_result(center), None);
+        assert!(
+            session
+                .holder_visible_full
+                .as_ref()
+                .unwrap()
+                .contains(&center)
+        );
+
+        session.update(TICK);
+        let statistics = session.player_statistics.as_ref().unwrap();
+        assert!(statistics.is_valid());
+        assert_eq!(
+            statistics.data.value(StatisticType::Custom, "play_time")?,
+            1
+        );
+
+        // A section move requires a fresh holder update before another tick
+        // can trust the saved visibility snapshot.
+        session.motion.position.x += 16.0;
+        session.update_player_simulation();
+        assert!(session.holder_visible_full.is_none());
+        session.update(TICK);
+        assert!(!session.player_statistics.as_ref().unwrap().is_valid());
+        Ok(())
+    }
+
+    #[test]
+    fn spectator_skipped_player_ticks_remain_unsafe_for_saved_statistics() -> Result<()> {
+        use crate::{GameMode, GameSession, TICK};
+        use native_persistence::{
+            scoreboard::Scoreboard,
+            statistics::{PlayerStatistics, StatisticType},
+        };
+
+        let (_dir, _reader, mut session) = player_loading_session_with_holders(true)?;
+        session.isolate_spawning_for_test();
+        let uuid = [1, 2, 3, 4];
+        session.set_player_uuid(Some(uuid));
+        session.restore_player_statistics(uuid, PlayerStatistics::read(None)?)?;
+        session.restore_scoreboard(uuid, None, Scoreboard::read(None)?)?;
+        session.set_game_mode(GameMode::Spectator);
+        session.update_player_simulation();
+        pump_player(&mut session)?;
+        let mut updates = DistanceUpdates::default();
+        let mut holders = LoadingHolders::new()?;
+        while session.update_player_loading_holders(&mut updates, &mut holders)? {}
+
+        // Move without a holder update to model the exact visibility check at
+        // the old published map. Java skips its player tick in this case.
+        session.motion.position.x += 1024.0;
+        session.update(TICK);
+        let statistics = session.player_statistics.as_ref().unwrap();
+        assert!(!statistics.is_valid());
+        assert_eq!(
+            statistics.data.value(StatisticType::Custom, "play_time")?,
+            0
+        );
+        assert!(
+            session
+                .stream_errors
+                .iter()
+                .any(|error| error.contains("unloaded chunk"))
+        );
+        Ok(())
     }
 
     #[test]
